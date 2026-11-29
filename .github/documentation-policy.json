@@ -1,5 +1,8 @@
 {
   "schema": 1,
+  "requireApproval": true,
+  "approvedAdditions": [],
+  "generatedDocuments": [],
   "documents": [
     {
       "path": "docs/archetype-matrix.md",

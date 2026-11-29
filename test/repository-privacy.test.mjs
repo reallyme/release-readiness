@@ -17,7 +17,7 @@ const baseline = `${LOCAL_ONLY_RULES.join("\n")}\n`;
 const fixture = (t) => {
   const root = mkdtempSync(join(tmpdir(), "reallyme-privacy-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(root, "no-global-config") };
+  const env = { ...process.env, GITHUB_ACTIONS: "", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(root, "no-global-config") };
   for (const key of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"]) delete env[key];
   const run = (...args) => spawnSync("git", ["-c", "user.name=ReallyMe Test", "-c", "user.email=test@really.me", ...args], {
     cwd: root, env, encoding: "utf8", timeout: 10_000,
@@ -173,17 +173,17 @@ test("installed hooks block an actual force-added commit and preserve existing h
 });
 
 test("artifact checks allow generated outputs and reject private local state", (t) => {
-  const { root, git, write } = fixture(t);
+  const { root, env, git, write } = fixture(t);
   write(".gitignore", `${baseline}*.env\noutput/\n`);
   git("add", ".gitignore");
   write("output/stage/dist/public.js");
-  assert.doesNotThrow(() => checkPublication({ root, artifact: join(root, "output/stage") }));
+  assert.doesNotThrow(() => checkPublication({ root, env, artifact: join(root, "output/stage") }));
   write("output/stage/.env");
-  assert.throws(() => checkPublication({ root, artifact: join(root, "output/stage") }), code("PRIVATE_PUBLICATION_PATH"));
+  assert.throws(() => checkPublication({ root, env, artifact: join(root, "output/stage") }), code("PRIVATE_PUBLICATION_PATH"));
 });
 
 test("archive checks inspect real tar, nested ZIP/JAR contents and reject traversal", (t) => {
-  const { root, git, write } = fixture(t);
+  const { root, env, git, write } = fixture(t);
   write(".gitignore", `${baseline}/.env\n`);
   git("add", ".gitignore");
   const script = `import io, pathlib, tarfile, zipfile
@@ -197,11 +197,11 @@ with zipfile.ZipFile(root/'nested.aar','w') as archive: archive.writestr('classe
 `;
   const created = spawnSync("python3", ["-c", script], { encoding: "utf8" });
   assert.equal(created.status, 0, created.stderr);
-  assert.doesNotThrow(() => checkPublication({ root, artifact: join(root, "safe.tgz"), stripComponents: 1 }));
-  assert.throws(() => checkPublication({ root, artifact: join(root, "private.tgz"), stripComponents: 1 }), code("PRIVATE_PUBLICATION_PATH"));
-  assert.throws(() => checkPublication({ root, artifact: join(root, "instructions.tgz"), stripComponents: 1 }), code("LOCAL_ONLY_PATH"));
-  assert.throws(() => checkPublication({ root, artifact: join(root, "nested.aar") }), code("LOCAL_ONLY_PATH"));
-  assert.throws(() => checkPublication({ root, artifact: join(root, "traversal.tgz") }), code("ARTIFACT_INSPECTION_FAILED"));
+  assert.doesNotThrow(() => checkPublication({ root, env, artifact: join(root, "safe.tgz"), stripComponents: 1 }));
+  assert.throws(() => checkPublication({ root, env, artifact: join(root, "private.tgz"), stripComponents: 1 }), code("PRIVATE_PUBLICATION_PATH"));
+  assert.throws(() => checkPublication({ root, env, artifact: join(root, "instructions.tgz"), stripComponents: 1 }), code("LOCAL_ONLY_PATH"));
+  assert.throws(() => checkPublication({ root, env, artifact: join(root, "nested.aar") }), code("LOCAL_ONLY_PATH"));
+  assert.throws(() => checkPublication({ root, env, artifact: join(root, "traversal.tgz") }), code("ARTIFACT_INSPECTION_FAILED"));
 });
 
 test("privacy CLI rejects unknown arguments and missing repositories", (t) => {
@@ -241,17 +241,17 @@ test("installed pre-push hook rejects a private intermediate commit before a rea
 });
 
 test("artifact directory and framework symlink policies apply to empty directories and link targets", { skip: process.platform === "win32" }, (t) => {
-  const { root, git, write } = fixture(t);
+  const { root, env, git, write } = fixture(t);
   write(".gitignore", `${baseline}dist/\n`);
   git("add", ".gitignore");
   write("stage/Framework/Versions/A/library");
   symlinkSync("A", join(root, "stage/Framework/Versions/Current"));
-  assert.doesNotThrow(() => checkPublication({ root, artifact: join(root, "stage") }));
+  assert.doesNotThrow(() => checkPublication({ root, env, artifact: join(root, "stage") }));
   mkdirSync(join(root, "stage/.local"));
-  assert.throws(() => checkPublication({ root, artifact: join(root, "stage") }), code("LOCAL_ONLY_PATH"));
+  assert.throws(() => checkPublication({ root, env, artifact: join(root, "stage") }), code("LOCAL_ONLY_PATH"));
   rmSync(join(root, "stage/.local"), { recursive: true });
   symlinkSync("../../../../outside", join(root, "stage/Framework/Versions/Escape"));
-  assert.throws(() => checkPublication({ root, artifact: join(root, "stage") }), code("ARTIFACT_INSPECTION_FAILED"));
+  assert.throws(() => checkPublication({ root, env, artifact: join(root, "stage") }), code("ARTIFACT_INSPECTION_FAILED"));
 });
 
 test("release upload validation binds the blocking check to the immediately following payload", (t) => {
@@ -303,38 +303,38 @@ jobs:
 });
 
 test("npm permits its generated dist package but rejects private files from the actual packlist", (t) => {
-  const { root, git, write } = fixture(t);
+  const { root, env, git, write } = fixture(t);
   write(".gitignore", `${baseline}dist/\n*.env\n`);
   write("package.json", JSON.stringify({ name: "privacy-fixture", version: "1.0.0", files: ["dist/"] }));
   write(".npmignore", "");
   write("dist/public.js");
   git("add", ".");
-  assert.doesNotThrow(() => checkNpmPublication({ root }));
+  assert.doesNotThrow(() => checkNpmPublication({ root, env }));
   write("dist/.env");
-  assert.throws(() => checkNpmPublication({ root }), code("PRIVATE_PUBLICATION_PATH"));
+  assert.throws(() => checkNpmPublication({ root, env }), code("PRIVATE_PUBLICATION_PATH"));
 });
 
 test("CI-built Maven and Swift products can be published from Git-ignored build directories", (t) => {
-  const { root, git, write } = fixture(t);
+  const { root, env, git, write } = fixture(t);
   write(".gitignore", `${baseline}build/\ntarget/\ndist/\n*.jar\n`);
   git("add", ".gitignore");
   write(".build/release/Library.xcframework/Info.plist", "fixture metadata\n");
   write(".build/release/Library.xcframework/ios-arm64/library", "fixture binary\n");
-  assert.doesNotThrow(() => checkPublication({ root, artifact: join(root, ".build/release") }));
+  assert.doesNotThrow(() => checkPublication({ root, env, artifact: join(root, ".build/release") }));
   mkdirSync(join(root, "build/publication"), { recursive: true });
   const created = spawnSync("python3", ["-c", `import zipfile
 with zipfile.ZipFile(${JSON.stringify(join(root, "build/publication/library.jar"))},'w') as archive:
  archive.writestr('public/Library.class',b'fixture')
 `], { encoding: "utf8" });
   assert.equal(created.status, 0, created.stderr);
-  assert.doesNotThrow(() => checkPublication({ root, artifact: join(root, "build/publication") }));
+  assert.doesNotThrow(() => checkPublication({ root, env, artifact: join(root, "build/publication") }));
   const nestedCache = ".build/release/Library.xcframework/.build/cache";
   write(nestedCache);
-  assert.throws(() => checkPublication({ root, artifact: join(root, ".build/release") }), code("LOCAL_ONLY_PATH"));
+  assert.throws(() => checkPublication({ root, env, artifact: join(root, ".build/release") }), code("LOCAL_ONLY_PATH"));
 });
 
 test("Swift release ZIPs, internal framework links and companion checksums stay unchanged", (t) => {
-  const { root, git, write } = fixture(t);
+  const { root, env, git, write } = fixture(t);
   write(".gitignore", `${baseline}build/\n*.zip\n*.checksum\n`);
   git("add", ".gitignore");
   mkdirSync(join(root, "build/swift"), { recursive: true });
@@ -354,8 +354,8 @@ with zipfile.ZipFile(${JSON.stringify(archive)},'w') as archive:
   const checksum = `${createHash("sha256").update(original).digest("hex")}\n`;
   write("build/swift/Library.xcframework.checksum", checksum);
   const selection = "build/swift/Library.xcframework.zip\nbuild/swift/Library.xcframework.checksum\n";
-  assert.doesNotThrow(() => checkPublication({ root, artifact: selection }));
+  assert.doesNotThrow(() => checkPublication({ root, env, artifact: selection }));
   assert.deepEqual(readFileSync(archive), original);
   assert.equal(readFileSync(join(root, "build/swift/Library.xcframework.checksum"), "utf8"), checksum);
-  assert.throws(() => checkPublication({ root, artifact: "build/swift/*" }), code("PUBLICATION_REQUIRES_LITERAL_PATHS"));
+  assert.throws(() => checkPublication({ root, env, artifact: "build/swift/*" }), code("PUBLICATION_REQUIRES_LITERAL_PATHS"));
 });

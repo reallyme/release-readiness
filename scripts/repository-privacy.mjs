@@ -10,14 +10,16 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  assertDocumentationArtifactContent, assertDocumentationArtifactPaths, assertDocumentationPolicy,
+  assertDocumentationArtifactPaths, assertDocumentationPolicy,
   assertDocumentationPublicationFile, DocumentationPolicyError, isDocumentationPath, DOCUMENTATION_POLICY,
+  createDocumentationApproval, createDocumentationPublicationCheck, documentationPushBase,
 } from "./documentation-policy.mjs";
 
 const MAX_OUTPUT = 16 * 1024 * 1024;
 const MAX_IGNORE = 1024 * 1024;
 const MAX_COMMITS = 10_000;
 const OBJECT_ID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
+const ARCHIVE_PATH = /\.(?:zip|jar|aar|crate|tgz|tar(?:\.(?:gz|xz|bz2))?)$/iu;
 export const LOCAL_ONLY_RULES = Object.freeze(["AGENTS.md", ".claude/", ".codex/", ".local/", ".build/"]);
 const localNames = new Set([...LOCAL_ONLY_RULES.map((rule) => rule.replace(/\/$/u, "").toLowerCase()), ".git"]);
 
@@ -133,8 +135,9 @@ export function assertRepositoryPrivacy({ root = process.cwd(), revision, policy
   }
 }
 
-export function assertPushPrivacy({ root = process.cwd(), updates, env = process.env } = {}) {
+export function assertPushPrivacy({ root = process.cwd(), updates, remote, env = process.env } = {}) {
   const commits = new Map();
+  const approvalCommits = new Map();
   const trees = new Map();
   const checked = new Set();
   const documentationChecked = new Set();
@@ -154,10 +157,10 @@ export function assertPushPrivacy({ root = process.cwd(), updates, env = process
     trees.set(revision, value);
     return value;
   };
-  const checkDocumentation = (revision, requirePurposes) => {
-    const key = `${fingerprint(revision).documentation}:${requirePurposes}`;
+  const checkDocumentation = (revision, requirePurposes, approval = null) => {
+    const key = `${fingerprint(revision).documentation}:${requirePurposes}:${approval?.revision ?? "none"}:${approval !== null}`;
     if (documentationChecked.has(key)) return;
-    assertDocumentationPolicy({ root, revision, requirePurposes, env });
+    assertDocumentationPolicy({ root, revision, requirePurposes, approval, env });
     documentationChecked.add(key);
   };
   const check = (revision, policyRevision, requireRules = true) => {
@@ -177,14 +180,33 @@ export function assertPushPrivacy({ root = process.cwd(), updates, env = process
     if (fields.length !== 4 || !OBJECT_ID.test(fields[1]) || !OBJECT_ID.test(fields[3])) {
       throw new RepositoryPrivacyError("INVALID_PUSH_UPDATES");
     }
-    const [, local, , remote] = fields;
+    const [, local, , remoteOid] = fields;
     if (/^0+$/u.test(local)) continue;
     const candidate = decode(git(root, ["rev-parse", "--verify", `${local}^{commit}`], { env })).trim();
+    const previous = /^0+$/u.test(remoteOid) ? undefined : remoteOid;
+    const defaultBase = documentationPushBase({ root, remote, env });
+    // A feature branch's earlier commit is not an approval authority. The
+    // default branch supplies policy; its own push uses Git's advertised SHA
+    // rather than a possibly stale local remote-tracking ref.
+    const baseline = defaultBase === undefined ? previous :
+      fields[2] === defaultBase.ref ? previous ?? defaultBase.revision : defaultBase.revision;
+    if (baseline !== undefined) git(root, ["cat-file", "-e", `${baseline}^{commit}`], { env });
+    const approval = createDocumentationApproval({ root, baseline: baseline ?? null, env });
+    if (remote !== undefined && defaultBase === undefined &&
+        (approval.policy.required || createDocumentationApproval({ root, baseline: candidate, env }).policy.required)) {
+      throw new DocumentationPolicyError("DOCUMENTATION_PUSH_BASE_REQUIRED");
+    }
     // Check the tip as well as outgoing commits. A new tag or branch must not
     // make an old unsafe tree reachable again. Unknown remote baselines fail.
     check(candidate);
-    checkDocumentation(candidate, true);
-    const range = /^0+$/u.test(remote) ? [candidate] : [candidate, `^${remote}`];
+    checkDocumentation(candidate, true, approval);
+    const approvalRange = decode(git(root, ["rev-list", candidate, ...(baseline === undefined ? [] : [`^${baseline}`]), "--"], { env })).trim();
+    for (const oid of approvalRange.split("\n").filter(Boolean)) {
+      if (!approvalCommits.has(oid)) approvalCommits.set(oid, new Map());
+      approvalCommits.get(oid).set(baseline ?? "empty", approval);
+      if (approvalCommits.size > MAX_COMMITS) throw new RepositoryPrivacyError("PUSH_REQUIRES_SEPARATE_HISTORY_AUDIT");
+    }
+    const range = /^0+$/u.test(remoteOid) ? [candidate] : [candidate, `^${remoteOid}`];
     const outgoing = decode(git(root, ["rev-list", ...range, "--"], { env })).trim();
     for (const oid of outgoing.split("\n").filter(Boolean)) {
       if (!commits.has(oid)) commits.set(oid, new Set());
@@ -199,12 +221,15 @@ export function assertPushPrivacy({ root = process.cwd(), updates, env = process
     checkDocumentation(revision, false);
     for (const policyRevision of policies) check(revision, policyRevision);
   }
+  for (const [revision, approvals] of approvalCommits) {
+    for (const approval of approvals.values()) checkDocumentation(revision, false, approval);
+  }
   return commits.size;
 }
 
 function hookSource(script, mode) {
   const quoted = `'${script.replaceAll("'", "'\\''")}'`;
-  return `#!/bin/sh\n# Check the exact staged tree or outgoing commits before Git sends them.\nexec node ${quoted} ${mode}\n`;
+  return `#!/bin/sh\n# Check the exact staged tree or outgoing commits before Git sends them.\nexec node ${quoted} ${mode}${mode === "--pre-push" ? ' "$@"' : ""}\n`;
 }
 
 export function installPrivacyHooks({ root = process.cwd(), env = process.env } = {}) {
@@ -219,19 +244,46 @@ export function installPrivacyHooks({ root = process.cwd(), env = process.env } 
   // hook. Refuse the whole installation before changing either entry point.
   for (const [name, mode] of definitions) {
     const path = join(directory, name);
-    if (existsSync(path) && (lstatSync(path).isSymbolicLink() || readFileSync(path, "utf8") !== hookSource(script, mode))) {
+    const current = existsSync(path) && !lstatSync(path).isSymbolicLink() ? readFileSync(path, "utf8") : undefined;
+    const expected = hookSource(script, mode);
+    const previous = mode === "--pre-push" ? expected.replace(' "$@"', "") : expected;
+    if (existsSync(path) && current !== expected && current !== previous) {
       throw new RepositoryPrivacyError("EXISTING_HOOK_REQUIRES_INTEGRATION", [name]);
     }
   }
   mkdirSync(directory, { recursive: true });
   for (const [name, mode] of definitions) {
     const path = join(directory, name);
-    if (!existsSync(path)) writeFileSync(path, hookSource(script, mode), { flag: "wx", mode: 0o755 });
+    writeFileSync(path, hookSource(script, mode), { flag: existsSync(path) ? "w" : "wx", mode: 0o755 });
     chmodSync(path, 0o755);
   }
 }
 
-export function checkPublication({ root = process.cwd(), artifact, stripComponents = 0 } = {}) {
+function inspectPublication(root, artifact, stripComponents, checkDocument) {
+  const worker = fileURLToPath(new URL("./publication-paths.py", import.meta.url));
+  const result = spawnSync("python3", [worker, resolve(root, artifact), String(stripComponents)], {
+    encoding: null, maxBuffer: MAX_OUTPUT, timeout: 60_000, stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (result.error !== undefined || result.status !== 0) throw new RepositoryPrivacyError("ARTIFACT_INSPECTION_FAILED");
+  let manifest;
+  try { manifest = JSON.parse(decode(result.stdout)); } catch { throw new RepositoryPrivacyError("INVALID_ARTIFACT_MANIFEST"); }
+  if (manifest === null || typeof manifest !== "object" || !Array.isArray(manifest.documents)) {
+    throw new RepositoryPrivacyError("INVALID_ARTIFACT_MANIFEST");
+  }
+  assertPublicationPrivacy(manifest.paths);
+  const paths = new Set(manifest.paths);
+  let documentBytes = 0;
+  for (const document of manifest.documents) {
+    if (document === null || typeof document !== "object" || !paths.has(document.path)) {
+      throw new RepositoryPrivacyError("INVALID_ARTIFACT_MANIFEST");
+    }
+    checkDocument(document.path, document.text);
+    documentBytes += Buffer.byteLength(document.text, "utf8");
+  }
+  return documentBytes;
+}
+
+export function checkPublication({ root = process.cwd(), artifact, stripComponents = 0, env = process.env } = {}) {
   if (!Number.isSafeInteger(stripComponents) || stripComponents < 0 || stripComponents > 16) {
     throw new RepositoryPrivacyError("INVALID_STRIP_COMPONENTS");
   }
@@ -242,40 +294,23 @@ export function checkPublication({ root = process.cwd(), artifact, stripComponen
   if (artifacts.length === 0 || artifacts.some((path) => path.startsWith("!"))) {
     throw new RepositoryPrivacyError("PUBLICATION_REQUIRES_LITERAL_PATHS");
   }
-  const source = assertRepositoryPrivacy({ root });
-  assertDocumentationPolicy({ root });
-  const worker = fileURLToPath(new URL("./publication-paths.py", import.meta.url));
+  const source = assertRepositoryPrivacy({ root, env });
+  assertDocumentationPolicy({ root, env });
+  const checkDocument = createDocumentationPublicationCheck({ root, env });
+  let documentBytes = 0;
   for (const selected of new Set(artifacts)) {
-    const result = spawnSync("python3", [worker, resolve(root, selected), String(stripComponents)], {
-      encoding: null, maxBuffer: MAX_OUTPUT, timeout: 60_000, stdio: ["ignore", "pipe", "pipe"],
-    });
-    if (result.error !== undefined || result.status !== 0) throw new RepositoryPrivacyError("ARTIFACT_INSPECTION_FAILED");
-    let manifest;
-    try {
-      manifest = JSON.parse(decode(result.stdout));
-    } catch {
-      throw new RepositoryPrivacyError("INVALID_ARTIFACT_MANIFEST");
-    }
     // Ignore rules govern source tracking. A CI-produced dist file, JAR or
     // XCFramework remains publishable even when its build path is Git-ignored.
-    if (manifest === null || typeof manifest !== "object" || !Array.isArray(manifest.documents)) {
-      throw new RepositoryPrivacyError("INVALID_ARTIFACT_MANIFEST");
-    }
-    assertPublicationPrivacy(manifest.paths);
-    const paths = new Set(manifest.paths);
-    for (const document of manifest.documents) {
-      if (document === null || typeof document !== "object" || !paths.has(document.path)) {
-        throw new RepositoryPrivacyError("INVALID_ARTIFACT_MANIFEST");
-      }
-      assertDocumentationArtifactContent(document.path, document.text);
-    }
+    documentBytes += inspectPublication(root, selected, stripComponents, checkDocument);
+    if (documentBytes > 8_388_608) throw new DocumentationPolicyError("DOCUMENTATION_TOO_LARGE");
   }
   return source;
 }
 
-export function checkNpmPublication({ root = process.cwd() } = {}) {
-  const source = assertRepositoryPrivacy({ root });
-  assertDocumentationPolicy({ root });
+export function checkNpmPublication({ root = process.cwd(), env = process.env } = {}) {
+  const source = assertRepositoryPrivacy({ root, env });
+  assertDocumentationPolicy({ root, env });
+  const checkDocument = createDocumentationPublicationCheck({ root, env });
   const scratch = mkdtempSync(join(tmpdir(), "reallyme-npm-privacy-"));
   try {
     // Ask npm for its real packlist. --ignore-scripts prevents this prepack
@@ -288,7 +323,7 @@ export function checkNpmPublication({ root = process.cwd() } = {}) {
     const executable = npmCli === undefined ? "npm" : process.execPath;
     const args = [...(npmCli === undefined ? [] : [npmCli]), "pack", "--dry-run", "--json", "--ignore-scripts", "--cache", scratch];
     const result = spawnSync(executable, args, {
-      cwd: root, encoding: "utf8", timeout: 60_000, maxBuffer: MAX_OUTPUT, stdio: ["ignore", "pipe", "pipe"],
+      cwd: root, env, encoding: "utf8", timeout: 60_000, maxBuffer: MAX_OUTPUT, stdio: ["ignore", "pipe", "pipe"],
     });
     if (result.error !== undefined || result.status !== 0) throw new RepositoryPrivacyError("NPM_PACKLIST_FAILED");
     let packages;
@@ -301,7 +336,8 @@ export function checkNpmPublication({ root = process.cwd() } = {}) {
     const canonicalRoot = realpathSync(root);
     let documentBytes = 0;
     for (const path of paths) {
-      documentBytes += assertDocumentationPublicationFile(canonicalRoot, path);
+      documentBytes += assertDocumentationPublicationFile(canonicalRoot, path, checkDocument);
+      if (ARCHIVE_PATH.test(path)) documentBytes += inspectPublication(root, path, 0, checkDocument);
       if (documentBytes > 8_388_608) throw new DocumentationPolicyError("DOCUMENTATION_TOO_LARGE");
     }
     return source;
@@ -317,8 +353,8 @@ function main(args) {
       assertDocumentationPolicy({ staged: true });
     } else if (args.length === 1 && args[0] === "--install-hooks") {
       installPrivacyHooks();
-    } else if (args.length === 1 && args[0] === "--pre-push") {
-      assertPushPrivacy({ updates: readFileSync(0, "utf8") });
+    } else if ([1, 3].includes(args.length) && args[0] === "--pre-push") {
+      assertPushPrivacy({ updates: readFileSync(0, "utf8"), remote: args[1] });
     } else if (args.length === 1 && args[0] === "--npm-package") {
       checkNpmPublication();
     } else if ((args.length === 2 || args.length === 4) && args[0] === "--artifact" &&

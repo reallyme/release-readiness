@@ -71,7 +71,7 @@ current marker is:
 ```js
 assertContains(
   "core.mjs",
-  'RELEASE_READINESS_VERSION = "0.9.9"',
+  'RELEASE_READINESS_VERSION = "0.9.10"',
 );
 ```
 
@@ -129,6 +129,69 @@ documentation declarations as part of the change that adds the document.
 Publication checks also inspect document titles inside generated npm output
 and nested archives, without printing document contents.
 
+### Requiring approval for new documentation
+
+Set `"requireApproval": true` in `.github/documentation-policy.json` to
+reject new documentation paths, including READMEs and other conventional
+documents. Existing documents remain editable under the report checks. This
+repository enables the stricter mode.
+
+Approve a new path in a separate, maintainer-reviewed policy change before
+adding the document. Use `approvedAdditions` for source documents and
+`generatedDocuments` for generated product documentation:
+
+```json
+{
+  "schema": 1,
+  "requireApproval": true,
+  "documents": [],
+  "approvedAdditions": [
+    {
+      "path": "packages/swift/README.md",
+      "kind": "guide",
+      "purpose": "Explain installation and supported public Swift SDK operations."
+    }
+  ],
+  "generatedDocuments": [
+    {
+      "path": "api.md",
+      "kind": "reference",
+      "purpose": "Publish the generated operation reference with the SDK archive."
+    }
+  ]
+}
+```
+
+Approvals use exact, case-sensitive paths and the same kinds and purposes as
+`documents`. They may precede the file. Custom source documents still need a
+`documents` declaration when added. A declaration or approval introduced
+alongside the document cannot approve it; a multi-commit push cannot approve
+its own additions either. Report checks apply even to approved paths.
+
+Local commit checks use `HEAD` as the approval baseline. Push checks use the
+remote default branch's policy; a push to that branch uses its advertised
+previous commit. Keep the remote default-branch ref available locally.
+CI uses the PR base, default-branch push `before`, or merge-group base from
+GitHub's event; feature-branch, manual and tag runs use the default branch.
+A missing base in a shallow CI checkout requires only a depth-one fetch with
+read access to the source repository. Adopt strict mode after establishing
+the repository's initial reviewed source tree. Once enabled, removing or
+disabling the policy fails against the trusted baseline.
+
+Generated documentation is checked in actual npm packlists, staging trees,
+and nested release archives, including ignored build outputs. Unchanged
+copies of tracked source documentation are allowed. Other generated documents
+need a prior `generatedDocuments` approval for their path relative to the
+inspected payload; npm packlist paths are package-relative. Compiled products
+remain publishable. Reinstall the existing hooks when upgrading to forward
+the remote name to the push check.
+
+Protect the default branch and require maintainer review for policy changes
+and the existing CI result. Baseline policy is the authorization record; the
+checker cannot establish who requested a change or prevent an unrestricted
+push from reaching GitHub before CI runs. Local hooks provide the earlier
+check. No new build job or remote approval service is needed.
+
 ## Keeping Pins Current
 
 This repository has no npm runtime or development dependencies. Its workflows
@@ -155,7 +218,7 @@ Other exact requirements are intentional toolchain and release contracts:
 | ReallyMe Buffa runtime and generators | Exact workflow `BUFFA_VERSION` and matching Cargo requirement for `reallyme-buffa` | Update the workflow, Cargo requirement, lockfile where used, and generated output together |
 | cargo-fuzz template | Exact workflow `CARGO_FUZZ_VERSION` | Update the workflow value; both install lanes use that variable |
 | Node runtime | 26 in this repository and template; consumer minimum and package engine `>=26` | Review a runtime-major migration in this repository's workflow, checker, template, and package engine |
-| Release-readiness package | 0.9.9 | Publish a new package revision and update consumer pins |
+| Release-readiness package | 0.9.10 | Publish a new package revision and update consumer pins |
 
 Dependabot does not update version literals embedded in checker source. The
 shared core validates Buf, the ReallyMe Buffa toolchain, and template cargo-fuzz

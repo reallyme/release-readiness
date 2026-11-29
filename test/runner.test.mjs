@@ -230,6 +230,24 @@ test("the runner blocks untracked work reports before consumer, workflow and rel
   }
 });
 
+test("strict new-document approval runs in the existing policy gate before consumer and release commands", (t) => {
+  const root = createConsumer();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, ".github"), { recursive: true });
+  writeFileSync(join(root, ".github/documentation-policy.json"), JSON.stringify({ schema: 1, documents: [], requireApproval: true }));
+  stageFiles(root, ".");
+  const committed = spawnSync("git", ["-c", "user.name=ReallyMe Test", "-c", "user.email=test@really.me", "commit", "--quiet", "-m", "Reviewed policy fixture"],
+    { cwd: root, encoding: "utf8" });
+  assert.equal(committed.status, 0, committed.stderr);
+  writeFileSync(join(root, "README.md"), "# Public library\n");
+  for (const args of [[], ["--check-workflows"], ["--render-ci"], ["--render-preflight-summary"], ["--check-dependencies"],
+    ["--check-release", "npm", "preflight", "1.2.3", "v1.2.3", "a".repeat(40)]]) {
+    const rejected = runConsumer(root, runnerPath, {}, args);
+    assert.equal(rejected.status, 1, rejected.stdout);
+    assert.match(rejected.stderr, /NEW_DOCUMENTATION_APPROVAL_REQUIRED/u);
+  }
+});
+
 test("public ReallyMe Actions runs require the tracked canonical CLA workflow", (t) => {
   const root = createConsumer();
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -872,7 +890,7 @@ test("runner supplies its immutable package core to the consumer", () => {
     `const coreUrl = process.env.RELEASE_READINESS_CORE_URL;
 if (typeof coreUrl !== "string") process.exit(2);
 const { RELEASE_READINESS_VERSION } = await import(coreUrl);
-if (RELEASE_READINESS_VERSION !== "0.9.9") process.exit(3);
+if (RELEASE_READINESS_VERSION !== "0.9.10") process.exit(3);
 `,
   );
   const result = runConsumer(root);

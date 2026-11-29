@@ -47,7 +47,10 @@ The installer adds local `pre-commit` and `pre-push` hooks. It refuses to replac
 existing hooks or an existing `core.hooksPath` configuration. Integrate the
 same commands into the existing hook manager in that case. Give `--pre-push`
 the original Git hook standard input and propagate its nonzero exit status.
-Reinstall hooks if the pinned checkout moves to a different local path.
+Forward Git's remote-name and remote-location arguments as well. Reinstall
+hooks when upgrading or if the pinned checkout moves to a different local
+path. The installer can upgrade its own exact previous hook; it still rejects
+custom hooks and hook managers.
 
 The commit hook checks the exact index. The push hook checks each outgoing
 commit, including commits that introduced a private file and then removed it
@@ -130,6 +133,13 @@ steps define the intended distribution contents.
 This repository's `prepack` also checks npm's actual packlist, including
 untracked files selected by npm. It uses `--ignore-scripts` for the internal
 packlist query to avoid recursively invoking `prepack`.
+
+The optional [documentation approval mode](../README.md#requiring-approval-for-new-documentation)
+also checks generated documentation inside these payloads. Git-ignored output
+is not exempt: documentation must be an unchanged copy of tracked source or
+have an earlier exact-path approval for generated product documentation.
+Approvals cannot waive the report filename and opening-title checks. npm
+packlist entries that are archives receive the same nested inspection.
 
 Source checks enforce every effective Git ignore rule. Publication checks
 enforce the private-path exclusions described above. They do not identify

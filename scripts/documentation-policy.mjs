@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,6 +12,7 @@ import { fileURLToPath } from "node:url";
 export const DOCUMENTATION_POLICY = ".github/documentation-policy.json";
 const MAX_OUTPUT_BYTES = 16_777_216;
 const MAX_DOCUMENT_BYTES = 4_194_304;
+const OBJECT_ID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 const kinds = new Set(["guide", "reference", "contract", "architecture", "contributing", "legal", "changelog", "decision"]);
 const conventional = /^(?:readme|contributing|security|code_of_conduct|changelog|changes|licen[cs]e(?:[-.][a-z0-9-]+)?|notice)(?:\.(?:md|mdx|markdown|rst|adoc|txt))?$/iu;
 const artifact = /(?:^|-)(?:dependency-security|dependency-audit-report|audit-report|audit-findings|review-findings|task-report|task-summary|session-notes|session-summary|progress-report|implementation-notes|review-notes|handoff(?:-notes)?|cleanup-report|ci-inventory|work-log|working-notes)(?:-|$)/u;
@@ -33,7 +35,8 @@ const validPath = (path) => typeof path === "string" && path.length > 0 && !isAb
   path.split("/").every((part) => part.length > 0 && part !== "." && part !== "..");
 
 function decode(bytes) {
-  try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+  // Preserve a BOM so source-copy hashes compare the original UTF-8 bytes.
+  try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
   catch { reject("INVALID_DOCUMENTATION_ENCODING"); }
 }
 
@@ -147,55 +150,193 @@ export function assertDocumentationArtifactContent(path, source) {
   if (openingTitles(source).some((title) => reportTitle.test(normalize(title)))) reject("TRANSIENT_DOCUMENTATION_CONTENT", [path]);
 }
 
-export function assertDocumentationPublicationFile(root, path) {
+export function assertDocumentationPublicationFile(root, path, check = assertDocumentationArtifactContent) {
   if (!validPath(path)) reject("INVALID_DOCUMENTATION_PATH");
   if (!isDocumentationPath(path)) return 0;
   const source = readDocument(root, path, null, false);
-  assertDocumentationArtifactContent(path, source);
+  check(path, source);
   return Buffer.byteLength(source, "utf8");
 }
 
-function declarations(source, documents) {
-  let policy;
-  try { policy = JSON.parse(source); } catch { reject("INVALID_DOCUMENTATION_POLICY"); }
-  if (!record(policy) || Object.keys(policy).some((key) => !["schema", "documents"].includes(key)) ||
-      policy.schema !== 1 || !Array.isArray(policy.documents)) reject("INVALID_DOCUMENTATION_POLICY");
+function declarationList(values, documents) {
+  if (!Array.isArray(values)) reject("INVALID_DOCUMENTATION_POLICY");
   const entries = new Map();
-  for (const entry of policy.documents) {
+  for (const entry of values) {
     if (!record(entry) || Object.keys(entry).some((key) => !["path", "kind", "purpose"].includes(key)) ||
-        !validPath(entry.path) || !isDocumentationPath(entry.path) || !kinds.has(entry.kind) ||
+        !validPath(entry.path) || /[*?\[\]{}]/u.test(entry.path) || !isDocumentationPath(entry.path) || !kinds.has(entry.kind) ||
         typeof entry.purpose !== "string" || entry.purpose.trim().length < 24 || entry.purpose.length > 500 ||
         /[\x00-\x1f\x7f]/u.test(entry.purpose)) reject("INVALID_DOCUMENTATION_DECLARATION");
     if (entries.has(entry.path)) reject("DUPLICATE_DOCUMENTATION_DECLARATION", [entry.path]);
-    if (!documents.has(entry.path)) reject("STALE_DOCUMENTATION_DECLARATION", [entry.path]);
+    if (documents !== undefined && !documents.has(entry.path)) reject("STALE_DOCUMENTATION_DECLARATION", [entry.path]);
+    assertDocumentationArtifactPaths([entry.path]);
     entries.set(entry.path, entry);
   }
   return entries;
 }
 
+function declarations(source, documents) {
+  let policy;
+  try { policy = JSON.parse(source.replace(/^\uFEFF/u, "")); } catch { reject("INVALID_DOCUMENTATION_POLICY"); }
+  if (!record(policy) || Object.keys(policy).some((key) =>
+    !["schema", "documents", "requireApproval", "approvedAdditions", "generatedDocuments"].includes(key)) ||
+      policy.schema !== 1 || (policy.requireApproval !== undefined && typeof policy.requireApproval !== "boolean")) {
+    reject("INVALID_DOCUMENTATION_POLICY");
+  }
+  return {
+    required: policy.requireApproval === true,
+    documents: declarationList(policy.documents, documents),
+    additions: declarationList(policy.approvedAdditions === undefined ? [] : policy.approvedAdditions),
+    generated: declarationList(policy.generatedDocuments === undefined ? [] : policy.generatedDocuments),
+  };
+}
+
+function readPolicy(root, entries, staged, env) {
+  return entries.has(DOCUMENTATION_POLICY) ?
+    declarations(readDocument(root, DOCUMENTATION_POLICY, entries.get(DOCUMENTATION_POLICY), staged, env), entries) :
+    { required: false, documents: new Map(), additions: new Map(), generated: new Map() };
+}
+
+function resolveCommit(root, ref, env) {
+  const result = spawnSync("git", ["-C", root, "rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`],
+    { env, encoding: "utf8", timeout: 30_000, maxBuffer: 4096, stdio: ["ignore", "pipe", "pipe"] });
+  if (result.error !== undefined || ![0, 1, 128].includes(result.status)) reject("DOCUMENTATION_GIT_CHECK_FAILED");
+  const oid = result.stdout?.trim();
+  return result.status === 0 && OBJECT_ID.test(oid) ? oid : undefined;
+}
+
+// A shallow Actions checkout may omit the event's base. Fetch just that
+// revision, once; never unshallow the repository or run an approval service.
+function ciCommit(root, ref, env) {
+  const existing = resolveCommit(root, ref, env);
+  if (existing !== undefined) return existing;
+  const target = OBJECT_ID.test(ref) ? ref : `refs/remotes/origin/${ref.slice("refs/heads/".length)}`;
+  const refspec = OBJECT_ID.test(ref) ? ref : `${ref}:${target}`;
+  git(root, ["fetch", "--quiet", "--no-tags", "--depth=1", "origin", refspec], env);
+  const fetched = resolveCommit(root, target, env);
+  if (fetched === undefined) reject("DOCUMENTATION_BASE_UNAVAILABLE");
+  return fetched;
+}
+
+export function documentationPushBase({ root, remote, env = process.env }) {
+  if (typeof remote !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/u.test(remote)) return undefined;
+  const prefix = `refs/remotes/${remote}/`;
+  const symbolic = spawnSync("git", ["-C", root, "symbolic-ref", "--quiet", `${prefix}HEAD`],
+    { env, encoding: "utf8", timeout: 30_000, maxBuffer: 4096, stdio: ["ignore", "pipe", "pipe"] });
+  if (symbolic.error !== undefined || ![0, 1, 128].includes(symbolic.status)) reject("DOCUMENTATION_GIT_CHECK_FAILED");
+  const defaultRef = symbolic.status === 0 ? symbolic.stdout.trim() : undefined;
+  for (const ref of [defaultRef, `${prefix}main`, `${prefix}master`]) {
+    if (ref === undefined || !ref.startsWith(prefix)) continue;
+    const revision = resolveCommit(root, ref, env);
+    if (revision !== undefined) return { revision, ref: `refs/heads/${ref.slice(prefix.length)}` };
+  }
+  return undefined;
+}
+
+function defaultBranchBase(root, event, env, required) {
+  const branch = event.repository?.default_branch;
+  if (typeof branch !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_./-]*$/u.test(branch) ||
+      branch.includes("..") || branch.includes("//") || branch.endsWith("/")) {
+    if (!required) return resolveCommit(root, "HEAD", env);
+    reject("DOCUMENTATION_BASE_REQUIRED");
+  }
+  return resolveCommit(root, `refs/remotes/origin/${branch}`, env) ?? ciCommit(root, `refs/heads/${branch}`, env);
+}
+
+function approvalBase(root, env, required) {
+  if (env.GITHUB_ACTIONS !== "true") return resolveCommit(root, "HEAD", env);
+  if (!env.GITHUB_EVENT_NAME && !required) return resolveCommit(root, "HEAD", env);
+  // Event payloads are supplied by the runner. Candidate-controlled policy
+  // files and workflow inputs cannot choose their own approval baseline.
+  let event;
+  try {
+    const status = lstatSync(env.GITHUB_EVENT_PATH);
+    if (!status.isFile() || status.size > 1_048_576) reject("INVALID_DOCUMENTATION_EVENT");
+    event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
+  } catch {
+    if (!required) return resolveCommit(root, "HEAD", env);
+    reject("INVALID_DOCUMENTATION_EVENT");
+  }
+  if (!record(event)) {
+    if (!required) return resolveCommit(root, "HEAD", env);
+    reject("INVALID_DOCUMENTATION_EVENT");
+  }
+  let base;
+  if (["pull_request", "pull_request_target"].includes(env.GITHUB_EVENT_NAME)) base = event.pull_request?.base?.sha;
+  else if (env.GITHUB_EVENT_NAME === "merge_group") base = event.merge_group?.base_sha;
+  else if (env.GITHUB_EVENT_NAME === "push" && !env.GITHUB_REF?.startsWith("refs/tags/")) {
+    const ref = env.GITHUB_REF ?? event.ref;
+    if (typeof ref === "string" && typeof event.repository?.default_branch === "string" &&
+        ref !== `refs/heads/${event.repository.default_branch}`) {
+      return defaultBranchBase(root, event, env, required);
+    }
+    base = event.before;
+  } else return defaultBranchBase(root, event, env, required);
+  if (typeof base !== "string" || !OBJECT_ID.test(base)) reject("DOCUMENTATION_BASE_REQUIRED");
+  if (/^0+$/u.test(base)) return undefined;
+  return ciCommit(root, base, env);
+}
+
+export function createDocumentationApproval({ root = process.cwd(), baseline, required = false, env = process.env } = {}) {
+  const revision = baseline === undefined ? approvalBase(root, env, required) : baseline;
+  const entries = revision === null || revision === undefined ? new Map() : inventory(root, true, env, revision);
+  return { revision, entries, policy: readPolicy(root, entries, true, env) };
+}
+
+function assertApproval(policy, documents, approval) {
+  if (approval === null) return;
+  if (approval.policy.required && !policy.required) reject("DOCUMENTATION_APPROVAL_POLICY_WEAKENED");
+  if (!policy.required && !approval.policy.required) return;
+  const unauthorized = [...documents.keys()].filter((path) =>
+    !approval.entries.has(path) && !approval.policy.additions.has(path));
+  if (unauthorized.length > 0) reject("NEW_DOCUMENTATION_APPROVAL_REQUIRED", unauthorized);
+}
+
+// Source copies can be relocated by package builders. Compare their exact
+// bytes, so a generated README cannot borrow approval from a tracked README
+// with different contents. Generated product docs need an exact artifact path.
+export function createDocumentationPublicationCheck({ root = process.cwd(), env = process.env } = {}) {
+  try { root = realpathSync(root); } catch { reject("DOCUMENTATION_ROOT_UNAVAILABLE"); }
+  const entries = inventory(root, true, env);
+  const policy = readPolicy(root, entries, false, env);
+  const approval = createDocumentationApproval({ root, env, required: policy.required });
+  assertApproval(policy, new Map([...entries].filter(([path]) => isDocumentationPath(path))), approval);
+  const strict = policy.required || approval.policy.required;
+  const hashes = new Set();
+  const hash = (text) => createHash("sha256").update(text).digest("hex");
+  if (strict) {
+    for (const [path, entry] of entries) if (isDocumentationPath(path)) {
+      hashes.add(hash(readDocument(root, path, entry, false, env)));
+    }
+  }
+  return (path, text) => {
+    assertDocumentationArtifactContent(path, text);
+    if (strict && !hashes.has(hash(text)) && !approval.policy.generated.has(path)) {
+      reject("GENERATED_DOCUMENTATION_APPROVAL_REQUIRED", [path]);
+    }
+  };
+}
+
 // The inventory makes each additional document's public purpose reviewable.
 // Artifact checks remain independent so a purpose label cannot authorize a
 // transient work report. No classifier attempts to infer prose authorship.
-export function assertDocumentationPolicy({ root = process.cwd(), staged = false, revision, requirePurposes = true, env = process.env } = {}) {
+export function assertDocumentationPolicy({ root = process.cwd(), staged = false, revision, approval, requirePurposes = true, env = process.env } = {}) {
   try { root = realpathSync(root); } catch { reject("DOCUMENTATION_ROOT_UNAVAILABLE"); }
   staged ||= revision !== undefined;
   const entries = inventory(root, staged, env, revision);
   const documents = new Map([...entries].filter(([path]) => isDocumentationPath(path)));
   assertDocumentationArtifactPaths([...documents.keys()]);
-  let approved = new Map();
-  if (entries.has(DOCUMENTATION_POLICY)) {
-    if (!staged && env.GITHUB_ACTIONS === "true") {
-      const tracked = decode(git(root, ["ls-files", "-z", "--", DOCUMENTATION_POLICY], env)).split("\0");
-      if (!tracked.includes(DOCUMENTATION_POLICY)) reject("DOCUMENTATION_POLICY_MUST_BE_TRACKED");
-    }
-    approved = declarations(readDocument(root, DOCUMENTATION_POLICY, entries.get(DOCUMENTATION_POLICY), staged, env), documents);
+  if (entries.has(DOCUMENTATION_POLICY) && !staged && env.GITHUB_ACTIONS === "true") {
+    const tracked = decode(git(root, ["ls-files", "-z", "--", DOCUMENTATION_POLICY], env)).split("\0");
+    if (!tracked.includes(DOCUMENTATION_POLICY)) reject("DOCUMENTATION_POLICY_MUST_BE_TRACKED");
   }
+  const policy = readPolicy(root, entries, staged, env);
   const undeclared = [];
   for (const [path, entry] of documents) {
     assertDocumentationArtifactContent(path, readDocument(root, path, entry, staged, env));
-    if (requirePurposes && !conventional.test(basename(path)) && !approved.has(path)) undeclared.push(path);
+    if (requirePurposes && !conventional.test(basename(path)) && !policy.documents.has(path)) undeclared.push(path);
   }
   if (undeclared.length > 0) reject("PUBLIC_DOCUMENTATION_PURPOSE_REQUIRED", undeclared);
+  assertApproval(policy, documents, approval === undefined ? createDocumentationApproval({ root, env, required: policy.required }) : approval);
   return documents.size;
 }
 

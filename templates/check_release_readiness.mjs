@@ -29,11 +29,13 @@ const generatedFreshnessMode = process.argv.includes("--generated-freshness");
 // The runner validates documentation separately. Declare custom public guides
 // in .github/documentation-policy.json. Keep task reports, audit dumps, progress
 // logs and handoffs in the chat or ignored local storage.
+// Enable requireApproval to require prior reviewed exact-path approvals for
+// new source documents and generated product documentation in release payloads.
 const repositoryPolicy = {
   generatedFreshnessMode,
   releasePackage: {
     scriptPath: "scripts/check_release_readiness.mjs",
-    version: "0.9.9",
+    version: "0.9.10",
   },
   workflowActions: {},
   nodeWorkflows: { nodeVersion: "26" },
