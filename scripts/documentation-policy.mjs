@@ -207,9 +207,11 @@ function resolveCommit(root, ref, env) {
 // A shallow Actions checkout may omit the event's base. Fetch just that
 // revision, once; never unshallow the repository or run an approval service.
 function ciCommit(root, ref, env) {
-  const existing = resolveCommit(root, ref, env);
-  if (existing !== undefined) return existing;
   const target = OBJECT_ID.test(ref) ? ref : `refs/remotes/origin/${ref.slice("refs/heads/".length)}`;
+  // Local branch names can refer to the candidate. Only an event SHA or a
+  // remote-tracking ref can supply the approval baseline.
+  const existing = resolveCommit(root, target, env);
+  if (existing !== undefined) return existing;
   const refspec = OBJECT_ID.test(ref) ? ref : `${ref}:${target}`;
   git(root, ["fetch", "--quiet", "--no-tags", "--depth=1", "origin", refspec], env);
   const fetched = resolveCommit(root, target, env);
@@ -282,9 +284,9 @@ export function createDocumentationApproval({ root = process.cwd(), baseline, re
   return { revision, entries, policy: readPolicy(root, entries, true, env) };
 }
 
-function assertApproval(policy, documents, approval) {
+function assertApproval(policy, documents, approval, requireApprovalPolicy = true) {
   if (approval === null) return;
-  if (approval.policy.required && !policy.required) reject("DOCUMENTATION_APPROVAL_POLICY_WEAKENED");
+  if (requireApprovalPolicy && approval.policy.required && !policy.required) reject("DOCUMENTATION_APPROVAL_POLICY_WEAKENED");
   if (!policy.required && !approval.policy.required) return;
   const unauthorized = [...documents.keys()].filter((path) =>
     !approval.entries.has(path) && !approval.policy.additions.has(path));
@@ -296,8 +298,13 @@ function assertApproval(policy, documents, approval) {
 // with different contents. Generated product docs need an exact artifact path.
 export function createDocumentationPublicationCheck({ root = process.cwd(), env = process.env } = {}) {
   try { root = realpathSync(root); } catch { reject("DOCUMENTATION_ROOT_UNAVAILABLE"); }
-  const entries = inventory(root, true, env);
-  const policy = readPolicy(root, entries, false, env);
+  // Build steps can modify or stage source files. Only the selected commit
+  // supplies source-copy approval in CI; local prepack still supports edits.
+  const committed = env.GITHUB_ACTIONS === "true";
+  const revision = committed ? resolveCommit(root, "HEAD", env) : undefined;
+  if (committed && revision === undefined) reject("DOCUMENTATION_SOURCE_REVISION_REQUIRED");
+  const entries = inventory(root, true, env, revision);
+  const policy = readPolicy(root, entries, committed, env);
   const approval = createDocumentationApproval({ root, env, required: policy.required });
   assertApproval(policy, new Map([...entries].filter(([path]) => isDocumentationPath(path))), approval);
   const strict = policy.required || approval.policy.required;
@@ -305,7 +312,7 @@ export function createDocumentationPublicationCheck({ root = process.cwd(), env 
   const hash = (text) => createHash("sha256").update(text).digest("hex");
   if (strict) {
     for (const [path, entry] of entries) if (isDocumentationPath(path)) {
-      hashes.add(hash(readDocument(root, path, entry, false, env)));
+      hashes.add(hash(readDocument(root, path, entry, committed, env)));
     }
   }
   return (path, text) => {
@@ -319,7 +326,7 @@ export function createDocumentationPublicationCheck({ root = process.cwd(), env 
 // The inventory makes each additional document's public purpose reviewable.
 // Artifact checks remain independent so a purpose label cannot authorize a
 // transient work report. No classifier attempts to infer prose authorship.
-export function assertDocumentationPolicy({ root = process.cwd(), staged = false, revision, approval, requirePurposes = true, env = process.env } = {}) {
+export function assertDocumentationPolicy({ root = process.cwd(), staged = false, revision, approval, requireApprovalPolicy = true, requirePurposes = true, env = process.env } = {}) {
   try { root = realpathSync(root); } catch { reject("DOCUMENTATION_ROOT_UNAVAILABLE"); }
   staged ||= revision !== undefined;
   const entries = inventory(root, staged, env, revision);
@@ -336,7 +343,7 @@ export function assertDocumentationPolicy({ root = process.cwd(), staged = false
     if (requirePurposes && !conventional.test(basename(path)) && !policy.documents.has(path)) undeclared.push(path);
   }
   if (undeclared.length > 0) reject("PUBLIC_DOCUMENTATION_PURPOSE_REQUIRED", undeclared);
-  assertApproval(policy, documents, approval === undefined ? createDocumentationApproval({ root, env, required: policy.required }) : approval);
+  assertApproval(policy, documents, approval === undefined ? createDocumentationApproval({ root, env, required: policy.required }) : approval, requireApprovalPolicy);
   return documents.size;
 }
 

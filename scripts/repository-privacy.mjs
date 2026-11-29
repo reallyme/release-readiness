@@ -157,10 +157,10 @@ export function assertPushPrivacy({ root = process.cwd(), updates, remote, env =
     trees.set(revision, value);
     return value;
   };
-  const checkDocumentation = (revision, requirePurposes, approval = null) => {
-    const key = `${fingerprint(revision).documentation}:${requirePurposes}:${approval?.revision ?? "none"}:${approval !== null}`;
+  const checkDocumentation = (revision, requirePurposes, approval = null, requireApprovalPolicy = true) => {
+    const key = `${fingerprint(revision).documentation}:${requirePurposes}:${approval?.revision ?? "none"}:${approval !== null}:${requireApprovalPolicy}`;
     if (documentationChecked.has(key)) return;
-    assertDocumentationPolicy({ root, revision, requirePurposes, approval, env });
+    assertDocumentationPolicy({ root, revision, requirePurposes, approval, requireApprovalPolicy, env });
     documentationChecked.add(key);
   };
   const check = (revision, policyRevision, requireRules = true) => {
@@ -222,7 +222,10 @@ export function assertPushPrivacy({ root = process.cwd(), updates, remote, env =
     for (const policyRevision of policies) check(revision, policyRevision);
   }
   for (const [revision, approvals] of approvalCommits) {
-    for (const approval of approvals.values()) checkDocumentation(revision, false, approval);
+    // A branch can contain source commits made before policy adoption. Require
+    // strict configuration at its tip, while checking path approvals and report
+    // exclusions in every outgoing tree regardless of its historical settings.
+    for (const approval of approvals.values()) checkDocumentation(revision, false, approval, false);
   }
   return commits.size;
 }

@@ -71,7 +71,10 @@ const runConsumer = (root, selectedRunnerPath = runnerPath, env = {}, args = [])
     env: {
       ...process.env,
       GITHUB_ACTIONS: "",
+      GITHUB_EVENT_NAME: "",
       GITHUB_EVENT_PATH: "",
+      GITHUB_REF: "",
+      GITHUB_SHA: "",
       GITHUB_REPOSITORY: "",
       RELEASE_READINESS_PUBLIC_REPO: "",
       ...env,

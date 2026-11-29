@@ -19,7 +19,10 @@ const entry = (path, overrides = {}) => ({ path, kind: "reference", purpose: "De
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), "reallyme-documentation-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const env = { ...process.env, GITHUB_ACTIONS: "", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(root, "no-global-config") };
+  const env = {
+    ...process.env, GITHUB_ACTIONS: "", GITHUB_EVENT_NAME: "", GITHUB_EVENT_PATH: "", GITHUB_REF: "", GITHUB_SHA: "",
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(root, "no-global-config"),
+  };
   for (const key of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"]) delete env[key];
   const run = (...args) => spawnSync("git", ["-c", "user.name=ReallyMe Test", "-c", "user.email=test@really.me", ...args], {
     cwd: root, env, encoding: "utf8", timeout: 15_000,
@@ -401,6 +404,49 @@ test("earlier feature-branch commits cannot grant approvals in push hooks or bra
     code("NEW_DOCUMENTATION_APPROVAL_REQUIRED"));
 });
 
+test("merging source work begun before strict-mode adoption preserves legitimate branch history", (t) => {
+  const { root, env, write, git } = fixture(t);
+  write("README.md", "# Public library\n"); git("add", ".");
+  git("commit", "--quiet", "-m", "Public source baseline");
+  git("checkout", "--quiet", "-b", "feature");
+  write("library.js", "export const value = 1;\n"); git("add", ".");
+  git("commit", "--quiet", "-m", "Public implementation");
+  git("checkout", "--quiet", "main");
+  write(DOCUMENTATION_POLICY, JSON.stringify({ schema: 1, documents: [], requireApproval: true }));
+  git("add", "."); git("commit", "--quiet", "-m", "Require documentation approvals");
+  const base = git("rev-parse", "HEAD");
+  git("merge", "--quiet", "--no-ff", "-m", "Merge public implementation", "feature");
+  const tip = git("rev-parse", "HEAD");
+  assert.doesNotThrow(() => assertPushPrivacy({ root, env, updates: `refs/heads/main ${tip} refs/heads/main ${base}\n` }));
+});
+
+test("an intermediate disabled policy cannot hide unapproved documents removed before the push tip", (t) => {
+  const { root, env, base, configure, write, git } = strictFixture(t);
+  configure({ requireApproval: false });
+  write("nested/README.md", "# Public SDK\n"); git("add", ".");
+  git("commit", "--quiet", "-m", "Unchecked document fixture");
+  git("rm", "nested/README.md"); configure(); git("add", ".");
+  git("commit", "--quiet", "-m", "Restore strict policy fixture");
+  const tip = git("rev-parse", "HEAD");
+  assert.throws(() => assertPushPrivacy({ root, env, updates: `refs/heads/main ${tip} refs/heads/main ${base}\n` }),
+    code("NEW_DOCUMENTATION_APPROVAL_REQUIRED"));
+});
+
+test("manual CI ignores a candidate local branch when the default remote-tracking ref is absent", (t) => {
+  const { root, env, base, configure, write, git, check } = strictFixture(t);
+  const remote = join(root, ".git/remote.git");
+  git("init", "--quiet", "--bare", remote); git("remote", "add", "origin", remote);
+  git("push", "--quiet", "origin", `${base}:refs/heads/main`);
+  git("update-ref", "-d", "refs/remotes/origin/main");
+  configure({ approvedAdditions: [entry("nested/README.md")] });
+  write("nested/README.md", "# Public SDK\n"); git("add", ".");
+  git("commit", "--quiet", "-m", "Candidate source fixture");
+  const eventPath = join(root, ".git/event.json");
+  writeFileSync(eventPath, JSON.stringify({ repository: { default_branch: "main" } }));
+  assert.throws(() => check({ env: { ...env, GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_EVENT_PATH: eventPath } }),
+    code("NEW_DOCUMENTATION_APPROVAL_REQUIRED"));
+});
+
 test("a shallow Actions checkout fetches only the missing approval baseline and reuses it", (t) => {
   const { root, env, base, write, git } = strictFixture(t, { approvedAdditions: [entry("nested/README.md")] });
   write("nested/README.md", "# Public SDK\n"); git("add", "."); git("commit", "--quiet", "-m", "Approved SDK guide");
@@ -456,6 +502,21 @@ test("strict publication blocks unapproved generated Markdown under ignored buil
   assert.doesNotThrow(() => checkNpmPublication({ root, env }));
   write(".build/release/Library.xcframework/ios-arm64/Library", "compiled framework fixture");
   assert.doesNotThrow(() => checkPublication({ root, env, artifact: ".build/release" }));
+});
+
+test("CI-generated documents cannot borrow approval from modified or staged source copies", (t) => {
+  const { root, env, base, write, git } = strictFixture(t);
+  const eventPath = join(root, ".git/event.json");
+  writeFileSync(eventPath, JSON.stringify({ before: base }));
+  const ciEnv = { ...env, GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "push", GITHUB_EVENT_PATH: eventPath };
+  const original = readFileSync(join(root, "README.md"));
+  write("README.md", "# Public library\n\nUnapproved generated text.\n");
+  write("dist/README.md", readFileSync(join(root, "README.md")));
+  assert.throws(() => checkPublication({ root, env: ciEnv, artifact: "dist" }), code("GENERATED_DOCUMENTATION_APPROVAL_REQUIRED"));
+  git("add", "README.md");
+  assert.throws(() => checkPublication({ root, env: ciEnv, artifact: "dist" }), code("GENERATED_DOCUMENTATION_APPROVAL_REQUIRED"));
+  write("dist/README.md", original);
+  assert.doesNotThrow(() => checkPublication({ root, env: ciEnv, artifact: "dist" }));
 });
 
 test("generated product documentation needs an earlier exact-path approval, which cannot waive reports", (t) => {
