@@ -1,12 +1,14 @@
 # Rust toolchains and dependency review
 
-Pin `rust-toolchain.toml` and release CI to Rust **1.100.0**. Use Rust
+Pin `rust-toolchain.toml` and release CI to Rust **1.100.1**. Use Rust
 **1.96** as the recommended minimum supported Rust version (MSRV) for new
 public crates. Keep lower supported versions where they are useful to
 consumers and verified in CI. A crate can declare a higher minimum when its
 API, dependencies, or supported targets require it. Use the exact patch in
 `rust-version` when that patch is the minimum.
-[Rust 1.100 release](https://blog.rust-lang.org/2026/11/12/Rust-1.100.0/) ·
+Updating the release compiler does not raise a declared MSRV: a crate declaring
+`rust-version = "1.100"` must still be tested with `cargo +1.100.0`.
+[Rust 1.100.1 release](https://blog.rust-lang.org/2026/11/27/Rust-1.100.1/) ·
 [Cargo MSRV guidance](https://doc.rust-lang.org/cargo/reference/rust-version.html)
 
 ## Required CI checks
@@ -18,7 +20,7 @@ object as `rustRelease` to `assertReallyMeRustProtoRepositoryPolicy`.
 ```toml
 # rust-toolchain.toml
 [toolchain]
-channel = "1.100.0"
+channel = "1.100.1"
 profile = "minimal"
 components = ["rustfmt", "clippy"]
 ```
@@ -35,7 +37,7 @@ context.assertRustReleasePolicy({
       workflow: ".github/workflows/crates-release.yml",
       job: "publish",
       step: "Publish example-api",
-      run: "cargo +1.100.0 publish --locked --package example-api",
+      run: "cargo +1.100.1 publish --locked --package example-api",
     },
   ],
   msrv: [
@@ -60,7 +62,7 @@ steps into the corresponding CI jobs after checkout and toolchain setup:
 ```yaml
 # In job release
 - name: Test on the release toolchain
-  run: cargo +1.100.0 test --locked --workspace --all-features
+  run: cargo +1.100.1 test --locked --workspace --all-features
 
 # In job msrv
 - name: Test example-api at its declared MSRV
@@ -73,7 +75,7 @@ steps into the corresponding CI jobs after checkout and toolchain setup:
     tool: cargo-deny@0.21.0
     fallback: none
 - name: Check locked dependencies
-  run: cargo +1.100.0 deny --locked --workspace --all-features --config deny.toml check advisories licenses sources
+  run: cargo +1.100.1 deny --locked --workspace --all-features --config deny.toml check advisories licenses sources
 ```
 
 The prebuilt installer verifies checksums and avoids compiling the tool on
@@ -81,7 +83,7 @@ the runner. A source build can use the plain pinned Cargo install when the
 binary directory stays clean. For `Swatinem/rust-cache`, set
 `cache-bin: false` and use a new dependency-only cache key when migrating
 from a cache that included binaries. Use
-`cargo +1.100.0 install cargo-deny --version '=0.21.0' --locked --force`
+`cargo +1.100.1 install cargo-deny --version '=0.21.0' --locked --force`
 when a restored cache or earlier setup step can leave an existing binary.
 Release-readiness validates these steps locally without restoring caches or
 installing anything. Run the consumer's policy checks as well as
@@ -141,8 +143,8 @@ lockfiles. For a targeted patch, run the following with the affected crate and
 reviewed fixed version:
 
 ```sh
-cargo +1.100.0 update --dry-run --package CRATE@CURRENT_VERSION --precise FIXED_VERSION
-cargo +1.100.0 update --package CRATE@CURRENT_VERSION --precise FIXED_VERSION
+cargo +1.100.1 update --dry-run --package CRATE@CURRENT_VERSION --precise FIXED_VERSION
+cargo +1.100.1 update --package CRATE@CURRENT_VERSION --precise FIXED_VERSION
 ```
 
 Review the manifest and lockfile diff, then rerun release tests, MSRV tests,

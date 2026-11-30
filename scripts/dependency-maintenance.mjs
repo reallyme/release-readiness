@@ -10,6 +10,8 @@ import {
   actionVersion, compareVersions, crateVersion, createVersionLookup, DependencyMaintenanceError, gitDependency, record, reject,
   stableVersion, validDependency, workflowDependencies,
 } from "./dependency-versions.mjs";
+import { cargoGraph, cargoKey, cargoUpdates, classifyCargoDependency, readCargoLock, readCargoOutdated } from "./cargo-dependencies.mjs";
+import { DEPENDABOT_PATH } from "./dependency-updates.mjs";
 
 export { DependencyMaintenanceError } from "./dependency-versions.mjs";
 export const DEPENDENCY_POLICY = ".github/dependency-maintenance.json";
@@ -36,7 +38,8 @@ export function readDependencyExceptions(context, trackedFiles, today = new Date
     if (!onlyKeys(entry, policyKeys) || policyKeys.some((key) => !Object.hasOwn(entry, key)) || !validDependency(entry) ||
         !safePath(entry.path) || !trackedFiles.has(entry.path) ||
         typeof entry.latest !== "string" || !(stableVersion.test(entry.latest) ||
-          (entry.kind === "action" && commitSha.test(entry.latest))) ||
+          (entry.kind === "action" && commitSha.test(entry.latest)) ||
+          (entry.kind === "cargo-resolution" && /^[a-f0-9]{64}$/u.test(entry.latest))) ||
         typeof entry.reason !== "string" || entry.reason.trim().length < 12 || entry.reason.length > 1000 ||
         /[\x00-\x1f\x7f]/u.test(entry.reason) || typeof entry.expires !== "string" ||
         !/^\d{4}-\d{2}-\d{2}$/u.test(entry.expires) ||
@@ -55,8 +58,18 @@ export function reviewDependencyVersions(dependencies, latest, exceptions) {
   const used = new Set();
   const updates = [];
   const held = [];
+  const observations = [];
   for (const dependency of dependencies) {
     if (!validDependency(dependency) || !safePath(dependency.path)) reject("INVALID_DEPENDENCY_INVENTORY");
+    if (dependency.kind === "cargo-resolution") {
+      const hold = exceptions.find((entry) => policyKeys.slice(0, 5).every((key) => entry[key] === dependency[key]));
+      if (dependency.scope === "lockfile-only") {
+        if (hold !== undefined) used.add(hold);
+        observations.push(dependency);
+      } else if (hold === undefined) updates.push(dependency);
+      else { used.add(hold); held.push({ ...dependency, reason: hold.reason, expires: hold.expires }); }
+      continue;
+    }
     const release = latest.get(`${versionLookupKind(dependency.kind)}:${dependency.name.toLowerCase()}`);
     if (!record(release) || !(dependency.kind === "action" ? actionVersion : stableVersion).test(release.version) ||
         (["action", "git"].includes(dependency.kind) && !/^[a-f0-9]{40}$/u.test(release.sha ?? ""))) reject("INVALID_RELEASE_INVENTORY");
@@ -72,34 +85,40 @@ export function reviewDependencyVersions(dependencies, latest, exceptions) {
         (dependency.current !== `=${lowerBound}` || !crateVersion.test(lowerBound))) {
       reject("UNPINNED_CARGO_PRERELEASE");
     }
+    const classification = prerelease ? { classification: "prerelease-review", blocking: true } : classifyCargoDependency(dependency, release.version);
+    if (classification?.classification === "current-requirement") continue;
     // A prerelease can sort above the registry's newest stable version. It
     // still needs an explicit hold; version ordering cannot approve its use.
     if (["action", "git"].includes(dependency.kind) ? dependency.current === release.sha : dependency.kind === "requirement"
       ? stableVersion.test(lowerBound) && compareVersions(lowerBound, release.version) === 0
-      : !prerelease && compareVersions(dependency.current, release.version) >= 0) continue;
+      : !prerelease && compareVersions(dependency.current, release.version) >= 0 && dependency.resolvable === undefined) continue;
     // Partial action tags move between releases. A hold must identify the
     // exact advertised commit, not waive every future update of that alias.
-    const target = dependency.kind === "action" && !stableVersion.test(release.version) ? release.sha : release.version;
+    const target = classification?.latest ?? (dependency.kind === "action" && !stableVersion.test(release.version) ? release.sha : release.version);
     const hold = exceptions.find((entry) => policyKeys.slice(0, 4).every((key) => entry[key] === dependency[key]) &&
       entry.latest === target);
-    const issue = { ...dependency, latest: target };
-    if (hold === undefined) updates.push(issue);
+    const issue = { ...dependency, latest: target, ...(classification === null ? {} : { classification: classification.classification }),
+      ...(classification?.registryLatest === undefined ? {} : { registryLatest: classification.registryLatest }) };
+    if (classification?.blocking === false) {
+      if (hold !== undefined) used.add(hold);
+      observations.push(issue);
+    } else if (hold === undefined) updates.push(issue);
     else { used.add(hold); held.push({ ...issue, reason: hold.reason, expires: hold.expires }); }
   }
   if (exceptions.some((entry) => !used.has(entry))) reject("UNUSED_DEPENDENCY_EXCEPTION");
-  return { updates, held };
+  return { updates, held, observations };
 }
 
 export function dependencyCommand(root) {
-  return (command, args, { cwd = root, timeout = 120_000 } = {}) => {
+  return (command, args, { cwd = root, timeout = 120_000, input } = {}) => {
     const result = spawnSync(command, args, {
-      cwd, encoding: "utf8", timeout, maxBuffer: 33_554_432,
+      cwd, input, encoding: "utf8", timeout, maxBuffer: 33_554_432,
     });
     if (result.error !== undefined || result.status !== 0) {
       const operation = command === "cargo" ? {
         metadata: "CARGO_METADATA", update: "CARGO_UPDATE", outdated: "CARGO_OUTDATED", audit: "CARGO_AUDIT",
         fmt: "CARGO_FMT", clippy: "CARGO_CLIPPY", test: "CARGO_TEST",
-      }[args[0]] : "GIT_TAGS";
+      }[args[0]] : command === "python3" ? "CARGO_LOCKFILE" : command === "git" ? "GIT_TAGS" : "NATIVE_MAINTENANCE";
       if (command === "cargo" && args[0] === "audit") reject("SECURITY_AUDIT_FAILED", operation);
       reject("DEPENDENCY_COMMAND_FAILED", operation);
     }
@@ -133,6 +152,14 @@ function cargoInventory(context, trackedFiles, root, run, { validate }) {
         metadata.workspace_members.length === 0 || typeof metadata.workspace_root !== "string") reject("INVALID_CARGO_METADATA");
     const workspace = repositoryPath(root, resolve(metadata.workspace_root, "Cargo.toml"), trackedFiles);
     const lock = repositoryPath(root, resolve(metadata.workspace_root, "Cargo.lock"), trackedFiles);
+    if (workspaces.has(workspace)) continue;
+    const before = context.readText(lock);
+    const locked = readCargoLock(before, run);
+    const graph = cargoGraph(metadata, locked);
+    const resolution = cargoUpdates(run("cargo", ["update", "--dry-run", "--verbose", "--color", "never", "--manifest-path", workspace]), locked);
+    const resolvable = resolution.updates;
+    readCargoOutdated(run("cargo", ["outdated", "--workspace", "--format", "json", "--manifest-path", workspace]),
+      new Set(metadata.packages.filter((pkg) => metadata.workspace_members.includes(pkg.id)).map((pkg) => pkg.name)));
     covered.add(workspace);
     const members = new Set(metadata.workspace_members);
     for (const pkg of metadata.packages) {
@@ -146,26 +173,41 @@ function cargoInventory(context, trackedFiles, root, run, { validate }) {
           if (dependency.source === null) continue;
           if (typeof dependency.source === "string" && dependency.source.startsWith("git+")) continue;
           if (typeof dependency.name !== "string" || typeof dependency.req !== "string") reject("INVALID_CARGO_METADATA");
-          dependencies.push({ kind: "requirement", path, name: dependency.name, current: dependency.req });
+          dependencies.push({ kind: "requirement", path, name: dependency.name, current: dependency.req,
+            scope: dependency.kind === "dev" ? "test-only" : dependency.target === null ? "active" : "target-specific",
+            dependencyKind: dependency.kind ?? "normal", target: dependency.target });
         }
       }
-      if (pkg.source === null) continue;
-      if (typeof pkg.source === "string" && pkg.source.startsWith("git+")) {
-        dependencies.push(gitDependency(pkg.source, lock));
+    }
+    for (const pkg of locked) {
+      if (pkg.source === undefined) continue;
+      const usage = graph.get(JSON.stringify([pkg.name, pkg.version, pkg.source])) ??
+        { scope: "lockfile-only", testOnly: false, targetSpecific: false, parents: [] };
+      if (pkg.source.startsWith("git+")) {
+        dependencies.push({ ...gitDependency(pkg.source, lock), ...usage });
         continue;
       }
       if (typeof pkg.source !== "string" || !/^(?:registry\+https:\/\/github\.com\/rust-lang\/crates\.io-index|sparse\+https:\/\/index\.crates\.io\/)$/u.test(pkg.source)) {
         reject("UNSUPPORTED_CARGO_SOURCE");
       }
       if (pkg.version.length > 256 || !crateVersion.test(pkg.version)) reject("INVALID_CARGO_VERSION");
-      dependencies.push({ kind: "crate", path: lock, name: pkg.name, current: pkg.version });
+      dependencies.push({ kind: "crate", path: lock, name: pkg.name, current: pkg.version, ...usage,
+        ...(resolvable.has(cargoKey(pkg.name, pkg.version)) ? { resolvable: resolvable.get(cargoKey(pkg.name, pkg.version)) } : {}) });
+    }
+    if (resolution.unpaired.length > 0) {
+      // Cargo cannot pair these versions unambiguously. Require the actual
+      // resolution change as a whole rather than claiming a particular crate
+      // can take an incompatible version. A hold binds both this lockfile
+      // and this exact plan; a new candidate invalidates it.
+      const active = dependencies.some((entry) => entry.path === lock && resolution.affected.has(cargoKey(entry.name, entry.current)) &&
+        !["inactive", "lockfile-only"].includes(entry.scope));
+      dependencies.push({ kind: "cargo-resolution", path: lock, name: "workspace", classification: "lockfile-resolution",
+        current: createHash("sha256").update(before).digest("hex"),
+        latest: createHash("sha256").update(JSON.stringify({ updates: [...resolvable].sort(), unpaired: resolution.unpaired })).digest("hex"),
+        scope: active ? "active" : "lockfile-only", changes: resolution.unpaired });
     }
     if (members.size !== metadata.packages.filter((pkg) => members.has(pkg.id)).length) reject("INVALID_CARGO_METADATA");
-    if (workspaces.has(workspace)) continue;
     workspaces.set(workspace, lock);
-    const before = context.readText(lock);
-    run("cargo", ["update", "--dry-run", "--manifest-path", workspace]);
-    run("cargo", ["outdated", "--workspace", "--format", "json", "--manifest-path", workspace]);
     // Overrides apply only to version freshness. A real audit failure can never
     // be converted into a successful release by a dependency exception.
     const audit = jsonResult(run("cargo", ["audit", "--json", "--file", lock]));
@@ -210,7 +252,8 @@ export async function checkDependencyMaintenance({ context, trackedFiles, root, 
   run = dependencyCommand(root), lookup = createVersionLookup(run), today } = {}) {
   const exceptions = readDependencyExceptions(context, trackedFiles, today);
   const inputs = [...trackedFiles].filter((path) => /(?:^|\/)(?:Cargo\.(?:toml|lock)|rust-toolchain(?:\.toml)?)$/u.test(path) ||
-    path === DEPENDENCY_POLICY || /^\.github\/workflows\/[^/]+\.ya?ml$/u.test(path));
+    path === DEPENDENCY_POLICY || path === DEPENDABOT_PATH || /(?:^|\/)(?:package\.json|Package\.swift|(?:build|settings)\.gradle(?:\.kts)?|pom\.xml)$/u.test(path) ||
+    /^\.github\/workflows\/[^/]+\.ya?ml$/u.test(path));
   const fingerprint = () => createHash("sha256").update(JSON.stringify(inputs.map((path) => [path, context.readText(path)]))).digest("hex");
   const before = fingerprint();
   const { dependencies, workspaces, notices } = cargoInventory(context, trackedFiles, root, run, { validate });
@@ -218,7 +261,7 @@ export async function checkDependencyMaintenance({ context, trackedFiles, root, 
     dependencies.push(...workflowDependencies(context, path, { trackedFiles }));
   }
   const latest = new Map();
-  const requests = [...new Map(dependencies.map(({ kind, name }) =>
+  const requests = [...new Map(dependencies.filter(({ kind }) => kind !== "cargo-resolution").map(({ kind, name }) =>
     [`${versionLookupKind(kind)}:${name.toLowerCase()}`,
       { kind: versionLookupKind(kind), name }])).entries()];
   // Limit concurrency for crates.io's rate limits; deduplicate every lookup

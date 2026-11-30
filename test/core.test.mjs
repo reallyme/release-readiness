@@ -1453,14 +1453,14 @@ const createRustReleaseFixture = () => {
   const root = createTrackedFixture();
   const policy = {
     release: { workflow: ".github/workflows/rust.yml", job: "release", step: "Test release" },
-    artifacts: [{ workflow: ".github/workflows/rust.yml", job: "publish", step: "Publish first crate", run: "cargo +1.100.0 publish --locked --package public-first" }],
+    artifacts: [{ workflow: ".github/workflows/rust.yml", job: "publish", step: "Publish first crate", run: "cargo +1.100.1 publish --locked --package public-first" }],
     msrv: [
       { package: "public-first", workflow: ".github/workflows/rust.yml", job: "msrv", step: "Test first crate" },
       { package: "public-second", workflow: ".github/workflows/rust.yml", job: "msrv", step: "Test second crate" },
     ],
     dependencyReview: { workflow: ".github/workflows/rust.yml", job: "audit", step: "Check locked dependencies" },
   };
-  const toolchain = '[toolchain]\nchannel = "1.100.0" # exact stable\n';
+  const toolchain = '[toolchain]\nchannel = "1.100.1" # exact stable\n';
   const manifest = `[workspace]
 members = ["first", "second", "private"]
 resolver = "3"
@@ -1474,13 +1474,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Test release
-        run: cargo +1.100.0 test --locked --workspace --all-features
+        run: cargo +1.100.1 test --locked --workspace --all-features
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - name: Publish first crate
-        run: cargo +1.100.0 publish --locked --package public-first
+        run: cargo +1.100.1 publish --locked --package public-first
   msrv:
     runs-on: ubuntu-latest
     steps:
@@ -1492,9 +1492,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Install cargo-deny
-        run: cargo +1.100.0 install cargo-deny --version '=0.21.0' --locked
+        run: cargo +1.100.1 install cargo-deny --version '=0.21.0' --locked
       - name: Check locked dependencies
-        run: cargo +1.100.0 deny --locked --workspace --all-features --config deny.toml check advisories licenses sources
+        run: cargo +1.100.1 deny --locked --workspace --all-features --config deny.toml check advisories licenses sources
 `;
   for (const [directory, name, settings] of [
     ["first", "public-first", "rust-version.workspace = true"],
@@ -1546,7 +1546,7 @@ test("Rust release policy verifies every publishable crate at its exact declared
     [{ ...policy, msrv: policy.msrv.slice(0, 1) }, /public-second is missing a CI test.*1\.99\.1/u],
     [{ ...policy, msrv: [...policy.msrv, policy.msrv[0]] }, /distinct publishable workspace crates/u],
     [{ ...policy, msrv: [...policy.msrv, { ...policy.msrv[0], package: "private-fixture" }] }, /distinct publishable workspace crates/u],
-    [{ ...policy, artifacts: [{ ...policy.artifacts[0], run: "cargo +stable publish --locked" }] }, /artifact steps must use cargo \+1\.100\.0/u],
+    [{ ...policy, artifacts: [{ ...policy.artifacts[0], run: "cargo +stable publish --locked" }] }, /artifact steps must use cargo \+1\.100\.1/u],
   ]) {
     const failed = check(configured);
     assert.equal(failed.status, 1);
@@ -1554,10 +1554,10 @@ test("Rust release policy verifies every publishable crate at its exact declared
   }
 
   for (const [path, content, diagnostic] of [
-    ["rust-toolchain.toml", toolchain.replace("1.100.0", "stable"), /must select Rust 1\.100\.0/u],
-    ["rust-toolchain.toml", toolchain.replace("1.100.0", "1.100"), /must select Rust 1\.100\.0/u],
-    [policy.release.workflow, workflow.replace("cargo +1.100.0 test", "cargo +stable test"), /Test release run command changed/u],
-    [policy.release.workflow, workflow.replace("cargo +1.100.0 publish", "cargo +stable publish"), /Publish first crate run command changed/u],
+    ["rust-toolchain.toml", toolchain.replace("1.100.1", "stable"), /must select Rust 1\.100\.1/u],
+    ["rust-toolchain.toml", toolchain.replace("1.100.1", "1.100"), /must select Rust 1\.100\.1/u],
+    [policy.release.workflow, workflow.replace("cargo +1.100.1 test", "cargo +stable test"), /Test release run command changed/u],
+    [policy.release.workflow, workflow.replace("cargo +1.100.1 publish", "cargo +stable publish"), /Publish first crate run command changed/u],
     [policy.release.workflow, workflow.replace("cargo +1.99.1 test", "cargo +1.99.0 test"), /Test second crate run command changed/u],
     [policy.release.workflow, workflow.replace("cargo +1.96.0 test", "cargo +1.96.0 check"), /Test first crate run command changed/u],
     ["second/Cargo.toml", '[package]\nname = "public-second"\nversion = "0.1.0"\n', /public-second must declare rust-version/u],
@@ -1572,11 +1572,25 @@ test("Rust release policy verifies every publishable crate at its exact declared
   }
 });
 
+test("the release patch does not raise a crate's Rust 1.100 MSRV", (t) => {
+  const { root, check, workflow, policy } = createRustReleaseFixture();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const manifest = join(root, "second/Cargo.toml");
+  writeFileSync(manifest, readFileSync(manifest, "utf8").replace('rust-version = "1.99.1"', 'rust-version = "1.100"'));
+  writeFileSync(join(root, policy.release.workflow), workflow.replace("cargo +1.99.1 test", "cargo +1.100.0 test"));
+  const result = check();
+  assert.equal(result.status, 0, result.stderr);
+  writeFileSync(join(root, policy.release.workflow), workflow.replace("cargo +1.99.1 test", "cargo +1.100.1 test"));
+  const invalid = check();
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /Test second crate run command changed/u);
+});
+
 test("Rust dependency review requires the locked graph and a blocking advisory check", (t) => {
   const { root, policy, check, workflow } = createRustReleaseFixture();
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const path = join(root, policy.dependencyReview.workflow);
-  const pinnedInstall = "      - name: Install cargo-deny\n        run: cargo +1.100.0 install cargo-deny --version '=0.21.0' --locked\n";
+  const pinnedInstall = "      - name: Install cargo-deny\n        run: cargo +1.100.1 install cargo-deny --version '=0.21.0' --locked\n";
   for (const [configured, diagnostic] of [
     [workflow.replace("deny --locked", "deny"), /Check locked dependencies run command changed/u],
     [workflow.replace("advisories licenses sources", "licenses sources"), /Check locked dependencies run command changed/u],
@@ -1605,7 +1619,7 @@ test("Rust dependency review prevents restored tool collisions and supports a pi
   const { root, policy, check, workflow } = createRustReleaseFixture();
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const path = join(root, policy.dependencyReview.workflow);
-  const installCommand = "        run: cargo +1.100.0 install cargo-deny --version '=0.21.0' --locked";
+  const installCommand = "        run: cargo +1.100.1 install cargo-deny --version '=0.21.0' --locked";
   const cachedWorkflow = workflow.replace(
     "      - name: Install cargo-deny",
     `      - name: Cache Cargo
@@ -4806,7 +4820,7 @@ test("local checker template is syntactically valid and fails closed by construc
   assert.match(template, /assertReallyMeRustProtoRepositoryPolicy/u);
   assert.match(template, /assertNoTemplateMarkers\(repositoryPolicy\)/u);
   assert.match(template, /validatePublishablePathDependencies: true/u);
-  assert.match(template, /version: "0\.9\.10"/u);
+  assert.match(template, /version: "0\.9\.11"/u);
   assert.match(template, /versionFromWorkflowEnv: true/u);
   assert.match(template, /installBufAction: "bufbuild\/buf-action"/u);
   assert.match(template, /REPLACE_SECRET_BYTE_FIELD/u);
@@ -4817,7 +4831,7 @@ test("vendored core policy rejects assertions hidden in strings", () => {
   const root = createTrackedFixture();
   writeFileSync(
     join(root, "scripts", "release-readiness", "core.mjs"),
-    `export const RELEASE_READINESS_VERSION = "0.9.10";
+    `export const RELEASE_READINESS_VERSION = "0.9.11";
 const assertReallyMeVendoredCorePolicy = () => {
   "assertGeneratedArtifactsFresh";
   "assertGeneratedProtoHardeningPolicy";

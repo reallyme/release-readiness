@@ -476,6 +476,9 @@ all Cargo workspaces and CI action/tool pins. This checks freshness and security
 without rebuilding packages. Publish reuses the successful preflight. Install
 the reviewed cargo-audit and cargo-outdated tools in the preflight verification
 job when the repository contains Rust workspaces.
+The existing public policy lane also checks generated Dependabot coverage for
+tracked Cargo, npm, Swift, Gradle, Maven and workflow projects without contacting
+registries or starting additional build jobs.
 
 A path-scoped lane that the run skipped was only shown to be unaffected by the
 latest change. That is not evidence for the tree if an earlier commit left the

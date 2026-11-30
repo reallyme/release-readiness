@@ -18,6 +18,7 @@ import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
+import { renderDependencyUpdates } from "../scripts/dependency-updates.mjs";
 
 const runnerPath = fileURLToPath(new URL("../scripts/run-consumer-check.mjs", import.meta.url));
 const corePath = fileURLToPath(new URL("../core.mjs", import.meta.url));
@@ -53,6 +54,8 @@ const createConsumer = () => {
   const root = mkdtempSync(join(tmpdir(), "reallyme-release-runner-"));
   writeFileSync(join(root, ".gitignore"), privacyRules);
   mkdirSync(join(root, "scripts"), { recursive: true });
+  mkdirSync(join(root, ".github"), { recursive: true });
+  writeFileSync(join(root, ".github/dependabot.yml"), renderDependencyUpdates({ readJson: () => ({}) }, new Set()));
   writeFileSync(
     join(root, "scripts", "check_release_readiness.mjs"),
     "process.exit(0);\n",
@@ -84,6 +87,12 @@ const runConsumer = (root, selectedRunnerPath = runnerPath, env = {}, args = [])
 const stageFiles = (root, ...paths) => {
   const result = spawnSync("git", ["add", "--", ...paths], { cwd: root, encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr);
+  const files = spawnSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8" });
+  assert.equal(files.status, 0, files.stderr);
+  const context = { readJson: (path) => JSON.parse(readFileSync(join(root, path), "utf8")) };
+  writeFileSync(join(root, ".github/dependabot.yml"), renderDependencyUpdates(context, new Set(files.stdout.split("\0").filter(Boolean))));
+  const automation = spawnSync("git", ["add", "--", ".github/dependabot.yml"], { cwd: root, encoding: "utf8" });
+  assert.equal(automation.status, 0, automation.stderr);
 };
 
 const reusableHeader = (job) => `on:
@@ -884,6 +893,12 @@ test("dependency maintenance is available locally without public workflow config
     assert.match(result.stdout, /Dependency maintenance passed: 0 Cargo workspace/u);
   }
   assert.equal(check(["--check-dependencies", "--skip-audit"]).status, 1);
+  const rendered = check(["--render-dependency-updates"]);
+  assert.equal(rendered.status, 0, rendered.stderr);
+  assert.match(rendered.stdout, /version: 2\nupdates: \[\]/u);
+  assert.equal(check(["--check-dependency-updates"]).status, 0);
+  writeFileSync(join(root, ".github/dependabot.yml"), "version: 2\nupdates: []\n");
+  assert.equal(check(["--check-dependency-updates"]).status, 1);
 });
 
 test("runner supplies its immutable package core to the consumer", () => {
@@ -893,7 +908,7 @@ test("runner supplies its immutable package core to the consumer", () => {
     `const coreUrl = process.env.RELEASE_READINESS_CORE_URL;
 if (typeof coreUrl !== "string") process.exit(2);
 const { RELEASE_READINESS_VERSION } = await import(coreUrl);
-if (RELEASE_READINESS_VERSION !== "0.9.10") process.exit(3);
+if (RELEASE_READINESS_VERSION !== "0.9.11") process.exit(3);
 `,
   );
   const result = runConsumer(root);
@@ -973,7 +988,7 @@ test("runner-bound core remains external inside the consumer checkout", () => {
   copyFileSync(publicCiPath, join(packageScripts, "public-ci.mjs"));
   copyFileSync(publicReleasePath, join(packageScripts, "public-release.mjs"));
   copyFileSync(privacyPath, join(packageScripts, "repository-privacy.mjs"));
-  for (const file of ["dependency-maintenance.mjs", "dependency-versions.mjs", "documentation-policy.mjs"]) {
+  for (const file of ["dependency-maintenance.mjs", "dependency-versions.mjs", "cargo-dependencies.mjs", "dependency-updates.mjs", "documentation-policy.mjs"]) {
     copyFileSync(new URL(`../scripts/${file}`, import.meta.url), join(packageScripts, file));
   }
   writeFileSync(

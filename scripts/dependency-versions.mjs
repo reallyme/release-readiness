@@ -262,9 +262,15 @@ export function workflowDependencies(context, path, { trackedFiles } = {}) {
   return dependencies;
 }
 
-export const validDependency = (value) => record(value) &&
-  ["crate", "requirement", "git", "action", "action-version"].includes(value.kind) &&
-  typeof value.name === "string" && (["crate", "requirement"].includes(value.kind) ? crateName : actionName).test(value.name) &&
-  typeof value.current === "string" && value.current.length <= 256 &&
-  (["action", "git"].includes(value.kind) ? sha : value.kind === "requirement"
-    ? /^[0-9A-Za-z.,<>=~^*+ -]{1,160}$/u : value.kind === "crate" ? crateVersion : stableVersion).test(value.current);
+export function validDependency(value) {
+  if (!record(value) || !["crate", "requirement", "git", "action", "action-version", "cargo-resolution"].includes(value.kind) ||
+      typeof value.name !== "string" || typeof value.current !== "string" || value.current.length > 256) return false;
+  const name = ["crate", "requirement", "cargo-resolution"].includes(value.kind) ? crateName : actionName;
+  if (!name.test(value.name)) return false;
+  if (value.kind === "cargo-resolution") {
+    return value.name === "workspace" && /^[a-f0-9]{64}$/u.test(value.current) && /^[a-f0-9]{64}$/u.test(value.latest ?? "");
+  }
+  const version = ["action", "git"].includes(value.kind) ? sha : value.kind === "requirement"
+    ? /^[0-9A-Za-z.,<>=~^*+ -]{1,160}$/u : value.kind === "crate" ? crateVersion : stableVersion;
+  return version.test(value.current);
+}

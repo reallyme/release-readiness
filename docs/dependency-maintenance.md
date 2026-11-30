@@ -15,6 +15,24 @@ For this repository, use `npm run check:dependencies`. Ordinary policy checks,
 PR checks and CI rendering do not contact registries. The online release check
 fails when a registry or required tool is unavailable.
 
+Public repositories must track `.github/dependabot.yml`. Generate it from the
+tracked package manifests and workspace lockfiles, then run the existing checks:
+
+```sh
+node .release-readiness/scripts/run-consumer-check.mjs --render-dependency-updates > .github/dependabot.yml
+node .release-readiness/scripts/run-consumer-check.mjs --check-dependency-updates
+```
+
+The configuration covers Cargo, GitHub Actions, npm (including pnpm and Yarn),
+Swift, Gradle and Maven. Weekly patch/minor updates are grouped; major updates
+remain enabled as separate PRs. Security updates use their own group without
+a version-level restriction. Enable Dependabot alerts and security updates in
+GitHub settings; a configuration file alone does not enable security updates.
+The checker verifies file coverage, not those remote settings. Updates run through
+the existing CI and require review; no automatic merge or API migration is implied.
+Automatic rebasing is disabled to avoid rerunning every open update on each
+push. Refresh a stale update branch before merging. See [GitHub's options](https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference).
+
 ## Rust coverage
 
 The gate discovers every tracked `Cargo.toml` and `Cargo.lock`, including
@@ -24,18 +42,21 @@ dependencies throughout the resolved graph, and checks direct requirements
 for every workspace member. Renamed dependencies use their registry names.
 Build, development, optional and target dependencies are included in Cargo's
 metadata. Every tracked lockfile must belong to a reviewed workspace.
+Python 3.11 or newer parses lockfile TOML, including entries absent from Cargo's
+resolved graph. Active, test-only, target-specific, inactive and lockfile-only
+entries retain separate classifications and parent requirements.
 
 For every workspace it runs `cargo update --dry-run`, `cargo outdated
 --workspace --format json`, and `cargo audit --json --file <lockfile>`.
 Install cargo-outdated and cargo-audit beforehand, using reviewed exact
 versions. Current stable releases are cargo-audit 0.23.0 and cargo-outdated
-0.19.0. For example, install them once in the preflight verification job:
+0.20.0. For example, install them once in the preflight verification job:
 
 ```yaml
 - name: Install dependency maintenance tools
   uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f
   with:
-    tool: cargo-audit@0.23.0,cargo-outdated@0.19.0
+    tool: cargo-audit@0.23.0,cargo-outdated@0.20.0
     fallback: none
 ```
 
@@ -49,11 +70,20 @@ Other Git hosts and non-crates.io registries currently block the gate because
 their stable-release authority is not implemented.
 
 Update constraints and pins deliberately, including feasible major updates.
-The recommended requirement is `^LATEST_STABLE` or `=LATEST_STABLE`, keeping the
-repository's existing choice of caret or exact requirements. Re-run the gate
-after updating. Use a scoped hold for a transitive dependency whose upstream
-parent still requires an older version, an MSRV constraint, a supported API,
-or another deliberate compatibility decision.
+Direct requirements that exclude the newest stable release require an update
+or a scoped hold. A requirement already accepting that release needs no
+lower-bound-only edit. Cargo's actual `update --dry-run --verbose` result
+identifies feasible lockfile upgrades; their hold target is the resolved
+version, which may be older than the registry's newest incompatible API line.
+Constrained transitive versions and inactive or lockfile-only drift are visible
+without requiring new holds. Existing matching holds remain accepted until
+expiry. All lockfile entries still undergo audit and yanked-release checks;
+prereleases always require explicit review. The gate does not mutate dependencies.
+When Cargo reports unpaired additions/removals across parallel API lines, the
+gate requires a lockfile refresh rather than guessing version replacements.
+A deliberate `cargo-resolution` hold uses the reported lockfile and plan hashes
+as `current` and `latest`, with `name: "workspace"`; changing either invalidates
+the hold. Audit and yanked-release failures remain blocking.
 
 After changing dependencies, validate every workspace locally with:
 
@@ -111,7 +141,7 @@ checker. Only individual freshness findings can be overridden:
       "name": "example-dependency",
       "current": "1.4.0",
       "latest": "2.0.0",
-      "reason": "The upstream bridge requires the 1.x API; migrate it before updating.",
+      "reason": "The public adapter requires a reviewed API migration before this update.",
       "expires": "2026-12-19"
     }
   ]

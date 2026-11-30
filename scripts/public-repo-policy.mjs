@@ -5,6 +5,8 @@
 import { readFileSync } from "node:fs";
 
 import { assertPublicCi } from "./public-ci.mjs";
+import { assertDependencyUpdates } from "./dependency-updates.mjs";
+import { DependencyMaintenanceError } from "./dependency-versions.mjs";
 
 const CLA_TEMPLATE = new URL("../templates/cla.yaml", import.meta.url);
 const CLA_WORKFLOWS = [".github/workflows/cla.yaml", ".github/workflows/cla.yml"];
@@ -69,6 +71,12 @@ export function assertPublicRepoPolicy(context, trackedFiles, env = process.env,
   const normalize = (source) => source.replaceAll("\r\n", "\n");
   if (normalize(context.readText(path)).trimEnd() !== normalize(expected).trimEnd()) {
     fail(`${path} must match templates/cla.yaml from the pinned release-readiness package`);
+  }
+  try {
+    assertDependencyUpdates(context, trackedFiles);
+  } catch (error) {
+    const code = error instanceof DependencyMaintenanceError ? error.code : "CHECK_FAILED";
+    fail(`dependency automation ${code}; render .github/dependabot.yml with --render-dependency-updates`);
   }
   return assertPublicCi(context, trackedFiles, options);
 }

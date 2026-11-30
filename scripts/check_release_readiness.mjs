@@ -5,6 +5,7 @@
 
 import { assertRepositoryPrivacy } from "./repository-privacy.mjs";
 import { assertDocumentationPolicy } from "./documentation-policy.mjs";
+import { assertDependencyUpdates } from "./dependency-updates.mjs";
 
 assertRepositoryPrivacy();
 assertDocumentationPolicy();
@@ -13,6 +14,9 @@ import {
   createReleaseReadinessContext,
   RELEASE_READINESS_VERSION,
 } from "../core.mjs";
+
+const context = createReleaseReadinessContext({ scriptUrl: import.meta.url, requireTrackedFiles: false });
+assertDependencyUpdates(context, new Set([...context.loadTrackedFiles(), ...context.listFiles(".github")]));
 
 const {
   assertContains,
@@ -27,10 +31,7 @@ const {
   fail,
   readJson,
   readText,
-} = createReleaseReadinessContext({
-  scriptUrl: import.meta.url,
-  requireTrackedFiles: false,
-});
+} = context;
 
 const packageJson = readJson("package.json");
 if (packageJson.name !== "@reallyme/release-readiness") {
@@ -60,8 +61,8 @@ allow = [
 if (packageJson.version !== RELEASE_READINESS_VERSION) {
   fail("package version must match the shared core release version");
 }
-if (RELEASE_READINESS_VERSION !== "0.9.10") {
-  fail("package version must remain 0.9.10 for this release");
+if (RELEASE_READINESS_VERSION !== "0.9.11") {
+  fail("package version must remain 0.9.11 for this release");
 }
 if (
   JSON.stringify(packageJson.files) !==
@@ -75,6 +76,8 @@ if (
     "scripts/public-repo-policy.mjs",
     "scripts/dependency-maintenance.mjs",
     "scripts/dependency-versions.mjs",
+    "scripts/cargo-dependencies.mjs",
+    "scripts/dependency-updates.mjs",
     "scripts/documentation-policy.mjs",
     "scripts/repository-privacy.mjs",
     "scripts/publication-paths.py",
@@ -92,7 +95,7 @@ for (const field of ["dependencies", "optionalDependencies", "peerDependencies"]
   }
 }
 
-assertContains("core.mjs", 'RELEASE_READINESS_VERSION = "0.9.10"');
+assertContains("core.mjs", 'RELEASE_READINESS_VERSION = "0.9.11"');
 assertNotContains("core.mjs", "RELEASE_READINESS_CORE_CONTRACT_VERSION");
 assertContains("package.json", '"reallyme-release-readiness": "scripts/run-consumer-check.mjs"');
 assertContains("scripts/run-consumer-check.mjs", "RELEASE_READINESS_CORE_URL");
@@ -248,7 +251,7 @@ assertContains("README.md", "buf generate");
 assertContains("README.md", "ReallyMe Buffa generator");
 assertContains("README.md", "actions/workflows/ci.yml/badge.svg");
 assertContains("README.md", "docs/public-ci.md");
-assertContains("README.md", 'RELEASE_READINESS_VERSION = "0.9.10"');
+assertContains("README.md", 'RELEASE_READINESS_VERSION = "0.9.11"');
 assertContains("README.md", "repository: reallyme/release-readiness");
 assertContains("README.md", "ref: FULL_RELEASE_READINESS_COMMIT_SHA");
 assertContains("README.md", "persist-credentials: false");
@@ -277,7 +280,7 @@ for (const needle of [
   "rustRelease: {",
   "reallyMeLatestStableDependencies: true",
   "rustSource: {",
-  'version: "0.9.10"',
+  'version: "0.9.11"',
   "repositoryShape: {",
   'archetype: "protocol-engine"',
   "typescriptSource: {",

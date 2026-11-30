@@ -71,7 +71,7 @@ current marker is:
 ```js
 assertContains(
   "core.mjs",
-  'RELEASE_READINESS_VERSION = "0.9.10"',
+  'RELEASE_READINESS_VERSION = "0.9.11"',
 );
 ```
 
@@ -199,8 +199,9 @@ pin `actions/checkout`, `actions/setup-node`, and the CLA action to immutable
 commits.
 The release checker verifies each named action's repository and its full
 commit SHA; a reviewed update to that SHA only changes the workflow. A
-repository may configure the `github-actions` Dependabot ecosystem to propose
-those workflow updates.
+public repository must keep its generated Dependabot configuration current.
+It proposes updates for Cargo, GitHub Actions, npm, Swift, Gradle and Maven
+projects through the existing CI. See the [maintenance commands](docs/dependency-maintenance.md).
 
 Before release, run `npm run check:dependencies`. Consumer package preflights
 run the same [dependency maintenance gate](docs/dependency-maintenance.md)
@@ -218,7 +219,7 @@ Other exact requirements are intentional toolchain and release contracts:
 | ReallyMe Buffa runtime and generators | Exact workflow `BUFFA_VERSION` and matching Cargo requirement for `reallyme-buffa` | Update the workflow, Cargo requirement, lockfile where used, and generated output together |
 | cargo-fuzz template | Exact workflow `CARGO_FUZZ_VERSION` | Update the workflow value; both install lanes use that variable |
 | Node runtime | 26 in this repository and template; consumer minimum and package engine `>=26` | Review a runtime-major migration in this repository's workflow, checker, template, and package engine |
-| Release-readiness package | 0.9.10 | Publish a new package revision and update consumer pins |
+| Release-readiness package | 0.9.11 | Publish a new package revision and update consumer pins |
 
 Dependabot does not update version literals embedded in checker source. The
 shared core validates Buf, the ReallyMe Buffa toolchain, and template cargo-fuzz
@@ -275,7 +276,7 @@ call.
 
 For a repository with a tracked root `Cargo.toml`, the runner also requires
 the [Rust release policy](docs/rust-release.md). It pins development and release
-to Rust 1.100.0 and checks that CI tests each publishable crate at its declared
+to Rust 1.100.1 and checks that CI tests each publishable crate at its declared
 MSRV and audits the locked dependency graph against the repository's
 `deny.toml`. The runner has required that license audit since `0.8.0`. Its
 [eight-license template](templates/deny.toml) is a recommended baseline.

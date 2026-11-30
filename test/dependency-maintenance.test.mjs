@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -36,15 +37,18 @@ function fixture(t, { rust = true, fuzz = false } = {}) {
     const path = prefix.length === 0 ? "Cargo.toml" : `${prefix}/Cargo.toml`;
     const lock = prefix.length === 0 ? "Cargo.lock" : `${prefix}/Cargo.lock`;
     write(path, "[workspace]\n");
-    write(lock, "version = 4\n");
+    write(lock, `version = 4\n\n[[package]]\nname = "example"\nversion = "1.0.0"\nsource = "${registry}"\n`);
     const packages = members.map((name) => {
       const manifest = `${prefix.length === 0 ? "" : `${prefix}/`}${name}/Cargo.toml`;
       write(manifest, `[package]\nname = "${name}"\n`);
       return { id: name, name, version: "0.1.0", manifest_path: join(root, manifest), source: null,
-        dependencies: [{ name: "example", req: "^1.0.0", source: registry }] };
+        dependencies: [{ name: "example", req: "^1.0.0", source: registry, kind: null, target: null, rename: null }] };
     });
-    packages.push({ id: "example", name: "example", version: "1.0.0", source: registry });
-    const value = { workspace_root: dirname(join(root, path)), workspace_members: members, packages };
+    packages.push({ id: "example", name: "example", version: "1.0.0", source: registry, dependencies: [] });
+    const value = { workspace_root: dirname(join(root, path)), workspace_members: members, packages, resolve: { nodes: [
+      ...members.map((id) => ({ id, deps: [{ name: "example", pkg: "example", dep_kinds: [{ kind: null, target: null }] }] })),
+      { id: "example", deps: [] },
+    ] } };
     metadata.set(path, value);
     for (const pkg of packages.filter((pkg) => pkg.source === null)) {
       metadata.set(pkg.manifest_path.slice(root.length + 1), value);
@@ -56,9 +60,17 @@ function fixture(t, { rust = true, fuzz = false } = {}) {
   const commands = [];
   const run = (command, args, options) => {
     commands.push({ command, args, options });
+    if (command === "python3") {
+      const result = spawnSync(command, args, { ...options, encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      return result;
+    }
     if (command !== "cargo") assert.fail("Only injected Cargo commands are expected");
     if (args[0] === "metadata") return { stdout: JSON.stringify(metadata.get(args.at(-1))) };
     if (args[0] === "audit") return { stdout: JSON.stringify({ settings: auditSettings, vulnerabilities: { found: false, list: [] }, warnings: {} }) };
+    if (args[0] === "update") return { stdout: "", stderr: "Locking 0 packages to latest compatible versions\n" };
+    if (args[0] === "outdated") return { stdout: metadata.get(args.at(-1)).workspace_members.map((id) =>
+      JSON.stringify({ crate_name: id, dependencies: [] })).join("\n") };
     return { stdout: "{}" };
   };
   const lookups = [];
@@ -151,14 +163,81 @@ test("synchronous action checks finish before any timed registry request starts"
   assert.deepEqual(lookups, [["action", "actions/checkout"], ["crate", "example"]]);
 });
 
-test("major, transitive and stale manifest lower bounds are reported with their owning paths", async (t) => {
-  const { check, metadata } = fixture(t);
-  metadata.get("Cargo.toml").packages.push({ id: "transitive", name: "transitive", version: "0.5.0", source: registry });
+test("direct major upgrades require review without duplicating constrained lockfile findings", async (t) => {
+  const { check } = fixture(t);
   const result = await check({ lookup: async () => ({ version: "2.0.0" }) });
   assert.deepEqual(result.updates.map(({ kind, path, name }) => [kind, path, name]), [
     ["requirement", "first/Cargo.toml", "example"], ["requirement", "second/Cargo.toml", "example"],
-    ["crate", "Cargo.lock", "example"], ["crate", "Cargo.lock", "transitive"],
   ]);
+  assert.equal(result.observations[0].classification, "constrained");
+  assert.deepEqual(result.observations[0].parents.map(({ requirement }) => requirement), ["^1.0.0", "^1.0.0"]);
+});
+
+test("lockfile-only entries remain visible and receive non-waivable yanked and vulnerability checks", async (t) => {
+  const { check, write, root, run } = fixture(t);
+  write("Cargo.lock", readFileSync(join(root, "Cargo.lock"), "utf8") +
+    `\n[[package]]\nname = "unused"\nversion = "0.10.0"\nsource = "${registry}"\n`);
+  const lookup = async (_kind, name) => ({ version: name === "unused" ? "0.11.0" : "1.0.0" });
+  const result = await check({ lookup });
+  assert.equal(result.updates.length, 0);
+  assert.equal(result.observations[0].classification, "lockfile-only");
+  await assert.rejects(() => check({ lookup: async (kind, name) => ({ ...await lookup(kind, name), yanked: ["0.10.0"] }) }),
+    errorCode("YANKED_CARGO_DEPENDENCY"));
+  await assert.rejects(() => check({ lookup, run: (command, args, options) => args[0] === "audit" ?
+    { stdout: JSON.stringify({ settings: auditSettings, vulnerabilities: { found: true, list: [{ package: { name: "unused" } }] }, warnings: {} }) } :
+    run(command, args, options) }), errorCode("SECURITY_AUDIT_FAILED"));
+});
+
+test("required lockfile upgrades use Cargo resolution and keep test and target scope", async (t) => {
+  const { check, run, metadata } = fixture(t);
+  const data = metadata.get("Cargo.toml");
+  for (const pkg of data.packages.filter((entry) => data.workspace_members.includes(entry.id))) pkg.dependencies[0].kind = "dev";
+  for (const node of data.resolve.nodes.filter((entry) => data.workspace_members.includes(entry.id))) node.deps[0].dep_kinds[0].kind = "dev";
+  const result = await check({ lookup: async () => ({ version: "1.2.0" }),
+    run: (command, args, options) => args[0] === "update" ? { stdout: "", stderr: "Locking 1 package to latest compatible version\nUpdating example v1.0.0 -> v1.1.0\n" } :
+      run(command, args, options) });
+  assert.equal(result.updates.length, 1);
+  assert.equal(result.updates[0].classification, "lockfile-update");
+  assert.equal(result.updates[0].latest, "1.1.0");
+  assert.equal(result.updates[0].scope, "test-only");
+});
+
+test("parallel API-line resolution changes need one exact-plan hold and never waive security", async (t) => {
+  const { check, run, metadata, write, root } = fixture(t);
+  const data = metadata.get("Cargo.toml");
+  const parent = data.packages.at(-1);
+  const versions = ["0.10.7", "0.11.3"];
+  let lock = readFileSync(join(root, "Cargo.lock"), "utf8");
+  for (const [index, version] of versions.entries()) {
+    const id = `digest-${index}`;
+    const rename = `digest_${index}`;
+    parent.dependencies.push({ name: "digest", req: index === 0 ? "^0.10" : "^0.11", source: registry, kind: null, target: null, rename });
+    data.packages.push({ id, name: "digest", version, source: registry, dependencies: [] });
+    data.resolve.nodes.find((node) => node.id === parent.id).deps.push({ name: rename, pkg: id, dep_kinds: [{ kind: null, target: null }] });
+    data.resolve.nodes.push({ id, deps: [] });
+    lock += `\n[[package]]\nname = "digest"\nversion = "${version}"\nsource = "${registry}"\n`;
+  }
+  write("Cargo.lock", lock);
+  let next = "0.10.8";
+  const update = () => ({ stdout: "", stderr: `Locking 2 packages to latest compatible versions\nRemoving digest v0.10.7\nRemoving digest v0.11.3\nAdding digest v${next}\nAdding digest v0.11.4\n` });
+  const lookup = async (_kind, name) => ({ version: name === "digest" ? "0.12.0" : "1.0.0" });
+  const commands = (command, args, options) => args[0] === "update" ? update() : run(command, args, options);
+  const options = { lookup, run: commands };
+  const report = await check(options);
+  assert.equal(report.updates.length, 1);
+  assert.equal(report.updates[0].classification, "lockfile-resolution");
+  assert.equal(report.updates[0].changes.length, 4);
+  const { current, latest } = report.updates[0];
+  write(policyPath, JSON.stringify({ schema: 1, exceptions: [hold({ kind: "cargo-resolution", name: "workspace", current, latest })] }));
+  assert.equal((await check(options)).held.length, 1);
+  next = "0.10.9";
+  await assert.rejects(() => check(options), errorCode("UNUSED_DEPENDENCY_EXCEPTION"));
+  next = "0.10.8";
+  await assert.rejects(() => check({ ...options, lookup: async (kind, name) => ({ ...await lookup(kind, name), yanked: ["0.10.7"] }) }),
+    errorCode("YANKED_CARGO_DEPENDENCY"));
+  await assert.rejects(() => check({ ...options, run: (command, args, options) => args[0] === "audit" ?
+    { stdout: JSON.stringify({ settings: auditSettings, vulnerabilities: { found: true, list: [{}] }, warnings: {} }) } : commands(command, args, options) }),
+    errorCode("SECURITY_AUDIT_FAILED"));
 });
 
 test("dependency holds must match the exact dependency and upstream version and never cover yanks", () => {
@@ -208,18 +287,18 @@ test("audit failures and ignored vulnerabilities cannot be waived by version hol
 });
 
 test("mutation, missing lockfiles, unreviewed lockfiles and unsupported sources fail closed", async (t) => {
-  const { check, run, write, metadata, trackedFiles } = fixture(t);
+  const { check, run, write, trackedFiles, root } = fixture(t);
+  const original = readFileSync(join(root, "Cargo.lock"), "utf8");
   await assert.rejects(() => check({ run: (command, args, options) => {
     if (args[0] === "update") write("Cargo.lock", "changed\n");
     return run(command, args, options);
   } }), errorCode("DEPENDENCY_CHECK_CHANGED_LOCKFILE"));
-  write("Cargo.lock", "version = 4\n");
-  metadata.get("Cargo.toml").packages.at(-1).source = "git+https://example.com/repository";
+  write("Cargo.lock", original.replace(registry, "registry+https://example.com/index"));
   await assert.rejects(() => check(), errorCode("UNSUPPORTED_CARGO_SOURCE"));
-  metadata.get("Cargo.toml").packages.at(-1).source = registry;
+  write("Cargo.lock", original);
   trackedFiles.delete("Cargo.lock");
   await assert.rejects(() => check(), errorCode("UNTRACKED_CARGO_INPUT"));
-  write("Cargo.lock"); write("unused/Cargo.lock");
+  write("Cargo.lock", original); write("unused/Cargo.lock");
   await assert.rejects(() => check(), errorCode("UNREVIEWED_CARGO_LOCKFILE"));
 });
 
@@ -306,9 +385,10 @@ test("unsupported step mappings fail rather than omitting dependencies", (t) => 
 });
 
 test("pinned GitHub sources, tool revisions and reusable workflows share stable-tag checks", async (t) => {
-  const { check, metadata, write, context } = fixture(t);
+  const { check, metadata, write, context, root } = fixture(t);
   const source = `git+https://github.com/example/library?rev=${firstSha}#${firstSha}`;
   metadata.get("Cargo.toml").packages.at(-1).source = source;
+  write("Cargo.lock", readFileSync(join(root, "Cargo.lock"), "utf8").replace(registry, source));
   for (const pkg of metadata.get("Cargo.toml").packages.filter((pkg) => pkg.source === null)) {
     pkg.dependencies[0].source = source;
   }
@@ -334,7 +414,7 @@ test("tool inventory supports native flag order, continuations, comments and tra
   const path = ".github/workflows/tools.yml";
   for (const command of [
     "cargo install --locked --version '=0.21.0' cargo-deny # stable pin",
-    "cargo +1.100.0 install --force cargo-deny --locked --version=0.21.0",
+    "cargo +1.100.1 install --force cargo-deny --locked --version=0.21.0",
     'cargo install cargo-deny --locked --version="=0.21.0" --features="json zeroize"',
     "cargo install cargo-deny --locked --version='0.21.0' --features json --features zeroize",
     ["cargo install cargo-deny \\", "          --version \"0.21.0\" --locked"].join("\n"),
@@ -509,7 +589,7 @@ test("build metadata hyphens do not turn stable requirements into prereleases", 
   for (const current of ["^1.0.0+tooling-build.01", "=1.0.0+build-rc.1"]) {
     assert.deepEqual(reviewDependencyVersions([
       { kind: "requirement", path: "Cargo.toml", name: "example", current },
-    ], latest, []), { updates: [], held: [] });
+    ], latest, []), { updates: [], held: [], observations: [] });
   }
   const dependency = { kind: "requirement", path: "Cargo.toml", name: "example", current: "=1.1.0-rc.1+tooling-build.01" };
   assert.equal(reviewDependencyVersions([dependency], latest, [hold({ ...dependency, latest: "1.0.0" })]).held.length, 1);
@@ -519,6 +599,7 @@ test("prerelease holds reach security audits and cannot waive findings or hide n
   const { check, run, write, metadata, commands } = fixture(t);
   const version = "1.1.0-rc.1";
   metadata.get("Cargo.toml").packages.at(-1).version = version;
+  write("Cargo.lock", `version = 4\n\n[[package]]\nname = "example"\nversion = "${version}"\nsource = "${registry}"\n`);
   write(policyPath, JSON.stringify({ schema: 1, exceptions: [hold({ current: version, latest: "1.0.0" })] }));
   const accepted = await check();
   assert.equal(accepted.updates.length, 0);
@@ -542,5 +623,5 @@ test("prerelease holds reach security audits and cannot waive findings or hide n
   write(policyPath, JSON.stringify({ schema: 1, exceptions: [] }));
   assert.equal((await check()).updates.length, 1);
   metadata.get("Cargo.toml").packages.at(-1).version = "1.1.0-rc.01";
-  await assert.rejects(() => check(), errorCode("INVALID_CARGO_VERSION"));
+  await assert.rejects(() => check(), errorCode("INVALID_CARGO_METADATA"));
 });

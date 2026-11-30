@@ -1,0 +1,213 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { compareVersions, crateVersion, record, reject, stableVersion } from "./dependency-versions.mjs";
+
+const registrySource = /^(?:registry\+https:\/\/github\.com\/rust-lang\/crates\.io-index|sparse\+https:\/\/index\.crates\.io\/)$/u;
+const namePattern = /^[A-Za-z0-9_-]+$/u;
+const validVersion = (value) => typeof value === "string" && value.length <= 256 && crateVersion.test(value);
+const validTarget = (value) => value === null || (typeof value === "string" && value.length <= 4096 && !/[\x00-\x1f\x7f]/u.test(value));
+const dependencyKind = (value) => value === null || ["normal", "build", "dev"].includes(value);
+export const cargoKey = (name, version) => `${name}@${version}`;
+
+export function readCargoLock(text, run) {
+  // Use the standard TOML parser: a lockfile can contain source strings and
+  // metadata that a line-based package scanner would silently misinterpret.
+  const result = run("python3", ["-c", "import json,sys,tomllib; print(json.dumps(tomllib.loads(sys.stdin.read())))"], { input: text });
+  let lock;
+  try { lock = JSON.parse(result.stdout); } catch { reject("INVALID_CARGO_LOCKFILE"); }
+  if (!record(lock) || ![1, 2, 3, 4].includes(lock.version ?? 1) || !Array.isArray(lock.package)) reject("INVALID_CARGO_LOCKFILE");
+  const seen = new Set();
+  for (const pkg of lock.package) {
+    if (!record(pkg) || !namePattern.test(pkg.name ?? "") || !validVersion(pkg.version) ||
+        (pkg.source !== undefined && typeof pkg.source !== "string")) reject("INVALID_CARGO_LOCKFILE");
+    const key = JSON.stringify([pkg.name, pkg.version, pkg.source ?? null]);
+    if (seen.has(key)) reject("INVALID_CARGO_LOCKFILE");
+    seen.add(key);
+    if (pkg.source !== undefined && !registrySource.test(pkg.source) && !pkg.source.startsWith("git+")) reject("UNSUPPORTED_CARGO_SOURCE");
+  }
+  return lock.package;
+}
+
+export function cargoGraph(metadata, locked) {
+  if (!record(metadata.resolve) || !Array.isArray(metadata.resolve.nodes)) reject("INVALID_CARGO_METADATA");
+  const packages = new Map();
+  const nodes = new Map();
+  const parents = new Map();
+  const states = new Map();
+  const members = new Set(metadata.workspace_members);
+  for (const pkg of metadata.packages) {
+    if (!record(pkg) || typeof pkg.id !== "string" || !namePattern.test(pkg.name ?? "") || !validVersion(pkg.version) ||
+        !Array.isArray(pkg.dependencies) || packages.has(pkg.id)) reject("INVALID_CARGO_METADATA");
+    if (pkg.source !== null && (typeof pkg.source !== "string" || !locked.some((entry) =>
+      entry.name === pkg.name && entry.version === pkg.version && entry.source === pkg.source))) reject("INVALID_CARGO_METADATA");
+    packages.set(pkg.id, pkg);
+    parents.set(pkg.id, []);
+    states.set(pkg.id, new Set());
+    for (const dep of pkg.dependencies) {
+      if (!record(dep) || !namePattern.test(dep.name ?? "") || typeof dep.req !== "string" || dep.req.length > 160 ||
+          !dependencyKind(dep.kind) || !validTarget(dep.target) ||
+          (dep.rename !== null && !namePattern.test(dep.rename ?? ""))) reject("INVALID_CARGO_METADATA");
+    }
+  }
+  for (const node of metadata.resolve.nodes) {
+    if (!record(node) || !packages.has(node.id) || nodes.has(node.id) || !Array.isArray(node.deps)) reject("INVALID_CARGO_METADATA");
+    nodes.set(node.id, node);
+    for (const dep of node.deps) {
+      if (!record(dep) || typeof dep.name !== "string" || !packages.has(dep.pkg) ||
+          !Array.isArray(dep.dep_kinds) || dep.dep_kinds.length === 0) reject("INVALID_CARGO_METADATA");
+      const pkg = packages.get(node.id);
+      const child = packages.get(dep.pkg);
+      for (const edge of dep.dep_kinds) {
+        if (!record(edge) || !dependencyKind(edge.kind) || !validTarget(edge.target)) reject("INVALID_CARGO_METADATA");
+        const declarations = pkg.dependencies.filter((entry) => entry.name === child.name &&
+          ((entry.rename ?? entry.name).replaceAll("-", "_") === dep.name || (entry.rename === null &&
+            child.targets?.some((target) => target.name === dep.name))) && entry.kind === edge.kind && entry.target === edge.target);
+        if (declarations.length !== 1) reject("INVALID_CARGO_METADATA");
+        parents.get(dep.pkg).push({ name: pkg.name, version: pkg.version, requirement: declarations[0].req,
+          kind: edge.kind ?? "normal", target: edge.target, workspace: members.has(pkg.id) });
+      }
+    }
+  }
+  if ([...members].some((id) => !nodes.has(id)) || [...nodes.values()].some((node) => node.deps.some((dep) => !nodes.has(dep.pkg)))) {
+    reject("INVALID_CARGO_METADATA");
+  }
+  // Four states retain whether a path crosses a dev edge or target condition.
+  // A dependency used normally anywhere must not become test-only merely
+  // because another workspace member also uses it in a test.
+  const queue = [...members].map((id) => [id, 0]);
+  for (let offset = 0; offset < queue.length; offset += 1) {
+    const [id, state] = queue[offset];
+    if (states.get(id).has(state)) continue;
+    states.get(id).add(state);
+    for (const dep of nodes.get(id).deps) {
+      for (const edge of dep.dep_kinds) queue.push([dep.pkg, state | (edge.kind === "dev" ? 1 : 0) | (edge.target === null ? 0 : 2)]);
+    }
+  }
+  const inventory = new Map();
+  for (const pkg of packages.values()) {
+    const reached = [...states.get(pkg.id)];
+    const testOnly = reached.length > 0 && reached.every((state) => (state & 1) !== 0);
+    const targetSpecific = reached.length > 0 && reached.every((state) => (state & 2) !== 0);
+    inventory.set(JSON.stringify([pkg.name, pkg.version, pkg.source]), {
+      scope: reached.length === 0 ? "inactive" : testOnly ? "test-only" : targetSpecific ? "target-specific" : "active",
+      testOnly, targetSpecific, parents: parents.get(pkg.id),
+    });
+  }
+  return inventory;
+}
+
+export function cargoUpdates(result, locked) {
+  if (typeof result.stderr !== "string" || typeof result.stdout !== "string") reject("INVALID_CARGO_UPDATE_OUTPUT");
+  const lines = `${result.stderr}\n${result.stdout}`.split(/\r?\n/u).map((line) => line.trim());
+  const summaries = lines.filter((line) => /^Locking \d+ packages? to /u.test(line));
+  if (summaries.length !== 1) reject("INVALID_CARGO_UPDATE_OUTPUT");
+  const updates = new Map();
+  const unpaired = [];
+  const affected = new Set();
+  let changes = 0;
+  for (const line of lines) {
+    const header = /^(Adding|Updating|Downgrading|Removing) ([A-Za-z0-9_-]+) v(\S+)(.*)$/u.exec(line);
+    if (header === null) continue;
+    const [, operation, name, current, rest] = header;
+    if (!validVersion(current)) reject("INVALID_CARGO_UPDATE_OUTPUT");
+    const matching = locked.filter((pkg) => pkg.name === name && pkg.version === current);
+    if (operation !== "Removing") changes += 1;
+    // Git revisions retain their separate stable-tag review. Their diagnostic
+    // format includes URLs and revisions rather than a registry version pair.
+    if (/^ \(/u.test(rest) && matching.some((pkg) => pkg.source?.startsWith("git+"))) continue;
+    if (matching.some((pkg) => registrySource.test(pkg.source ?? ""))) affected.add(cargoKey(name, current));
+    if (["Adding", "Removing"].includes(operation)) {
+      if (!/^ \((?:https?:|ssh:|git:)/u.test(rest)) unpaired.push({ operation, name, version: current });
+      continue;
+    }
+    const target = /^ -> v(\S+)(?: \([^\r\n]*\))?$/u.exec(rest)?.[1];
+    if (!validVersion(target) || matching.filter((pkg) => registrySource.test(pkg.source ?? "")).length !== 1) reject("INVALID_CARGO_UPDATE_OUTPUT");
+    if (operation === "Downgrading" || (stableVersion.test(current) && stableVersion.test(target) && compareVersions(target, current) < 0)) {
+      reject("CARGO_RESOLUTION_DOWNGRADE");
+    }
+    const key = cargoKey(name, current);
+    if (updates.has(key)) reject("INVALID_CARGO_UPDATE_OUTPUT");
+    updates.set(key, target);
+  }
+  if (BigInt(/^Locking (\d+) /u.exec(summaries[0])[1]) !== BigInt(changes)) reject("INVALID_CARGO_UPDATE_OUTPUT");
+  unpaired.sort((left, right) => {
+    const first = JSON.stringify(left);
+    const second = JSON.stringify(right);
+    return first < second ? -1 : first > second ? 1 : 0;
+  });
+  return { updates, unpaired, affected };
+}
+
+export function readCargoOutdated(result, members) {
+  if (typeof result.stdout !== "string") reject("INVALID_CARGO_OUTDATED_OUTPUT");
+  const found = new Set();
+  // Workspace mode emits one JSON object per member, not one JSON document.
+  // Its rows are advisory: name-based deduplication can omit parallel API lines.
+  for (const line of result.stdout.split(/\r?\n/u).filter((value) => value.trim().length > 0)) {
+    let value;
+    try { value = JSON.parse(line); } catch { reject("INVALID_CARGO_OUTDATED_OUTPUT"); }
+    if (!record(value) || !members.has(value.crate_name) || found.has(value.crate_name) || !Array.isArray(value.dependencies) ||
+        (value.workspace_dependencies !== undefined && !Array.isArray(value.workspace_dependencies))) reject("INVALID_CARGO_OUTDATED_OUTPUT");
+    found.add(value.crate_name);
+    for (const entry of [...value.dependencies, ...(value.workspace_dependencies ?? [])]) {
+      if (!record(entry) || !namePattern.test(entry.name ?? "") || !validVersion(entry.project) ||
+          ![entry.compat, entry.latest].every((version) => ["---", "Removed"].includes(version) || validVersion(version)) ||
+          ![null, "Normal", "Development", "Build"].includes(entry.kind) || !validTarget(entry.platform)) reject("INVALID_CARGO_OUTDATED_OUTPUT");
+    }
+  }
+  if (found.size !== members.size) reject("INVALID_CARGO_OUTDATED_OUTPUT");
+}
+
+export function requirementAccepts(requirement, version) {
+  if (typeof requirement !== "string" || requirement.length > 160 || /[\x00-\x1f\x7f]/u.test(requirement) ||
+      !stableVersion.test(version)) reject("INVALID_CARGO_REQUIREMENT");
+  const target = version.split("+")[0].split(".").map(BigInt);
+  return requirement.split(",").map((entry) => entry.trim()).every((entry) => {
+    const match = /^(\^|~|>=|<=|>|<|=)? *(0|[1-9][0-9]*|\*)(?:\.(0|[1-9][0-9]*|\*))?(?:\.(0|[1-9][0-9]*|\*))?(?:\+[0-9A-Za-z.-]+)?$/u.exec(entry);
+    if (match === null) reject("INVALID_CARGO_REQUIREMENT");
+    const operator = match[1] ?? "^";
+    const parts = match.slice(2);
+    const precision = parts.findIndex((part) => part === undefined || part === "*");
+    const count = precision < 0 ? 3 : precision;
+    if (parts.slice(count).some((part) => part !== undefined && part !== "*") ||
+        (parts.includes("*") && match[1] !== undefined)) reject("INVALID_CARGO_REQUIREMENT");
+    if (count === 0) return true;
+    const lower = parts.map((part) => part === undefined || part === "*" ? 0n : BigInt(part));
+    const compare = (left, right) => {
+      for (let index = 0; index < 3; index += 1) if (left[index] !== right[index]) return left[index] > right[index] ? 1 : -1;
+      return 0;
+    };
+    const prefix = target.slice(0, count).every((part, index) => part === lower[index]);
+    if (parts.includes("*") || operator === "=") return prefix;
+    if ([">", ">=", "<", "<="].includes(operator)) {
+      const compared = compare(target.slice(0, count).concat(Array(3 - count).fill(0n)), lower);
+      return operator === ">" ? compared > 0 : operator === ">=" ? compared >= 0 : operator === "<" ? compared < 0 : compared <= 0;
+    }
+    let increment = operator === "~" ? Math.min(count - 1, 1) : lower.findIndex((part, index) => index < count && part !== 0n);
+    if (increment < 0) increment = count - 1;
+    const upper = lower.map((part, index) => index < increment ? part : index === increment ? part + 1n : 0n);
+    return compare(target, lower) >= 0 && compare(target, upper) < 0;
+  });
+}
+
+export function classifyCargoDependency(dependency, latest) {
+  if (!Object.hasOwn(dependency, "scope")) return null;
+  if (dependency.kind === "git" && ["inactive", "lockfile-only"].includes(dependency.scope)) {
+    return { classification: dependency.scope, blocking: false };
+  }
+  if (dependency.kind === "requirement") {
+    if (requirementAccepts(dependency.current, latest)) return { classification: "current-requirement", blocking: false };
+    return { classification: "direct-upgrade", blocking: true, latest };
+  }
+  if (dependency.kind !== "crate") return null;
+  if (["inactive", "lockfile-only"].includes(dependency.scope)) return { classification: dependency.scope, blocking: false };
+  if (dependency.resolvable !== undefined) {
+    if (!stableVersion.test(dependency.resolvable)) reject("UNREVIEWED_CARGO_RESOLUTION_PRERELEASE");
+    if (dependency.resolvable !== dependency.current && compareVersions(dependency.resolvable, dependency.current) >= 0) {
+      return { classification: "lockfile-update", blocking: true, latest: dependency.resolvable, registryLatest: latest };
+    }
+  }
+  return { classification: "constrained", blocking: false };
+}

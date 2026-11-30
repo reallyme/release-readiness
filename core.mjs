@@ -11,12 +11,12 @@ import { spawnSync } from "node:child_process";
 // This module is the release package's shared policy core. The public runner
 // supplies this exact immutable module to consumers so release-critical checks
 // cannot drift independently from the pinned package revision.
-export const RELEASE_READINESS_VERSION = "0.9.10";
+export const RELEASE_READINESS_VERSION = "0.9.11";
 
 const DEFAULT_FAILURE_PREFIX = "release readiness check failed";
 const MAX_PRODUCTION_SOURCE_LINES = 500;
 const MAX_SEPARATE_TEST_SOURCE_LINES = 800;
-const RUST_RELEASE_TOOLCHAIN = "1.100.0";
+const RUST_RELEASE_TOOLCHAIN = "1.100.1";
 const CARGO_DENY_INSTALL_ACTION = "taiki-e/install-action";
 const REALLYME_BUFFA_RUNTIME = "reallyme-buffa";
 const REALLYME_BUFFA_GENERATORS = [

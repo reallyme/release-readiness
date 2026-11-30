@@ -18,6 +18,7 @@ import {
 import { assertPublicRepoPolicy } from "./public-repo-policy.mjs";
 import { assertRepositoryPrivacy, RepositoryPrivacyError } from "./repository-privacy.mjs";
 import { checkDependencyMaintenance, DependencyMaintenanceError } from "./dependency-maintenance.mjs";
+import { assertDependencyUpdates, renderDependencyUpdates } from "./dependency-updates.mjs";
 import { assertDocumentationPolicy, DocumentationPolicyError } from "./documentation-policy.mjs";
 
 const MAX_CHECKER_BYTES = 524_288;
@@ -27,6 +28,8 @@ const args = process.argv.slice(2);
 const commandArguments = new Map([
   ["--check-workflows", [0]],
   ["--check-dependencies", [0, 1]],
+  ["--check-dependency-updates", [0]],
+  ["--render-dependency-updates", [0]],
   ["--render-ci", [0]],
   ["--render-preflight-summary", [0, 1]],
   ["--check-release", [5]],
@@ -113,7 +116,14 @@ if (workflowCommand !== undefined &&
   if (workflowCommand === "--render-preflight-summary") failure("use --render-preflight-summary [ECOSYSTEM]");
   failure(`${workflowCommand} must be used on its own`);
 }
-if (workflowCommand === "--check-dependencies") {
+if (["--check-dependency-updates", "--render-dependency-updates"].includes(workflowCommand)) {
+  try {
+    if (workflowCommand === "--render-dependency-updates") process.stdout.write(renderDependencyUpdates(repositoryContext, trackedFiles));
+    else assertDependencyUpdates(repositoryContext, trackedFiles);
+  } catch (error) {
+    failure(`dependency automation failed: ${error instanceof DependencyMaintenanceError ? error.code : "CHECK_FAILED"}`);
+  }
+} else if (workflowCommand === "--check-dependencies") {
   if (args.length === 2 && args[1] !== "--validate") failure("use --check-dependencies [--validate]");
   await reviewDependencies(args[1] === "--validate");
 } else if (workflowCommand === "--render-preflight-summary") {
@@ -177,6 +187,7 @@ async function reviewDependencies(validate) {
   }
   for (const entry of result.held) console.log(`Dependency hold: ${JSON.stringify(entry)}`);
   for (const entry of result.notices) console.warn(`Dependency advisory notice: ${JSON.stringify(entry)}`);
+  for (const entry of result.observations) console.log(`Dependency constraint: ${JSON.stringify(entry)}`);
   for (const entry of result.updates) console.error(`Dependency update required: ${JSON.stringify(entry)}`);
   if (result.updates.length !== 0) failure("update dependencies or declare scoped holds in .github/dependency-maintenance.json before preflight");
   console.log(`Dependency maintenance passed: ${result.workspaces.length} Cargo workspace(s), ${result.checked} distinct registry/tool/action checks.`);
