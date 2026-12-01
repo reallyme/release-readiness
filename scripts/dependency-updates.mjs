@@ -74,9 +74,14 @@ export function renderDependencyUpdates(context, trackedFiles) {
     lines.push(`  - package-ecosystem: ${JSON.stringify(ecosystem)}`, "    directories:",
       ...directories.map((directory) => `      - ${JSON.stringify(directory)}`), "    schedule:", "      interval: weekly",
       "    open-pull-requests-limit: 3", "    rebase-strategy: disabled");
-    // Widening a library requirement across incompatible API lines can claim
-    // support for versions its implementation never tested.
-    if (["cargo", "npm"].includes(ecosystem)) lines.push("    versioning-strategy: increase");
+    if (ecosystem === "cargo") {
+      // Cargo supports auto or lockfile-only; auto permits manifest updates.
+      lines.push("    versioning-strategy: auto");
+    } else if (ecosystem === "npm") {
+      // Widening across incompatible API lines can claim support for versions
+      // the library implementation never tested.
+      lines.push("    versioning-strategy: increase");
+    }
     lines.push("    allow:", "      - dependency-type: all", "    groups:",
       "      routine:", "        applies-to: version-updates", '        patterns: ["*"]', "        update-types: [minor, patch]",
       "      security:", "        applies-to: security-updates", '        patterns: ["*"]');
