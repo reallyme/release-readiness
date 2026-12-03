@@ -5,7 +5,8 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync,
+  mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -87,7 +88,8 @@ function indexEntries(root, env) {
 // Evaluate staged rules in an isolated worktree. The real index remains read
 // only, including an alternate index supplied by a partial-commit hook. Git's
 // own matcher handles nested rules and negations without global/local excludes.
-export function assertRepositoryPrivacy({ root = process.cwd(), revision, policyRevision, requireRules = true, env = process.env } = {}) {
+// Reserved paths are rejected independently of the ignore rules available here.
+export function assertRepositoryPrivacy({ root = process.cwd(), revision, policyRevision, env = process.env } = {}) {
   const scratch = mkdtempSync(join(tmpdir(), "reallyme-privacy-check-"));
   try {
     let selectedEnv = env;
@@ -107,20 +109,15 @@ export function assertRepositoryPrivacy({ root = process.cwd(), revision, policy
     }
     const rulesRoot = join(scratch, "rules");
     mkdirSync(rulesRoot);
-    let rootRules;
     for (const entry of ruleEntries.filter(({ path }) => path === ".gitignore" || path.endsWith("/.gitignore"))) {
       if (!["100644", "100755"].includes(entry.mode)) {
         throw new RepositoryPrivacyError("IGNORE_FILE_MUST_BE_REGULAR", [entry.path]);
       }
       const contents = git(root, ["cat-file", "blob", entry.oid], { env: selectedEnv, limit: MAX_IGNORE });
-      if (entry.path === ".gitignore") rootRules = decode(contents).split(/\r?\n/u);
       const destination = resolve(rulesRoot, entry.path);
       if (!destination.startsWith(`${rulesRoot}${sep}`)) throw new RepositoryPrivacyError("INVALID_IGNORE_PATH");
       mkdirSync(dirname(destination), { recursive: true });
       writeFileSync(destination, contents, { flag: "wx", mode: 0o600 });
-    }
-    if (requireRules && (rootRules === undefined || LOCAL_ONLY_RULES.some((rule) => !rootRules.includes(rule)))) {
-      throw new RepositoryPrivacyError("MISSING_REPOSITORY_WIDE_LOCAL_RULES");
     }
     const args = [`--work-tree=${rulesRoot}`, "ls-files", "--cached", "--ignored", "--exclude-per-directory=.gitignore", "-z"];
     const ignored = decode(git(root, args, { env: selectedEnv })).split("\0").filter(Boolean);
@@ -163,15 +160,15 @@ export function assertPushPrivacy({ root = process.cwd(), updates, remote, env =
     assertDocumentationPolicy({ root, revision, requirePurposes, approval, requireApprovalPolicy, env });
     documentationChecked.add(key);
   };
-  const check = (revision, policyRevision, requireRules = true) => {
+  const check = (revision, policyRevision) => {
     const source = fingerprint(revision);
     const policy = fingerprint(policyRevision ?? revision);
-    const key = `${source.names}:${policy.rules}:${requireRules}`;
+    const key = `${source.names}:${policy.rules}`;
     // Source tracking depends on paths, modes and ignore blobs, not ordinary
     // source-file bytes. Reuse that exact proof within this one push so a tag
     // does not repeat it for every version-only commit in the same history.
     if (checked.has(key)) return;
-    assertRepositoryPrivacy({ root, revision, policyRevision, requireRules, env });
+    assertRepositoryPrivacy({ root, revision, policyRevision, env });
     checked.add(key);
   };
   if (typeof updates !== "string" || updates.length > MAX_OUTPUT) throw new RepositoryPrivacyError("INVALID_PUSH_UPDATES");
@@ -215,9 +212,8 @@ export function assertPushPrivacy({ root = process.cwd(), updates, remote, env =
     if (commits.size > MAX_COMMITS) throw new RepositoryPrivacyError("PUSH_REQUIRES_SEPARATE_HISTORY_AUDIT");
   }
   for (const [revision, policies] of commits) {
-    // Old commits need not predate this policy's literal baseline, but their
-    // contents must satisfy both their own ignores and the outgoing tip's rules.
-    check(revision, undefined, false);
+    // Check historical files against their original rules and the outgoing tip's rules.
+    check(revision);
     checkDocumentation(revision, false);
     for (const policyRevision of policies) check(revision, policyRevision);
   }
@@ -228,6 +224,51 @@ export function assertPushPrivacy({ root = process.cwd(), updates, remote, env =
     for (const approval of approvals.values()) checkDocumentation(revision, false, approval, false);
   }
   return commits.size;
+}
+
+function installLocalExcludes({ root = process.cwd(), env = process.env } = {}) {
+  // Resolve Git's common directory so linked worktrees share the exclusions.
+  // Resolve the filename ourselves so Git cannot follow an exclude symlink.
+  const common = decode(git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"], { env }))
+    .replace(/\r?\n$/u, "");
+  const directory = join(common, "info");
+  const path = join(directory, "exclude");
+  const rules = `# ReallyMe local privacy exclusions\n${LOCAL_ONLY_RULES.join("\n")}\n`;
+  try {
+    const parent = lstatSync(directory, { throwIfNoEntry: false });
+    const current = lstatSync(path, { throwIfNoEntry: false });
+    if (parent?.isDirectory() === false || current?.isFile() === false) {
+      throw new RepositoryPrivacyError("LOCAL_EXCLUDES_PATH_INVALID");
+    }
+    mkdirSync(directory, { recursive: true });
+
+    // Append after existing rules so an earlier local negation cannot undo
+    // these exclusions. Use the descriptor for both operations so reading
+    // and writing refer to the same file.
+    const flags = constants.O_RDWR | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0);
+    const file = openSync(path, flags, 0o644);
+    try {
+      const metadata = fstatSync(file);
+      if (!metadata.isFile() || metadata.size > MAX_IGNORE) {
+        throw new RepositoryPrivacyError("LOCAL_EXCLUDES_PATH_INVALID");
+      }
+      const contents = readFileSync(file);
+      const text = contents.toString("utf8");
+      if (!text.endsWith(rules)) {
+        const separator = contents.length === 0 || text.endsWith("\n") ? "" : "\n";
+        const addition = separator + rules;
+        if (contents.length + Buffer.byteLength(addition) > MAX_IGNORE) {
+          throw new RepositoryPrivacyError("LOCAL_EXCLUDES_PATH_INVALID");
+        }
+        appendFileSync(file, addition);
+      }
+    } finally {
+      closeSync(file);
+    }
+  } catch (error) {
+    if (error instanceof RepositoryPrivacyError) throw error;
+    throw new RepositoryPrivacyError("LOCAL_EXCLUDES_UPDATE_FAILED");
+  }
 }
 
 function hookSource(script, mode) {
@@ -254,6 +295,7 @@ export function installPrivacyHooks({ root = process.cwd(), env = process.env } 
       throw new RepositoryPrivacyError("EXISTING_HOOK_REQUIRES_INTEGRATION", [name]);
     }
   }
+  installLocalExcludes({ root, env });
   mkdirSync(directory, { recursive: true });
   for (const [name, mode] of definitions) {
     const path = join(directory, name);
@@ -356,6 +398,8 @@ function main(args) {
       assertDocumentationPolicy({ staged: true });
     } else if (args.length === 1 && args[0] === "--install-hooks") {
       installPrivacyHooks();
+    } else if (args.length === 1 && args[0] === "--install-local-excludes") {
+      installLocalExcludes();
     } else if ([1, 3].includes(args.length) && args[0] === "--pre-push") {
       assertPushPrivacy({ updates: readFileSync(0, "utf8"), remote: args[1] });
     } else if (args.length === 1 && args[0] === "--npm-package") {

@@ -216,17 +216,43 @@ test("the runner accepts manual formal proofs without adding them to Required CI
   assert.match(undeclared.stderr, /must declare a formal lane/u);
 });
 
-test("the runner enforces privacy before any consumer or public/private workflow check", (t) => {
+test("shared privacy is mandatory in clean public, private and internal checkouts", (t) => {
   const root = createConsumer();
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  mkdirSync(join(root, ".local"));
-  writeFileSync(join(root, ".local/private.txt"), "local fixture\n");
-  const added = spawnSync("git", ["add", "-f", ".local/private.txt"], { cwd: root, encoding: "utf8" });
+  unlinkSync(join(root, ".gitignore"));
+  mkdirSync(join(root, ".github/workflows"), { recursive: true });
+  writeFileSync(join(root, claPath), claTemplate);
+  stageFiles(root, ".gitignore", claPath);
+  installStandardCi(root);
+
+  const repository = "reallyme/example";
+  const environments = [["local", {}]];
+  for (const visibility of ["public", "private", "internal"]) {
+    const eventPath = join(root, `event-${visibility}.json`);
+    writeFileSync(eventPath, JSON.stringify({
+      repository: { full_name: repository, visibility, private: visibility !== "public" },
+    }));
+    environments.push([visibility, {
+      GITHUB_ACTIONS: "true",
+      GITHUB_EVENT_PATH: eventPath,
+      GITHUB_REPOSITORY: repository,
+    }]);
+  }
+  for (const [context, env] of environments) {
+    const clean = runConsumer(root, runnerPath, env);
+    assert.equal(clean.status, 0, `${context}: ${clean.stderr}`);
+  }
+
+  mkdirSync(join(root, "nested/.local"), { recursive: true });
+  writeFileSync(join(root, "nested/.local/private.txt"), "local fixture\n");
+  const added = spawnSync("git", ["add", "-f", "nested/.local/private.txt"], { cwd: root, encoding: "utf8" });
   assert.equal(added.status, 0, added.stderr);
-  for (const args of [[], ["--check-workflows"], ["--render-ci"]]) {
-    const rejected = runConsumer(root, runnerPath, {}, args);
-    assert.equal(rejected.status, 1);
-    assert.match(rejected.stderr, /repository privacy policy failed: LOCAL_ONLY_PATH/u);
+  for (const [context, env] of environments) {
+    for (const args of [[], ["--check-workflows"], ["--render-ci"], ["--check-release", "npm", "preflight", "1.2.3", "v1.2.3", "a".repeat(40)]]) {
+      const rejected = runConsumer(root, runnerPath, env, args);
+      assert.equal(rejected.status, 1, `${context}: ${rejected.stdout}`);
+      assert.match(rejected.stderr, /repository privacy policy failed: LOCAL_ONLY_PATH/u, context);
+    }
   }
 });
 
@@ -908,7 +934,7 @@ test("runner supplies its immutable package core to the consumer", () => {
     `const coreUrl = process.env.RELEASE_READINESS_CORE_URL;
 if (typeof coreUrl !== "string") process.exit(2);
 const { RELEASE_READINESS_VERSION } = await import(coreUrl);
-if (RELEASE_READINESS_VERSION !== "0.9.12") process.exit(3);
+if (RELEASE_READINESS_VERSION !== "0.9.13") process.exit(3);
 `,
   );
   const result = runConsumer(root);

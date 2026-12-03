@@ -14,7 +14,7 @@ import { assertRepositoryPrivacy, assertPushPrivacy, checkNpmPublication, checkP
 
 const cli = fileURLToPath(new URL("../scripts/repository-privacy.mjs", import.meta.url));
 const baseline = `${LOCAL_ONLY_RULES.join("\n")}\n`;
-const fixture = (t) => {
+const fixture = (t, { ignoreRules = baseline } = {}) => {
   const root = mkdtempSync(join(tmpdir(), "reallyme-privacy-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const env = { ...process.env, GITHUB_ACTIONS: "", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(root, "no-global-config") };
@@ -32,8 +32,11 @@ const fixture = (t) => {
     writeFileSync(join(root, path), contents);
   };
   git("init", "--quiet", "--initial-branch=main");
-  write(".gitignore", baseline);
-  git("add", ".gitignore");
+  git("config", "core.excludesFile", join(root, "no-global-ignore"));
+  if (ignoreRules !== null) {
+    write(".gitignore", ignoreRules);
+    git("add", ".gitignore");
+  }
   const check = (extra = {}) => assertRepositoryPrivacy({ root, env, ...extra });
   const commit = (message) => {
     git("commit", "--quiet", "-m", message);
@@ -80,11 +83,27 @@ test("new ignore rules reject previously tracked files and unstaged removals can
   assert.throws(check, code("TRACKED_IGNORED_FILES"));
 });
 
-test("root-only exclusions and absent repository-wide rules fail closed", (t) => {
+test("privacy checks work without a tracked ignore file or developer exclusions", (t) => {
+  const { git, write, check } = fixture(t, { ignoreRules: null });
+  write("public.txt");
+  git("add", "public.txt");
+  assert.doesNotThrow(check);
+  const localFile = `nested/${LOCAL_ONLY_RULES[0]}`;
+  write(localFile);
+  git("add", localFile);
+  assert.throws(check, (error) => code("LOCAL_ONLY_PATH")(error) && error.paths.includes(localFile));
+});
+
+test("shared Git ignore patterns retain their native matching semantics", (t) => {
   const { git, write, check } = fixture(t);
-  write(".gitignore", LOCAL_ONLY_RULES.map((rule) => `/${rule}`).join("\n") + "\n");
-  git("add", ".gitignore");
-  assert.throws(check, code("MISSING_REPOSITORY_WIDE_LOCAL_RULES"));
+  const equivalent = LOCAL_ONLY_RULES.map((rule) => rule.replace(/^\.([a-z])/u, ".[$1]")).join("\n") + "\n";
+  write(".gitignore", `${equivalent}*.env\n!nested/allowed.env\n`);
+  write("nested/allowed.env");
+  git("add", ".gitignore", "nested/allowed.env");
+  assert.doesNotThrow(check);
+  write("nested/private.env");
+  git("add", "-f", "nested/private.env");
+  assert.throws(check, code("TRACKED_IGNORED_FILES"));
 });
 
 test("developer/global excludes do not silently change the shared policy", (t) => {
@@ -120,7 +139,7 @@ test("symlink ignore files cannot change policy outside the staged tree", { skip
 });
 
 test("push checks actual outgoing commits rather than a clean worktree or only the tip", (t) => {
-  const { root, env, git, write, commit } = fixture(t);
+  const { root, env, git, write, commit } = fixture(t, { ignoreRules: "build/\n" });
   const base = commit("Public baseline");
   write("AGENTS.md");
   git("add", "-f", "AGENTS.md");
@@ -154,12 +173,96 @@ test("safe outgoing commits and deletions pass; unknown baselines and malformed 
   assert.throws(() => assertPushPrivacy({ root, env, updates: "invalid\n" }), code("INVALID_PUSH_UPDATES"));
 });
 
+test("local exclude setup from a linked worktree preserves custom hooks and existing rules", (t) => {
+  const { root, env, git, write, check, commit } = fixture(t, { ignoreRules: "build/\n" });
+  const existing = "# Keep personal rules\nmy-cache/\n!*";
+  const exclude = join(root, ".git/info/exclude");
+  writeFileSync(exclude, existing);
+  git("config", "core.hooksPath", "custom-hooks");
+  commit("Public baseline");
+  const worktree = mkdtempSync(join(tmpdir(), "reallyme-privacy-worktree-"));
+  t.after(() => rmSync(worktree, { recursive: true, force: true }));
+  git("worktree", "add", "--quiet", "--detach", worktree);
+  const install = (cwd = root) => spawnSync(process.execPath, [cli, "--install-local-excludes"], {
+    cwd, env, encoding: "utf8",
+  });
+  const first = install(worktree);
+  assert.equal(first.status, 0, first.stderr);
+  const installed = readFileSync(exclude, "utf8");
+  assert.equal(installed.slice(0, existing.length + 1), `${existing}\n`);
+  const second = install();
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(readFileSync(exclude, "utf8"), installed);
+  assert.equal(git("config", "--get", "core.hooksPath"), "custom-hooks");
+  assert.equal(readFileSync(join(root, ".gitignore"), "utf8"), "build/\n");
+
+  const protectedPaths = LOCAL_ONLY_RULES.flatMap((rule) => {
+    const path = `${rule}${rule.endsWith("/") ? "private.txt" : ""}`;
+    return [path, `nested/deep/${path}`];
+  });
+  for (const path of protectedPaths) {
+    write(path);
+    git("check-ignore", "--quiet", "--", path);
+  }
+  git("add", ".");
+  assert.equal(git("ls-files"), ".gitignore");
+  assert.doesNotThrow(check);
+  git("add", "-f", protectedPaths.at(-1));
+  assert.throws(check, code("LOCAL_ONLY_PATH"));
+});
+
+test("local exclude setup preserves the file when appending would exceed its size limit", (t) => {
+  const { root, env } = fixture(t);
+  const exclude = join(root, ".git/info/exclude");
+  const install = () => spawnSync(process.execPath, [cli, "--install-local-excludes"], {
+    cwd: root, env, encoding: "utf8",
+  });
+  const limit = 1024 * 1024;
+
+  writeFileSync(exclude, "");
+  const initial = install();
+  assert.equal(initial.status, 0, initial.stderr);
+  const rules = readFileSync(exclude);
+  const prefix = Buffer.alloc(limit - rules.length, "#");
+  prefix.write("\n", prefix.length - 1);
+  writeFileSync(exclude, prefix);
+
+  const exactFit = install();
+  assert.equal(exactFit.status, 0, exactFit.stderr);
+  const installed = Buffer.concat([prefix, rules]);
+  assert.deepEqual(readFileSync(exclude), installed);
+  const repeated = install();
+  assert.equal(repeated.status, 0, repeated.stderr);
+  assert.deepEqual(readFileSync(exclude), installed);
+
+  const oversized = Buffer.concat([Buffer.from("#"), prefix]);
+  writeFileSync(exclude, oversized);
+  const rejected = install();
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /LOCAL_EXCLUDES_PATH_INVALID/u);
+  assert.deepEqual(readFileSync(exclude), oversized);
+});
+
+test("local exclude setup refuses a symlink to a file outside Git metadata", { skip: process.platform === "win32" }, (t) => {
+  const { root, env, write } = fixture(t);
+  const exclude = join(root, ".git/info/exclude");
+  const target = join(root, "rules.txt");
+  write("rules.txt", "Preserve this file\n");
+  rmSync(exclude);
+  symlinkSync(target, exclude);
+  const result = spawnSync(process.execPath, [cli, "--install-local-excludes"], { cwd: root, env, encoding: "utf8" });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /LOCAL_EXCLUDES_PATH_INVALID/u);
+  assert.equal(readFileSync(target, "utf8"), "Preserve this file\n");
+});
+
 test("installed hooks block an actual force-added commit and preserve existing hook managers", (t) => {
-  const { root, env, git, write, run, commit } = fixture(t);
+  const { root, env, git, write, run, commit } = fixture(t, { ignoreRules: "build/\n" });
   commit("Public baseline");
   installPrivacyHooks({ root, env });
   installPrivacyHooks({ root, env });
   write("AGENTS.md");
+  git("check-ignore", "--quiet", "--", "AGENTS.md");
   git("add", "-f", "AGENTS.md");
   const rejected = run("commit", "-m", "Private file must not enter history");
   assert.notEqual(rejected.status, 0);
@@ -184,7 +287,7 @@ test("artifact checks allow generated outputs and reject private local state", (
 
 test("archive checks inspect real tar, nested ZIP/JAR contents and reject traversal", (t) => {
   const { root, env, git, write } = fixture(t);
-  write(".gitignore", `${baseline}/.env\n`);
+  write(".gitignore", "/.env\n");
   git("add", ".gitignore");
   const script = `import io, pathlib, tarfile, zipfile
 root=pathlib.Path(${JSON.stringify(root)})

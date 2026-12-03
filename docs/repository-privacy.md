@@ -4,22 +4,10 @@
 # Repository privacy
 
 Local instructions and developer state must stay out of Git and published
-packages. Every repository using release-readiness must track a root
-`.gitignore` containing these literal, unanchored rules:
+packages. The guard rejects reserved local paths, including case variants,
+at any depth. This protection applies independently of Git ignore rules.
 
-```gitignore
-AGENTS.md
-.claude/
-.codex/
-.local/
-.build/
-```
-
-These rules apply throughout the repository. Root-only forms such as
-`/AGENTS.md` do not satisfy the policy. The guard also rejects case variants
-of these local-only names and does not permit negations to make them public.
-
-The remaining ignore rules use Git's own nested-pattern and negation
+Repository-specific ignore rules use Git's nested-pattern and negation
 semantics. A deliberate exception such as `!.env.example` is allowed. Any
 tracked path that is effectively ignored is rejected, even if it was tracked
 before the rule existed or was added with `git add -f`. Untrack those files
@@ -43,9 +31,15 @@ node .release-readiness/scripts/repository-privacy.mjs --install-hooks
 ```
 
 Install hooks after obtaining the reviewed, pinned release-readiness checkout.
-The installer adds local `pre-commit` and `pre-push` hooks. It refuses to replace
-existing hooks or an existing `core.hooksPath` configuration. Integrate the
-same commands into the existing hook manager in that case. Give `--pre-push`
+The installer adds local `pre-commit` and `pre-push` hooks and appends the local
+exclusions to Git's `info/exclude`. Keep these local rules in that file if
+the public repository does not need to name them.
+
+The installer refuses to replace existing hooks or an existing
+`core.hooksPath` configuration. With a custom hook manager, integrate the
+same checks and run
+`node .release-readiness/scripts/repository-privacy.mjs --install-local-excludes`
+to configure the local exclusions independently. Give `--pre-push`
 the original Git hook standard input and propagate its nonzero exit status.
 Forward Git's remote-name and remote-location arguments as well. Reinstall
 hooks when upgrading or if the pinned checkout moves to a different local
@@ -66,8 +60,9 @@ For this repository, `npm run privacy:install-hooks` installs the same hooks.
 
 Every pinned runner invocation checks privacy before running the repository's
 checker, rendering CI, validating workflows, or qualifying a release. This
-applies to private repositories as well as public repositories. The existing
-required policy lane provides the CI gate; no additional build job is needed.
+applies to all consuming repositories. Clean CI checkouts enforce the same
+reserved-path policy without developer hooks or local Git excludes. The
+existing required policy lane provides the CI gate.
 This repository also runs an explicit early privacy step in its CI workflow.
 
 Configure repository rules to require `Required CI` and prevent unreviewed
