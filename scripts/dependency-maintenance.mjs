@@ -5,12 +5,15 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { dirname, isAbsolute, posix, relative, resolve } from "node:path";
 import {
   actionVersion, compareVersions, crateVersion, createVersionLookup, DependencyMaintenanceError, gitDependency, record, reject,
   stableVersion, validDependency, workflowDependencies,
 } from "./dependency-versions.mjs";
-import { cargoGraph, cargoKey, cargoUpdates, classifyCargoDependency, readCargoLock, readCargoOutdated } from "./cargo-dependencies.mjs";
+import {
+  cargoDeclarations, cargoGraph, cargoKey, cargoManifestPaths, cargoUpdates, classifyCargoDependency,
+  explicitCargoCaret, readCargoLock, readCargoManifests, readCargoOutdated, reallyMePackage,
+} from "./cargo-dependencies.mjs";
 import { DEPENDABOT_PATH } from "./dependency-updates.mjs";
 
 export { DependencyMaintenanceError } from "./dependency-versions.mjs";
@@ -26,13 +29,24 @@ const versionLookupKind = (kind) => {
 const onlyKeys = (value, keys) => record(value) && Object.keys(value).every((key) => keys.includes(key));
 const safePath = (path) => typeof path === "string" && path.length > 0 && !path.includes("\\") &&
   !isAbsolute(path) && !path.split("/").some((part) => ["", ".", ".."].includes(part));
+const validReason = (reason) => typeof reason === "string" && reason.trim().length >= 12 &&
+  reason.length <= 1000 && !/[\x00-\x1f\x7f]/u.test(reason);
+const validExpiry = (expires) => typeof expires === "string" && /^\d{4}-\d{2}-\d{2}$/u.test(expires) &&
+  Number.isFinite(Date.parse(expires)) && new Date(expires).toISOString().slice(0, 10) === expires;
 
-export function readDependencyExceptions(context, trackedFiles, today = new Date().toISOString().slice(0, 10)) {
-  if (!trackedFiles.has(DEPENDENCY_POLICY)) return [];
+function readDependencyPolicy(context, trackedFiles) {
+  if (!trackedFiles.has(DEPENDENCY_POLICY)) return { exceptions: [], cargoCaretExceptions: [] };
   const policy = context.readJson(DEPENDENCY_POLICY);
-  if (!onlyKeys(policy, ["schema", "exceptions"]) || policy.schema !== 1 || !Array.isArray(policy.exceptions)) {
+  if (!onlyKeys(policy, ["schema", "exceptions", "cargoCaretExceptions"]) || policy.schema !== 1 ||
+      !Array.isArray(policy.exceptions) ||
+      (Object.hasOwn(policy, "cargoCaretExceptions") && !Array.isArray(policy.cargoCaretExceptions))) {
     reject("INVALID_DEPENDENCY_POLICY");
   }
+  return policy;
+}
+
+export function readDependencyExceptions(context, trackedFiles, today = new Date().toISOString().slice(0, 10)) {
+  const policy = readDependencyPolicy(context, trackedFiles);
   const keys = new Set();
   for (const entry of policy.exceptions) {
     if (!onlyKeys(entry, policyKeys) || policyKeys.some((key) => !Object.hasOwn(entry, key)) || !validDependency(entry) ||
@@ -40,10 +54,7 @@ export function readDependencyExceptions(context, trackedFiles, today = new Date
         typeof entry.latest !== "string" || !(stableVersion.test(entry.latest) ||
           (entry.kind === "action" && commitSha.test(entry.latest)) ||
           (entry.kind === "cargo-resolution" && /^[a-f0-9]{64}$/u.test(entry.latest))) ||
-        typeof entry.reason !== "string" || entry.reason.trim().length < 12 || entry.reason.length > 1000 ||
-        /[\x00-\x1f\x7f]/u.test(entry.reason) || typeof entry.expires !== "string" ||
-        !/^\d{4}-\d{2}-\d{2}$/u.test(entry.expires) ||
-        !Number.isFinite(Date.parse(entry.expires)) || new Date(entry.expires).toISOString().slice(0, 10) !== entry.expires) {
+        !validReason(entry.reason) || !validExpiry(entry.expires)) {
       reject("INVALID_DEPENDENCY_EXCEPTION");
     }
     if (entry.expires < today) reject("EXPIRED_DEPENDENCY_EXCEPTION");
@@ -52,6 +63,85 @@ export function readDependencyExceptions(context, trackedFiles, today = new Date
     keys.add(key);
   }
   return policy.exceptions;
+}
+
+const caretExceptionKeys = ["path", "table", "dependency", "package", "requirement", "reason", "expires"];
+const caretKey = ({ path, table, dependency, package: name, requirement }) =>
+  JSON.stringify([path, table, dependency, name, requirement]);
+const caretLocation = ({ path, table, dependency }) => JSON.stringify({ path, table, dependency });
+
+function readCargoCaretExceptions(context, trackedFiles, manifests, today) {
+  const result = new Map();
+  const { cargoCaretExceptions = [] } = readDependencyPolicy(context, trackedFiles);
+  for (const entry of cargoCaretExceptions) {
+    if (!onlyKeys(entry, caretExceptionKeys) || caretExceptionKeys.some((key) => !Object.hasOwn(entry, key)) ||
+        !safePath(entry.path) || !manifests.has(entry.path) || !Array.isArray(entry.table) ||
+        entry.table.length === 0 || entry.table.length > 3 || entry.table.some((part) =>
+          typeof part !== "string" || part.length === 0 || part.length > 4096 || /[\x00-\x1f\x7f]/u.test(part)) ||
+        typeof entry.dependency !== "string" || !/^[A-Za-z0-9_-]+$/u.test(entry.dependency) ||
+        !reallyMePackage(entry.package) || (entry.requirement !== null &&
+          (typeof entry.requirement !== "string" || entry.requirement.length > 256 || /[\x00-\x1f\x7f]/u.test(entry.requirement))) ||
+        !validReason(entry.reason) || !validExpiry(entry.expires)) {
+      reject("INVALID_CARGO_CARET_EXCEPTION");
+    }
+    if (entry.expires < today) reject("EXPIRED_CARGO_CARET_EXCEPTION", caretLocation(entry));
+    const key = caretKey(entry);
+    if (result.has(key)) reject("DUPLICATE_CARGO_CARET_EXCEPTION", caretLocation(entry));
+    result.set(key, entry);
+  }
+  return result;
+}
+
+function workspaceManifest(path, manifest, manifests) {
+  const directory = posix.dirname(path);
+  if (manifest.package?.workspace !== undefined) {
+    const workspace = manifest.package.workspace;
+    return typeof workspace === "string" && !posix.isAbsolute(workspace) && !workspace.includes("\\")
+      ? manifests.get(posix.join(directory, workspace, "Cargo.toml")) : undefined;
+  }
+  let ancestor = directory;
+  for (;;) {
+    const candidate = manifests.get(posix.join(ancestor, "Cargo.toml"));
+    if (record(candidate?.workspace)) return candidate;
+    if (ancestor === ".") return undefined;
+    ancestor = posix.dirname(ancestor);
+  }
+}
+
+export function checkReallyMeCargoCarets(context, trackedFiles, run, today = new Date().toISOString().slice(0, 10)) {
+  const paths = cargoManifestPaths(trackedFiles);
+  const manifests = paths.length === 0 ? new Map() : readCargoManifests(paths, context.readText, run);
+  const exceptions = readCargoCaretExceptions(context, trackedFiles, manifests, today);
+  const violations = [];
+  const accepted = [];
+  for (const [path, manifest] of manifests) {
+    for (const { table, dependency, fields } of cargoDeclarations(manifest, path)) {
+      if (fields.workspace === true) {
+        const inherited = workspaceManifest(path, manifest, manifests)?.workspace?.dependencies;
+        // Check the actual requirement once at its tracked declaration.
+        if (table[0] === "workspace" || !record(inherited) || !Object.hasOwn(inherited, dependency) ||
+            ["package", "version", "path", "git", "registry"].some((key) => Object.hasOwn(fields, key))) {
+          reject("UNRESOLVED_CARGO_WORKSPACE_DEPENDENCY", caretLocation({ path, table, dependency }));
+        }
+        continue;
+      }
+      const name = fields.package ?? dependency;
+      const requirement = fields.version ?? null;
+      if (!reallyMePackage(name) || explicitCargoCaret(requirement)) continue;
+      const declaration = { path, table, dependency, package: name, requirement };
+      const key = caretKey(declaration);
+      const exception = exceptions.get(key);
+      if (exception === undefined) violations.push(declaration);
+      else {
+        exceptions.delete(key);
+        accepted.push(exception);
+      }
+    }
+  }
+  if (exceptions.size !== 0 && violations.length === 0) {
+    reject("UNUSED_CARGO_CARET_EXCEPTION", caretLocation(exceptions.values().next().value));
+  }
+  return { violations, accepted };
 }
 
 export function reviewDependencyVersions(dependencies, latest, exceptions) {
@@ -110,17 +200,17 @@ export function reviewDependencyVersions(dependencies, latest, exceptions) {
 }
 
 export function dependencyCommand(root) {
-  return (command, args, { cwd = root, timeout = 120_000, input } = {}) => {
+  return (command, args, { cwd = root, timeout = 120_000, input, operation } = {}) => {
     const result = spawnSync(command, args, {
       cwd, input, encoding: "utf8", timeout, maxBuffer: 33_554_432,
     });
     if (result.error !== undefined || result.status !== 0) {
-      const operation = command === "cargo" ? {
+      const failedOperation = operation ?? (command === "cargo" ? {
         metadata: "CARGO_METADATA", update: "CARGO_UPDATE", outdated: "CARGO_OUTDATED", audit: "CARGO_AUDIT",
         fmt: "CARGO_FMT", clippy: "CARGO_CLIPPY", test: "CARGO_TEST",
-      }[args[0]] : command === "python3" ? "CARGO_LOCKFILE" : command === "git" ? "GIT_TAGS" : "NATIVE_MAINTENANCE";
-      if (command === "cargo" && args[0] === "audit") reject("SECURITY_AUDIT_FAILED", operation);
-      reject("DEPENDENCY_COMMAND_FAILED", operation);
+      }[args[0]] : command === "python3" ? "CARGO_LOCKFILE" : command === "git" ? "GIT_TAGS" : "NATIVE_MAINTENANCE");
+      if (command === "cargo" && args[0] === "audit") reject("SECURITY_AUDIT_FAILED", failedOperation);
+      reject("DEPENDENCY_COMMAND_FAILED", failedOperation);
     }
     return { stdout: result.stdout, stderr: result.stderr };
   };
@@ -140,7 +230,7 @@ function repositoryPath(root, absolute, trackedFiles) {
 }
 
 function cargoInventory(context, trackedFiles, root, run, { validate }) {
-  const manifests = [...trackedFiles].filter((path) => /(?:^|\/)Cargo\.toml$/u.test(path)).sort();
+  const manifests = cargoManifestPaths(trackedFiles);
   const covered = new Set();
   const workspaces = new Map();
   const dependencies = [];

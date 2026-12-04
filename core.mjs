@@ -11,11 +11,12 @@ import { spawnSync } from "node:child_process";
 // This module is the release package's shared policy core. The public runner
 // supplies this exact immutable module to consumers so release-critical checks
 // cannot drift independently from the pinned package revision.
-export const RELEASE_READINESS_VERSION = "0.9.13";
+export const RELEASE_READINESS_VERSION = "0.9.14";
 
 const DEFAULT_FAILURE_PREFIX = "release readiness check failed";
 const MAX_PRODUCTION_SOURCE_LINES = 500;
 const MAX_SEPARATE_TEST_SOURCE_LINES = 800;
+const MAX_CARGO_METADATA_BYTES = 16 * 1024 * 1024;
 const RUST_RELEASE_TOOLCHAIN = "1.100.1";
 const CARGO_DENY_INSTALL_ACTION = "taiki-e/install-action";
 const REALLYME_BUFFA_RUNTIME = "reallyme-buffa";
@@ -637,6 +638,7 @@ export function createReleaseReadinessContext(options) {
       encoding: "utf8",
       stdio: runOptions.capture ? "pipe" : "inherit",
       env: runOptions.env ?? process.env,
+      maxBuffer: runOptions.maxBuffer,
     });
     if (result.error) {
       fail(`${[command, ...args].join(" ")} failed to start: ${result.error.message}`);
@@ -1288,7 +1290,7 @@ export function createReleaseReadinessContext(options) {
   };
 
   const readCargoMetadata = (args) => {
-    const result = run("cargo", args, { capture: true });
+    const result = run("cargo", args, { capture: true, maxBuffer: MAX_CARGO_METADATA_BYTES });
     try {
       return JSON.parse(result.stdout);
     } catch {
@@ -3704,38 +3706,58 @@ export function createReleaseReadinessContext(options) {
       fail(`${protoCargo} must identify a Cargo package`);
     }
     assertCargoMetadataDocument(metadata, {
-      packages: [
-        {
-          name: protoPackage.name,
-          dependencies: [
-            {
-              name: REALLYME_BUFFA_RUNTIME,
-              rename: "buffa",
-              kind: null,
-              target: null,
-              source: "registry",
-              requirement: `=${version}`,
-            },
-          ],
-        },
-      ],
+      packages: [{
+        name: protoPackage.name,
+        dependencies: [{
+          name: REALLYME_BUFFA_RUNTIME,
+          rename: "buffa",
+          kind: null,
+          target: null,
+          source: "registry",
+        }],
+      }],
     });
-    for (const dependency of protoPackage.dependencies) {
-      const isBuffaAlias = dependency.rename === "buffa";
-      const matchesToolchain = dependency.name === REALLYME_BUFFA_RUNTIME &&
-        dependency.req === `=${version}` && dependency.source?.startsWith("registry+");
-      if (isBuffaAlias && !matchesToolchain) {
-        fail(`${protoCargo} must use only the exact registry ${REALLYME_BUFFA_RUNTIME} runtime as buffa`);
-      }
-    }
+    const acceptsToolchain = (requirement) =>
+      requirement === `=${version}` || requirement === `^${version}`;
     const runtime = protoPackage.dependencies.find((dependency) =>
       dependency.name === REALLYME_BUFFA_RUNTIME && dependency.rename === "buffa" &&
       dependency.kind === null && dependency.target === null,
     );
-    if (runtime === undefined || !Array.isArray(runtime.features) ||
-        protoPackage.features === null || typeof protoPackage.features !== "object" ||
+    if (!acceptsToolchain(runtime?.req)) {
+      fail(`${protoCargo} registry buffa requirement is ${runtime?.req ?? "missing"}, expected =${version} or ^${version}`);
+    }
+    for (const dependency of protoPackage.dependencies) {
+      const isBuffaAlias = dependency.rename === "buffa";
+      const matchesToolchain = dependency.name === REALLYME_BUFFA_RUNTIME &&
+        acceptsToolchain(dependency.req) && dependency.source === runtime.source;
+      if (isBuffaAlias && !matchesToolchain) {
+        fail(`${protoCargo} must use only the registry ${REALLYME_BUFFA_RUNTIME} runtime as buffa`);
+      }
+    }
+    if (!Array.isArray(runtime.features) || protoPackage.features === null ||
+        typeof protoPackage.features !== "object" ||
         !Object.values(protoPackage.features).every((entries) => Array.isArray(entries))) {
       fail(`${protoCargo} has malformed Cargo feature metadata`);
+    }
+    if (runtime.req === `^${version}`) {
+      // The published requirement permits compatible updates. CI must compile
+      // the generated code with the exact runtime used by the generator.
+      const locked = readCargoMetadata([
+        "metadata", "--format-version", "1", "--locked", "--offline", "--all-features",
+        "--manifest-path", manifestPath,
+      ]);
+      if (!Array.isArray(locked?.resolve?.nodes) || !Array.isArray(locked?.packages)) {
+        fail(`${protoCargo} has malformed locked Cargo resolution metadata`);
+      }
+      const protoNode = locked.resolve.nodes.find(({ id }) => id === protoPackage.id);
+      const edges = protoNode?.deps?.filter(({ name, dep_kinds: kinds }) =>
+        name === "buffa" && kinds?.some(({ kind, target }) => kind === null && target === null),
+      );
+      const selected = locked.packages.find(({ id }) => id === edges?.[0]?.pkg);
+      if (edges?.length !== 1 || selected?.name !== REALLYME_BUFFA_RUNTIME ||
+          selected.version !== version || selected.source !== runtime.source) {
+        fail(`${protoCargo} must resolve buffa to locked registry ${REALLYME_BUFFA_RUNTIME} ${version}`);
+      }
     }
     const forwardedFeatures = Object.values(protoPackage.features).flat();
     for (const feature of ["json", "zeroize"]) {

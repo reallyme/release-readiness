@@ -17,7 +17,7 @@ import {
 } from "./public-release.mjs";
 import { assertPublicRepoPolicy } from "./public-repo-policy.mjs";
 import { assertRepositoryPrivacy, RepositoryPrivacyError } from "./repository-privacy.mjs";
-import { checkDependencyMaintenance, DependencyMaintenanceError } from "./dependency-maintenance.mjs";
+import { checkDependencyMaintenance, checkReallyMeCargoCarets, dependencyCommand, DependencyMaintenanceError } from "./dependency-maintenance.mjs";
 import { assertDependencyUpdates, renderDependencyUpdates } from "./dependency-updates.mjs";
 import { assertDocumentationPolicy, DocumentationPolicyError } from "./documentation-policy.mjs";
 
@@ -116,6 +116,9 @@ if (workflowCommand !== undefined &&
   if (workflowCommand === "--render-preflight-summary") failure("use --render-preflight-summary [ECOSYSTEM]");
   failure(`${workflowCommand} must be used on its own`);
 }
+if ([undefined, "--check-dependencies", "--check-release", "--check-workflows"].includes(workflowCommand)) {
+  enforceCargoCarets();
+}
 if (["--check-dependency-updates", "--render-dependency-updates"].includes(workflowCommand)) {
   try {
     if (workflowCommand === "--render-dependency-updates") process.stdout.write(renderDependencyUpdates(repositoryContext, trackedFiles));
@@ -174,6 +177,26 @@ if (["--check-dependency-updates", "--render-dependency-updates"].includes(workf
 } else {
   const policy = assertPublicRepoPolicy(repositoryContext, trackedFiles, process.env, { selfCheck });
   runConsumerChecker(policy?.coverage);
+}
+
+function enforceCargoCarets() {
+  let result;
+  try {
+    result = checkReallyMeCargoCarets(repositoryContext, trackedFiles, dependencyCommand(repositoryRoot));
+  } catch (error) {
+    const detail = error instanceof DependencyMaintenanceError
+      ? `${error.code}${error.operation === undefined ? "" : ` (${error.operation})`}` : "CHECK_FAILED";
+    failure(`Cargo caret policy failed: ${detail}`);
+  }
+  for (const { reason, ...exception } of result.accepted) {
+    console.log(`ReallyMe Cargo caret exception: ${JSON.stringify(exception)}`);
+  }
+  for (const declaration of result.violations) {
+    console.error(`ReallyMe Cargo dependency requires an explicit caret: ${JSON.stringify(declaration)}`);
+  }
+  if (result.violations.length !== 0) {
+    failure("use explicit caret requirements or declare a scoped cargoCaretExceptions entry in .github/dependency-maintenance.json");
+  }
 }
 
 async function reviewDependencies(validate) {

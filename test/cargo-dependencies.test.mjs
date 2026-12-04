@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { cargoGraph, cargoUpdates, classifyCargoDependency, readCargoLock, readCargoOutdated, requirementAccepts } from "../scripts/cargo-dependencies.mjs";
-import { dependencyCommand, reviewDependencyVersions } from "../scripts/dependency-maintenance.mjs";
+import { checkReallyMeCargoCarets, dependencyCommand, DEPENDENCY_POLICY, reviewDependencyVersions } from "../scripts/dependency-maintenance.mjs";
 import { DependencyMaintenanceError } from "../scripts/dependency-versions.mjs";
 
 const registry = "registry+https://github.com/rust-lang/crates.io-index";
@@ -105,6 +105,84 @@ test("lockfile TOML includes inactive entries and cannot be confused by embedded
     assert.throws(() => readCargoLock(invalid, run), (error) => error instanceof DependencyMaintenanceError);
   }
   assert.throws(() => readCargoLock(text, () => ({ stdout: "{}" })), errorCode("INVALID_CARGO_LOCKFILE"));
+});
+
+function checkCargoCarets(manifests, exceptions = []) {
+  const context = {
+    readText: (path) => manifests[path],
+    readJson: () => ({ schema: 1, exceptions: [], cargoCaretExceptions: exceptions }),
+  };
+  const tracked = new Set([...Object.keys(manifests), DEPENDENCY_POLICY]);
+  return checkReallyMeCargoCarets(context, tracked, dependencyCommand(process.cwd()), "2026-12-04");
+}
+
+test("explicit carets govern real Cargo declarations and resolve tracked workspace aliases", () => {
+  const manifests = {
+    "Cargo.toml": `[workspace]
+members = ["crates/app"]
+[workspace.dependencies]
+crypto = { package = "reallyme-crypto", version = "^0.5.2" }
+\"reallyme-codec\" = '^0.4.7'
+[workspace.metadata]
+description = '''
+[dependencies]
+reallyme-example = "=9.9.9"
+'''
+`,
+    "crates/app/Cargo.toml": `[package]
+name = "fixture"
+version = "1.0.0"
+workspace = "../.."
+[dependencies]
+crypto.workspace = true
+reallyme-codec = { workspace = true, default-features = false }
+reallyme-ssi = "0.8.2"
+third-party = "=1.0.0"
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies.status]
+package = "reallyme-credential-status"
+version = "=0.8.2"
+`,
+    "fuzz/Cargo.toml": `[dependencies]
+reallyme-tool = { path = "../tools/local", version = "^0.1.0" }
+[build-dependencies]
+reallyme-crypto = { version = "^0.5.2, <0.5.5" }
+renamed = { package = "reallyme-openid4vp", path = ".." }
+`,
+  };
+  const { violations } = checkCargoCarets(manifests);
+  assert.deepEqual(violations.map(({ dependency, package: name, table, requirement }) => [dependency, name, table, requirement]), [
+    ["reallyme-ssi", "reallyme-ssi", ["dependencies"], "0.8.2"],
+    ["status", "reallyme-credential-status", ["target", 'cfg(target_arch = "wasm32")', "dev-dependencies"], "=0.8.2"],
+    ["reallyme-crypto", "reallyme-crypto", ["build-dependencies"], "^0.5.2, <0.5.5"],
+    ["renamed", "reallyme-openid4vp", ["build-dependencies"], null],
+  ]);
+  for (const broken of [
+    manifests["crates/app/Cargo.toml"].replace('workspace = "../.."', 'workspace = "../../.."'),
+    manifests["crates/app/Cargo.toml"].replace("crypto.workspace = true", 'crypto = { workspace = true, version = "^0.5.2" }'),
+  ]) {
+    assert.throws(() => checkCargoCarets({ ...manifests, "crates/app/Cargo.toml": broken }),
+      errorCode("UNRESOLVED_CARGO_WORKSPACE_DEPENDENCY"));
+  }
+});
+
+test("caret exceptions are exact, explicit, and expire", () => {
+  const path = "tools/Cargo.toml";
+  const manifests = { [path]: '[build-dependencies]\nbuffa = { package = "reallyme-buffa", version = "=0.1.3" }\n' };
+  const exception = {
+    path, table: ["build-dependencies"], dependency: "buffa", package: "reallyme-buffa", requirement: "=0.1.3",
+    reason: "The build couples this runtime to the reviewed generator release.", expires: "2026-12-05",
+  };
+  assert.deepEqual(checkCargoCarets(manifests, [exception]), { violations: [], accepted: [exception] });
+  for (const change of [
+    { requirement: "=0.1.4" }, { dependency: "other" }, { table: ["dependencies"] }, { package: "reallyme-other" },
+  ]) {
+    assert.equal(checkCargoCarets(manifests, [{ ...exception, ...change }]).violations.length, 1);
+  }
+  assert.throws(() => checkCargoCarets(manifests, [exception, exception]), errorCode("DUPLICATE_CARGO_CARET_EXCEPTION"));
+  assert.throws(() => checkCargoCarets(manifests, [{ ...exception, expires: "2026-12-03" }]), errorCode("EXPIRED_CARGO_CARET_EXCEPTION"));
+  assert.throws(() => checkCargoCarets(manifests, [{ ...exception, reason: "empty" }]), errorCode("INVALID_CARGO_CARET_EXCEPTION"));
+  assert.throws(() => checkCargoCarets({ [path]: manifests[path].replace("=0.1.3", "^0.1.3") }, [exception]),
+    errorCode("UNUSED_CARGO_CARET_EXCEPTION"));
 });
 
 test("outdated workspace JSON streams are validated without using their deduplicated rows as resolver evidence", () => {

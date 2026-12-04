@@ -42,9 +42,23 @@ dependencies throughout the resolved graph, and checks direct requirements
 for every workspace member. Renamed dependencies use their registry names.
 Build, development, optional and target dependencies are included in Cargo's
 metadata. Every tracked lockfile must belong to a reviewed workspace.
-Python 3.11 or newer parses lockfile TOML, including entries absent from Cargo's
-resolved graph. Active, test-only, target-specific, inactive and lockfile-only
-entries retain separate classifications and parent requirements.
+Python 3.11 or newer parses manifest and lockfile TOML, including entries absent
+from Cargo's resolved graph. Active, test-only, target-specific, inactive and
+lockfile-only entries retain separate classifications and parent requirements.
+
+The shared runner requires explicit caret requirements such as `^0.8.2` for
+ReallyMe crates in every tracked Cargo manifest. It checks the package name
+behind aliases and checks inherited requirements where the workspace declares
+them. Bare versions, exact pins, broader ranges, and dependencies without a
+version require an explicit exception. Cargo lockfiles keep exact resolved
+versions, including the Buffa version used by the protobuf generator.
+
+Declare an exception in `cargoCaretExceptions` in the existing
+`.github/dependency-maintenance.json` policy. Specify the exact `path`, `table`
+as a list of TOML keys, `dependency` as declared, resolved `package`, and
+current `requirement`. Use `null` for an absent version. Include a `reason` and
+an `expires` date in `YYYY-MM-DD` form. Changing the declaration invalidates
+the exception. Remove it once the dependency uses a caret.
 
 For every workspace it runs `cargo update --dry-run`, `cargo outdated
 --workspace --format json`, and `cargo audit --json --file <lockfile>`.

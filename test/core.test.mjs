@@ -20,7 +20,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 
-import { createReleaseReadinessContext } from "../core.mjs";
+import { createReleaseReadinessContext, RELEASE_READINESS_VERSION } from "../core.mjs";
 
 const coreUrl = new URL("../core.mjs", import.meta.url).href;
 const fullSha = "0123456789abcdef0123456789abcdef01234567";
@@ -4491,7 +4491,7 @@ jobs:
   const manifestPath = join(root, "Cargo.toml");
   for (const [dependency, reason] of [
     [manifest.replace('package = "reallyme-buffa", ', ""), /depends on upstream buffa/u],
-    [manifest.replace('"=0.1.2"', '"0.1.2"'), /expected =0\.1\.2/u],
+    [manifest.replace('"=0.1.2"', '">=0.1.2"'), /expected =0\.1\.2 or \^0\.1\.2/u],
     [manifest.replace('version = "=0.1.2"', 'version = "=0.1.2", git = "https://example.com/buffa"'), /must resolve from a registry/u],
     [manifest.replace('["json", "zeroize"]', '["json"]'), /must enable the zeroize feature on buffa/u],
   ]) {
@@ -4509,6 +4509,69 @@ jobs:
 
   const bin = join(root, "bin");
   mkdirSync(bin);
+  writeFileSync(manifestPath, manifest.replace("=0.1.2", "^0.1.2"));
+  const metadata = spawnSync("cargo", ["metadata", "--format-version", "1", "--no-deps",
+    "--locked", "--offline", "--manifest-path", protoManifestPath], { encoding: "utf8" });
+  assert.equal(metadata.status, 0, metadata.stderr);
+  const declared = JSON.parse(metadata.stdout);
+  const [protoPackage] = declared.packages;
+  const [dependency] = protoPackage.dependencies;
+  const selected = {
+    id: "fixture-buffa",
+    name: "reallyme-buffa",
+    version: "0.1.2",
+    source: dependency.source,
+  };
+  const resolvedEdge = {
+    name: "buffa",
+    pkg: selected.id,
+    dep_kinds: [{ kind: null, target: null }],
+  };
+  const lockedResolution = (packages, deps) => ({
+    packages,
+    resolve: { nodes: [{ id: protoPackage.id, deps }] },
+  });
+  const cargo = join(bin, "cargo");
+  writeFileSync(cargo, `#!/usr/bin/env node
+const fs = require("node:fs");
+const flags = process.argv.slice(2);
+if (flags.includes("--no-deps")) {
+  process.stdout.write(fs.readFileSync(process.env.POLICY_DECLARED_METADATA));
+} else if (flags.includes("--locked") && flags.includes("--offline") && flags.includes("--all-features")) {
+  process.stdout.write(fs.readFileSync(process.env.POLICY_LOCKED_METADATA));
+} else {
+  process.exitCode = 1;
+}
+`, { mode: 0o755 });
+  const declaredPath = join(root, "declared.json");
+  const lockedPath = join(root, "locked.json");
+  writeFileSync(declaredPath, JSON.stringify(declared));
+  const resolutionEnv = {
+    ...process.env,
+    PATH: `${bin}${delimiter}${process.env.PATH}`,
+    POLICY_DECLARED_METADATA: declaredPath,
+    POLICY_LOCKED_METADATA: lockedPath,
+  };
+  for (const [resolution, expected] of [
+    [lockedResolution([selected], [resolvedEdge]), 0],
+    [lockedResolution([selected, { ...selected, id: "newer", version: "0.1.3" }], [
+      { ...resolvedEdge, pkg: "newer" },
+    ]), 1],
+    [lockedResolution([{ ...selected, source: null }], [resolvedEdge]), 1],
+    [lockedResolution([{ ...selected, source: "registry+https://example.org/index" }], [resolvedEdge]), 1],
+    [lockedResolution([selected], [{ ...resolvedEdge, dep_kinds: [{ kind: "dev", target: null }] }]), 1],
+    [lockedResolution([selected], [{ ...resolvedEdge, pkg: "missing" }]), 1],
+  ]) {
+    writeFileSync(lockedPath, JSON.stringify(resolution));
+    const result = check(policy, resolutionEnv);
+    assert.equal(result.status, expected, result.stderr);
+    if (expected !== 0) {
+      assert.match(result.stderr, /must resolve buffa to locked registry reallyme-buffa 0\.1\.2/u);
+    }
+  }
+  rmSync(cargo);
+  writeFileSync(manifestPath, manifest);
+
   const generatorNames = ["protoc-gen-reallyme-buffa", "protoc-gen-reallyme-buffa-packaging"];
   const writeVersion = (generator, version) => writeFileSync(
     join(bin, generator), `#!/bin/sh\nprintf '%s\\n' '${generator} ${version}'\n`, { mode: 0o755 },
@@ -4820,7 +4883,7 @@ test("local checker template is syntactically valid and fails closed by construc
   assert.match(template, /assertReallyMeRustProtoRepositoryPolicy/u);
   assert.match(template, /assertNoTemplateMarkers\(repositoryPolicy\)/u);
   assert.match(template, /validatePublishablePathDependencies: true/u);
-  assert.match(template, /version: "0\.9\.13"/u);
+  assert.ok(template.includes(`version: "${RELEASE_READINESS_VERSION}"`));
   assert.match(template, /versionFromWorkflowEnv: true/u);
   assert.match(template, /installBufAction: "bufbuild\/buf-action"/u);
   assert.match(template, /REPLACE_SECRET_BYTE_FIELD/u);
@@ -4831,7 +4894,7 @@ test("vendored core policy rejects assertions hidden in strings", () => {
   const root = createTrackedFixture();
   writeFileSync(
     join(root, "scripts", "release-readiness", "core.mjs"),
-    `export const RELEASE_READINESS_VERSION = "0.9.13";
+    `export const RELEASE_READINESS_VERSION = "0.9.14";
 const assertReallyMeVendoredCorePolicy = () => {
   "assertGeneratedArtifactsFresh";
   "assertGeneratedProtoHardeningPolicy";

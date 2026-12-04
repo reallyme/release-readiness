@@ -6,10 +6,63 @@ import { compareVersions, crateVersion, record, reject, stableVersion } from "./
 
 const registrySource = /^(?:registry\+https:\/\/github\.com\/rust-lang\/crates\.io-index|sparse\+https:\/\/index\.crates\.io\/)$/u;
 const namePattern = /^[A-Za-z0-9_-]+$/u;
+const partialCargoVersion = /^(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$/u;
 const validVersion = (value) => typeof value === "string" && value.length <= 256 && crateVersion.test(value);
 const validTarget = (value) => value === null || (typeof value === "string" && value.length <= 4096 && !/[\x00-\x1f\x7f]/u.test(value));
 const dependencyKind = (value) => value === null || ["normal", "build", "dev"].includes(value);
 export const cargoKey = (name, version) => `${name}@${version}`;
+export const cargoManifestPaths = (files) => [...files].filter((path) => /(?:^|\/)Cargo\.toml$/u.test(path)).sort();
+export const reallyMePackage = (name) => typeof name === "string" && namePattern.test(name) && /^reallyme(?:[-_]|$)/iu.test(name);
+
+const dependencyTables = ["dependencies", "build-dependencies", "dev-dependencies", "build_dependencies", "dev_dependencies"];
+
+export function readCargoManifests(paths, readText, run) {
+  // Cargo metadata expands implicit carets. Parse the tracked declarations
+  // before Cargo normalizes them so a bare requirement cannot pass this rule.
+  const input = JSON.stringify(paths.map((path) => readText(path)));
+  const result = run("python3", ["-I", "-c",
+    "import json,sys,tomllib; json.dump([tomllib.loads(text) for text in json.load(sys.stdin)], sys.stdout, default=str)",
+  ], { input, operation: "CARGO_MANIFEST" });
+  let manifests;
+  try { manifests = JSON.parse(result.stdout); } catch { reject("INVALID_CARGO_MANIFEST"); }
+  if (!Array.isArray(manifests) || manifests.length !== paths.length || !manifests.every(record)) {
+    reject("INVALID_CARGO_MANIFEST");
+  }
+  return new Map(paths.map((path, index) => [path, manifests[index]]));
+}
+
+export function cargoDeclarations(manifest, path) {
+  const entries = [];
+  const visit = (owner, prefix, names) => {
+    if (!record(owner)) reject("INVALID_CARGO_MANIFEST", JSON.stringify(path));
+    for (const table of names) {
+      if (!Object.hasOwn(owner, table)) continue;
+      if (!record(owner[table])) reject("INVALID_CARGO_MANIFEST", JSON.stringify(path));
+      for (const [dependency, value] of Object.entries(owner[table])) {
+        const fields = typeof value === "string" ? { version: value } : value;
+        if (!namePattern.test(dependency) || !record(fields) ||
+            (Object.hasOwn(fields, "package") && (typeof fields.package !== "string" || !namePattern.test(fields.package))) ||
+            (Object.hasOwn(fields, "version") && typeof fields.version !== "string")) {
+          reject("INVALID_CARGO_MANIFEST", JSON.stringify(path));
+        }
+        entries.push({ table: [...prefix, table], dependency, fields });
+      }
+    }
+  };
+  visit(manifest, [], dependencyTables);
+  if (Object.hasOwn(manifest, "workspace")) visit(manifest.workspace, ["workspace"], ["dependencies"]);
+  if (Object.hasOwn(manifest, "target")) {
+    if (!record(manifest.target)) reject("INVALID_CARGO_MANIFEST", JSON.stringify(path));
+    for (const [target, owner] of Object.entries(manifest.target)) visit(owner, ["target", target], dependencyTables);
+  }
+  return entries;
+}
+
+export function explicitCargoCaret(requirement) {
+  if (typeof requirement !== "string" || requirement.length > 256) return false;
+  const match = /^[ \t]*\^[ \t]*(\S+)[ \t]*$/u.exec(requirement);
+  return match !== null && (partialCargoVersion.test(match[1]) || validVersion(match[1]));
+}
 
 export function readCargoLock(text, run) {
   // Use the standard TOML parser: a lockfile can contain source strings and

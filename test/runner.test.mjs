@@ -934,7 +934,7 @@ test("runner supplies its immutable package core to the consumer", () => {
     `const coreUrl = process.env.RELEASE_READINESS_CORE_URL;
 if (typeof coreUrl !== "string") process.exit(2);
 const { RELEASE_READINESS_VERSION } = await import(coreUrl);
-if (RELEASE_READINESS_VERSION !== "0.9.13") process.exit(3);
+if (RELEASE_READINESS_VERSION !== "0.9.14") process.exit(3);
 `,
   );
   const result = runConsumer(root);
@@ -1000,6 +1000,38 @@ test("runner requires Rust release policy for a repository with a tracked root C
   const result = runConsumer(root);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /did not enforce the shared Rust release policy/u);
+});
+
+test("runner enforces caret policy before the consumer checker, including nested manifests", (t) => {
+  const root = createConsumer();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = "fuzz/Cargo.toml";
+  mkdirSync(join(root, "fuzz"));
+  const source = '[dependencies]\ncrypto = { package = "reallyme-crypto", version = "0.5.2" }\n';
+  writeFileSync(join(root, path), source);
+  stageFiles(root, path);
+  const rejected = runConsumer(root);
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /requires an explicit caret: .*fuzz\/Cargo\.toml.*reallyme-crypto/u);
+  const maintenance = runConsumer(root, runnerPath, {}, ["--check-dependencies"]);
+  assert.equal(maintenance.status, 1);
+  assert.match(maintenance.stderr, /requires an explicit caret/u);
+
+  const configuration = ".github/dependency-maintenance.json";
+  writeFileSync(join(root, configuration), JSON.stringify({
+    schema: 1,
+    exceptions: [],
+    cargoCaretExceptions: [{ path, table: ["dependencies"], dependency: "crypto", package: "reallyme-crypto",
+      requirement: "0.5.2", reason: "A temporary release baseline requires this declaration.", expires: "2099-12-31" }],
+  }));
+  stageFiles(root, configuration);
+  const excepted = runConsumer(root);
+  assert.equal(excepted.status, 0, excepted.stderr);
+  assert.match(excepted.stdout, /ReallyMe Cargo caret exception:/u);
+  writeFileSync(join(root, path), source.replace('"0.5.2"', '"0.5.3"'));
+  const changed = runConsumer(root);
+  assert.equal(changed.status, 1);
+  assert.match(changed.stderr, /requires an explicit caret/u);
 });
 
 test("runner-bound core remains external inside the consumer checkout", () => {

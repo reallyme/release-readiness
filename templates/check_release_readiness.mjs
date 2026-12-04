@@ -35,7 +35,7 @@ const repositoryPolicy = {
   generatedFreshnessMode,
   releasePackage: {
     scriptPath: "scripts/check_release_readiness.mjs",
-    version: "0.9.13",
+    version: "0.9.14",
   },
   workflowActions: {},
   nodeWorkflows: { nodeVersion: "26" },
@@ -263,8 +263,8 @@ const repositoryPolicy = {
     generatedFreshnessStepRun:
       "node .release-readiness/scripts/run-consumer-check.mjs --generated-freshness",
     installBufAction: "bufbuild/buf-action",
-    // Pin BUFFA_VERSION in the workflow and use that exact version for the
-    // reallyme-buffa package aliased as buffa in Cargo.
+    // Pin BUFFA_VERSION in the workflow. The registry runtime locked by
+    // Cargo must match it when the buffa alias uses a caret requirement.
     // Enable protobufFirst after mapping the shared schema and verification jobs.
     // See docs/protobuf-first.md for repositories with and without SDKs.
     // protobufFirst: {
