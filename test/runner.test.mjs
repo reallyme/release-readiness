@@ -613,7 +613,7 @@ printf '%s\\n' '{"auditReportVersion":2,"vulnerabilities":{},"metadata":{"vulner
   const registry = join(root, ".git", "fixture-registry.mjs");
   writeFileSync(registry, `globalThis.fetch = async (url) => {
   if (url !== "https://registry.npmjs.org/%40reallyme%2Fcrypto") return new Response("", { status: 404 });
-  const versions = { "0.5.1": { version: "0.5.1" } };
+  const versions = { "0.5.1": { version: "0.5.1" }, "0.6.0": { version: "0.6.0" } };
   if (process.env.FIXTURE_NPM_STALE === "true") versions["0.5.2"] = { version: "0.5.2" };
   return Response.json({ name: "@reallyme/crypto", versions });
 };`);
@@ -704,6 +704,9 @@ process.stdout.write(JSON.stringify([page]));
   for (const phase of ["preflight", "publish"]) {
     const result = check(phase);
     assert.equal(result.status, 0, result.stderr);
+    if (phase === "preflight") {
+      assert.match(result.stdout, /Dependency upgrade available:.*"kind":"npm".*"current":"0\.5\.1".*"latest":"0\.6\.0"/u);
+    }
   }
   const staleDependency = check("preflight", { FIXTURE_ACTION_STALE: "true" });
   assert.equal(staleDependency.status, 1);
@@ -987,7 +990,7 @@ test("runner supplies its immutable package core to the consumer", () => {
     `const coreUrl = process.env.RELEASE_READINESS_CORE_URL;
 if (typeof coreUrl !== "string") process.exit(2);
 const { RELEASE_READINESS_VERSION } = await import(coreUrl);
-if (RELEASE_READINESS_VERSION !== "0.9.15") process.exit(3);
+if (RELEASE_READINESS_VERSION !== "0.9.16") process.exit(3);
 `,
   );
   const result = runConsumer(root);
@@ -1099,7 +1102,7 @@ test("runner-bound core remains external inside the consumer checkout", () => {
   copyFileSync(publicCiPath, join(packageScripts, "public-ci.mjs"));
   copyFileSync(publicReleasePath, join(packageScripts, "public-release.mjs"));
   copyFileSync(privacyPath, join(packageScripts, "repository-privacy.mjs"));
-  for (const file of ["dependency-maintenance.mjs", "dependency-compatibility.mjs", "dependency-versions.mjs", "secondary-dependencies.mjs", "cargo-dependencies.mjs", "dependency-updates.mjs", "documentation-policy.mjs"]) {
+  for (const file of ["dependency-maintenance.mjs", "dependency-compatibility.mjs", "dependency-versions.mjs", "secondary-dependencies.mjs", "cargo-dependencies.mjs", "dependency-updates.mjs", "documentation-policy.mjs", "tooling-compatibility.mjs"]) {
     copyFileSync(new URL(`../scripts/${file}`, import.meta.url), join(packageScripts, file));
   }
   writeFileSync(

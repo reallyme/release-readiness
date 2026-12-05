@@ -8,7 +8,7 @@ import { realpathSync } from "node:fs";
 import { dirname, isAbsolute, posix, relative, resolve } from "node:path";
 import {
   actionVersion, compareVersions, crateVersion, createVersionLookup, DependencyMaintenanceError, gitDependency,
-  latestCompatibleVersion, record, reject, secondaryKinds, stableVersion, validDependency, validStableVersion, workflowDependencies,
+  record, reject, secondaryKinds, selectSecondaryUpdates, stableVersion, validDependency, validStableVersion, workflowDependencies,
 } from "./dependency-versions.mjs";
 import {
   cargoDeclarations, cargoGraph, cargoKey, cargoManifestPaths, cargoUpdates, classifyCargoDependency,
@@ -213,9 +213,12 @@ export function reviewDependencyVersions(dependencies, latest, exceptions, { rel
       if (dependency.kind === "swift" && (!(release.revisions instanceof Map) || release.revisions.get(dependency.current) !== dependency.revision)) {
         reject("SWIFT_RELEASE_REVISION_MISMATCH", dependency.path);
       }
-      const target = latestCompatibleVersion(dependency.current, release.stable);
-      if (target === dependency.current) continue;
-      const issue = { ...dependency, latest: target, classification: "compatible-lockfile-update" };
+      const { compatible, nextMinor } = selectSecondaryUpdates(dependency.current, release.stable);
+      if (nextMinor !== null) {
+        observations.push({ ...dependency, latest: nextMinor, classification: "pre-1.0-minor-upgrade" });
+      }
+      if (compatible === dependency.current) continue;
+      const issue = { ...dependency, latest: compatible, classification: "compatible-lockfile-update" };
       const hold = exceptions.find((entry) => policyKeys.slice(0, 5).every((key) => entry[key] === issue[key]));
       if (hold !== undefined) { used.add(hold); held.push({ ...issue, reason: hold.reason, expires: hold.expires }); }
       else if (releaseEcosystem === undefined || releaseEcosystem === dependency.kind) updates.push(issue);

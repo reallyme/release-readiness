@@ -48,8 +48,11 @@ Swift lock revisions with the published tags. It leaves the declared minimum
 and the committed lockfile available for reproducible builds.
 Package preflight blocks on stale compatible versions in the target channel
 and reports other channels' routine updates for review. The standalone
-maintenance command checks freshness across all channels. Advisory findings
-still block preflight across the repository.
+maintenance command checks freshness across all channels. Both report the
+latest stable patch in the next available pre-1.0 minor line for migration
+review. For example, a lock on `0.5.x` can require a patch update and report
+a `0.6.x` upgrade in the same run. Advisory findings still block preflight
+across the repository.
 
 Preflight audits tracked npm lockfiles with npm and checks Gradle locks and
 Swift pins through OSV. Gradle queries use the locked Maven coordinates. Swift
@@ -179,8 +182,11 @@ remote binary targets carry checksums. Version-specific Swift manifests need
 separate toolchain verification and are currently rejected by this gate.
 
 Swift and Maven/Gradle ranges must use the same compatibility boundary as a
-caret. For example, `0.5.3..<0.6.0`, `[0.5.3,0.6.0)`, and `^0.5.3` describe
-the same interval. For `0.0.3`, the exclusive upper bound is `0.0.4`. For
+caret. For stable versions, `"0.5.3"..<"0.6.0"`, `[0.5.3,0.6.0)`, and
+`^0.5.3` describe the same interval. Maven can admit prereleases below a
+numeric upper bound. Keep prereleases out of the stable consumer's resolution
+sources or verify the resolved graph when those sources include prereleases.
+For `0.0.3`, the exclusive upper bound is `0.0.4`. For
 stable `1.2.3`, it is `2.0.0`. Use a Gradle `strictly` constraint so
 conflict resolution cannot cross the upper bound. Validate both the POM and
 the module metadata, and avoid Gradle publication mapping that substitutes

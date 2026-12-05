@@ -32,18 +32,33 @@ export const record = (value) => value !== null && typeof value === "object" && 
 export const validStableVersion = (value) => typeof value === "string" && value.length <= 256 &&
   !/[\r\n]/u.test(value) && stableVersion.test(value);
 
-export function latestCompatibleVersion(current, releases) {
-  if (!validStableVersion(current) || !Array.isArray(releases) || releases.some((version) => !validStableVersion(version))) {
-    reject("INVALID_RELEASE_INVENTORY");
+export function selectSecondaryUpdates(current, releases) {
+  if (!validStableVersion(current) || !Array.isArray(releases)) reject("INVALID_RELEASE_INVENTORY");
+  const [, currentMajor, currentMinor, currentPatch] = stableVersion.exec(current);
+  const currentMinorNumber = BigInt(currentMinor);
+  let compatible = current;
+  let nextMinor = null;
+  let nextMinorNumber = null;
+  for (const version of releases) {
+    if (!validStableVersion(version)) reject("INVALID_RELEASE_INVENTORY");
+    const [, major, minor, patch] = stableVersion.exec(version);
+    if (major !== currentMajor) continue;
+    const sameLine = major !== "0" || (minor === currentMinor && (minor !== "0" || patch === currentPatch));
+    if (sameLine) {
+      if (compareVersions(version, compatible) > 0) compatible = version;
+      continue;
+    }
+    // Show the nearest migration separately so newer minor or major releases
+    // cannot hide it, and suggest its latest patch for compatibility testing.
+    const minorNumber = BigInt(minor);
+    if (minorNumber <= currentMinorNumber) continue;
+    if (nextMinorNumber === null || minorNumber < nextMinorNumber ||
+        (minorNumber === nextMinorNumber && compareVersions(version, nextMinor) > 0)) {
+      nextMinor = version;
+      nextMinorNumber = minorNumber;
+    }
   }
-  const line = (version) => {
-    const [major, minor, patch] = version.split("+", 1)[0].split(".");
-    if (major !== "0") return major;
-    return minor !== "0" ? `0.${minor}` : `0.0.${patch}`;
-  };
-  const expected = line(current);
-  return releases.reduce((latest, version) =>
-    line(version) === expected && compareVersions(version, latest) > 0 ? version : latest, current);
+  return { compatible, nextMinor };
 }
 
 export async function readDependencyResponse(request, url, options, operation) {

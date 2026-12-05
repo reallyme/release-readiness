@@ -6,6 +6,8 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
+import { hasToolingJobEvidence, selectToolingRun } from "./tooling-compatibility.mjs";
+
 const ecosystems = ["crates", "npm", "swift", "maven"];
 const stableVersion = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/u;
 const workflowFile = /^[a-z0-9][a-z0-9_-]*\.ya?ml$/u;
@@ -680,6 +682,24 @@ const listRuns = (context, repository, workflow, sha) => actionsData(
   `repos/${repository}/actions/workflows/${workflow}/runs?branch=main&head_sha=${sha}&status=success&per_page=100`,
   "workflow_runs",
 );
+
+export function assertPublicToolingRuns(context, repository, sha, workflows) {
+  const root = `repos/${repository}/actions`;
+  for (const [workflow, requiredJobs] of workflows) {
+    // Include incomplete attempts. An earlier green run cannot cover a
+    // failed, cancelled, or running check on the same candidate.
+    const runs = actionsData(context,
+      `${root}/workflows/${workflow}/runs?branch=main&head_sha=${sha}&per_page=100`, "workflow_runs");
+    const run = selectToolingRun(runs, repository, sha, workflow);
+    if (run === null) {
+      context.fail(`the candidate needs a successful latest ${workflow} run on main`);
+    }
+    const jobs = actionsData(context, `${root}/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`, "jobs");
+    if (!hasToolingJobEvidence(jobs, run, requiredJobs)) {
+      context.fail(`the candidate needs successful required security jobs and steps in ${workflow}`);
+    }
+  }
+}
 
 const listMergeQueueRuns = (context, repository, sha) => actionsData(
   context,

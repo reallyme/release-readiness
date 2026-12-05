@@ -11,11 +11,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createReleaseReadinessContext, RELEASE_READINESS_VERSION } from "../core.mjs";
 import { readPublicCiConfig, renderPublicCi } from "./public-ci.mjs";
 import {
-  assertOnMain, assertPublicCiRun, assertPublicPreflightDispatch, assertPublicPreflightRun,
+  assertOnMain, assertPublicCiRun, assertPublicPreflightDispatch, assertPublicPreflightRun, assertPublicToolingRuns,
   assertPublicReleaseInvocation, assertPublicReleaseVersion, renderPreflightSummaryStep,
   writePublicPreflightReceipt, writePublicReleaseOutputs,
 } from "./public-release.mjs";
 import { assertPublicRepoPolicy } from "./public-repo-policy.mjs";
+import { assertToolingCompatibility, ToolingCompatibilityError } from "./tooling-compatibility.mjs";
 import { assertRepositoryPrivacy, RepositoryPrivacyError } from "./repository-privacy.mjs";
 import { checkDependencyMaintenance, checkReallyMeCargoCarets, dependencyCommand, DependencyMaintenanceError } from "./dependency-maintenance.mjs";
 import { checkDependencySources, checkPackageDependencies } from "./dependency-compatibility.mjs";
@@ -109,6 +110,16 @@ const repositoryContext = createReleaseReadinessContext({
   scriptUrl: pathToFileURL(checkerPath).href,
   failurePrefix: "release readiness runner failed",
 });
+let toolingWorkflows;
+try {
+  toolingWorkflows = assertToolingCompatibility(repositoryRoot, repositoryContext, trackedFiles);
+} catch (error) {
+  if (error instanceof ToolingCompatibilityError) {
+    for (const detail of error.details) console.error(JSON.stringify(detail));
+    failure(`tooling compatibility failed: ${error.code}`);
+  }
+  throw error;
+}
 const selfCheck = relative(repositoryRoot, upstreamCorePath) === "core.mjs" &&
   (process.env.GITHUB_ACTIONS !== "true" ||
     process.env.GITHUB_REPOSITORY?.toLowerCase() === "reallyme/release-readiness");
@@ -166,6 +177,7 @@ if (["--check-dependency-updates", "--render-dependency-updates"].includes(workf
     const workflowRef = process.env.GITHUB_ACTIONS === "true" ? process.env.GITHUB_WORKFLOW_REF ?? "" : undefined;
     assertPublicReleaseInvocation(repositoryContext, repository, sha, ecosystem, phase, policy.release, workflowRef);
     assertPublicReleaseVersion(repositoryContext, trackedFiles, policy.release, version, tag);
+    assertPublicToolingRuns(repositoryContext, repository, sha, toolingWorkflows);
     const { tagOwner } = policy.release;
     if (phase === "preflight") {
       assertPublicPreflightDispatch(repositoryContext, version, sha);
@@ -238,7 +250,10 @@ async function reviewDependencies(validate, releaseEcosystem) {
   }
   for (const entry of result.held) console.log(`Dependency hold: ${JSON.stringify(entry)}`);
   for (const entry of result.notices) console.warn(`Dependency advisory notice: ${JSON.stringify(entry)}`);
-  for (const entry of result.observations) console.log(`Dependency constraint: ${JSON.stringify(entry)}`);
+  for (const entry of result.observations) {
+    const label = entry.classification === "pre-1.0-minor-upgrade" ? "Dependency upgrade available" : "Dependency constraint";
+    console.log(`${label}: ${JSON.stringify(entry)}`);
+  }
   for (const entry of result.updates) console.error(`Dependency update required: ${JSON.stringify(entry)}`);
   if (result.updates.length !== 0) failure("update dependencies or declare scoped holds in .github/dependency-maintenance.json before preflight");
   console.log(`Dependency maintenance passed: ${result.workspaces.length} Cargo workspace(s), ${result.npmAudits} npm, ${result.gradleAudits} Gradle, ${result.swiftAudits} Swift and ${result.scannerAudits} additional OSV audits, ${result.checked} distinct registry/tool/action checks.`);

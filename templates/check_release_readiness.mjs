@@ -35,7 +35,7 @@ const repositoryPolicy = {
   generatedFreshnessMode,
   releasePackage: {
     scriptPath: "scripts/check_release_readiness.mjs",
-    version: "0.9.15",
+    version: "0.9.16",
   },
   workflowActions: {},
   nodeWorkflows: { nodeVersion: "26" },

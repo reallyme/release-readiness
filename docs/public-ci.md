@@ -94,6 +94,36 @@ runtime gate. Keep the production bridge and shared schema fixtures in the SDK
 checks that own them. Avoid rerunning commands in a standalone push or PR
 workflow once the same commands are wired into a lane.
 
+## Temporary analyzer compatibility
+
+Opt in by tracking `.github/tooling-compatibility.json` with `schema: 1` and a
+`workflows` mapping keyed by workflow filename. The `codeql-gradle` adapter
+requires a dedicated job. Declare the CodeQL coverage query, all production source
+roots, the language extensions, and each standard test-only source root. A
+tracked source outside these roots fails the check. Set each Gradle build's
+`directory` to its build root, using `"."` for the repository root. By default
+the runner uses that build's `gradlew`. Set `wrapper` to a repository-relative
+path such as `gradlew` when builds share a wrapper. For a multi-project build,
+list the compiler lock owners in `lockDirectories` relative to the build root
+and use qualified compile tasks such as `:sdk:compileKotlin`. Dependency
+verification metadata stays at the build root. Pin
+`gradle/actions/wrapper-validation` to a full commit SHA in an unconditional
+`Validate Gradle wrapper` step before CodeQL initialization. Run
+`node .release-readiness/scripts/tooling-compatibility.mjs build <workflow>`
+after CodeQL initialization and run its `coverage <workflow>` command after
+analysis. Both steps and the security checks must fail the job on error.
+
+Declare a `fallback` only while needed. Set `supportedFrom` to the first
+upstream version that supports the production compiler and include the
+`upstreamIssue`, scoped Gradle `initScript`, compiler versions, separate
+analysis `lockfile`, and the workflow jobs that verify publisher checksums
+and scan the analysis locks. The gate requires scan evidence for every lockfile.
+The init script uses the runner’s `reallyme.tooling.analysisCompiler` and
+`reallyme.tooling.analysisLockfile` JVM properties to select the analysis
+compiler and lockfile. The runner uses the production compiler at the
+declared version or later and emits a cleanup notice. Keep the analysis and
+coverage checks when removing the fallback.
+
 ## Reusable lane
 
 The policy lane checks out the candidate and the release-readiness package at

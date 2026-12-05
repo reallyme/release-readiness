@@ -57,9 +57,9 @@ function fixture() {
     requests.push([kind, name]);
     const key = `${kind}:${name.toLowerCase()}`;
     const stable = ({
-      "npm:@reallyme/crypto": ["0.5.1", "0.5.3", "0.6.0"],
+      "npm:@reallyme/crypto": ["0.7.9", "0.6.2", "1.0.0", "0.5.1", "0.5.3", "0.6.0"],
       "npm:@reallyme/codec": ["0.4.7", "0.4.8"],
-      "maven:me.really:crypto": ["0.5.1"],
+      "maven:me.really:crypto": ["0.5.1", "0.6.0", "0.6.10", "0.6.9"],
       "maven:me.really:crypto-android": ["0.5.1", "0.5.2"],
       "swift:reallyme/crypto": ["0.5.1", "0.5.4", "0.6.0"],
     })[key];
@@ -82,6 +82,11 @@ test("preflight checks each published Crypto channel independently and includes 
     ["maven", "me.really:crypto-android", "0.5.2", androidPath],
     ["swift", "ReallyMe/crypto", "0.5.4", swiftPath],
   ]);
+  assert.deepEqual(result.observations.map(({ classification, kind, name, latest }) => [classification, kind, name, latest]), [
+    ["pre-1.0-minor-upgrade", "npm", "@reallyme/crypto", "0.6.2"],
+    ["pre-1.0-minor-upgrade", "maven", "me.really:crypto", "0.6.10"],
+    ["pre-1.0-minor-upgrade", "swift", "ReallyMe/crypto", "0.6.0"],
+  ]);
   assert.equal(result.checked, 5);
   assert.equal(requests.filter(([kind, name]) => kind === "maven" && name === "me.really:crypto").length, 1);
   assert.equal(queries.filter((query) => query.package?.name === "org.example:runtime").length, 1);
@@ -98,7 +103,11 @@ test("channel preflight reports unrelated compatible upgrades without blocking o
   const result = await check({ releaseEcosystem: "npm" });
   assert.deepEqual(result.updates.map(({ name }) => name), ["@reallyme/crypto", "@reallyme/codec"]);
   assert.deepEqual(result.observations.map(({ classification, name }) => [classification, name]), [
-    ["compatible-update-other-channel", "me.really:crypto-android"], ["compatible-update-other-channel", "ReallyMe/crypto"],
+    ["pre-1.0-minor-upgrade", "@reallyme/crypto"],
+    ["compatible-update-other-channel", "me.really:crypto-android"],
+    ["pre-1.0-minor-upgrade", "me.really:crypto"],
+    ["pre-1.0-minor-upgrade", "ReallyMe/crypto"],
+    ["compatible-update-other-channel", "ReallyMe/crypto"],
   ]);
   await assert.rejects(() => check({ releaseEcosystem: "npm", fetchAdvisories: async (_url, options) => Response.json({
     results: JSON.parse(options.body).queries.map((query) => query.commit ? { vulns: [{ id: "GHSA-swift-issue" }] } : ({})),
@@ -118,8 +127,10 @@ test("a locally staged Gradle consumer still checks upstream libraries while its
 test("first-party freshness never crosses a compatible boundary and validates registry presence and Swift tag identity", () => {
   const npm = { kind: "npm", path: npmPath, name: "@reallyme/crypto", current: "0.0.3" };
   assert.deepEqual(reviewDependencyVersions([npm], new Map([["npm:@reallyme/crypto", {
-    stable: ["0.0.3", "0.0.4", "0.1.0"], published: ["0.0.3", "0.0.4", "0.1.0"],
-  }]]), []).updates, []);
+    stable: ["0.0.3", "0.0.4", "0.1.0", "0.9.3", "0.10.1"], published: ["0.0.3", "0.0.4", "0.1.0", "0.9.3", "0.10.1"],
+  }]]), []), {
+    updates: [], held: [], observations: [{ ...npm, latest: "0.1.0", classification: "pre-1.0-minor-upgrade" }],
+  });
   assert.throws(() => reviewDependencyVersions([npm], new Map([["npm:@reallyme/crypto", {
     stable: [], published: [],
   }]]), []), errorCode("SECONDARY_RELEASE_NOT_PUBLISHED"));
@@ -127,6 +138,34 @@ test("first-party freshness never crosses a compatible boundary and validates re
   assert.throws(() => reviewDependencyVersions([swift], new Map([["swift:reallyme/crypto", {
     stable: ["0.5.1"], published: ["0.5.1"], revisions: new Map([["0.5.1", patched]]),
   }]]), []), errorCode("SWIFT_RELEASE_REVISION_MISMATCH"));
+});
+
+test("secondary migration findings do not require or consume a compatible-update hold", () => {
+  const dependency = { kind: "npm", path: npmPath, name: "@reallyme/crypto", current: "0.5.1" };
+  const hold = { ...dependency, latest: "0.5.3", reason: "Await runtime compatibility confirmation", expires: "2027-01-01" };
+  const versions = ["0.5.1", "0.5.3", "0.10.1", "0.9.3"];
+  const releases = new Map([["npm:@reallyme/crypto", { stable: versions, published: versions }]]);
+  const result = reviewDependencyVersions([dependency], releases, [hold]);
+  assert.deepEqual(result.updates, []);
+  assert.deepEqual(result.held, [{ ...hold, classification: "compatible-lockfile-update" }]);
+  assert.deepEqual(result.observations, [{ ...dependency, latest: "0.9.3", classification: "pre-1.0-minor-upgrade" }]);
+  assert.throws(() => reviewDependencyVersions([dependency], releases, [{ ...hold, latest: "0.9.3" }]),
+    errorCode("UNUSED_DEPENDENCY_EXCEPTION"));
+});
+
+test("secondary stable majors allow minor updates and reject invalid registry candidates", () => {
+  const dependency = { kind: "npm", path: npmPath, name: "@reallyme/crypto", current: "1.5.1" };
+  const review = (stable) => reviewDependencyVersions([dependency], new Map([["npm:@reallyme/crypto", {
+    stable, published: ["1.5.1"],
+  }]]), []);
+  assert.deepEqual(review(["0.6.9", "2.0.0", "1.6.0", "1.5.1"]), {
+    updates: [{ ...dependency, latest: "1.6.0", classification: "compatible-lockfile-update" }],
+    held: [],
+    observations: [],
+  });
+  for (const versions of [null, [null], ["1.6.0-rc.1"], ["1.06.0"], ["1.6.0\n"], new Array(1)]) {
+    assert.throws(() => review(versions), errorCode("INVALID_RELEASE_INVENTORY"));
+  }
 });
 
 test("secondary advisories, partial or unavailable results and changed candidate inputs fail closed", async () => {
