@@ -28,6 +28,10 @@ test("automatic update coverage includes every workspace, tooling project and SD
   assert.deepEqual([...dependencyUpdateProjects(context, new Set(["package.json", "package-lock.json", "independent/package.json"]))],
     [["npm", ["/", "/independent"]]]);
   assert.equal(dependencyUpdateProjects(context, new Set(["app/[id]/page.tsx", "docs/{example}.md"])).size, 0);
+  assert.deepEqual([...dependencyUpdateProjects(context, new Set([
+    "ios/App.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+    "web/package.json", "web/bun.lock",
+  ]))], [["bun", ["/web"]], ["swift", ["/ios"]]]);
 });
 
 test("routine changes are batched, majors remain enabled and security updates are independently grouped", () => {
@@ -35,7 +39,7 @@ test("routine changes are batched, majors remain enabled and security updates ar
   assert.equal((config.match(/interval: weekly/gu) ?? []).length, 4);
   assert.equal((config.match(/applies-to: security-updates/gu) ?? []).length, 4);
   assert.equal((config.match(/rebase-strategy: disabled/gu) ?? []).length, 4);
-  assert.equal((config.match(/versioning-strategy: increase/gu) ?? []).length, 1);
+  assert.equal((config.match(/versioning-strategy: increase-if-necessary/gu) ?? []).length, 1);
   assert.equal((config.match(/versioning-strategy: auto/gu) ?? []).length, 1);
   assert.match(config, /update-types: \[minor, patch\]/u);
   assert.doesNotMatch(config, /ignore:|target-branch:|semver-major|lockfile-only|cooldown:/u);
@@ -50,7 +54,7 @@ test("versioning strategies respect each package manager's supported capabilitie
   assert.match(cargo, /versioning-strategy: auto\n/u);
   assert.doesNotMatch(cargo, /versioning-strategy: (?:increase|increase-if-necessary|widen|lockfile-only)/u);
   const npm = renderDependencyUpdates(context, new Set(["package.json"]));
-  assert.match(npm, /versioning-strategy: increase\n/u);
+  assert.match(npm, /versioning-strategy: increase-if-necessary\n/u);
   for (const manifest of ["Package.swift", "build.gradle", "pom.xml", ".github/workflows/ci.yml"]) {
     assert.doesNotMatch(renderDependencyUpdates(context, new Set([manifest])), /versioning-strategy:/u);
   }

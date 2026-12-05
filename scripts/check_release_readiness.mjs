@@ -61,8 +61,8 @@ allow = [
 if (packageJson.version !== RELEASE_READINESS_VERSION) {
   fail("package version must match the shared core release version");
 }
-if (RELEASE_READINESS_VERSION !== "0.9.14") {
-  fail("package version must remain 0.9.14 for this release");
+if (RELEASE_READINESS_VERSION !== "0.9.15") {
+  fail("package version must remain 0.9.15 for this release");
 }
 if (
   JSON.stringify(packageJson.files) !==
@@ -75,7 +75,10 @@ if (
     "scripts/public-release.mjs",
     "scripts/public-repo-policy.mjs",
     "scripts/dependency-maintenance.mjs",
+    "scripts/dependency-compatibility.mjs",
+    "scripts/dependency-metadata.py",
     "scripts/dependency-versions.mjs",
+    "scripts/secondary-dependencies.mjs",
     "scripts/cargo-dependencies.mjs",
     "scripts/dependency-updates.mjs",
     "scripts/documentation-policy.mjs",
@@ -95,7 +98,7 @@ for (const field of ["dependencies", "optionalDependencies", "peerDependencies"]
   }
 }
 
-assertContains("core.mjs", 'RELEASE_READINESS_VERSION = "0.9.14"');
+assertContains("core.mjs", 'RELEASE_READINESS_VERSION = "0.9.15"');
 assertNotContains("core.mjs", "RELEASE_READINESS_CORE_CONTRACT_VERSION");
 assertContains("package.json", '"reallyme-release-readiness": "scripts/run-consumer-check.mjs"');
 assertContains("scripts/run-consumer-check.mjs", "RELEASE_READINESS_CORE_URL");
@@ -106,7 +109,7 @@ assertContains("scripts/run-consumer-check.mjs", "requiredSourcePolicies");
 assertContains("scripts/run-consumer-check.mjs", "assertPublicRepoPolicy");
 assertContains("scripts/run-consumer-check.mjs", "assertRepositoryPrivacy");
 assertContains("scripts/run-consumer-check.mjs", "assertDocumentationPolicy");
-assertContains("scripts/run-consumer-check.mjs", "await reviewDependencies(false)");
+assertContains("scripts/run-consumer-check.mjs", "await reviewDependencies(false, ecosystem)");
 assertContains("docs/dependency-maintenance.md", ".github/dependency-maintenance.json");
 assertContains("README.md", "docs/repository-privacy.md");
 assertContains("package.json", '"prepack": "node scripts/repository-privacy.mjs --npm-package"');
@@ -251,7 +254,7 @@ assertContains("README.md", "buf generate");
 assertContains("README.md", "ReallyMe Buffa generator");
 assertContains("README.md", "actions/workflows/ci.yml/badge.svg");
 assertContains("README.md", "docs/public-ci.md");
-assertContains("README.md", 'RELEASE_READINESS_VERSION = "0.9.14"');
+assertContains("README.md", 'RELEASE_READINESS_VERSION = "0.9.15"');
 assertContains("README.md", "repository: reallyme/release-readiness");
 assertContains("README.md", "ref: FULL_RELEASE_READINESS_COMMIT_SHA");
 assertContains("README.md", "persist-credentials: false");
@@ -278,9 +281,8 @@ for (const needle of [
   "assertNoTemplateMarkers(repositoryPolicy)",
   "validatePublishablePathDependencies: true",
   "rustRelease: {",
-  "reallyMeLatestStableDependencies: true",
   "rustSource: {",
-  'version: "0.9.14"',
+  'version: "0.9.15"',
   "repositoryShape: {",
   'archetype: "protocol-engine"',
   "typescriptSource: {",
@@ -314,6 +316,7 @@ for (const needle of [
 ]) {
   assertTemplateContains(needle);
 }
+assertNotContains("templates/check_release_readiness.mjs", "reallyMeLatestStableDependencies");
 assertNotContains(templatePath, "hardeningScript");
 assertNotContains(templatePath, "--check-idempotent");
 assertNotContains(

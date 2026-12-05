@@ -7,14 +7,15 @@ import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { dirname, isAbsolute, posix, relative, resolve } from "node:path";
 import {
-  actionVersion, compareVersions, crateVersion, createVersionLookup, DependencyMaintenanceError, gitDependency, record, reject,
-  stableVersion, validDependency, workflowDependencies,
+  actionVersion, compareVersions, crateVersion, createVersionLookup, DependencyMaintenanceError, gitDependency,
+  latestCompatibleVersion, record, reject, secondaryKinds, stableVersion, validDependency, validStableVersion, workflowDependencies,
 } from "./dependency-versions.mjs";
 import {
   cargoDeclarations, cargoGraph, cargoKey, cargoManifestPaths, cargoUpdates, classifyCargoDependency,
-  explicitCargoCaret, readCargoLock, readCargoManifests, readCargoOutdated, reallyMePackage,
+  compatibleCargoRequirement, explicitCargoCaret, readCargoLock, readCargoManifests, readCargoOutdated, reallyMePackage,
 } from "./cargo-dependencies.mjs";
 import { DEPENDABOT_PATH } from "./dependency-updates.mjs";
+import { secondaryDependencyInput, secondaryInventory } from "./secondary-dependencies.mjs";
 
 export { DependencyMaintenanceError } from "./dependency-versions.mjs";
 export const DEPENDENCY_POLICY = ".github/dependency-maintenance.json";
@@ -22,6 +23,7 @@ const policyKeys = ["kind", "path", "name", "current", "latest", "reason", "expi
 const commitSha = /^[a-f0-9]{40}$/u;
 const versionLookupKind = (kind) => {
   if (kind === "crate" || kind === "requirement") return "crate";
+  if (secondaryKinds.includes(kind)) return kind;
   // Moving major/minor tags describe actions, not installable tool versions.
   // Tools and Cargo Git sources both need the full stable release selector.
   return kind === "git" || kind === "action-version" ? "git" : "action";
@@ -34,11 +36,12 @@ const validReason = (reason) => typeof reason === "string" && reason.trim().leng
 const validExpiry = (expires) => typeof expires === "string" && /^\d{4}-\d{2}-\d{2}$/u.test(expires) &&
   Number.isFinite(Date.parse(expires)) && new Date(expires).toISOString().slice(0, 10) === expires;
 
-function readDependencyPolicy(context, trackedFiles) {
+export function readDependencyPolicy(context, trackedFiles) {
   if (!trackedFiles.has(DEPENDENCY_POLICY)) return { exceptions: [], cargoCaretExceptions: [] };
   const policy = context.readJson(DEPENDENCY_POLICY);
-  if (!onlyKeys(policy, ["schema", "exceptions", "cargoCaretExceptions"]) || policy.schema !== 1 ||
+  if (!onlyKeys(policy, ["schema", "exceptions", "cargoCaretExceptions", "rangeExceptions"]) || policy.schema !== 1 ||
       !Array.isArray(policy.exceptions) ||
+      (Object.hasOwn(policy, "rangeExceptions") && !Array.isArray(policy.rangeExceptions)) ||
       (Object.hasOwn(policy, "cargoCaretExceptions") && !Array.isArray(policy.cargoCaretExceptions))) {
     reject("INVALID_DEPENDENCY_POLICY");
   }
@@ -79,7 +82,7 @@ function readCargoCaretExceptions(context, trackedFiles, manifests, today) {
         entry.table.length === 0 || entry.table.length > 3 || entry.table.some((part) =>
           typeof part !== "string" || part.length === 0 || part.length > 4096 || /[\x00-\x1f\x7f]/u.test(part)) ||
         typeof entry.dependency !== "string" || !/^[A-Za-z0-9_-]+$/u.test(entry.dependency) ||
-        !reallyMePackage(entry.package) || (entry.requirement !== null &&
+        typeof entry.package !== "string" || !/^[A-Za-z0-9_-]+$/u.test(entry.package) || (entry.requirement !== null &&
           (typeof entry.requirement !== "string" || entry.requirement.length > 256 || /[\x00-\x1f\x7f]/u.test(entry.requirement))) ||
         !validReason(entry.reason) || !validExpiry(entry.expires)) {
       reject("INVALID_CARGO_CARET_EXCEPTION");
@@ -92,20 +95,52 @@ function readCargoCaretExceptions(context, trackedFiles, manifests, today) {
   return result;
 }
 
-function workspaceManifest(path, manifest, manifests) {
+function workspaceManifestPath(path, manifest, manifests) {
   const directory = posix.dirname(path);
   if (manifest.package?.workspace !== undefined) {
     const workspace = manifest.package.workspace;
     return typeof workspace === "string" && !posix.isAbsolute(workspace) && !workspace.includes("\\")
-      ? manifests.get(posix.join(directory, workspace, "Cargo.toml")) : undefined;
+      ? posix.join(directory, workspace, "Cargo.toml") : undefined;
   }
   let ancestor = directory;
   for (;;) {
     const candidate = manifests.get(posix.join(ancestor, "Cargo.toml"));
-    if (record(candidate?.workspace)) return candidate;
+    if (record(candidate?.workspace)) return posix.join(ancestor, "Cargo.toml");
     if (ancestor === ".") return undefined;
     ancestor = posix.dirname(ancestor);
   }
+}
+
+export function cargoPackageValue(path, manifest, manifests, field) {
+  const value = manifest.package?.[field];
+  if (value?.workspace === true) {
+    const inherited = manifests.get(workspaceManifestPath(path, manifest, manifests))?.workspace?.package?.[field];
+    if (inherited === undefined) reject("UNRESOLVED_CARGO_WORKSPACE_PUBLICATION", path);
+    return inherited;
+  }
+  return value;
+}
+
+export function isPublishedCargoPackage(path, manifest, manifests) {
+  if (!record(manifest.package)) return false;
+  const publish = cargoPackageValue(path, manifest, manifests, "publish");
+  return publish !== false && !(Array.isArray(publish) && publish.length === 0);
+}
+const publishedCargoTable = (table) => table[0] !== "workspace" && !/^dev[-_]/u.test(table.at(-1));
+
+export function cargoPublicationDeclarations(path, manifest, manifests) {
+  const workspacePath = workspaceManifestPath(path, manifest, manifests);
+  const inherited = manifests.get(workspacePath)?.workspace?.dependencies;
+  return cargoDeclarations(manifest, path).filter(({ table }) => publishedCargoTable(table)).map((declaration) => {
+    const { fields, dependency } = declaration;
+    if (fields.workspace !== true) return { ...declaration, origin: path, originTable: declaration.table };
+    if (!record(inherited) || !Object.hasOwn(inherited, dependency)) {
+      reject("UNRESOLVED_CARGO_WORKSPACE_DEPENDENCY", caretLocation({ path, ...declaration }));
+    }
+    const value = inherited[dependency];
+    return { ...declaration, fields: typeof value === "string" ? { version: value } : value,
+      origin: workspacePath, originTable: ["workspace", "dependencies"] };
+  });
 }
 
 export function checkReallyMeCargoCarets(context, trackedFiles, run, today = new Date().toISOString().slice(0, 10)) {
@@ -114,10 +149,17 @@ export function checkReallyMeCargoCarets(context, trackedFiles, run, today = new
   const exceptions = readCargoCaretExceptions(context, trackedFiles, manifests, today);
   const violations = [];
   const accepted = [];
+  const published = new Set();
+  for (const [path, manifest] of manifests) {
+    if (!isPublishedCargoPackage(path, manifest, manifests)) continue;
+    for (const { origin, originTable, dependency } of cargoPublicationDeclarations(path, manifest, manifests)) {
+      published.add(caretLocation({ path: origin, table: originTable, dependency }));
+    }
+  }
   for (const [path, manifest] of manifests) {
     for (const { table, dependency, fields } of cargoDeclarations(manifest, path)) {
       if (fields.workspace === true) {
-        const inherited = workspaceManifest(path, manifest, manifests)?.workspace?.dependencies;
+        const inherited = manifests.get(workspaceManifestPath(path, manifest, manifests))?.workspace?.dependencies;
         // Check the actual requirement once at its tracked declaration.
         if (table[0] === "workspace" || !record(inherited) || !Object.hasOwn(inherited, dependency) ||
             ["package", "version", "path", "git", "registry"].some((key) => Object.hasOwn(fields, key))) {
@@ -127,7 +169,9 @@ export function checkReallyMeCargoCarets(context, trackedFiles, run, today = new
       }
       const name = fields.package ?? dependency;
       const requirement = fields.version ?? null;
-      if (!reallyMePackage(name) || explicitCargoCaret(requirement)) continue;
+      const publication = published.has(caretLocation({ path, table, dependency }));
+      if (publication ? compatibleCargoRequirement(requirement) && fields.git === undefined
+        : !reallyMePackage(name) || explicitCargoCaret(requirement)) continue;
       const declaration = { path, table, dependency, package: name, requirement };
       const key = caretKey(declaration);
       const exception = exceptions.get(key);
@@ -144,7 +188,7 @@ export function checkReallyMeCargoCarets(context, trackedFiles, run, today = new
   return { violations, accepted };
 }
 
-export function reviewDependencyVersions(dependencies, latest, exceptions) {
+export function reviewDependencyVersions(dependencies, latest, exceptions, { releaseEcosystem } = {}) {
   const used = new Set();
   const updates = [];
   const held = [];
@@ -161,6 +205,23 @@ export function reviewDependencyVersions(dependencies, latest, exceptions) {
       continue;
     }
     const release = latest.get(`${versionLookupKind(dependency.kind)}:${dependency.name.toLowerCase()}`);
+    if (secondaryKinds.includes(dependency.kind)) {
+      if (!record(release) || !Array.isArray(release.published) || release.published.some((version) => !validStableVersion(version))) {
+        reject("INVALID_RELEASE_INVENTORY");
+      }
+      if (!release.published.includes(dependency.current)) reject("SECONDARY_RELEASE_NOT_PUBLISHED", dependency.path);
+      if (dependency.kind === "swift" && (!(release.revisions instanceof Map) || release.revisions.get(dependency.current) !== dependency.revision)) {
+        reject("SWIFT_RELEASE_REVISION_MISMATCH", dependency.path);
+      }
+      const target = latestCompatibleVersion(dependency.current, release.stable);
+      if (target === dependency.current) continue;
+      const issue = { ...dependency, latest: target, classification: "compatible-lockfile-update" };
+      const hold = exceptions.find((entry) => policyKeys.slice(0, 5).every((key) => entry[key] === issue[key]));
+      if (hold !== undefined) { used.add(hold); held.push({ ...issue, reason: hold.reason, expires: hold.expires }); }
+      else if (releaseEcosystem === undefined || releaseEcosystem === dependency.kind) updates.push(issue);
+      else observations.push({ ...issue, classification: "compatible-update-other-channel" });
+      continue;
+    }
     if (!record(release) || !(dependency.kind === "action" ? actionVersion : stableVersion).test(release.version) ||
         (["action", "git"].includes(dependency.kind) && !/^[a-f0-9]{40}$/u.test(release.sha ?? ""))) reject("INVALID_RELEASE_INVENTORY");
     if (dependency.kind === "crate" && release.yanked?.includes(dependency.current)) reject("YANKED_CARGO_DEPENDENCY");
@@ -175,7 +236,10 @@ export function reviewDependencyVersions(dependencies, latest, exceptions) {
         (dependency.current !== `=${lowerBound}` || !crateVersion.test(lowerBound))) {
       reject("UNPINNED_CARGO_PRERELEASE");
     }
-    const classification = prerelease ? { classification: "prerelease-review", blocking: true } : classifyCargoDependency(dependency, release.version);
+    if (release.stable !== undefined && (!Array.isArray(release.stable) || release.stable.some((version) =>
+      typeof version !== "string" || version.length > 256 || !stableVersion.test(version)))) reject("INVALID_RELEASE_INVENTORY");
+    const classification = prerelease ? { classification: "prerelease-review", blocking: true } :
+      classifyCargoDependency(dependency, release.version, release.stable);
     if (classification?.classification === "current-requirement") continue;
     // A prerelease can sort above the registry's newest stable version. It
     // still needs an explicit hold; version ordering cannot approve its use.
@@ -188,6 +252,7 @@ export function reviewDependencyVersions(dependencies, latest, exceptions) {
     const hold = exceptions.find((entry) => policyKeys.slice(0, 4).every((key) => entry[key] === dependency[key]) &&
       entry.latest === target);
     const issue = { ...dependency, latest: target, ...(classification === null ? {} : { classification: classification.classification }),
+      ...(classification?.constraints === undefined ? {} : { constraints: classification.constraints }),
       ...(classification?.registryLatest === undefined ? {} : { registryLatest: classification.registryLatest }) };
     if (classification?.blocking === false) {
       if (hold !== undefined) used.add(hold);
@@ -209,7 +274,8 @@ export function dependencyCommand(root) {
         metadata: "CARGO_METADATA", update: "CARGO_UPDATE", outdated: "CARGO_OUTDATED", audit: "CARGO_AUDIT",
         fmt: "CARGO_FMT", clippy: "CARGO_CLIPPY", test: "CARGO_TEST",
       }[args[0]] : command === "python3" ? "CARGO_LOCKFILE" : command === "git" ? "GIT_TAGS" : "NATIVE_MAINTENANCE");
-      if (command === "cargo" && args[0] === "audit") reject("SECURITY_AUDIT_FAILED", failedOperation);
+      if (((command === "cargo" || command === "npm") && args[0] === "audit") ||
+          (command === "osv-scanner" && result.status === 1)) reject("SECURITY_AUDIT_FAILED", failedOperation);
       reject("DEPENDENCY_COMMAND_FAILED", failedOperation);
     }
     return { stdout: result.stdout, stderr: result.stderr };
@@ -338,15 +404,18 @@ function cargoInventory(context, trackedFiles, root, run, { validate }) {
   return { dependencies, workspaces: [...workspaces.keys()], notices };
 }
 
-export async function checkDependencyMaintenance({ context, trackedFiles, root, validate = false,
-  run = dependencyCommand(root), lookup = createVersionLookup(run), today } = {}) {
+export async function checkDependencyMaintenance({ context, trackedFiles, root, validate = false, releaseEcosystem,
+  run = dependencyCommand(root), lookup = createVersionLookup(run), fetchAdvisories, today } = {}) {
   const exceptions = readDependencyExceptions(context, trackedFiles, today);
-  const inputs = [...trackedFiles].filter((path) => /(?:^|\/)(?:Cargo\.(?:toml|lock)|rust-toolchain(?:\.toml)?)$/u.test(path) ||
-    path === DEPENDENCY_POLICY || path === DEPENDABOT_PATH || /(?:^|\/)(?:package\.json|Package\.swift|(?:build|settings)\.gradle(?:\.kts)?|pom\.xml)$/u.test(path) ||
+  const inputs = [...trackedFiles].filter((path) => secondaryDependencyInput(path) || /(?:^|\/)(?:Cargo\.(?:toml|lock)|rust-toolchain(?:\.toml)?|\.cargo\/config(?:\.toml)?|package-lock\.json|npm-shrinkwrap\.json|\.npmrc)$/u.test(path) ||
+    path === DEPENDENCY_POLICY || path === DEPENDABOT_PATH || path === ".github/release-readiness.json" ||
+    /(?:^|\/)(?:package\.json|Package\.swift|(?:build|settings)\.gradle(?:\.kts)?|pnpm-workspace\.yaml)$/u.test(path) ||
     /^\.github\/workflows\/[^/]+\.ya?ml$/u.test(path));
   const fingerprint = () => createHash("sha256").update(JSON.stringify(inputs.map((path) => [path, context.readText(path)]))).digest("hex");
   const before = fingerprint();
   const { dependencies, workspaces, notices } = cargoInventory(context, trackedFiles, root, run, { validate });
+  const { dependencies: resolvedSecondary, ...audits } = await secondaryInventory(context, trackedFiles, root, run, fetchAdvisories);
+  dependencies.push(...resolvedSecondary);
   for (const path of inputs.filter((path) => /^\.github\/workflows\/.+\.ya?ml$/u.test(path))) {
     dependencies.push(...workflowDependencies(context, path, { trackedFiles }));
   }
@@ -358,13 +427,13 @@ export async function checkDependencyMaintenance({ context, trackedFiles, root, 
   // across all workspaces and CI installation lanes in this invocation.
   // Git tag advertisements use synchronous subprocesses. Finish those before
   // starting HTTP requests so they cannot stall the registry timeout clock.
-  for (const kind of ["action", "git", "crate"]) {
+  for (const kind of ["action", "git", "swift", "crate", "npm", "maven"]) {
     const selected = requests.filter(([, request]) => request.kind === kind);
     for (let offset = 0; offset < selected.length; offset += 4) {
       await Promise.all(selected.slice(offset, offset + 4).map(async ([key, request]) => latest.set(key, await lookup(request.kind, request.name))));
     }
   }
-  const result = reviewDependencyVersions(dependencies, latest, exceptions);
+  const result = reviewDependencyVersions(dependencies, latest, exceptions, { releaseEcosystem });
   if (fingerprint() !== before) reject("DEPENDENCY_CHECK_CHANGED_INPUTS");
-  return { ...result, workspaces, checked: requests.length, notices };
+  return { ...result, workspaces, ...audits, checked: requests.length, notices };
 }

@@ -64,6 +64,10 @@ export function explicitCargoCaret(requirement) {
   return match !== null && (partialCargoVersion.test(match[1]) || validVersion(match[1]));
 }
 
+export function compatibleCargoRequirement(requirement) {
+  return explicitCargoCaret(requirement) && stableVersion.test(requirement.trim().slice(1).trim());
+}
+
 export function readCargoLock(text, run) {
   // Use the standard TOML parser: a lockfile can contain source strings and
   // metadata that a line-based package scanner would silently misinterpret.
@@ -245,14 +249,14 @@ export function requirementAccepts(requirement, version) {
   });
 }
 
-export function classifyCargoDependency(dependency, latest) {
+export function classifyCargoDependency(dependency, latest, stableReleases = [latest]) {
   if (!Object.hasOwn(dependency, "scope")) return null;
   if (dependency.kind === "git" && ["inactive", "lockfile-only"].includes(dependency.scope)) {
     return { classification: dependency.scope, blocking: false };
   }
   if (dependency.kind === "requirement") {
     if (requirementAccepts(dependency.current, latest)) return { classification: "current-requirement", blocking: false };
-    return { classification: "direct-upgrade", blocking: true, latest };
+    return { classification: "outside-declared-range", blocking: false, latest };
   }
   if (dependency.kind !== "crate") return null;
   if (["inactive", "lockfile-only"].includes(dependency.scope)) return { classification: dependency.scope, blocking: false };
@@ -261,6 +265,16 @@ export function classifyCargoDependency(dependency, latest) {
     if (dependency.resolvable !== dependency.current && compareVersions(dependency.resolvable, dependency.current) >= 0) {
       return { classification: "lockfile-update", blocking: true, latest: dependency.resolvable, registryLatest: latest };
     }
+  }
+  // The latest release overall can be on a different API line. Preserve the
+  // compatible candidate even when Cargo cannot select it from this graph.
+  const compatible = stableReleases.reduce((best, version) =>
+    compareVersions(version, best) > 0 && requirementAccepts(`^${dependency.current}`, version) ? version : best,
+  dependency.current);
+  if (compareVersions(compatible, dependency.current) > 0) {
+    const constraints = (dependency.parents ?? []).filter(({ requirement }) =>
+      requirement.split("+", 1)[0].includes("-") || !requirementAccepts(requirement, compatible));
+    return { classification: "compatible-update-blocked", blocking: true, latest: compatible, registryLatest: latest, constraints };
   }
   return { classification: "constrained", blocking: false };
 }

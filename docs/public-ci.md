@@ -521,9 +521,36 @@ attempt and the earlier results reused for any skipped lanes.
 Keep the receipt available for the same release retry window as the prepared
 package artifacts. The `artifacts` field names everything publish needs from
 preflight. It accepts fixed names and the `{version}` and `{sha}` placeholders.
+Use `${{ inputs.version }}` for the version and `${{ inputs.source_sha }}`,
+`${{ github.sha }}`, or the verification job's `release_sha` output for the
+source in upload names.
 Upload the package bytes and any evidence the publisher needs to verify them.
 For example, upload the tested npm tarball or the reviewed crate archives and
 their attestation. Keep existing signature, manifest and package checks.
+
+Immediately before the publication privacy check for each declared artifact,
+run the package dependency check from the repository checkout with `shell: bash`.
+For crates, npm, and Maven, use the ecosystem name in the command and give
+`PUBLICATION_PATH` the same file or staging directory as the upload.
+For a nested checkout, set the same explicit `working-directory` on both
+checks and give the upload and checks the same absolute path in the checkout
+or in the hosted runner's temporary directory.
+
+```yaml
+- name: Verify published dependency metadata
+  shell: bash
+  working-directory: .
+  env:
+    PUBLICATION_PATH: build/crate-release
+  run: node .release-readiness/scripts/run-consumer-check.mjs --check-package-dependencies crates "$PUBLICATION_PATH"
+```
+
+For Swift, run `--check-package-dependencies swift Package.swift` using the
+manifest with the final remote binary URL and checksum. Repeat that command
+in the publish workflow's tag job in a step named
+`Verify published Swift dependencies` with `working-directory: .` after preparing the final manifest and
+before committing or tagging it. See the
+[dependency requirements](dependency-maintenance.md#release-package-requirements).
 
 Add a release input summary to every crates.io, npm, Swift, and Maven preflight.
 Generate it from the consumer checkout using the ecosystem name `crates`,

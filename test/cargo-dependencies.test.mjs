@@ -152,6 +152,7 @@ renamed = { package = "reallyme-openid4vp", path = ".." }
   const { violations } = checkCargoCarets(manifests);
   assert.deepEqual(violations.map(({ dependency, package: name, table, requirement }) => [dependency, name, table, requirement]), [
     ["reallyme-ssi", "reallyme-ssi", ["dependencies"], "0.8.2"],
+    ["third-party", "third-party", ["dependencies"], "=1.0.0"],
     ["status", "reallyme-credential-status", ["target", 'cfg(target_arch = "wasm32")', "dev-dependencies"], "=0.8.2"],
     ["reallyme-crypto", "reallyme-crypto", ["build-dependencies"], "^0.5.2, <0.5.5"],
     ["renamed", "reallyme-openid4vp", ["build-dependencies"], null],

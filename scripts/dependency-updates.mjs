@@ -24,7 +24,7 @@ export function dependencyUpdateProjects(context, trackedFiles) {
     projects.get(ecosystem).add(path === "." ? "/" : `/${path}`);
   };
   const cargoRoots = [...trackedFiles].filter((path) => /(?:^|\/)Cargo\.lock$/u.test(path)).map(parent);
-  const npmLocks = [...trackedFiles].filter((path) => /(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml)$/u.test(path)).map(parent);
+  const npmLocks = [...trackedFiles].filter((path) => /(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?)$/u.test(path)).map(parent);
   const npmManifests = new Map();
   for (const path of trackedFiles) {
     if (!/(?:^|\/)package\.json$/u.test(path)) continue;
@@ -41,6 +41,9 @@ export function dependencyUpdateProjects(context, trackedFiles) {
   for (const path of [...trackedFiles].sort()) {
     if (/(?:^|\/)Cargo\.toml$/u.test(path)) add("cargo", rootDirectory(path, cargoRoots));
     else if (/(?:^|\/)Package\.swift$/u.test(path)) add("swift", parent(path));
+    else if (/(?:^|\/)[^/]+\.(?:xcodeproj|xcworkspace)\/.*\/Package\.resolved$/u.test(path)) {
+      add("swift", path.slice(0, path.search(/[^/]+\.(?:xcodeproj|xcworkspace)\//u)).replace(/\/$/u, "") || ".");
+    }
     else if (/(?:^|\/)(?:settings|build)\.gradle(?:\.kts)?$/u.test(path)) add("gradle", rootDirectory(path, gradleRoots));
     else if (/(?:^|\/)pom\.xml$/u.test(path)) add("maven", parent(path));
     else if (/(?:^|\/)package\.json$/u.test(path)) {
@@ -57,7 +60,9 @@ export function dependencyUpdateProjects(context, trackedFiles) {
           owner.workspaces.some((pattern) => !pattern.startsWith("!") && matchesGlob(posix.relative(root, directory), pattern)) &&
           !owner.workspaces.some((pattern) => pattern.startsWith("!") && matchesGlob(posix.relative(root, directory), pattern.slice(1))));
         const owner = owners.sort(([a], [b]) => b.length - a.length)[0]?.[0];
-        add("npm", owner ?? directory);
+        const project = owner ?? directory;
+        const bun = ["bun.lock", "bun.lockb"].some((file) => trackedFiles.has(posix.join(project, file)));
+        add(bun ? "bun" : "npm", project);
       }
     }
     if (/^\.github\/workflows\/[^/]+\.ya?ml$/u.test(path) || /^action\.ya?ml$/u.test(path)) add("github-actions", ".");
@@ -78,9 +83,9 @@ export function renderDependencyUpdates(context, trackedFiles) {
       // Cargo supports auto or lockfile-only; auto permits manifest updates.
       lines.push("    versioning-strategy: auto");
     } else if (ecosystem === "npm") {
-      // Widening across incompatible API lines can claim support for versions
-      // the library implementation never tested.
-      lines.push("    versioning-strategy: increase");
+      // Let compatible releases update the resolved graph without raising
+      // the minimum carried by every downstream publication.
+      lines.push("    versioning-strategy: increase-if-necessary");
     }
     lines.push("    allow:", "      - dependency-type: all", "    groups:",
       "      routine:", "        applies-to: version-updates", '        patterns: ["*"]', "        update-types: [minor, patch]",

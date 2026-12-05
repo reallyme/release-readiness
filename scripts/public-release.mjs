@@ -127,7 +127,13 @@ export function readPublicRelease(context, trackedFiles, config, ciWorkflows) {
         fail(`${path} must always fail closed when the release candidate cannot be verified`);
       }
       assertGatedReleaseWorkflow(context, path, step, purpose, channel);
-      assertPublicationPrivacyWorkflow(context, path);
+      assertPublicationPrivacyWorkflow(context, path, purpose === "preflight" ? { ecosystem: name, artifacts: channel.artifacts } : undefined);
+      if (purpose === "publish" && name === "swift") {
+        const swift = context.assertWorkflowRunStep(path, "Verify published Swift dependencies", publicationDependencyCommand("swift"), channel.tagJob);
+        if (!blockingStep(swift) || swift.workingDirectory !== ".") {
+          fail(`${path} must verify the final Swift manifest unconditionally from the repository root`);
+        }
+      }
       const lastStep = purpose === "preflight" ? assertPreflightReceiptStep(context, path, step) : step;
       if (context.readText(path).split(/\r?\n/u).slice(step.index + 1, lastStep.end).some((line) =>
         new RegExp(`^ {${step.indent}}-\\s+(?!name:)`, "u").test(line))) {
@@ -163,7 +169,21 @@ export function readPublicRelease(context, trackedFiles, config, ciWorkflows) {
   return { channels, tagOwner, tagPrefix: release.tagPrefix };
 }
 
-export function assertPublicationPrivacyWorkflow(context, path) {
+const publicationDependencyCommand = (ecosystem) =>
+  `node .release-readiness/scripts/run-consumer-check.mjs --check-package-dependencies ${ecosystem} ${ecosystem === "swift" ? "Package.swift" : '"$PUBLICATION_PATH"'}`;
+const blockingStep = (step) => step?.condition === null && step.uses === null &&
+  (step.continueOnError === null || step.continueOnError === "false");
+const artifactTemplate = (name) => name?.replaceAll(/\$\{\{\s*inputs\.version\s*\}\}/gu, "{version}")
+  // The source verifier already requires github.sha to match inputs.source_sha.
+  .replaceAll(/\$\{\{\s*(?:github\.sha|inputs\.source_sha|needs\.[a-zA-Z0-9_-]+\.outputs\.release_sha)\s*\}\}/gu, "{sha}");
+
+const publicationDirectory = (directory, publication) => directory === "." ||
+  (typeof directory === "string" && manifestFile.test(directory) &&
+    // Upload resolves relative paths from the workspace. Both checks must see
+    // the same absolute paths if they run from a nested repository checkout.
+    publication.split("\n").every((line) => /^\$\{\{ (?:runner\.temp|github\.workspace) \}\}\/[^\r\n]+$/u.test(line)));
+
+export function assertPublicationPrivacyWorkflow(context, path, channel) {
   const steps = context.extractWorkflowSteps(path);
   const workflow = context.readPublicWorkflow(path);
   const command = 'node .release-readiness/scripts/repository-privacy.mjs --artifact "$PUBLICATION_PATH"';
@@ -179,6 +199,8 @@ export function assertPublicationPrivacyWorkflow(context, path) {
     }
     return lines.map((line) => line.slice(indent.length)).join("\n").trimEnd();
   };
+  const expected = new Set(channel?.artifacts ?? []);
+  const checked = new Set();
   for (const upload of steps.filter((step) => /^actions\/upload-artifact@/u.test(step.uses ?? ""))) {
     const publication = input(upload, "with", "path");
     const jobSteps = steps.filter((step) => step.job === upload.job);
@@ -189,7 +211,7 @@ export function assertPublicationPrivacyWorkflow(context, path) {
         ![command, `${command} --strip-components 1`].includes(check.run?.trim()) ||
         check.condition !== null || check.uses !== null ||
         (check.continueOnError !== null && check.continueOnError !== "false") ||
-        (check.workingDirectory !== null && check.workingDirectory !== ".")) {
+        (check.workingDirectory !== null && !publicationDirectory(check.workingDirectory, publication))) {
       context.fail(`${path} every artifact upload must immediately follow an unconditional Verify publication privacy step for its exact path`);
     }
     if (input(check, "env", "PUBLICATION_PATH") !== publication) {
@@ -198,8 +220,22 @@ export function assertPublicationPrivacyWorkflow(context, path) {
     if (workflow.value(properties(check).get("shell")) !== "bash") {
       context.fail(`${path} Verify publication privacy must use shell: bash and one explicit env block`);
     }
+    const name = artifactTemplate(input(upload, "with", "name"));
+    if (expected.has(name)) {
+      const dependencies = jobSteps[jobSteps.indexOf(upload) - 2];
+      if (checked.has(name) || input(upload, "with", "if-no-files-found") !== "error" ||
+          !blockingStep(dependencies) || dependencies.run?.trim() !== publicationDependencyCommand(channel.ecosystem) ||
+          !publicationDirectory(dependencies.workingDirectory, publication) ||
+          dependencies.workingDirectory !== (check.workingDirectory ?? ".") ||
+          workflow.value(properties(dependencies).get("shell")) !== "bash" ||
+          (channel.ecosystem !== "swift" && input(dependencies, "env", "PUBLICATION_PATH") !== publication)) {
+        context.fail(`${path} must verify published dependency metadata for the exact ${channel.ecosystem} upload before its privacy check`);
+      }
+      checked.add(name);
+    }
     context.assertWorkflowUsesStepPinnedTo(path, upload.name, "actions/upload-artifact", upload.job);
   }
+  if (checked.size !== expected.size) context.fail(`${path} must verify published dependency metadata for every declared package artifact`);
 }
 
 function assertMavenBundleEntry(context, trackedFiles) {

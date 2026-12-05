@@ -1,0 +1,230 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import assert from "node:assert/strict";
+import test from "node:test";
+import { checkDependencyMaintenance, dependencyCommand, reviewDependencyVersions } from "../scripts/dependency-maintenance.mjs";
+import { createVersionLookup, DependencyMaintenanceError } from "../scripts/dependency-versions.mjs";
+import { secondaryInventory } from "../scripts/secondary-dependencies.mjs";
+
+const npmPath = "packages/ts/package-lock.json";
+const jvmPath = "packages/kotlin/gradle.lockfile";
+const androidPath = "packages/android/gradle.lockfile";
+const swiftPath = "Package.resolved";
+const pinned = "a".repeat(40);
+const integrity = `sha512-${Buffer.alloc(64, 1).toString("base64")}`;
+const patched = "b".repeat(40);
+const auditReport = { auditReportVersion: 2, vulnerabilities: {},
+  metadata: { vulnerabilities: { info: 0, low: 0, moderate: 0, high: 0, critical: 0, total: 0 } } };
+const errorCode = (code) => (error) => error instanceof DependencyMaintenanceError && error.code === code;
+const npmDependencies = { "@reallyme/crypto": "^0.5.1" };
+
+function fixture() {
+  const files = new Map([
+    ["packages/ts/package.json", JSON.stringify({ dependencies: npmDependencies })],
+    [npmPath, JSON.stringify({ lockfileVersion: 3, packages: {
+      "": { dependencies: npmDependencies },
+      "node_modules/@reallyme/crypto": { version: "0.5.1", resolved: "https://registry.npmjs.org/@reallyme/crypto/-/crypto-0.5.1.tgz", integrity },
+      "node_modules/@reallyme/crypto/node_modules/codec-alias": {
+        name: "@reallyme/codec", version: "0.4.7", resolved: "https://registry.npmjs.org/@reallyme/codec/-/codec-0.4.7.tgz", integrity,
+      },
+    } })],
+    [jvmPath, "# generated\nme.really:crypto:0.5.1=runtimeClasspath\norg.example:runtime:3.6.2=runtimeClasspath\nempty=\n"],
+    [androidPath, "me.really:crypto-android:0.5.1=releaseRuntimeClasspath,testClasspath\norg.example:runtime:3.6.2=releaseRuntimeClasspath\n"],
+    [swiftPath, JSON.stringify({ version: 3, pins: [
+      { identity: "crypto", kind: "remoteSourceControl", location: "https://github.com/ReallyMe/crypto.git", state: { version: "0.5.1", revision: pinned } },
+      { identity: "support", kind: "remoteSourceControl", location: "https://github.com/example/support", state: { version: "1.3.1", revision: patched } },
+    ] })],
+  ]);
+  const context = { readText: (path) => files.get(path), readJson: (path) => JSON.parse(files.get(path)) };
+  const queries = [];
+  const requests = [];
+  const root = process.cwd();
+  const run = (command, args) => {
+    assert.equal(command, "npm");
+    assert.equal(args[0], "audit");
+    return { stdout: JSON.stringify(auditReport) };
+  };
+  const fetchAdvisories = async (url, opts) => {
+    assert.equal(url, "https://api.osv.dev/v1/querybatch");
+    assert.equal(opts.method, "POST");
+    assert.equal(opts.redirect, "error");
+    queries.push(...JSON.parse(opts.body).queries);
+    return Response.json({ results: JSON.parse(opts.body).queries.map(() => ({})) });
+  };
+  const lookup = async (kind, name) => {
+    requests.push([kind, name]);
+    const key = `${kind}:${name.toLowerCase()}`;
+    const stable = ({
+      "npm:@reallyme/crypto": ["0.5.1", "0.5.3", "0.6.0"],
+      "npm:@reallyme/codec": ["0.4.7", "0.4.8"],
+      "maven:me.really:crypto": ["0.5.1"],
+      "maven:me.really:crypto-android": ["0.5.1", "0.5.2"],
+      "swift:reallyme/crypto": ["0.5.1", "0.5.4", "0.6.0"],
+    })[key];
+    assert(stable, key);
+    return { stable, published: stable, ...(kind === "swift" ? { revisions: new Map([["0.5.1", pinned]]) } : {}) };
+  };
+  const check = (options = {}) => checkDependencyMaintenance({
+    context, trackedFiles: new Set(files.keys()), root, run, fetchAdvisories, lookup, ...options,
+  });
+  return { files, context, root, queries, requests, run, fetchAdvisories, check };
+}
+
+test("preflight checks each published Crypto channel independently and includes nested npm packages", async () => {
+  const { check, queries, requests, files } = fixture();
+  const original = new Map(files);
+  const result = await check();
+  assert.deepEqual(result.updates.map(({ kind, name, latest, path }) => [kind, name, latest, path]), [
+    ["npm", "@reallyme/crypto", "0.5.3", npmPath],
+    ["npm", "@reallyme/codec", "0.4.8", npmPath],
+    ["maven", "me.really:crypto-android", "0.5.2", androidPath],
+    ["swift", "ReallyMe/crypto", "0.5.4", swiftPath],
+  ]);
+  assert.equal(result.checked, 5);
+  assert.equal(requests.filter(([kind, name]) => kind === "maven" && name === "me.really:crypto").length, 1);
+  assert.equal(queries.filter((query) => query.package?.name === "org.example:runtime").length, 1);
+  assert.deepEqual(queries.filter((query) => query.commit).map(({ commit }) => commit), [pinned, patched]);
+  assert.deepEqual(queries.filter((query) => query.package?.purl).map(({ package: pkg }) => pkg.purl), [
+    "pkg:swift/github.com/reallyme/crypto@0.5.1", "pkg:swift/github.com/ReallyMe/crypto@0.5.1",
+    "pkg:swift/github.com/example/support@1.3.1",
+  ]);
+  assert.deepEqual(files, original);
+});
+
+test("channel preflight reports unrelated compatible upgrades without blocking on them", async () => {
+  const { check } = fixture();
+  const result = await check({ releaseEcosystem: "npm" });
+  assert.deepEqual(result.updates.map(({ name }) => name), ["@reallyme/crypto", "@reallyme/codec"]);
+  assert.deepEqual(result.observations.map(({ classification, name }) => [classification, name]), [
+    ["compatible-update-other-channel", "me.really:crypto-android"], ["compatible-update-other-channel", "ReallyMe/crypto"],
+  ]);
+  await assert.rejects(() => check({ releaseEcosystem: "npm", fetchAdvisories: async (_url, options) => Response.json({
+    results: JSON.parse(options.body).queries.map((query) => query.commit ? { vulns: [{ id: "GHSA-swift-issue" }] } : ({})),
+  }) }), errorCode("SECURITY_AUDIT_FAILED"));
+});
+
+test("a locally staged Gradle consumer still checks upstream libraries while its own candidate is unpublished", async () => {
+  const { files, check, queries } = fixture();
+  files.set(".github/release-readiness.json", JSON.stringify({ release: { maven: { manifests: ["packages/android/build.gradle.kts"] } } }));
+  files.set("packages/android/build.gradle.kts", 'group = "me.really"\nversion = "0.8.1"\npublishing {\n  artifactId = "jose-android"\n}\n');
+  files.set(androidPath, files.get(androidPath) + "me.really:jose-android:0.8.1=releaseRuntimeClasspath\n");
+  const result = await check();
+  assert.equal(result.updates.find(({ name }) => name === "me.really:crypto-android").latest, "0.5.2");
+  assert(queries.some(({ package: pkg }) => pkg?.name === "me.really:jose-android"));
+});
+
+test("first-party freshness never crosses a compatible boundary and validates registry presence and Swift tag identity", () => {
+  const npm = { kind: "npm", path: npmPath, name: "@reallyme/crypto", current: "0.0.3" };
+  assert.deepEqual(reviewDependencyVersions([npm], new Map([["npm:@reallyme/crypto", {
+    stable: ["0.0.3", "0.0.4", "0.1.0"], published: ["0.0.3", "0.0.4", "0.1.0"],
+  }]]), []).updates, []);
+  assert.throws(() => reviewDependencyVersions([npm], new Map([["npm:@reallyme/crypto", {
+    stable: [], published: [],
+  }]]), []), errorCode("SECONDARY_RELEASE_NOT_PUBLISHED"));
+  const swift = { kind: "swift", path: swiftPath, name: "reallyme/crypto", current: "0.5.1", revision: pinned };
+  assert.throws(() => reviewDependencyVersions([swift], new Map([["swift:reallyme/crypto", {
+    stable: ["0.5.1"], published: ["0.5.1"], revisions: new Map([["0.5.1", patched]]),
+  }]]), []), errorCode("SWIFT_RELEASE_REVISION_MISMATCH"));
+});
+
+test("secondary advisories, partial or unavailable results and changed candidate inputs fail closed", async () => {
+  const { check, files } = fixture();
+  for (const [replacement, code] of [
+    [{ vulns: [{ id: "GHSA-abcd-abcd-abcd" }] }, "SECURITY_AUDIT_FAILED"],
+    [{ next_page_token: "another-page" }, "INCOMPLETE_OSV_RESULT"],
+    [{ ignored: true }, "INVALID_OSV_RESULT"],
+    [null, "INVALID_OSV_RESULT"],
+  ]) {
+    await assert.rejects(() => check({ fetchAdvisories: async (_url, options) => Response.json({
+      results: JSON.parse(options.body).queries.map((_query, index) => index === 0 ? replacement : ({})),
+    }) }), errorCode(code));
+  }
+  await assert.rejects(() => check({ fetchAdvisories: async () => new Response("", { status: 503 }) }),
+    errorCode("DEPENDENCY_SERVICE_UNAVAILABLE"));
+  await assert.rejects(() => check({ fetchAdvisories: async (_url, options) => {
+    files.set(jvmPath, files.get(jvmPath) + "# changed\n");
+    return Response.json({ results: JSON.parse(options.body).queries.map(() => ({})) });
+  } }), errorCode("DEPENDENCY_CHECK_CHANGED_INPUTS"));
+});
+
+test("stale npm manifests and malformed Gradle lock entries fail before querying public services", async () => {
+  const { files, check } = fixture();
+  const manifest = files.get("packages/ts/package.json");
+  files.set("packages/ts/package.json", JSON.stringify({ dependencies: { "@reallyme/crypto": "^0.5.2" } }));
+  await assert.rejects(check, errorCode("NPM_LOCKFILE_MANIFEST_MISMATCH"));
+  files.set("packages/ts/package.json", manifest);
+  const lock = files.get(npmPath);
+  const invalid = JSON.parse(lock);
+  invalid.packages["node_modules/@reallyme/crypto"].version = { toString: null, valueOf: null };
+  files.set(npmPath, JSON.stringify(invalid));
+  await assert.rejects(check, errorCode("UNVERIFIED_NPM_DEPENDENCY"));
+  files.set(npmPath, lock);
+  files.set(jvmPath, "me.really:crypto:latest.release\n");
+  await assert.rejects(check, errorCode("INVALID_GRADLE_LOCKFILE"));
+});
+
+test("removing a required dependency graph cannot turn an advisory check into a clean result", async () => {
+  const { files, check } = fixture();
+  const saved = files.get(npmPath);
+  files.delete(npmPath);
+  await assert.rejects(check, errorCode("UNREVIEWED_JAVASCRIPT_PROJECT"));
+  files.set(npmPath, saved);
+  files.delete(jvmPath);
+  files.set("packages/kotlin/build.gradle.kts", 'dependencies { implementation("me.really:crypto:[0.5.1,0.6.0)") }\n');
+  await assert.rejects(check, errorCode("UNREVIEWED_GRADLE_PROJECT"));
+});
+
+test("alternate lock scan covers tracked inputs and supplies resolved first-party packages", async () => {
+  const path = "workspace/pnpm-lock.yaml";
+  const run = (command, args) => {
+    assert.equal(command, "osv-scanner");
+    assert(args.includes("--all-packages"));
+    assert.deepEqual(args.slice(-2), ["--lockfile", path]);
+    return { stdout: JSON.stringify({ results: [{ source: { path, type: "lockfile" },
+      packages: [{ package: { ecosystem: "npm", name: "@reallyme/crypto", version: "0.5.2" } }] }] }) };
+  };
+  const tracked = new Set([path]);
+  const result = await secondaryInventory({}, tracked, process.cwd(), run);
+  assert.equal(result.scannerAudits, 1);
+  assert.deepEqual(result.dependencies, [{ kind: "npm", path, name: "@reallyme/crypto", current: "0.5.2" }]);
+  await assert.rejects(() => secondaryInventory({}, tracked, process.cwd(), () => ({ stdout: '{"results":[]}' })),
+    errorCode("UNVERIFIED_OSV_SCAN"));
+});
+
+test("Maven scanner accepts same-POM transitive metadata and blocks its advisories", async () => {
+  const path = "pom.xml";
+  const direct = { source: { path, type: "lockfile" },
+    packages: [{ package: { ecosystem: "Maven", name: "me.really:crypto", version: "0.5.1" } }] };
+  const transitive = { source: { path, type: "unknown" },
+    packages: [{ package: { ecosystem: "Maven", name: "me.really:codec", version: "0.4.7" } }] };
+  const scan = (results) => secondaryInventory({}, new Set([path]), process.cwd(), () => ({ stdout: JSON.stringify({ results }) }));
+  const { dependencies } = await scan([direct, transitive]);
+  assert.deepEqual(dependencies.map(({ name }) => name), ["me.really:crypto", "me.really:codec"]);
+  await assert.rejects(() => scan([transitive]), errorCode("UNVERIFIED_OSV_SCAN"));
+  transitive.packages[0].vulnerabilities = [{ id: "GHSA-example" }];
+  await assert.rejects(() => scan([direct, transitive]), errorCode("SECURITY_AUDIT_FAILED"));
+});
+
+test("live registry adapters retain stable versions from npm, Maven Central and Swift tags separately", async () => {
+  const dependencyRun = dependencyCommand(process.cwd());
+  const run = (command, args, options) => command === "git"
+    ? { stdout: `${pinned}\trefs/tags/v0.5.1\n${patched}\trefs/tags/0.5.2\n${pinned}\trefs/tags/v0.6.0-rc.1\n` }
+    : dependencyRun(command, args, options);
+  const urls = [];
+  const lookup = createVersionLookup(run, { fetchRegistry: async (url, options) => {
+    urls.push(url);
+    assert.equal(options.redirect, "error");
+    if (url.startsWith("https://registry.npmjs.org/")) return Response.json({ name: "@reallyme/crypto", versions: {
+      "0.5.1": { version: "0.5.1" }, "0.5.2": { version: "0.5.2", deprecated: "Use the maintained build" },
+      "0.5.3": { version: "0.5.3" }, "0.5.4-rc.1": {},
+    } });
+    return new Response(`<metadata><groupId>me.really</groupId><artifactId>crypto</artifactId>
+      <versioning><versions><version>0.5.1</version><version>0.5.2-SNAPSHOT</version></versions></versioning></metadata>`);
+  } });
+  assert.deepEqual(await lookup("npm", "@reallyme/crypto"), { stable: ["0.5.1", "0.5.3"], published: ["0.5.1", "0.5.2", "0.5.3"] });
+  assert.deepEqual(await lookup("maven", "me.really:crypto"), { stable: ["0.5.1"], published: ["0.5.1"] });
+  assert.equal((await lookup("swift", "reallyme/crypto")).revisions.get("0.5.2"), patched);
+  assert.deepEqual(urls, ["https://registry.npmjs.org/%40reallyme%2Fcrypto", "https://repo.maven.apache.org/maven2/me/really/crypto/maven-metadata.xml"]);
+});

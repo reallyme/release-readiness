@@ -18,6 +18,7 @@ import {
 import { assertPublicRepoPolicy } from "./public-repo-policy.mjs";
 import { assertRepositoryPrivacy, RepositoryPrivacyError } from "./repository-privacy.mjs";
 import { checkDependencyMaintenance, checkReallyMeCargoCarets, dependencyCommand, DependencyMaintenanceError } from "./dependency-maintenance.mjs";
+import { checkDependencySources, checkPackageDependencies } from "./dependency-compatibility.mjs";
 import { assertDependencyUpdates, renderDependencyUpdates } from "./dependency-updates.mjs";
 import { assertDocumentationPolicy, DocumentationPolicyError } from "./documentation-policy.mjs";
 
@@ -29,6 +30,7 @@ const commandArguments = new Map([
   ["--check-workflows", [0]],
   ["--check-dependencies", [0, 1]],
   ["--check-dependency-updates", [0]],
+  ["--check-package-dependencies", [2]],
   ["--render-dependency-updates", [0]],
   ["--render-ci", [0]],
   ["--render-preflight-summary", [0, 1]],
@@ -116,8 +118,9 @@ if (workflowCommand !== undefined &&
   if (workflowCommand === "--render-preflight-summary") failure("use --render-preflight-summary [ECOSYSTEM]");
   failure(`${workflowCommand} must be used on its own`);
 }
-if ([undefined, "--check-dependencies", "--check-release", "--check-workflows"].includes(workflowCommand)) {
+if ([undefined, "--check-dependencies", "--check-release", "--check-workflows", "--check-package-dependencies"].includes(workflowCommand)) {
   enforceCargoCarets();
+  enforceDependencyRanges(() => checkDependencySources(repositoryContext, trackedFiles, dependencyCommand(repositoryRoot)));
 }
 if (["--check-dependency-updates", "--render-dependency-updates"].includes(workflowCommand)) {
   try {
@@ -129,6 +132,16 @@ if (["--check-dependency-updates", "--render-dependency-updates"].includes(workf
 } else if (workflowCommand === "--check-dependencies") {
   if (args.length === 2 && args[1] !== "--validate") failure("use --check-dependencies [--validate]");
   await reviewDependencies(args[1] === "--validate");
+} else if (workflowCommand === "--check-package-dependencies") {
+  const [, ecosystem, input] = args;
+  if (!["crates", "npm", "swift", "maven"].includes(ecosystem) || input.length === 0) {
+    failure("use --check-package-dependencies ECOSYSTEM PATH");
+  }
+  const result = enforceDependencyRanges(() => checkPackageDependencies({
+    context: repositoryContext, trackedFiles, root: repositoryRoot, run: dependencyCommand(repositoryRoot), ecosystem, input,
+  }));
+  if (result.native) console.log("This package contains compiled code. Rebuild and test it after changes to embedded dependencies.");
+  console.log(`Published ${ecosystem} dependency metadata passed.`);
 } else if (workflowCommand === "--render-preflight-summary") {
   const [, ecosystem] = args;
   let publishWorkflow;
@@ -160,7 +173,7 @@ if (["--check-dependency-updates", "--render-dependency-updates"].includes(workf
         mergeQueue: policy.mergeQueue, lanes: policy.ciLanes,
         requireAndroidPublication: ecosystem === "maven" && policy.hasAndroidLane,
       });
-      await reviewDependencies(false);
+      await reviewDependencies(false, ecosystem);
       writePublicPreflightReceipt(repositoryContext, { repository, ecosystem, version, tag, sha }, ci);
       writePublicReleaseOutputs(repositoryContext, { ...ci, preflightRunId: null, tagOwner });
       console.log(`Verified repository version ${version} and Required CI run ${ci.ciRunId} for ${sha}. Canonical tag owner: ${tagOwner}.`);
@@ -192,17 +205,32 @@ function enforceCargoCarets() {
     console.log(`ReallyMe Cargo caret exception: ${JSON.stringify(exception)}`);
   }
   for (const declaration of result.violations) {
-    console.error(`ReallyMe Cargo dependency requires an explicit caret: ${JSON.stringify(declaration)}`);
+    console.error(`Cargo dependency requires a compatible caret: ${JSON.stringify(declaration)}`);
   }
   if (result.violations.length !== 0) {
     failure("use explicit caret requirements or declare a scoped cargoCaretExceptions entry in .github/dependency-maintenance.json");
   }
 }
 
-async function reviewDependencies(validate) {
+function enforceDependencyRanges(check) {
   let result;
   try {
-    result = await checkDependencyMaintenance({ context: repositoryContext, trackedFiles, root: repositoryRoot, validate });
+    result = check();
+  } catch (error) {
+    const detail = error instanceof DependencyMaintenanceError
+      ? `${error.code}${error.operation === undefined ? "" : ` (${error.operation})`}` : "CHECK_FAILED";
+    failure(`dependency ranges failed: ${detail}`);
+  }
+  for (const { reason, ...exception } of result.accepted) console.log(`Dependency range exception: ${JSON.stringify(exception)}`);
+  for (const entry of result.violations) console.error(`Dependency range requires review: ${JSON.stringify(entry)}`);
+  if (result.violations.length !== 0) failure("use compatible dependency ranges or declare scoped rangeExceptions in .github/dependency-maintenance.json");
+  return result;
+}
+
+async function reviewDependencies(validate, releaseEcosystem) {
+  let result;
+  try {
+    result = await checkDependencyMaintenance({ context: repositoryContext, trackedFiles, root: repositoryRoot, validate, releaseEcosystem });
   } catch (error) {
     const detail = error instanceof DependencyMaintenanceError
       ? `${error.code}${error.operation === undefined ? "" : ` (${error.operation})`}` : "CHECK_FAILED";
@@ -213,7 +241,7 @@ async function reviewDependencies(validate) {
   for (const entry of result.observations) console.log(`Dependency constraint: ${JSON.stringify(entry)}`);
   for (const entry of result.updates) console.error(`Dependency update required: ${JSON.stringify(entry)}`);
   if (result.updates.length !== 0) failure("update dependencies or declare scoped holds in .github/dependency-maintenance.json before preflight");
-  console.log(`Dependency maintenance passed: ${result.workspaces.length} Cargo workspace(s), ${result.checked} distinct registry/tool/action checks.`);
+  console.log(`Dependency maintenance passed: ${result.workspaces.length} Cargo workspace(s), ${result.npmAudits} npm, ${result.gradleAudits} Gradle, ${result.swiftAudits} Swift and ${result.scannerAudits} additional OSV audits, ${result.checked} distinct registry/tool/action checks.`);
 }
 
 function runConsumerChecker(standardCiPaths) {

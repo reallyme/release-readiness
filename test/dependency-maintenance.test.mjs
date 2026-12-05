@@ -112,7 +112,7 @@ test("registry requests are bounded, validated and deduplicated without an offli
   } });
   const values = await Promise.all([lookup("crate", "cargo-deny"), lookup("crate", "cargo-deny")]);
   assert.equal(requests, 1);
-  assert.deepEqual(values[0], { version: "0.21.0", yanked: ["0.20.1"] });
+  assert.deepEqual(values[0], { version: "0.21.0", stable: ["0.21.0"], yanked: ["0.20.1"] });
   assert.equal((await lookup("action", "owner/project")).version, "3.2.0");
   assert.deepEqual(calls, [["git", ["ls-remote", "--tags", "https://github.com/owner/project.git"]]]);
   await assert.rejects(() => lookup("crate", "../../escape"), errorCode("INVALID_DEPENDENCY_NAME"));
@@ -163,14 +163,51 @@ test("synchronous action checks finish before any timed registry request starts"
   assert.deepEqual(lookups, [["action", "actions/checkout"], ["crate", "example"]]);
 });
 
-test("direct major upgrades require review without duplicating constrained lockfile findings", async (t) => {
+test("an incompatible registry release does not force migrating compatible library requirements", async (t) => {
   const { check } = fixture(t);
   const result = await check({ lookup: async () => ({ version: "2.0.0" }) });
-  assert.deepEqual(result.updates.map(({ kind, path, name }) => [kind, path, name]), [
+  assert.deepEqual(result.updates, []);
+  assert.deepEqual(result.observations.filter(({ classification }) => classification === "outside-declared-range").map(({ kind, path, name }) => [kind, path, name]), [
     ["requirement", "first/Cargo.toml", "example"], ["requirement", "second/Cargo.toml", "example"],
   ]);
-  assert.equal(result.observations[0].classification, "constrained");
-  assert.deepEqual(result.observations[0].parents.map(({ requirement }) => requirement), ["^1.0.0", "^1.0.0"]);
+  assert.deepEqual(result.observations.find(({ classification }) => classification === "constrained").parents.map(({ requirement }) => requirement), ["^1.0.0", "^1.0.0"]);
+});
+
+test("a hidden compatible release remains blocking and identifies a transitive exact pin", () => {
+  const dependency = { kind: "crate", path: "Cargo.lock", name: "example", current: "0.5.3", scope: "active",
+    parents: [{ name: "jose", requirement: "=0.5.3" }, { name: "ssi", requirement: "^0.5.3" }] };
+  const release = { version: "0.6.0", stable: ["0.6.0", "0.5.4", "0.5.3"] };
+  const latest = new Map([["crate:example", release]]);
+  const result = reviewDependencyVersions([dependency], latest, []);
+  assert.equal(result.updates[0].classification, "compatible-update-blocked");
+  assert.equal(result.updates[0].latest, "0.5.4");
+  assert.deepEqual(result.updates[0].constraints.map(({ name }) => name), ["jose"]);
+  assert.equal(reviewDependencyVersions([dependency], latest, [hold({ current: "0.5.3", latest: "0.5.4" })]).held.length, 1);
+  assert.equal(reviewDependencyVersions([{ ...dependency, current: "0.5.4" }], latest, []).updates.length, 0);
+  assert.equal(reviewDependencyVersions([{ ...dependency, current: "0.0.3" }],
+    new Map([["crate:example", { version: "0.0.4", stable: ["0.0.4", "0.0.3"] }]]), []).updates.length, 0);
+});
+
+test("npm advisory checks cover the tracked lockfile and fail closed on an invalid or dirty report", async (t) => {
+  const { check, root, write } = fixture(t, { rust: false });
+  write("packages/adapter/package.json", JSON.stringify({ name: "adapter", version: "1.0.0" }));
+  write("packages/adapter/package-lock.json", JSON.stringify({ lockfileVersion: 3, packages: { "": {} } }));
+  const clean = { auditReportVersion: 2, vulnerabilities: {},
+    metadata: { vulnerabilities: { info: 0, low: 0, moderate: 0, high: 0, critical: 0, total: 0 } } };
+  const execute = (result) => (command, args, options) => {
+    assert.equal(command, "npm");
+    assert.equal(args[0], "audit");
+    assert(args.includes("--package-lock-only"));
+    for (const type of ["prod", "dev", "optional", "peer"]) assert(args.includes(`--include=${type}`));
+    assert.equal(options.cwd, join(root, "packages/adapter"));
+    return { stdout: JSON.stringify(result) };
+  };
+  assert.equal((await check({ run: execute(clean) })).npmAudits, 1);
+  for (const report of [{}, { ...clean, vulnerabilities: { example: {} } }]) {
+    await assert.rejects(() => check({ run: execute(report) }), errorCode("SECURITY_AUDIT_FAILED"));
+  }
+  write("packages/adapter/npm-shrinkwrap.json", "{}");
+  await assert.rejects(() => check({ run: execute(clean) }), errorCode("AMBIGUOUS_NPM_LOCKFILE"));
 });
 
 test("lockfile-only entries remain visible and receive non-waivable yanked and vulnerability checks", async (t) => {

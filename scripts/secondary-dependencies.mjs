@@ -1,0 +1,279 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { devNull } from "node:os";
+import { isAbsolute, posix, relative, resolve } from "node:path";
+import {
+  dependencyJson, mavenPackageName, npmPackageName, readDependencyResponse, record, reject, validStableVersion,
+} from "./dependency-versions.mjs";
+import { dependencyUpdateProjects } from "./dependency-updates.mjs";
+
+const npmLock = /(?:^|\/)(?:package-lock|npm-shrinkwrap)\.json$/u;
+const gradleLock = /(?:^|\/)(?:(?:buildscript-)?gradle\.lockfile|gradle\/dependency-locks\/[^/]+\.lockfile)$/u;
+const swiftLock = /(?:^|\/)Package\.resolved$/u;
+const scannerInput = /(?:^|\/)(?:pom\.xml|pnpm-lock\.yaml|yarn\.lock|bun\.lock)$/u;
+const versionText = /^[A-Za-z0-9][-A-Za-z0-9_.+]{0,255}$/u;
+const revision = /^[a-f0-9]{40}$/u;
+const workflowAdvisoryId = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u;
+const npmDependencyPath = /(?:^|\/)node_modules\/((?:@[^/]+\/)?[^/]+)$/u;
+const releaseConfig = ".github/release-readiness.json";
+const dependencySections = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
+const getJson = (result, operation) => dependencyJson(result.stdout, operation);
+
+export const secondaryDependencyInput = (path) => npmLock.test(path) || gradleLock.test(path) ||
+  swiftLock.test(path) || scannerInput.test(path);
+
+const hasVersions = (value) => typeof value === "string" && !/[\r\n]/u.test(value) && versionText.test(value);
+const firstParty = {
+  npm: (name) => name.startsWith("@reallyme/"),
+  maven: (name) => name.startsWith("me.really:") || name.startsWith("me.really."),
+  swift: (name) => name.toLowerCase().startsWith("reallyme/"),
+};
+
+function addRelease(dependencies, entry) {
+  if (!firstParty[entry.kind](entry.name)) return;
+  if (!validStableVersion(entry.current)) reject("UNSTABLE_SECONDARY_DEPENDENCY", entry.path);
+  dependencies.push(entry);
+}
+
+function validateNpmRegistryEntry(entry, name, path) {
+  if (!validStableVersion(entry.version)) reject("UNVERIFIED_NPM_DEPENDENCY", path);
+  const tarball = name.split("/").at(-1);
+  const expected = `https://registry.npmjs.org/${name}/-/${tarball}-${entry.version}.tgz`;
+  if (typeof entry.integrity !== "string" ||
+      !/^sha512-[A-Za-z0-9+/]{86}==$/u.test(entry.integrity) ||
+      /[\r\n]/u.test(entry.integrity) || entry.resolved !== expected) {
+    reject("UNVERIFIED_NPM_DEPENDENCY", path);
+  }
+}
+
+function auditNpmLocks(context, trackedFiles, paths, root, run, dependencies) {
+  const directories = new Set();
+  for (const path of paths) {
+    const directory = posix.dirname(path);
+    if (directories.has(directory) || !trackedFiles.has(posix.join(directory, "package.json"))) {
+      reject("AMBIGUOUS_NPM_LOCKFILE", path);
+    }
+    directories.add(directory);
+  }
+  for (const path of paths) {
+    const directory = posix.dirname(path);
+    const pkg = context.readJson(posix.join(directory, "package.json"));
+    const lock = context.readJson(path);
+    if (!record(lock) || ![2, 3].includes(lock.lockfileVersion) ||
+        !record(lock.packages) || !record(lock.packages[""]) || !record(pkg)) reject("INVALID_NPM_LOCKFILE", path);
+    for (const [key, entry] of Object.entries(lock.packages)) {
+      if (key === "") continue;
+      if (!record(entry) || (entry.link !== undefined && typeof entry.link !== "boolean")) reject("INVALID_NPM_LOCKFILE", path);
+      const module = npmDependencyPath.exec(key)?.[1];
+      if (module === undefined || entry.link === true) continue;
+      const name = entry.name ?? module;
+      if (typeof name !== "string" || !npmPackageName.test(name)) reject("INVALID_NPM_LOCKFILE", path);
+      if (firstParty.npm(name)) validateNpmRegistryEntry(entry, name, path);
+      addRelease(dependencies, { kind: "npm", path, name, current: entry.version });
+    }
+    // A stale root manifest can change a dependency without changing the graph
+    // handed to npm audit. Verify both agree even when the advisory report is clean.
+    const sorted = (value) => JSON.stringify(Object.entries(value ?? {}).sort(([left], [right]) => left.localeCompare(right)));
+    if (dependencySections.some((section) =>
+      (pkg[section] !== undefined && !record(pkg[section])) ||
+      (lock.packages[""][section] !== undefined && !record(lock.packages[""][section])) ||
+      sorted(pkg[section]) !== sorted(lock.packages[""][section]))) reject("NPM_LOCKFILE_MANIFEST_MISMATCH", path);
+    const workspaces = pkg.workspaces === undefined ? ["--workspaces=false"] : ["--workspaces", "--include-workspace-root"];
+    const result = getJson(run("npm", ["audit", "--json", "--audit-level=info", "--package-lock-only",
+      "--include=prod", "--include=dev", "--include=optional", "--include=peer", "--ignore-scripts", ...workspaces],
+    { cwd: resolve(root, directory), operation: "NPM_AUDIT" }), "NPM_AUDIT");
+    if (!record(result) || result.auditReportVersion !== 2 || !record(result.vulnerabilities) ||
+        Object.keys(result.vulnerabilities).length !== 0 || !record(result.metadata?.vulnerabilities) ||
+        !["info", "low", "moderate", "high", "critical", "total"].every((level) => result.metadata.vulnerabilities[level] === 0)) {
+      reject("SECURITY_AUDIT_FAILED", "NPM_AUDIT");
+    }
+  }
+}
+
+function localMavenPublications(context, trackedFiles) {
+  if (!trackedFiles.has(releaseConfig)) return new Set();
+  const manifests = context.readJson(releaseConfig)?.release?.maven?.manifests;
+  if (manifests === undefined) return new Set();
+  if (!Array.isArray(manifests)) reject("INVALID_MAVEN_RELEASE_MANIFESTS");
+  const publications = new Set();
+  for (const path of manifests) {
+    if (typeof path !== "string" || !trackedFiles.has(path) || !/(?:^|\/)build\.gradle\.kts$/u.test(path)) {
+      reject("INVALID_MAVEN_RELEASE_MANIFESTS");
+    }
+    const build = context.readText(path);
+    const groups = [...build.matchAll(/^group\s*=\s*"([A-Za-z0-9_.-]+)"[ \t]*(?:\/\/[^\r\n]*)?$/gmu)];
+    const versions = [...build.matchAll(/^version\s*=\s*"([^"\r\n]+)"[ \t]*(?:\/\/[^\r\n]*)?$/gmu)];
+    if (groups.length !== 1 || versions.length !== 1 || !validStableVersion(versions[0][1])) continue;
+    for (const match of build.matchAll(/^[ \t]+artifactId\s*=\s*"([A-Za-z0-9_.-]+)"[ \t]*(?:\/\/[^\r\n]*)?$/gmu)) {
+      publications.add(`${groups[0][1]}:${match[1]}:${versions[0][1]}`);
+    }
+  }
+  return publications;
+}
+
+function inventoryGradle(text, path, dependencies, queries, publications) {
+  const seen = new Set();
+  const legacy = path.includes("/dependency-locks/");
+  for (const line of text.split(/\r?\n/u)) {
+    if (line === "" || line.startsWith("#")) continue;
+    const marker = line.indexOf("=");
+    if (!legacy && (marker < 0 || !/^[A-Za-z0-9_.:,\-]*$/u.test(line.slice(marker + 1)))) {
+      reject("INVALID_GRADLE_LOCKFILE", path);
+    }
+    const coordinate = legacy ? line : line.slice(0, marker);
+    if (coordinate === "empty") continue;
+    const separator = coordinate.lastIndexOf(":");
+    const name = coordinate.slice(0, separator);
+    const current = coordinate.slice(separator + 1);
+    if (!mavenPackageName.test(name) || !hasVersions(current) || seen.has(coordinate) ||
+        (!legacy && marker === line.length - 1)) reject("INVALID_GRADLE_LOCKFILE", path);
+    seen.add(coordinate);
+    // The consumer smoke test can lock an artifact built from this candidate
+    // before publication. Its upstream dependencies still use Central's graph.
+    if (!publications.has(coordinate)) addRelease(dependencies, { kind: "maven", path, name, current });
+    queries.push({ path, query: { package: { ecosystem: "Maven", name }, version: current } });
+  }
+}
+
+function githubRepository(location) {
+  if (typeof location !== "string" || location.length > 2048) return undefined;
+  return /^https:\/\/github\.com\/([A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/iu.exec(location)?.[1];
+}
+
+function inventorySwift(lock, path, dependencies, queries) {
+  if (!record(lock) || ![1, 2, 3].includes(lock.version)) reject("INVALID_SWIFT_LOCKFILE", path);
+  const pins = lock.version === 1 ? lock.object?.pins : lock.pins;
+  if (!Array.isArray(pins)) reject("INVALID_SWIFT_LOCKFILE", path);
+  const seen = new Set();
+  for (const pin of pins) {
+    if (!record(pin) || !record(pin.state) || typeof pin.state.revision !== "string" ||
+        !revision.test(pin.state.revision) || /[\r\n]/u.test(pin.state.revision)) reject("UNSUPPORTED_SWIFT_LOCK_PIN", path);
+    const identity = lock.version === 1 ? pin.package : pin.identity;
+    const location = lock.version === 1 ? pin.repositoryURL : pin.location;
+    if (typeof identity !== "string" || !versionText.test(identity) || seen.has(identity.toLowerCase()) ||
+        typeof location !== "string" || location.length > 2048 || /[\x00-\x20\x7f]/u.test(location) ||
+        (lock.version !== 1 && pin.kind !== "remoteSourceControl")) reject("UNSUPPORTED_SWIFT_LOCK_PIN", path);
+    seen.add(identity.toLowerCase());
+    queries.push({ path, query: { commit: pin.state.revision } });
+    const name = githubRepository(location);
+    if (name === undefined) continue;
+    if (hasVersions(pin.state.version)) {
+      // Some Swift advisories describe version ranges without commit ranges.
+      // The Swift package URL lets OSV match those as well as Git advisories.
+      for (const identity of new Set([name.toLowerCase(), name])) {
+        queries.push({ path, query: { package: { purl: `pkg:swift/github.com/${identity}@${pin.state.version}` } } });
+      }
+    }
+    addRelease(dependencies, { kind: "swift", path, name, current: pin.state.version, revision: pin.state.revision });
+  }
+}
+
+function checkScannerInventory(paths, root, run, dependencies) {
+  for (const path of paths) {
+    // An explicit empty config prevents a project-local ignore from changing
+    // the release's security result. Pass one input at a time to bind the report
+    // to its requested lock or Maven project's resolved graph.
+    const operation = "OSV_SCANNER";
+    const result = getJson(run("osv-scanner", ["scan", "source", "--config", devNull, "--all-packages", "--format", "json",
+      "--lockfile", path], { timeout: 300_000, operation }), operation);
+    if (!record(result) || !Array.isArray(result.results) || result.results.length === 0) reject("UNVERIFIED_OSV_SCAN", path);
+    const kind = path.endsWith("pom.xml") ? "maven" : "npm";
+    let covered = false;
+    for (const source of result.results) {
+      if (!record(source) || !record(source.source) || typeof source.source.path !== "string" ||
+          !Array.isArray(source.packages)) reject("UNVERIFIED_OSV_SCAN", path);
+      // The Maven resolver reports direct and enriched transitive inventories
+      // under the same POM, with distinct source types in the scanner schema.
+      if (source.source.type !== "lockfile" && (kind !== "maven" || source.source.type !== "unknown")) {
+        reject("UNVERIFIED_OSV_SCAN", path);
+      }
+      const sourcePath = isAbsolute(source.source.path) ? relative(root, source.source.path) : source.source.path;
+      if (sourcePath.replaceAll("\\", "/").replace(/^\.\//u, "") !== path) reject("UNVERIFIED_OSV_SCAN", path);
+      for (const entry of source.packages) {
+        if (!record(entry) || !record(entry.package) ||
+            (entry.vulnerabilities !== undefined && !Array.isArray(entry.vulnerabilities))) reject("UNVERIFIED_OSV_SCAN", path);
+        if (entry.vulnerabilities?.length) reject("SECURITY_AUDIT_FAILED", path);
+        const { ecosystem, name, version } = entry.package;
+        if (typeof name !== "string" || !hasVersions(version) || (kind === "maven"
+          ? ecosystem !== "Maven" || !mavenPackageName.test(name) : ecosystem !== "npm" || !npmPackageName.test(name))) {
+          reject("UNVERIFIED_OSV_SCAN", path);
+        }
+        covered ||= source.source.type === "lockfile";
+        addRelease(dependencies, { kind, path, name, current: version });
+      }
+    }
+    if (!covered) reject("UNVERIFIED_OSV_SCAN", path);
+  }
+}
+
+async function auditResolvedPackages(entries, fetchAdvisories) {
+  const distinct = [...new Map(entries.map((entry) => [JSON.stringify(entry.query), entry])).values()];
+  for (let offset = 0; offset < distinct.length; offset += 100) {
+    const batch = distinct.slice(offset, offset + 100);
+    const operation = "OSV_QUERY_BATCH";
+    const data = dependencyJson(await readDependencyResponse(fetchAdvisories, "https://api.osv.dev/v1/querybatch", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ queries: batch.map(({ query }) => query) }),
+    }, operation), operation);
+    if (!record(data) || !Array.isArray(data.results) || data.results.length !== batch.length) reject("INVALID_OSV_RESULT", operation);
+    for (const [index, result] of data.results.entries()) {
+      if (!record(result) || Object.keys(result).some((key) => !["vulns", "next_page_token"].includes(key)) ||
+          (Object.hasOwn(result, "vulns") && (!Array.isArray(result.vulns) ||
+            result.vulns.some((entry) => !record(entry) || typeof entry.id !== "string" ||
+              !workflowAdvisoryId.test(entry.id) || /[\r\n]/u.test(entry.id))))) reject("INVALID_OSV_RESULT", operation);
+      if (result.vulns?.length) {
+        reject("SECURITY_AUDIT_FAILED", JSON.stringify({ path: batch[index].path, ids: result.vulns.map(({ id }) => id) }));
+      }
+      // A partial clean result does not establish that a lock entry is clean.
+      if (Object.hasOwn(result, "next_page_token")) reject("INCOMPLETE_OSV_RESULT", operation);
+    }
+  }
+}
+
+function checkResolutionCoverage(context, trackedFiles, npm, gradle, scanner) {
+  const projects = dependencyUpdateProjects(context, trackedFiles);
+  const javascriptLocks = new Set([...npm, ...scanner.filter((path) => !path.endsWith("pom.xml"))].map(posix.dirname));
+  for (const ecosystem of ["npm", "bun"]) {
+    for (const directory of projects.get(ecosystem) ?? []) {
+      const project = directory.slice(1) || ".";
+      let owner = project;
+      while (owner !== "." && !trackedFiles.has(posix.join(owner, "pnpm-workspace.yaml"))) owner = posix.dirname(owner);
+      if (!javascriptLocks.has(project) && !(trackedFiles.has(posix.join(owner, "pnpm-workspace.yaml")) &&
+          javascriptLocks.has(owner))) reject("UNREVIEWED_JAVASCRIPT_PROJECT", project);
+    }
+  }
+  const runtimeLocks = gradle.filter((path) => !path.endsWith("buildscript-gradle.lockfile"));
+  for (const directory of projects.get("gradle") ?? []) {
+    const project = directory.slice(1) || ".";
+    const inProject = (path) => project === "." || path.startsWith(`${project}/`);
+    if (runtimeLocks.some(inProject)) continue;
+    // A settings-only or no-dependency project does not have a graph to lock.
+    // Dependencies declared by executable build logic still need native CI
+    // verification because a textual policy cannot evaluate Gradle's model.
+    if ([...trackedFiles].some((path) => inProject(path) && /(?:^|\/)build\.gradle(?:\.kts)?$/u.test(path) &&
+        /\b(?:dependencies|dependencyLocking)\s*\{/u.test(context.readText(path)))) reject("UNREVIEWED_GRADLE_PROJECT", project);
+  }
+}
+
+export async function secondaryInventory(context, trackedFiles, root, run, fetchAdvisories = fetch) {
+  const paths = [...trackedFiles].filter(secondaryDependencyInput).sort();
+  const npm = paths.filter((path) => npmLock.test(path));
+  const gradle = paths.filter((path) => gradleLock.test(path));
+  const swift = paths.filter((path) => swiftLock.test(path));
+  const scanner = paths.filter((path) => scannerInput.test(path));
+  const dependencies = [];
+  const queries = [];
+  checkResolutionCoverage(context, trackedFiles, npm, gradle, scanner);
+  auditNpmLocks(context, trackedFiles, npm, root, run, dependencies);
+  const publications = gradle.length === 0 ? new Set() : localMavenPublications(context, trackedFiles);
+  for (const path of gradle) inventoryGradle(context.readText(path), path, dependencies, queries, publications);
+  for (const path of swift) inventorySwift(context.readJson(path), path, dependencies, queries);
+  checkScannerInventory(scanner, root, run, dependencies);
+  await auditResolvedPackages(queries, fetchAdvisories);
+  const unique = new Map(dependencies.map((entry) => [JSON.stringify(entry), entry]));
+  return { dependencies: [...unique.values()], npmAudits: npm.length, gradleAudits: gradle.length,
+    swiftAudits: swift.length, scannerAudits: scanner.length };
+}

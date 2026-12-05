@@ -35,7 +35,7 @@ const repositoryPolicy = {
   generatedFreshnessMode,
   releasePackage: {
     scriptPath: "scripts/check_release_readiness.mjs",
-    version: "0.9.14",
+    version: "0.9.15",
   },
   workflowActions: {},
   nodeWorkflows: { nodeVersion: "26" },
@@ -94,9 +94,6 @@ const repositoryPolicy = {
   //   forbiddenPaths: [],
   //   requireReleaseReadiness: true,
   // },
-  cargoMetadata: {
-    reallyMeLatestStableDependencies: true,
-  },
   rustSource: {
     // Govern every tracked Rust source file, including conformance, fuzz,
     // examples, bindings, and workspace crates.

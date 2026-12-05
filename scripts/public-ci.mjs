@@ -43,6 +43,7 @@ const matchesPathRule = (path, rule) => rule.endsWith("/") ? path.startsWith(rul
 
 const checkoutAttributes = /(?:^|\/)\.gitattributes$/u;
 const formalBuildInput = /(?:^|\/)(?:Cargo\.(?:toml|lock)|rust-toolchain(?:\.toml)?|\.cargo\/config(?:\.toml)?)$/u;
+const dependencyInput = /(?:^|\/)(?:Cargo\.(?:toml|lock)|\.cargo\/config(?:\.toml)?|Package(?:@swift-[^/]+)?\.swift|Package\.resolved|project\.pbxproj|package(?:-lock)?\.json|npm-shrinkwrap\.json|pnpm-(?:lock|workspace)\.yaml|yarn\.lock|bun\.lockb?|pom\.xml|[^/]+\.gradle(?:\.kts)?|[^/]*gradle\.lockfile|gradle\/dependency-locks\/[^/]+\.lockfile|[^/]+\.versions\.toml|verification-metadata\.xml|verification-keyring\.(?:keys|gpg))$/u;
 const fuzzWorkspaceInputs = ["fuzz/Cargo.toml", "fuzz/Cargo.lock"];
 
 // The planner runs against Git's NUL-delimited names. Comparing both trees
@@ -74,13 +75,13 @@ else
   echo "::notice::No reliable diff baseline. Running all CI lanes."
   printf '%s\\n' null >"$changed_file"
 fi
-lanes=$(jq -cen --argjson rules "$LANE_PATHS" --argjson shared "$SHARED_PATHS" --arg attributes "$CHECKOUT_ATTRIBUTES" --arg formal "$FORMAL_BUILD_INPUT" --slurpfile changes "$changed_file" '
+lanes=$(jq -cen --argjson rules "$LANE_PATHS" --argjson shared "$SHARED_PATHS" --arg attributes "$CHECKOUT_ATTRIBUTES" --arg formal "$FORMAL_BUILD_INPUT" --arg dependencies "$DEPENDENCY_INPUT" --slurpfile changes "$changed_file" '
   def includes_path($path):
     any(.[]; . as $rule | if endswith("/") then $path | startswith($rule) else . == $path end);
   $changes[0] as $changed | $rules | with_entries(.key as $lane | .value |= (. as $paths |
     $changed == null or ($paths | length == 0) or any($changed[];
       . as $path | ($shared | includes_path($path)) or ($paths | includes_path($path)) or ($path | test($attributes)) or
-      ($lane == "formal" and ($path | test($formal))))))
+      (if $lane == "formal" then ($path | test($formal)) else ($path | test($dependencies)) end))))
 ')
 echo "lanes=$lanes" >>"$GITHUB_OUTPUT"`;
 
@@ -343,6 +344,7 @@ export function renderPublicCi(lanes, { mergeQueue = false } = {}) {
           SHARED_PATHS: '${JSON.stringify(sharedPaths)}'
           CHECKOUT_ATTRIBUTES: '${checkoutAttributes.source}'
           FORMAL_BUILD_INPUT: '${formalBuildInput.source}'
+          DEPENDENCY_INPUT: '${dependencyInput.source}'
         run: |
 ${indent(scopeScript)}
 
@@ -423,6 +425,6 @@ export function describeCiLanes(lanes) {
       sharedPaths.some((rule) => matchesPathRule(path, rule)) ||
       paths.some((rule) => matchesPathRule(path, rule)) ||
       checkoutAttributes.test(path) ||
-      (name === "formal" && formalBuildInput.test(path))),
+      (name === "formal" ? formalBuildInput : dependencyInput).test(path)),
   }));
 }

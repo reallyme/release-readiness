@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { fileURLToPath } from "node:url";
+
 export const stableVersion = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
 const prereleaseIdentifier = "(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)";
 export const crateVersion = new RegExp(
@@ -11,6 +13,9 @@ export const actionVersion = /^(0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){0,2}$/u;
 const sha = /^[a-f0-9]{40}$/u;
 const crateName = /^[A-Za-z0-9_-]+$/u;
 const actionName = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u;
+export const npmPackageName = /^(?:@[a-z0-9][a-z0-9_.-]*\/)?[a-z0-9][a-z0-9_.-]*$/u;
+export const mavenPackageName = /^[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_][A-Za-z0-9_-]*)*:[A-Za-z0-9_][A-Za-z0-9_.-]*$/u;
+export const secondaryKinds = ["npm", "maven", "swift"];
 const maxResponseBytes = 16_777_216;
 
 export class DependencyMaintenanceError extends Error {
@@ -24,6 +29,44 @@ export class DependencyMaintenanceError extends Error {
 
 export const reject = (code, operation) => { throw new DependencyMaintenanceError(code, operation); };
 export const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+export const validStableVersion = (value) => typeof value === "string" && value.length <= 256 &&
+  !/[\r\n]/u.test(value) && stableVersion.test(value);
+
+export function latestCompatibleVersion(current, releases) {
+  if (!validStableVersion(current) || !Array.isArray(releases) || releases.some((version) => !validStableVersion(version))) {
+    reject("INVALID_RELEASE_INVENTORY");
+  }
+  const line = (version) => {
+    const [major, minor, patch] = version.split("+", 1)[0].split(".");
+    if (major !== "0") return major;
+    return minor !== "0" ? `0.${minor}` : `0.0.${patch}`;
+  };
+  const expected = line(current);
+  return releases.reduce((latest, version) =>
+    line(version) === expected && compareVersions(version, latest) > 0 ? version : latest, current);
+}
+
+export async function readDependencyResponse(request, url, options, operation) {
+  try {
+    const response = await request(url, { ...options, redirect: "error", signal: AbortSignal.timeout(30_000) });
+    if (!response.ok || response.body === null) reject("DEPENDENCY_SERVICE_UNAVAILABLE", operation);
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of response.body) {
+      size += chunk.byteLength;
+      if (size > maxResponseBytes) reject("DEPENDENCY_SERVICE_RESPONSE_TOO_LARGE", operation);
+      chunks.push(Buffer.from(chunk));
+    }
+    return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
+  } catch (error) {
+    if (error instanceof DependencyMaintenanceError) throw error;
+    reject("DEPENDENCY_SERVICE_UNAVAILABLE", operation);
+  }
+}
+
+export function dependencyJson(source, operation) {
+  try { return JSON.parse(source); } catch { reject("INVALID_DEPENDENCY_JSON", operation); }
+}
 
 export function gitDependency(source, path) {
   let url;
@@ -65,7 +108,8 @@ function compareActionVersions(left, right) {
 
 // Tags include projects that publish stable versions without creating GitHub
 // releases. A single advertisement also avoids paginating thousands of tags.
-export function selectStableAction(output, { allowPartial = true } = {}) {
+function stableTaggedReleases(output, allowPartial) {
+  if (typeof output !== "string") reject("INVALID_ACTION_TAGS");
   const refs = new Map();
   for (const line of output.trim().split(/\r?\n/u)) {
     const match = /^([a-f0-9]{40})\trefs\/tags\/(v?(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){0,2})(\^\{\})?$/u.exec(line);
@@ -76,9 +120,13 @@ export function selectStableAction(output, { allowPartial = true } = {}) {
     entry[field] = match[1];
     refs.set(match[2], entry);
   }
-  const versions = [...refs].filter(([, entry]) => entry.object !== undefined)
+  return [...refs].filter(([, entry]) => entry.object !== undefined)
     .map(([tag, entry]) => ({ version: tag.replace(/^v/u, ""), sha: entry.commit ?? entry.object }))
     .filter((entry) => allowPartial || stableVersion.test(entry.version));
+}
+
+export function selectStableAction(output, { allowPartial = true } = {}) {
+  const versions = stableTaggedReleases(output, allowPartial);
   if (versions.length === 0) reject("NO_STABLE_ACTION_RELEASE");
   // Major/minor aliases are valid action releases. Prefer the more precise
   // tag at the same version so a moving alias cannot override a full release.
@@ -92,13 +140,57 @@ export function selectStableAction(output, { allowPartial = true } = {}) {
 export function createVersionLookup(run, { fetchRegistry = fetch } = {}) {
   const requests = new Map();
   return async (kind, name) => {
-    if (!["crate", "action", "git"].includes(kind)) reject("INVALID_DEPENDENCY_KIND");
-    if (!(kind === "crate" ? crateName : actionName).test(name)) reject("INVALID_DEPENDENCY_NAME");
+    if (!["crate", "action", "git", ...secondaryKinds].includes(kind)) reject("INVALID_DEPENDENCY_KIND");
+    const pattern = { crate: crateName, npm: npmPackageName, maven: mavenPackageName }[kind] ?? actionName;
+    if (typeof name !== "string" || name.length > 256 || /[\x00-\x20\x7f]/u.test(name) || !pattern.test(name)) reject("INVALID_DEPENDENCY_NAME");
     const key = `${kind}:${name.toLowerCase()}`;
     if (!requests.has(key)) {
       requests.set(key, (async () => {
+        if (kind === "npm") {
+          const operation = "NPM_REGISTRY";
+          const data = dependencyJson(await readDependencyResponse(fetchRegistry, `https://registry.npmjs.org/${encodeURIComponent(name)}`, {
+            headers: { accept: "application/vnd.npm.install-v1+json" },
+          }, operation), operation);
+          if (!record(data) || data.name !== name || !record(data.versions)) reject("INVALID_NPM_REGISTRY_RESPONSE");
+          const stable = [];
+          const published = [];
+          for (const [version, entry] of Object.entries(data.versions)) {
+            if (!validStableVersion(version)) continue;
+            if (!record(entry) || entry.version !== version || (entry.deprecated !== undefined && typeof entry.deprecated !== "string")) {
+              reject("INVALID_NPM_REGISTRY_RESPONSE");
+            }
+            published.push(version);
+            if (!entry.deprecated) stable.push(version);
+          }
+          if (published.length === 0) reject("INVALID_NPM_REGISTRY_RESPONSE");
+          return { stable, published };
+        }
+        if (kind === "maven") {
+          const [group, artifact] = name.split(":");
+          const operation = "MAVEN_CENTRAL";
+          const input = await readDependencyResponse(fetchRegistry,
+            `https://repo.maven.apache.org/maven2/${group.replaceAll(".", "/")}/${artifact}/maven-metadata.xml`, {}, operation);
+          const parser = fileURLToPath(new URL("./dependency-metadata.py", import.meta.url));
+          const data = dependencyJson(run("python3", ["-I", parser, "--registry-versions", name], { input, operation }).stdout, operation);
+          if (!Array.isArray(data) || data.length === 0 || data.some((version) => typeof version !== "string")) {
+            reject("INVALID_MAVEN_REGISTRY_RESPONSE");
+          }
+          const stable = data.filter(validStableVersion);
+          if (stable.length === 0 || new Set(stable).size !== stable.length) reject("INVALID_MAVEN_REGISTRY_RESPONSE");
+          return { stable, published: stable };
+        }
         if (kind !== "crate") {
           const result = run("git", ["ls-remote", "--tags", `https://github.com/${name}.git`]);
+          if (kind === "swift") {
+            const releases = new Map();
+            for (const { version, sha } of stableTaggedReleases(result.stdout, false)) {
+              if (releases.has(version) && releases.get(version) !== sha) reject("AMBIGUOUS_SWIFT_RELEASE");
+              releases.set(version, sha);
+            }
+            if (releases.size === 0) reject("NO_STABLE_SWIFT_RELEASE");
+            const stable = [...releases.keys()];
+            return { stable, published: stable, revisions: releases };
+          }
           return selectStableAction(result.stdout, { allowPartial: kind === "action" });
         }
         let response;
@@ -117,7 +209,8 @@ export function createVersionLookup(run, { fetchRegistry = fetch } = {}) {
           }
           const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
           const version = selectStableCrate(data);
-          return { version, yanked: data.versions.filter((entry) => entry.yanked).map((entry) => entry.num) };
+          return { version, stable: data.versions.filter((entry) => !entry.yanked && stableVersion.test(entry.num)).map((entry) => entry.num),
+            yanked: data.versions.filter((entry) => entry.yanked).map((entry) => entry.num) };
         } catch (error) {
           if (error instanceof DependencyMaintenanceError) throw error;
           reject("CRATE_REGISTRY_UNAVAILABLE");
@@ -263,9 +356,10 @@ export function workflowDependencies(context, path, { trackedFiles } = {}) {
 }
 
 export function validDependency(value) {
-  if (!record(value) || !["crate", "requirement", "git", "action", "action-version", "cargo-resolution"].includes(value.kind) ||
+  if (!record(value) || !["crate", "requirement", "git", "action", "action-version", "cargo-resolution", ...secondaryKinds].includes(value.kind) ||
       typeof value.name !== "string" || typeof value.current !== "string" || value.current.length > 256) return false;
-  const name = ["crate", "requirement", "cargo-resolution"].includes(value.kind) ? crateName : actionName;
+  const name = { npm: npmPackageName, maven: mavenPackageName }[value.kind] ??
+    (["crate", "requirement", "cargo-resolution"].includes(value.kind) ? crateName : actionName);
   if (!name.test(value.name)) return false;
   if (value.kind === "cargo-resolution") {
     return value.name === "workspace" && /^[a-f0-9]{64}$/u.test(value.current) && /^[a-f0-9]{64}$/u.test(value.latest ?? "");

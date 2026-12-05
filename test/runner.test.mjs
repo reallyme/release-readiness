@@ -101,7 +101,7 @@ const reusableHeader = (job) => `on:
       verified_sha:
         value: \${{ jobs.${job}.outputs.verified_sha }}
 `;
-const releaseWorkflow = (ecosystem, phase, tagOwner = false) => {
+const releaseWorkflow = (ecosystem, phase, tagOwner = false, artifact = ecosystem) => {
   const upload = phase === "preflight" ? `      - name: Verify publication privacy
         shell: bash
         env:
@@ -124,6 +124,23 @@ const releaseWorkflow = (ecosystem, phase, tagOwner = false) => {
     steps:
       - name: Prepare package
         run: echo prepare
+      - name: Verify published dependency metadata
+        shell: bash
+        working-directory: .
+        env:
+          PUBLICATION_PATH: build/packages
+        run: node .release-readiness/scripts/run-consumer-check.mjs --check-package-dependencies ${ecosystem} "$PUBLICATION_PATH"
+      - name: Verify publication privacy
+        shell: bash
+        env:
+          PUBLICATION_PATH: build/packages
+        run: node .release-readiness/scripts/repository-privacy.mjs --artifact "$PUBLICATION_PATH"
+      - name: Upload checked package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${artifact}
+          path: build/packages
+          if-no-files-found: error
 ` : `  publish:
     needs: [verify]
     runs-on: ubuntu-24.04
@@ -555,7 +572,13 @@ test("release command binds versions, workflow identity and GitHub preflight evi
   const mavenPublish = "kotlin-android-package-release.yml";
   mkdirSync(join(root, ".github/workflows"), { recursive: true });
   writeFileSync(join(root, claPath), claTemplate);
-  writeFileSync(join(root, "package.json"), JSON.stringify({ name: "example", version }));
+  const dependencies = { "@reallyme/crypto": "^0.5.1" };
+  writeFileSync(join(root, "package.json"), JSON.stringify({ name: "example", version, dependencies }));
+  writeFileSync(join(root, "package-lock.json"), JSON.stringify({ name: "example", version, lockfileVersion: 3, packages: {
+    "": { name: "example", version, dependencies },
+    "node_modules/@reallyme/crypto": { version: "0.5.1", resolved: "https://registry.npmjs.org/@reallyme/crypto/-/crypto-0.5.1.tgz",
+      integrity: `sha512-${Buffer.alloc(64, 1).toString("base64")}` },
+  } }));
   writeFileSync(join(root, "build.gradle.kts"), `version = "${version}"\n`);
   writeFileSync(join(root, mavenBundlePath), mavenBundleFixture, { mode: 0o755 });
   writeFileSync(join(root, ".github/workflows/android.yml"), `${reusableHeader("verify")}jobs:
@@ -568,7 +591,7 @@ test("release command binds versions, workflow identity and GitHub preflight evi
     ["npm", "preflight", preflight], ["npm", "publish", publish],
     ["maven", "preflight", mavenPreflight], ["maven", "publish", mavenPublish],
   ]) {
-    writeFileSync(join(root, ".github/workflows", workflow), releaseWorkflow(ecosystem, phase));
+    writeFileSync(join(root, ".github/workflows", workflow), releaseWorkflow(ecosystem, phase, false, ecosystem === "npm" ? "npm-${{ inputs.version }}-${{ inputs.source_sha }}" : ecosystem));
   }
   stageFiles(root, ".");
   installStandardCi(root, {
@@ -583,6 +606,17 @@ test("release command binds versions, workflow identity and GitHub preflight evi
   assert.equal(commit.status, 0, commit.stderr);
   const sha = spawnSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).stdout.trim();
   installVersionRegistry(root);
+  writeFileSync(join(root, "npm"), `#!/bin/sh
+test "$1" = audit || exit 2
+printf '%s\\n' '{"auditReportVersion":2,"vulnerabilities":{},"metadata":{"vulnerabilities":{"info":0,"low":0,"moderate":0,"high":0,"critical":0,"total":0}}}'
+`, { mode: 0o755 });
+  const registry = join(root, ".git", "fixture-registry.mjs");
+  writeFileSync(registry, `globalThis.fetch = async (url) => {
+  if (url !== "https://registry.npmjs.org/%40reallyme%2Fcrypto") return new Response("", { status: 404 });
+  const versions = { "0.5.1": { version: "0.5.1" } };
+  if (process.env.FIXTURE_NPM_STALE === "true") versions["0.5.2"] = { version: "0.5.2" };
+  return Response.json({ name: "@reallyme/crypto", versions });
+};`);
   const eventPath = join(root, "event.json");
   const outputs = join(root, "outputs");
   writeFileSync(eventPath, JSON.stringify({
@@ -655,6 +689,7 @@ process.stdout.write(JSON.stringify([page]));
     RUNNER_TEMP: mkdtempSync(join(root, ".git", "receipt-")),
     GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/${workflows[ecosystem][phase]}@refs/heads/main`,
     PATH: `${root}${delimiter}${process.env.PATH}`,
+    NODE_OPTIONS: `--import=${registry}`,
     RR_TEST_NODE: process.execPath,
     ...overrides,
   }, ["--check-release", ecosystem, phase, releaseVersion, `v${releaseVersion}`, sha]);
@@ -673,6 +708,9 @@ process.stdout.write(JSON.stringify([page]));
   const staleDependency = check("preflight", { FIXTURE_ACTION_STALE: "true" });
   assert.equal(staleDependency.status, 1);
   assert.match(staleDependency.stderr, /Dependency update required/u);
+  const staleNpm = check("preflight", { FIXTURE_NPM_STALE: "true" });
+  assert.equal(staleNpm.status, 1);
+  assert.match(staleNpm.stderr, /Dependency update required:.*"kind":"npm".*"current":"0\.5\.1".*"latest":"0\.5\.2"/u);
   const noRegistry = check("preflight", { FIXTURE_ACTION_FAIL: "true" });
   assert.equal(noRegistry.status, 1);
   assert.match(noRegistry.stderr, /DEPENDENCY_COMMAND_FAILED/u);
@@ -802,7 +840,7 @@ ${body}    steps:
   const publish = "crates-release.yml";
   const preflightPath = join(root, ".github/workflows", preflight);
   const publishPath = join(root, ".github/workflows", publish);
-  const basePreflight = releaseWorkflow("crates", "preflight");
+  const basePreflight = releaseWorkflow("crates", "preflight", false, "crates-${{ inputs.source_sha }}");
   const basePublish = releaseWorkflow("crates", "publish", true);
   writeFileSync(preflightPath, basePreflight);
   writeFileSync(publishPath, basePublish);
@@ -821,6 +859,17 @@ ${body}    steps:
   writePlan();
   accept();
 
+  const nestedPreflight = basePreflight
+    .replace("name: crates-${{ inputs.source_sha }}", "name: crates-${{ github.sha }}")
+    .replaceAll("build/packages", "${{ runner.temp }}/crate-archives")
+    .replace("working-directory: .", "working-directory: reallyme/example")
+    .replace("      - name: Verify publication privacy\n        shell: bash\n        env:\n          PUBLICATION_PATH: ${{ runner.temp }}/crate-archives",
+      "      - name: Verify publication privacy\n        shell: bash\n        working-directory: reallyme/example\n        env:\n          PUBLICATION_PATH: ${{ runner.temp }}/crate-archives");
+  writeFileSync(preflightPath, nestedPreflight);
+  accept();
+  writeFileSync(preflightPath, nestedPreflight.replaceAll("${{ runner.temp }}/crate-archives", "build/packages"));
+  reject(/publication privacy/u);
+
   writeFileSync(preflightPath, appendJob(basePreflight, "    needs:\n      - prepare\n"));
   writeFileSync(publishPath, appendJob(basePublish, "    needs: publish\n"));
   accept();
@@ -828,6 +877,10 @@ ${body}    steps:
   writeFileSync(publishPath, basePublish);
   for (const [path, source, message] of [
     [preflightPath, basePreflight.replace("run-name: Preflight", "run-name: Check"), /standard package preflight run name/u],
+    [preflightPath, basePreflight.replace("--check-package-dependencies crates", "--check-package-dependencies npm"), /verify published dependency metadata for the exact crates upload/u],
+    [preflightPath, basePreflight.replace("Verify published dependency metadata\n", "Verify published dependency metadata\n        if: false\n"), /verify published dependency metadata for the exact crates upload/u],
+    [preflightPath, basePreflight.replace("PUBLICATION_PATH: build/packages", "PUBLICATION_PATH: build/other"), /verify published dependency metadata for the exact crates upload/u],
+    [preflightPath, basePreflight.replace("name: crates-${{ inputs.source_sha }}", "name: wrong-package"), /verify published dependency metadata for every declared package artifact/u],
     [preflightPath, appendJob(basePreflight, ""), /must depend on successful release verification: extra/u],
     [preflightPath, basePreflight.replace("  verify:\n", "  verify:\n    if: github.ref == 'refs/heads/main'\n"), /unconditional, dedicated release verification job/u],
     [preflightPath, basePreflight.replace("        id: candidate\n", "        id: candidate\n        'if' : false\n"), /statically disabled/u],
@@ -934,7 +987,7 @@ test("runner supplies its immutable package core to the consumer", () => {
     `const coreUrl = process.env.RELEASE_READINESS_CORE_URL;
 if (typeof coreUrl !== "string") process.exit(2);
 const { RELEASE_READINESS_VERSION } = await import(coreUrl);
-if (RELEASE_READINESS_VERSION !== "0.9.14") process.exit(3);
+if (RELEASE_READINESS_VERSION !== "0.9.15") process.exit(3);
 `,
   );
   const result = runConsumer(root);
@@ -1012,10 +1065,10 @@ test("runner enforces caret policy before the consumer checker, including nested
   stageFiles(root, path);
   const rejected = runConsumer(root);
   assert.equal(rejected.status, 1);
-  assert.match(rejected.stderr, /requires an explicit caret: .*fuzz\/Cargo\.toml.*reallyme-crypto/u);
+  assert.match(rejected.stderr, /requires a compatible caret: .*fuzz\/Cargo\.toml.*reallyme-crypto/u);
   const maintenance = runConsumer(root, runnerPath, {}, ["--check-dependencies"]);
   assert.equal(maintenance.status, 1);
-  assert.match(maintenance.stderr, /requires an explicit caret/u);
+  assert.match(maintenance.stderr, /requires a compatible caret/u);
 
   const configuration = ".github/dependency-maintenance.json";
   writeFileSync(join(root, configuration), JSON.stringify({
@@ -1031,7 +1084,7 @@ test("runner enforces caret policy before the consumer checker, including nested
   writeFileSync(join(root, path), source.replace('"0.5.2"', '"0.5.3"'));
   const changed = runConsumer(root);
   assert.equal(changed.status, 1);
-  assert.match(changed.stderr, /requires an explicit caret/u);
+  assert.match(changed.stderr, /requires a compatible caret/u);
 });
 
 test("runner-bound core remains external inside the consumer checkout", () => {
@@ -1046,7 +1099,7 @@ test("runner-bound core remains external inside the consumer checkout", () => {
   copyFileSync(publicCiPath, join(packageScripts, "public-ci.mjs"));
   copyFileSync(publicReleasePath, join(packageScripts, "public-release.mjs"));
   copyFileSync(privacyPath, join(packageScripts, "repository-privacy.mjs"));
-  for (const file of ["dependency-maintenance.mjs", "dependency-versions.mjs", "cargo-dependencies.mjs", "dependency-updates.mjs", "documentation-policy.mjs"]) {
+  for (const file of ["dependency-maintenance.mjs", "dependency-compatibility.mjs", "dependency-versions.mjs", "secondary-dependencies.mjs", "cargo-dependencies.mjs", "dependency-updates.mjs", "documentation-policy.mjs"]) {
     copyFileSync(new URL(`../scripts/${file}`, import.meta.url), join(packageScripts, file));
   }
   writeFileSync(
@@ -1084,7 +1137,7 @@ test("release command carries a skipped lane forward only from an unchanged ance
     runs-on: ubuntu-24.04
 `);
   for (const [phase, workflow] of [["preflight", preflight], ["publish", publish]]) {
-    writeFileSync(join(root, ".github/workflows", workflow), releaseWorkflow("npm", phase));
+    writeFileSync(join(root, ".github/workflows", workflow), releaseWorkflow("npm", phase, false, "npm-package"));
   }
   stageFiles(root, ".");
   installStandardCi(root, { swift: { workflow: "swift.yml", paths: ["packages/swift/"] } }, {

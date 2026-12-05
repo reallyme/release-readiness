@@ -488,6 +488,7 @@ test("planner handles scoped changes, moves, large diffs and an unknown baseline
         BASE_SHA: before, HEAD_SHA: after, GITHUB_OUTPUT: output,
         LANE_PATHS: envFrom("LANE_PATHS"), SHARED_PATHS: envFrom("SHARED_PATHS"),
         CHECKOUT_ATTRIBUTES: envFrom("CHECKOUT_ATTRIBUTES"), FORMAL_BUILD_INPUT: envFrom("FORMAL_BUILD_INPUT"),
+        DEPENDENCY_INPUT: envFrom("DEPENDENCY_INPUT"),
       },
     });
     assert.equal(result.status, 0, result.stderr);
@@ -502,8 +503,8 @@ test("planner handles scoped changes, moves, large diffs and an unknown baseline
   plan(modelChange, packageChange, true);
   plan(packageChange, rename, true);
   plan(rename, common, true, true);
-  plan(common, buildInput, false, true);
-  plan(buildInput, common, false, true);
+  plan(common, buildInput, true, true);
+  plan(buildInput, common, true, true);
   plan(buildInput, shellInput, true, true);
   plan(shellInput, buildInput, true, true);
   plan(shellInput, rootAttributes, true, true);
@@ -647,6 +648,7 @@ test("planner diffs a pull request against its test merge's first parent", (t) =
         ...process.env, HEAD_SHA: merge, GITHUB_OUTPUT: output,
         LANE_PATHS: envFrom("LANE_PATHS"), SHARED_PATHS: envFrom("SHARED_PATHS"),
         CHECKOUT_ATTRIBUTES: envFrom("CHECKOUT_ATTRIBUTES"), FORMAL_BUILD_INPUT: envFrom("FORMAL_BUILD_INPUT"),
+        DEPENDENCY_INPUT: envFrom("DEPENDENCY_INPUT"),
         ...env,
       },
     });
