@@ -240,8 +240,10 @@ function swiftFindings(trackedFiles, root, run, path, findings) {
     findings.push({ ecosystem: "swift", manifest: path, section: kind, dependency, requirement: reportableRequirement(requirement) });
   }
   const binaries = metadata.targets.filter(({ type }) => type === "binary");
+  // SwiftPM omits the unused local path when it encodes a remote binary target.
   if (binaries.some((target) => typeof target.url !== "string" || !target.url.startsWith("https://") ||
-      !/^[a-f0-9]{64}$/u.test(target.checksum ?? "") || target.path !== null)) reject("UNPUBLISHABLE_SWIFT_BINARY_TARGET");
+      typeof target.checksum !== "string" || !/^[a-f0-9]{64}$/u.test(target.checksum) ||
+      (target.path !== undefined && target.path !== null))) reject("UNPUBLISHABLE_SWIFT_BINARY_TARGET");
   return binaries.length > 0;
 }
 

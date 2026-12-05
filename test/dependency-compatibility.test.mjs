@@ -137,7 +137,7 @@ test("Swift checks native manifest evaluation and applies the caret boundary eve
   write("Package.resolved", { version: 3, pins: [] });
   const crypto = { sourceControl: [{ identity: "crypto", requirement: { range: [{ lowerBound: "0.5.3", upperBound: "0.6.0" }] } }] };
   const wire = { registry: [{ identity: "example.wire", requirement: { range: [{ lowerBound: "0.0.4", upperBound: "0.0.5" }] } }] };
-  const target = { type: "binary", url: "https://example.invalid/adapter.zip", checksum: "a".repeat(64), path: null };
+  const target = { type: "binary", url: "https://example.invalid/adapter.zip", checksum: "a".repeat(64) };
   const evaluate = (dependencies, targets = [target]) => check("swift", "Package.swift", {
     run: (command, args) => {
       assert.equal(command, "swift");
@@ -146,6 +146,7 @@ test("Swift checks native manifest evaluation and applies the caret boundary eve
     },
   });
   assert.equal(evaluate([crypto, wire]).native, true);
+  assert.equal(evaluate([], [{ ...target, path: null }]).native, true);
   const exact = { sourceControl: [{ identity: "crypto", requirement: { exact: ["0.5.3"] } }] };
   assert.equal(evaluate([exact]).violations[0].requirement, "exact:0.5.3");
   policy([exception({ ecosystem: "swift", manifest: "Package.swift", section: "sourceControl", dependency: "crypto", requirement: "exact:0.5.3" })]);
@@ -156,7 +157,15 @@ test("Swift checks native manifest evaluation and applies the caret boundary eve
     dependency.requirement.range[0].upperBound = upperBound;
     assert.equal(evaluate([entry]).violations.length, 1);
   }
-  assert.throws(() => evaluate([], [{ ...target, url: null, path: "local.zip" }]), errorCode("UNPUBLISHABLE_SWIFT_BINARY_TARGET"));
+  for (const invalid of [
+    { type: "binary", path: "local.zip" },
+    { ...target, path: "local.zip" },
+    { ...target, url: "http://example.invalid/adapter.zip" },
+    { ...target, checksum: null },
+    { ...target, checksum: [target.checksum] },
+  ]) {
+    assert.throws(() => evaluate([], [invalid]), errorCode("UNPUBLISHABLE_SWIFT_BINARY_TARGET"));
+  }
   write("Package@swift-6.3.swift", "// alternate");
   assert.throws(() => evaluate([]), errorCode("UNSUPPORTED_SWIFT_MANIFEST_LAYOUT"));
 });
