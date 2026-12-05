@@ -4104,40 +4104,66 @@ export function createReleaseReadinessContext(options) {
     );
     for (const workflowFile of readdirSync(workflowDirectory).filter((name) => /\.ya?ml$/u.test(name))) {
       const workflowPath = `${workflowDirectoryPath}/${workflowFile}`;
-      const workflow = readText(workflowPath);
-      const jobsOffset = workflow.indexOf("\njobs:\n");
-      if (jobsOffset === -1) {
-        continue;
-      }
-      const jobs = workflow.slice(jobsOffset + 1);
-      const jobHeaders = [...jobs.matchAll(/^  ([a-zA-Z0-9_-]+):\s*$/gm)];
-      for (const [index, header] of jobHeaders.entries()) {
-        const nextHeader = jobHeaders[index + 1];
-        const job = jobs.slice(header.index, nextHeader?.index ?? jobs.length);
-        const activeJob = job
-          .split("\n")
-          .filter((line) => !line.trimStart().startsWith("#"))
-          .join("\n");
-        if (!nodeToolPattern.test(activeJob)) {
+      const workflow = readPublicWorkflow(workflowPath);
+      const defaultShell = (fields, indent) => {
+        const defaults = fields.get("defaults");
+        if (defaults === undefined) return undefined;
+        const run = workflow.block(defaults, indent).get("run");
+        return run === undefined ? undefined : workflow.value(workflow.block(run, indent + 2).get("shell"));
+      };
+      const workflowShell = defaultShell(workflow.fields, 2);
+      for (const [job, fields] of workflow.jobs) {
+        const definition = fields.get("steps");
+        if (definition === undefined || definition.value === "[]") {
           continue;
         }
-        if (!/^\s*uses:\s*actions\/setup-node@[^\s#]+(?:\s+#.*)?$/m.test(activeJob)) {
-          fail(`${workflowPath} job ${header[1]} uses Node tooling without actions/setup-node`);
+        const location = `${workflowPath} job ${job}`;
+        const steps = extractWorkflowStepsFromLines(
+          workflowPath, workflow.lines, definition.index + 1, definition.end, job, true,
+        );
+        // Compare the parsed steps with the sequence so unknown forms cannot
+        // silently omit a command from the toolchain check.
+        const headers = [];
+        for (let index = definition.index + 1; index < definition.end; index += 1) {
+          const line = workflow.lines[index];
+          if (/^ {0,6}[^ #\t]/u.test(line)) headers.push(index);
         }
-        const pinnedNodeVersion = activeJob.split("\n").some((line) => {
-          const match = /^\s*node-version:\s*(.+?)\s*$/u.exec(line);
-          if (match === null) {
-            return false;
+        if (definition.value !== "" || headers.length !== steps.length ||
+            steps.some((step, index) => step.index !== headers[index])) {
+          fail(`${location} must use explicit block workflow steps`);
+        }
+        let runsNode = false;
+        const installedVersions = [];
+        const jobShell = defaultShell(fields, 6) ?? workflowShell;
+        for (const step of steps) {
+          const stepFields = workflow.block({ value: "", index: step.index, end: step.end }, step.indent + 2);
+          if (["run", "uses"].some((field) => stepFields.has(field) && step[field] === null)) {
+            fail(`${location} must use explicit run and uses fields`);
           }
-          const actualVersion = unquoteWorkflowScalar(match[1]);
-          return nodeVersion === null
-            ? isSupportedNodeVersion(actualVersion)
-            : actualVersion === nodeVersion;
-        });
+          if (nodeToolCommands.length > 0 && step.run !== null) {
+            const commands = step.run.replace(/^[ \t]*#.*$/gmu, "");
+            const shell = workflow.value(stepFields.get("shell")) ?? jobShell ?? "";
+            runsNode ||= nodeToolPattern.test(commands) || nodeToolPattern.test(shell);
+          }
+          if (/^actions\/setup-node@[^\s#]+$/u.test(step.uses ?? "")) {
+            const setup = stepFields.get("with");
+            const inputs = setup === undefined ? undefined : workflow.block(setup, step.indent + 4);
+            installedVersions.push(workflow.value(inputs?.get("node-version")));
+          }
+        }
+        if (!runsNode && installedVersions.length === 0) {
+          continue;
+        }
+        if (installedVersions.length === 0) {
+          fail(`${location} uses Node tooling without actions/setup-node`);
+        }
+        const pinnedNodeVersion = installedVersions.some((actualVersion) =>
+          nodeVersion === null ? isSupportedNodeVersion(actualVersion) : actualVersion === nodeVersion,
+        );
         if (!pinnedNodeVersion) {
           const requirement =
             nodeVersion === null ? `a numeric Node version of at least ${minimumNodeMajor}` : `Node ${nodeVersion}`;
-          fail(`${workflowPath} job ${header[1]} must pin ${requirement}`);
+          fail(`${location} must pin ${requirement}`);
         }
       }
     }

@@ -21,6 +21,7 @@ import { spawnSync } from "node:child_process";
 import test from "node:test";
 
 import { createReleaseReadinessContext, RELEASE_READINESS_VERSION } from "../core.mjs";
+import { renderPublicCi } from "../scripts/public-ci.mjs";
 
 const coreUrl = new URL("../core.mjs", import.meta.url).href;
 const fullSha = "0123456789abcdef0123456789abcdef01234567";
@@ -1224,6 +1225,91 @@ jobs:
 
   assert.equal(result.status, 1);
   assert.match(result.stderr, /uses Node tooling without actions\/setup-node/u);
+});
+
+test("Node workflow policy ignores generated scope inputs and detects unnamed run steps", (t) => {
+  const root = createFixture();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workflowPath = join(root, ".github", "workflows", "ci.yml");
+  const scope = renderPublicCi(new Map([
+    ["policy", { path: ".github/workflows/checks.yaml", paths: [] }],
+    ["fuzz", { path: ".github/workflows/fuzz.yml", paths: ["fuzz/"] }],
+  ]));
+  writeFileSync(workflowPath, scope);
+  const check = () => runFixtureScript(root, "context.assertNodeWorkflowJobsPinNode();");
+  const accepted = check();
+  assert.equal(accepted.status, 0, accepted.stderr);
+
+  const invokesNode = scope.replace("\n\n  policy:", "\n      - run: node scripts/check.mjs\n\n  policy:");
+  assert.notEqual(invokesNode, scope);
+  writeFileSync(workflowPath, invokesNode);
+  const rejected = check();
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /job scope uses Node tooling without actions\/setup-node/u);
+
+  writeFileSync(workflowPath, `name: Inline
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps: [{ run: node scripts/check.mjs }]
+`);
+  const inline = check();
+  assert.equal(inline.status, 1);
+  assert.match(inline.stderr, /job test must use explicit block workflow steps/u);
+});
+
+test("Node workflow policy reads the pinned version from the setup-node step", (t) => {
+  const root = createFixture();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workflowPath = join(root, ".github", "workflows", "checks.yaml");
+  const source = readFileSync(workflowPath, "utf8");
+  const withCache = source.replace('          node-version: "26"', `          node-version: "26"
+          cache-dependency-path: |
+            packages/ts/package-lock.json
+            packages/web/package-lock.json`);
+  writeFileSync(workflowPath, withCache);
+  const check = () => runFixtureScript(root, "context.assertNodeWorkflowJobsPinNode();");
+  const accepted = check();
+  assert.equal(accepted.status, 0, accepted.stderr);
+
+  const pinnedElsewhere = withCache.replace('          node-version: "26"', '          node-version: "lts/*"')
+    .replace("      - run: echo unnamed-sibling", `      - uses: fixture/setup-other@${fullSha}
+        with:
+          node-version: "26"`);
+  writeFileSync(workflowPath, pinnedElsewhere);
+  const rejected = check();
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /must pin a numeric Node version of at least 26/u);
+});
+
+test("Node workflow policy detects inherited Node shells for run steps", (t) => {
+  const root = createFixture();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workflowPath = join(root, ".github", "workflows", "shell.yml");
+  const workflow = `name: Node shell
+on: push
+defaults:
+  run:
+    shell: node {0}
+jobs:
+  scope:
+    runs-on: ubuntu-latest
+    steps:
+      - run: console.log('done')
+`;
+  const check = () => runFixtureScript(root, "context.assertNodeWorkflowJobsPinNode();");
+  writeFileSync(workflowPath, workflow);
+  const rejected = check();
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /job scope uses Node tooling without actions\/setup-node/u);
+
+  writeFileSync(workflowPath, workflow.replace("    steps:", `    defaults:
+      run:
+        shell: bash
+    steps:`).replace("console.log('done')", "echo done"));
+  const accepted = check();
+  assert.equal(accepted.status, 0, accepted.stderr);
 });
 
 test("Node workflow policy requires numeric Node versions of at least 26", () => {
