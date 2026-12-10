@@ -4,20 +4,47 @@
 
 import { lstatSync, readdirSync, readFileSync, realpathSync, writeSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { extname, isAbsolute, relative, resolve, sep } from "node:path";
+import { extname, isAbsolute, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 
 // This module is the release package's shared policy core. The public runner
 // supplies this exact immutable module to consumers so release-critical checks
 // cannot drift independently from the pinned package revision.
-export const RELEASE_READINESS_VERSION = "0.9.17";
+export const RELEASE_READINESS_VERSION = "0.9.18";
 
 const DEFAULT_FAILURE_PREFIX = "release readiness check failed";
 const MAX_PRODUCTION_SOURCE_LINES = 500;
 const MAX_SEPARATE_TEST_SOURCE_LINES = 800;
 const MAX_CARGO_METADATA_BYTES = 16 * 1024 * 1024;
 const RUST_RELEASE_TOOLCHAIN = "1.100.1";
+const KOTLIN_STYLE_SECTION = [
+  "[*.{kt,kts}]",
+  "charset = utf-8",
+  "end_of_line = lf",
+  "indent_style = space",
+  "indent_size = 4",
+  "insert_final_newline = true",
+  "trim_trailing_whitespace = true",
+  "max_line_length = 120",
+  "ktlint_code_style = ktlint_official",
+  "ij_kotlin_allow_trailing_comma = true",
+  "ij_kotlin_allow_trailing_comma_on_call_site = true",
+  "ij_kotlin_packages_to_use_import_on_demand = unset",
+  "ij_kotlin_name_count_to_use_star_import = 9999",
+  "ij_kotlin_name_count_to_use_star_import_for_members = 9999",
+  "ktlint_standard_filename = disabled",
+  "ktlint_standard_function-naming = disabled",
+  "ktlint_standard_property-naming = disabled",
+  "ktlint_function_signature_rule_force_multiline_when_parameter_count_greater_or_equal_than = unset",
+  "ktlint_class_signature_rule_force_multiline_when_parameter_count_greater_or_equal_than = unset",
+  "ktlint_standard_when-entry-bracing = disabled",
+  "ktlint_standard_blank-line-between-when-conditions = disabled",
+].join("\n");
+const KTLINT_GRADLE_PLUGIN_VERSION = "15.0.0";
+const KTLINT_VERSION = "2.0.0";
+const KOTLIN_SUPPRESS_ANNOTATION =
+  /@\s*(?:[A-Za-z]+\s*:\s*)?(?:\[\s*)?(?:kotlin\s*\.\s*)?Suppress\s*\(/u;
 const CARGO_DENY_INSTALL_ACTION = "taiki-e/install-action";
 const REALLYME_BUFFA_RUNTIME = "reallyme-buffa";
 const REALLYME_BUFFA_GENERATORS = [
@@ -2549,7 +2576,7 @@ export function createReleaseReadinessContext(options) {
     reportPolicy("rust");
   };
 
-  const assertLanguageVerificationPolicy = (language, verification, requiredRoles) => {
+  const assertLanguageVerificationPolicy = (language, verification, requiredRoles, assertCommand) => {
     if (!Array.isArray(verification) || verification.length === 0) {
       fail(`${language} verification policy requires at least one command`);
     }
@@ -2582,6 +2609,7 @@ export function createReleaseReadinessContext(options) {
       if (options === null || typeof options !== "object" || Array.isArray(options)) {
         fail(`${language} verification command ${index} options must be an object`);
       }
+      assertCommand?.({ command, args, roles, options });
     }
     for (const role of requiredRoles) {
       if (!observedRoles.has(role)) {
@@ -3145,6 +3173,153 @@ export function createReleaseReadinessContext(options) {
     reportPolicy("swift");
   };
 
+  const assertKotlinHouseStyle = (houseStyle, sourceFiles) => {
+    const gradleBuildFiles = houseStyle?.gradleBuildFiles;
+    const trackedPaths = loadTrackedFiles();
+    if (
+      !Array.isArray(gradleBuildFiles) ||
+      gradleBuildFiles.length === 0 ||
+      gradleBuildFiles.some(
+        (path) => typeof path !== "string" ||
+          !/(?:^|\/)build\.gradle\.kts$/u.test(path) ||
+          !trackedPaths.has(path),
+      ) ||
+      new Set(gradleBuildFiles).size !== gradleBuildFiles.length
+    ) {
+      fail("Kotlin house style requires distinct tracked Gradle Kotlin build files");
+    }
+
+    const editorConfig = readText(".editorconfig")
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith("#") && !line.startsWith(";"))
+      .join("\n");
+    const styleStart = editorConfig.length - KOTLIN_STYLE_SECTION.length;
+    const earlierSettings = editorConfig.slice("root = true\n".length, styleStart);
+    // EditorConfig applies matching sections in order. Keep the Kotlin section
+    // last so broader settings for other languages cannot override its keys.
+    if (
+      !editorConfig.startsWith("root = true\n") ||
+      !editorConfig.endsWith(`\n${KOTLIN_STYLE_SECTION}`) ||
+      /^(?:root\s*=|ktlint_|ij_kotlin_)/imu.test(earlierSettings)
+    ) {
+      fail(".editorconfig must end with the ReallyMe Kotlin style section");
+    }
+
+    const lintProjects = new Set(gradleBuildFiles.map((path) => posix.dirname(path)));
+    const gradleProjects = new Set([...trackedPaths]
+      .filter((path) => /(?:^|\/)(?:build|settings)\.gradle(?:\.kts)?$/u.test(path))
+      .map((path) => posix.dirname(path)));
+    for (const sourcePath of sourceFiles) {
+      // A nested Gradle module or independent build owns its sources even
+      // when an ancestor already has ktlint configured.
+      let project = posix.dirname(sourcePath);
+      while (project !== "." && !gradleProjects.has(project)) {
+        project = posix.dirname(project);
+      }
+      if (!lintProjects.has(project)) {
+        fail(`${sourcePath} is outside the declared Kotlin house-style Gradle projects`);
+      }
+    }
+
+    const kotlinScripts = [...trackedPaths].filter((path) => path.endsWith(".kts"));
+    const kotlinPaths = [
+      ...sourceFiles,
+      ...kotlinScripts,
+    ];
+    for (const path of trackedPaths) {
+      if (!path.endsWith("/.editorconfig")) continue;
+      const directory = path.slice(0, -"/.editorconfig".length);
+      if (kotlinPaths.some((sourcePath) => pathIsInside(sourcePath, directory))) {
+        fail(`${path} can override ReallyMe Kotlin house style`);
+      }
+    }
+
+    const plugin = `id("org.jlleitschuh.gradle.ktlint") version "${KTLINT_GRADLE_PLUGIN_VERSION}"`;
+    const pinnedPlugin = new RegExp(
+      `^[ \\t]*${escapeRegExpLiteral(plugin)}[ \\t]*$`,
+      "mu",
+    );
+    const engineVersion = escapeRegExpLiteral(KTLINT_VERSION);
+    const pinnedEngine = new RegExp(
+      `(?:^|\\n)[ \\t]*ktlint[ \\t]*\\{\\s*version\\.set\\("${engineVersion}"\\)`,
+      "u",
+    );
+    for (const path of gradleBuildFiles) {
+      const build = scrubCommentsForAssertion(path, readText(path));
+      if (!pinnedPlugin.test(build) || !pinnedEngine.test(build)) {
+        fail(`${path} must apply the ReallyMe ktlint plugin and engine pins`);
+      }
+      if (/\b(?:ignoreFailures|baseline|additionalEditorconfig(?:File|Properties)?)\s*[.=({]/u.test(build)) {
+        fail(`${path} must not configure a ktlint bypass or EditorConfig override`);
+      }
+    }
+
+    const ktlintSuppression = new RegExp(
+      `${KOTLIN_SUPPRESS_ANNOTATION.source}[^)]*"ktlint(?::[^"\n]*)?"`,
+      "iu",
+    );
+    for (const path of kotlinScripts) {
+      if (ktlintSuppression.test(scrubCommentsForAssertion(path, readText(path)))) {
+        fail(`${path} contains a forbidden ktlint suppression`);
+      }
+    }
+  };
+
+  const assertKotlinGradleVerification = ({ command, args, roles, options }) => {
+    const executable = command.replaceAll("\\", "/");
+    if (!/(?:^|\/)gradlew?(?:\.bat)?$/iu.test(executable)) {
+      // Repository adapters can verify platform-specific workflow jobs.
+      return;
+    }
+    if (
+      !executable.includes("/") ||
+      !/\/gradlew(?:\.bat)?$/iu.test(executable) ||
+      /^(?:\/|[A-Za-z]:\/)/u.test(executable)
+    ) {
+      fail("Kotlin verification must invoke the repository's Gradle wrapper");
+    }
+    const cwd = options.cwd === undefined
+      ? root
+      : assertRepositoryDirectory(options.cwd, "Kotlin Gradle verification working directory");
+    const wrapper = relative(root, resolve(cwd, executable)).replaceAll("\\", "/");
+    assertRegularFile(wrapper);
+    if (!loadTrackedFiles().has(wrapper)) {
+      fail(`${wrapper} must be tracked for Kotlin Gradle verification`);
+    }
+    if (args.some((arg) =>
+      /^--(?:dry-run|task-graph|exclude-task)(?:=|$)|^-x|^-[qdisvw]*m[qdisvw]*$/u.test(arg),
+    )) {
+      fail("Kotlin Gradle verification must execute its tasks without exclusions");
+    }
+    if (args.some((arg) => /(?:^|:)ktlint\w*Format$/u.test(arg))) {
+      fail("Kotlin Gradle verification must leave Kotlin sources untouched");
+    }
+    const verifiesTests = roles.includes("test");
+    if (verifiesTests && args.some((arg) => /^--tests(?:=|$)/u.test(arg))) {
+      fail("Kotlin Gradle verification must run the complete test suite");
+    }
+    const requiredTask = verifiesTests ? /^check$/u : /^(?:check|ktlintCheck)$/u;
+    const optionsWithValues = new Set([
+      "-p", "-g", "-I", "-c", "-b", "--project-dir", "--gradle-user-home",
+      "--init-script", "--settings-file", "--build-file", "--include-build",
+      "--project-cache-dir", "--max-workers", "--priority", "--console",
+      "--warning-mode", "--dependency-verification", "--tests",
+    ]);
+    if (
+      (verifiesTests || roles.includes("format")) &&
+      !args.some((arg, index) =>
+        /^:?(?:[\w.-]+:)*[\w.-]+$/u.test(arg) &&
+        requiredTask.test(arg.split(":").at(-1)) &&
+        !optionsWithValues.has(args[index - 1]),
+      )
+    ) {
+      fail(verifiesTests
+        ? "Kotlin Gradle test verification must run check"
+        : "Kotlin Gradle formatting verification must run check or ktlintCheck");
+    }
+  };
+
   const assertKotlinSourcePolicy = (policy = {}) => {
     if (policy === null || typeof policy !== "object" || Array.isArray(policy)) {
       fail("Kotlin source policy must be an object");
@@ -3152,6 +3327,7 @@ export function createReleaseReadinessContext(options) {
     const {
       configuration,
       verification,
+      houseStyle,
       forbidSuppressions = true,
       forbidUnsafeOperations = true,
       forbidInlineTests = true,
@@ -3180,9 +3356,15 @@ export function createReleaseReadinessContext(options) {
       extensions: [".kt"],
       isTestPath: isKotlinTest,
     });
+    if (houseStyle !== undefined) {
+      assertKotlinHouseStyle(houseStyle, state.sourceFiles);
+    }
     const wildcardImport = /(?:^|\n)[ \t]*import[ \t]+[^\n;]*\.\*[ \t]*(?:;|$)/mu;
     const inlineTest = /@(Test|ParameterizedTest|RepeatedTest|TestFactory)\b|\b(?:kotlin\.test|org\.junit)\b/u;
     const unsafeOperation = /!!/u;
+    const suppressionAnnotation = houseStyle === undefined
+      ? /@Suppress[ \t\n]*\(/u
+      : KOTLIN_SUPPRESS_ANNOTATION;
     const terminatingOperation = /\b(?:error|TODO|check|checkNotNull|require|requireNotNull)[ \t\n]*\(/u;
     const genericError = /\b(?:Exception|RuntimeException|IllegalArgumentException|IllegalStateException)[ \t\n]*\(/u;
     const substantiveFacade = /(?:^|\n)[ \t]*(?:(?:public|internal|private|protected|expect|actual|final|open|abstract|sealed|data|value|inline|suspend|operator|infix|tailrec|external|const|lateinit)[ \t]+)*(?:fun|class|interface|object|enum[ \t]+class|typealias|val|var)\b/mu;
@@ -3190,7 +3372,7 @@ export function createReleaseReadinessContext(options) {
       const text = readText(path);
       const source = scrubSlashCommentsAndStrings(text);
       const { isFacade, isTest } = state.assertFileLimits(path, text);
-      if (forbidSuppressions && /@Suppress[ \t\n]*\(/u.test(source)) {
+      if (forbidSuppressions && suppressionAnnotation.test(source)) {
         fail(`${path} contains a forbidden Kotlin suppression`);
       }
       if (forbidWildcardImports && wildcardImport.test(source)) {
@@ -3230,6 +3412,7 @@ export function createReleaseReadinessContext(options) {
       "Kotlin",
       verification,
       ["format", "static-analysis", "compile", "test"],
+      houseStyle === undefined ? undefined : assertKotlinGradleVerification,
     );
     reportPolicy("kotlin");
   };

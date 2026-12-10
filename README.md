@@ -71,7 +71,7 @@ current marker is:
 ```js
 assertContains(
   "core.mjs",
-  'RELEASE_READINESS_VERSION = "0.9.17"',
+  'RELEASE_READINESS_VERSION = "0.9.18"',
 );
 ```
 
@@ -219,7 +219,7 @@ Other exact requirements are intentional toolchain and release contracts:
 | ReallyMe Buffa runtime and generators | Exact workflow `BUFFA_VERSION`. Cargo accepts a matching exact requirement or a caret requirement locked to that version. | Update the workflow, Cargo requirement, lockfile where used, and generated output together |
 | cargo-fuzz template | Exact workflow `CARGO_FUZZ_VERSION` | Update the workflow value; both install lanes use that variable |
 | Node runtime | 26 in this repository and template; consumer minimum and package engine `>=26` | Review a runtime-major migration in this repository's workflow, checker, template, and package engine |
-| Release-readiness package | 0.9.17 | Publish a new package revision and update consumer pins |
+| Release-readiness package | 0.9.18 | Publish a new package revision and update consumer pins |
 
 Dependabot does not update version literals embedded in checker source. The
 shared core validates Buf, the ReallyMe Buffa toolchain, and template cargo-fuzz
@@ -378,6 +378,15 @@ casts, generic exceptions, terminating validation shortcuts, `lateinit`,
 are explicit. Its configuration text policy must prove settings such as
 explicit API mode and warnings-as-errors, while verification commands must
 cover `format`, `static-analysis`, `compile`, and `test`.
+
+For ReallyMe Gradle builds with authored Kotlin, set
+`kotlinSource.houseStyle.gradleBuildFiles` to the Kotlin build scripts for each
+project that owns authored Kotlin sources. The policy checks project coverage,
+the root `.editorconfig` profile, and ktlint pins. Repository source and public
+contract policies govern file, function, and property names. Use the wrapper's
+`check` task for verification and `ktlintCheck` for lint-only runs. Direct Gradle
+verification commands must execute the declared tasks and preserve source
+files. Use `ktlintFormat` to apply fixes locally.
 
 One verification command may satisfy multiple roles when a repository-native
 command performs all of them. Generated source must be excluded explicitly;

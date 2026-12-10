@@ -3601,6 +3601,154 @@ fun create(): CreateOutcome = Created
   });
 });
 
+test("ReallyMe Kotlin house style requires the profile and applied ktlint pins", () => {
+  const root = createTrackedFixture();
+  const buildFile = "build.gradle.kts";
+  const build = `plugins {
+    id("org.jlleitschuh.gradle.ktlint") version "15.0.0"
+}
+ktlint {
+    version.set("2.0.0")
+}
+explicitApi()
+`;
+  const profile = `root = true
+
+[*.toml]
+indent_size = 2
+
+[*.{kt,kts}]
+charset = utf-8
+end_of_line = lf
+indent_style = space
+indent_size = 4
+insert_final_newline = true
+trim_trailing_whitespace = true
+max_line_length = 120
+ktlint_code_style = ktlint_official
+ij_kotlin_allow_trailing_comma = true
+ij_kotlin_allow_trailing_comma_on_call_site = true
+ij_kotlin_packages_to_use_import_on_demand = unset
+ij_kotlin_name_count_to_use_star_import = 9999
+ij_kotlin_name_count_to_use_star_import_for_members = 9999
+ktlint_standard_filename = disabled
+ktlint_standard_function-naming = disabled
+ktlint_standard_property-naming = disabled
+ktlint_function_signature_rule_force_multiline_when_parameter_count_greater_or_equal_than = unset
+ktlint_class_signature_rule_force_multiline_when_parameter_count_greater_or_equal_than = unset
+ktlint_standard_when-entry-bracing = disabled
+ktlint_standard_blank-line-between-when-conditions = disabled
+`;
+  mkdirSync(join(root, "src"), { recursive: true });
+  writeFileSync(join(root, "src", "Create.kt"), "fun create(): Int = 1\n");
+  writeFileSync(join(root, buildFile), build);
+  writeFileSync(join(root, ".editorconfig"), profile);
+  writeFileSync(join(root, "gradlew"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const add = (...paths) => {
+    const result = spawnSync("git", ["add", ...paths], { cwd: root, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  add(buildFile, ".editorconfig", "gradlew", "src");
+  const policy = {
+    houseStyle: { gradleBuildFiles: [buildFile] },
+    configuration: { files: [{ path: buildFile, required: ["explicitApi()"] }] },
+    verification: verificationPolicy(["format", "static-analysis", "compile", "test"]),
+  };
+  const runPolicy = (overrides = {}) => runTrackedFixtureScript(
+    root,
+    `context.assertKotlinSourcePolicy(${JSON.stringify({ ...policy, ...overrides })});`,
+  );
+  assert.equal(runPolicy().status, 0);
+
+  for (const changedProfile of [
+    profile.replace("max_line_length = 120", "max_line_length = 140"),
+    `${profile}\n[*]\nindent_size = 2\n`,
+    profile.replace("indent_size = 2", "ktlint_standard_no-wildcard-imports = disabled"),
+    profile.replace("root = true", "root = true\nroot = false"),
+  ]) {
+    writeFileSync(join(root, ".editorconfig"), changedProfile);
+    const result = runPolicy();
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /must end with the ReallyMe Kotlin style section/u);
+  }
+  writeFileSync(join(root, ".editorconfig"), profile);
+
+  for (const [changedBuild, expected] of [
+    [build.replace('"15.0.0"', '"15.0.0" apply false'), /must apply .* pins/u],
+    [build.replace('"2.0.0"', '"1.8.0"'), /must apply .* pins/u],
+    [build.replace('    version.set("2.0.0")', '    // version.set("2.0.0")'), /must apply .* pins/u],
+    [build.replace('    version.set("2.0.0")', '    version.set("2.0.0")\n    ignoreFailures.set(true)'), /must not configure a ktlint bypass/u],
+  ]) {
+    writeFileSync(join(root, buildFile), changedBuild);
+    const result = runPolicy();
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, expected);
+  }
+  writeFileSync(join(root, buildFile), build);
+
+  const directVerification = (command, args) => ({
+    verification: [{ roles: ["format", "static-analysis", "compile", "test"], command, args }],
+  });
+  assert.equal(runPolicy(directVerification("./gradlew", ["--no-daemon", ":check"])).status, 0);
+  const androidStyleVerification = {
+    verification: [
+      { roles: ["format"], command: "./gradlew", args: ["ktlintCheck"] },
+      ...verificationPolicy(["static-analysis", "compile", "test"]),
+    ],
+  };
+  assert.equal(runPolicy(androidStyleVerification).status, 0);
+  for (const [command, args, expected] of [
+    ["gradle", ["check"], /must invoke the repository's Gradle wrapper/u],
+    ["./gradlew", ["test"], /must run check/u],
+    ["./gradlew", ["-p", "check"], /must run check/u],
+    ["./gradlew", ["check", "--dry-run"], /must execute its tasks/u],
+    ["./gradlew", ["check", "--task-graph"], /must execute its tasks/u],
+    ["./gradlew", ["-qm", "check"], /must execute its tasks/u],
+    ["./gradlew", ["check", "-xktlintCheck"], /must execute its tasks/u],
+    ["./gradlew", ["check", "--exclude-task=ktlintCheck"], /must execute its tasks/u],
+    ["./gradlew", ["check", "--tests", "example.*"], /must run the complete test suite/u],
+    ["./gradlew", [":sdk:ktlintFormat", "check"], /must leave Kotlin sources untouched/u],
+  ]) {
+    const result = runPolicy(directVerification(command, args));
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, expected);
+  }
+
+  const kotlinSource = join(root, "src", "Create.kt");
+  const normalSource = readFileSync(kotlinSource, "utf8");
+  writeFileSync(kotlinSource, '@file:kotlin.Suppress("ktlint")\n' + normalSource);
+  const sourceSuppression = runPolicy();
+  assert.equal(sourceSuppression.status, 1);
+  assert.match(sourceSuppression.stderr, /forbidden Kotlin suppression/u);
+  writeFileSync(kotlinSource, normalSource);
+
+  const supportScript = join(root, "support.gradle.kts");
+  writeFileSync(supportScript, '@file:Suppress("ktlint:standard:filename")\n');
+  add("support.gradle.kts");
+  const scriptSuppression = runPolicy();
+  assert.equal(scriptSuppression.status, 1);
+  assert.match(scriptSuppression.stderr, /forbidden ktlint suppression/u);
+  writeFileSync(supportScript, '// @file:Suppress("ktlint:standard:filename")\n');
+  assert.equal(runPolicy().status, 0);
+
+  mkdirSync(join(root, "nested", "src"), { recursive: true });
+  const nestedBuild = "nested/build.gradle.kts";
+  writeFileSync(join(root, nestedBuild), build);
+  writeFileSync(join(root, "nested", "src", "More.kt"), "fun more(): Int = 2\n");
+  add("nested");
+  const uncovered = runPolicy();
+  assert.equal(uncovered.status, 1);
+  assert.match(uncovered.stderr, /outside the declared Kotlin house-style Gradle projects/u);
+  const allBuilds = { houseStyle: { gradleBuildFiles: [buildFile, nestedBuild] } };
+  assert.equal(runPolicy(allBuilds).status, 0);
+
+  writeFileSync(join(root, "src", ".editorconfig"), "[*.kt]\nindent_size = 2\n");
+  add("src/.editorconfig");
+  const result = runPolicy(allBuilds);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /can override ReallyMe Kotlin house style/u);
+});
+
 test("Kotlin source policy permits a typed exception subclass but rejects direct generic construction", () => {
   const root = createTrackedFixture();
   mkdirSync(join(root, "src", "main", "kotlin"), { recursive: true });
@@ -4980,7 +5128,7 @@ test("vendored core policy rejects assertions hidden in strings", () => {
   const root = createTrackedFixture();
   writeFileSync(
     join(root, "scripts", "release-readiness", "core.mjs"),
-    `export const RELEASE_READINESS_VERSION = "0.9.17";
+    `export const RELEASE_READINESS_VERSION = "0.9.18";
 const assertReallyMeVendoredCorePolicy = () => {
   "assertGeneratedArtifactsFresh";
   "assertGeneratedProtoHardeningPolicy";
