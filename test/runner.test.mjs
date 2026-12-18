@@ -1127,7 +1127,7 @@ test("runner-bound core remains external inside the consumer checkout", () => {
   copyFileSync(publicCiPath, join(packageScripts, "public-ci.mjs"));
   copyFileSync(publicReleasePath, join(packageScripts, "public-release.mjs"));
   copyFileSync(privacyPath, join(packageScripts, "repository-privacy.mjs"));
-  for (const file of ["protobuf-source.mjs", "protobuf-rust.mjs", "dependency-maintenance.mjs", "dependency-compatibility.mjs", "dependency-versions.mjs", "secondary-dependencies.mjs", "cargo-dependencies.mjs", "dependency-updates.mjs", "documentation-policy.mjs", "tooling-compatibility.mjs"]) {
+  for (const file of ["protobuf-source.mjs", "protobuf-rust.mjs", "protobuf-json.mjs", "protobuf-typescript.mjs", "dependency-maintenance.mjs", "dependency-compatibility.mjs", "dependency-versions.mjs", "secondary-dependencies.mjs", "cargo-dependencies.mjs", "dependency-updates.mjs", "documentation-policy.mjs", "tooling-compatibility.mjs"]) {
     copyFileSync(new URL(`../scripts/${file}`, import.meta.url), join(packageScripts, file));
   }
   writeFileSync(

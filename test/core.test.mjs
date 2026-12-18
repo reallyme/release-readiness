@@ -63,7 +63,7 @@ const createContext = (root) =>
 function copyFixtureCore(root) {
   const directory = join(root, "scripts", "release-readiness");
   mkdirSync(join(directory, "scripts"), { recursive: true });
-  for (const path of ["core.mjs", "scripts/protobuf-source.mjs", "scripts/protobuf-rust.mjs"]) {
+  for (const path of ["core.mjs", "scripts/protobuf-source.mjs", "scripts/protobuf-rust.mjs", "scripts/protobuf-json.mjs", "scripts/protobuf-typescript.mjs"]) {
     copyFileSync(new URL(`../${path}`, import.meta.url), join(directory, path));
   }
 }

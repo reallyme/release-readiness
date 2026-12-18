@@ -4,7 +4,9 @@
 
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
-import { indexGeneratedRust, rustSourcePolicy } from "./protobuf-rust.mjs";
+import { privateWriterExport, writerPath } from "./protobuf-typescript.mjs";
+import { codecEvidence, codecPrimitives } from "./protobuf-json.mjs";
+import { indexGeneratedRust, nativeDeclarations } from "./protobuf-rust.mjs";
 
 const SOURCE = /\.(?:rs|[cm]?[jt]sx?|swift|kt|java)$/iu;
 const GENERATED_DIRECTORY = /(?:^|\/)(?:gen|generated)(?:[._-][\w.-]+)?\//iu;
@@ -158,7 +160,7 @@ function shape(fields) {
   return [...fields].sort().join(",");
 }
 
-function addSchema(tokens, { names, operations, shapes }) {
+function addSchema(tokens, { names, operations, shapes, fieldsByName }) {
   const bodies = [];
   for (let i = 0; i + 1 < tokens.length; i++) {
     const kind = tokens[i].value;
@@ -169,7 +171,11 @@ function addSchema(tokens, { names, operations, shapes }) {
       const fields = bodies.pop();
       if (fields?.size > 1) shapes.add(shape(fields));
     } else if (kind === "=" && /^\d$/u.test(name)) {
-      bodies.at(-1)?.add(nameKey(tokens[i - 1].value));
+      if (bodies.at(-1)) {
+        const field = nameKey(tokens[i - 1].value);
+        bodies.at(-1).add(field);
+        fieldsByName.add(field);
+      }
     }
     if (["message", "enum", "service"].includes(kind) && tokens[i + 2]?.value === "{") names.add(name);
     if (kind === "rpc" && tokens[i + 2]?.value === "(") operations.add(name);
@@ -245,14 +251,15 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
   let override = false;
   let pendingScope;
   let parens = 0;
-  const bindings = rust ? rustSourcePolicy(path, tokens, rejectAt, MAX_DEPTH, contract.native) : undefined;
+  const primitives = rust ? codecPrimitives(path, tokens, contract, (code) => tokenize(code, "rs", rejectAt), rejectAt) : undefined;
+  const bindings = rust ? nativeDeclarations(tokens, rejectAt, MAX_DEPTH, contract.native) : undefined;
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
     const { value, line } = token;
     const before = tokens[i - 1]?.value;
     const next = tokens[i + 1];
     const after = next?.value;
-    if (!bindings?.jsonPrimitive(i)) checkJson(token, before, after, language, rejectAt);
+    if (!primitives?.has(i)) checkJson(token, before, after, language, rejectAt);
     if (value === "(") parens++;
     if (value === ")") parens--;
     if (value === "{") {
@@ -288,15 +295,16 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
       }
     }
     if (rust && value === "pub" && !["(", "mod", "use"].includes(after)) {
-      if (!bindings.isExport(i)) {
+      if (!bindings.has(i)) {
         rejectAt(line, "handwritten public API");
       }
     }
     if (rust && value === "extern" && ["C", "system"].includes(next?.literal) &&
-        tokens[i + 2]?.value === "fn" && tokens[i + 3]?.value !== "(" && !bindings.isExport(i + 2)) {
+        tokens[i + 2]?.value === "fn" && tokens[i + 3]?.value !== "(" && !bindings.has(i + 2)) {
       rejectAt(line, "handwritten public API");
     }
-    if (javascript && value === "export" && before !== ".") {
+    if (javascript && value === "export" && before !== "." &&
+        !(path === writerPath && contract.writerExport === i)) {
       // A direct re-export of a generated module introduces no declaration.
       let j = i + 1;
       if (tokens[j]?.value === "type") j++;
@@ -333,11 +341,11 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
       override = false;
     }
     if (["fn", "func", "fun", "function"].includes(value) && after &&
-        /^(?:to|from|parse|decode|encode|serialize|deserialize|build)_?json$/iu.test(after)) {
+        !primitives?.has(i) && /^(?:to|from|parse|decode|encode|serialize|deserialize|build)_?json$/iu.test(after)) {
       rejectAt(line, "handwritten JSON codec");
     }
     if (["fn", "func", "fun", "function"].includes(value) && after &&
-        !bindings?.isExport(i) && operations.has(nameKey(after)) && !override && !scopes.length && !restricted &&
+        !bindings?.has(i) && operations.has(nameKey(after)) && !override && !scopes.length && !restricted &&
         !(rust && tokens[i - 3]?.value === "crate")) {
       rejectAt(line, "parallel protobuf operation");
     }
@@ -347,7 +355,8 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
 export function assertProtobufSources({ trackedFiles, readText, fail }) {
   const schemas = [...trackedFiles].filter((path) => path.endsWith(".proto"));
   if (schemas.length === 0) return;
-  const contract = { names: new Set(), operations: new Set(), shapes: new Set(), native: new Map() };
+  const contract = { names: new Set(), operations: new Set(), shapes: new Set(), fieldsByName: new Set(), native: new Map() };
+  contract.codec = codecEvidence(trackedFiles, readText);
   const authored = new Set();
   const generated = new Set();
   const fingerprints = new Set();
@@ -369,6 +378,7 @@ export function assertProtobufSources({ trackedFiles, readText, fail }) {
     if (source.includes("\uFFFD") || source.includes("\0")) reject(fail, path, 1, "invalid generated source");
     const fingerprint = posix.extname(path) + ":" + createHash("sha256").update(source).digest("hex");
     if ([...outputs].some((out) => path.startsWith(out + "/"))) {
+      if (path === contract.codec?.output && hasSchemaOrigin(source, schemas)) contract.codec.index(source);
       if (path.endsWith(".rs") && /\b(?:extern|wasm_bindgen)\b/u.test(source)) {
         if (hasSchemaOrigin(source, schemas)) {
           const rejectAt = (line, reason) => reject(fail, path, line, reason);
@@ -402,6 +412,12 @@ export function assertProtobufSources({ trackedFiles, readText, fail }) {
     }
     const language = posix.extname(path).slice(1).toLowerCase();
     const tokens = tokenize(source, language, rejectAt);
+    if (path === writerPath) {
+      contract.writerExport = privateWriterExport({
+        tokens, trackedFiles, generated, readText, isVerificationSource,
+        lex: (text) => tokenize(text, "ts", rejectAt),
+      });
+    }
     checkSource(path, tokens, language, contract, rejectAt, (specifier) => {
       if (!specifier?.startsWith(".")) return false;
       const target = posix.join(posix.dirname(path), specifier);

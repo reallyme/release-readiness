@@ -23,12 +23,32 @@ function rustAttributes(tokens, start, rejectAt, maxDepth) {
   return { attributes, item: cursor };
 }
 
+// JNI borrows local references from the environment. Preserve the entire
+// lifetime list in the signature, and never admit type or const generics.
+function hasParameterList(tokens, cursor) {
+  if (tokens[cursor]?.value === "<") {
+    cursor++;
+    const names = new Set();
+    while (true) {
+      if (tokens[cursor++]?.value !== "'") return false;
+      const name = tokens[cursor++]?.value;
+      if (!/^[a-zA-Z_]\w*$/u.test(name ?? "") || name === "_" || name === "static" || names.has(name)) return false;
+      names.add(name);
+      if (tokens[cursor]?.value !== ",") break;
+      cursor++;
+      if (tokens[cursor]?.value === ">") break;
+    }
+    if (tokens[cursor++]?.value !== ">") return false;
+  }
+  return tokens[cursor]?.value === "(";
+}
+
 // Match the declaration itself, including parameter names, type paths, safety,
 // linkage and return type. Never use a name alone as evidence of a binding.
 function signature(tokens, fn, abi, unsafe, symbol) {
   const name = tokens[fn + 1]?.value;
   if (tokens[fn]?.value !== "fn" || !/^[a-zA-Z_]\w*$/u.test(name ?? "") ||
-      tokens[fn + 2]?.value !== "(") return undefined;
+      !hasParameterList(tokens, fn + 2)) return undefined;
   const parts = [];
   let depth = 0;
   for (let i = fn + 2; i < tokens.length; i++) {
@@ -139,7 +159,7 @@ export function indexGeneratedRust(tokens, index, rejectAt, maxDepth) {
   }
 }
 
-function nativeDeclarations(tokens, rejectAt, maxDepth, index) {
+export function nativeDeclarations(tokens, rejectAt, maxDepth, index) {
   const exports = new Set();
   for (let i = 0; i < tokens.length; i++) {
     if (tokens[i].value !== "#" || tokens[i + 1]?.value !== "[") continue;
@@ -157,34 +177,4 @@ function nativeDeclarations(tokens, rejectAt, maxDepth, index) {
     exports.add(declaration.fn);
   }
   return exports;
-}
-
-// RFC 8785 operates on generic JSON values. These are algorithm inputs, not
-// application records. No other JCS module may opt into a general JSON codec.
-function jcsPrimitive(path, tokens, index) {
-  const value = tokens[index].value;
-  if (path === "crates/jcs/src/canonicalize.rs") {
-    return value === "serde_json" && tokens[index + 1]?.value === ":" && tokens[index + 2]?.value === ":" &&
-      ["Value", "Map", "Number"].includes(tokens[index + 3]?.value) &&
-      tokens[index + 4]?.value !== ":";
-  }
-  if (path !== "crates/jcs/src/parse_json.rs") return false;
-  if (value === "Deserializer") {
-    // Only the Serde trait import and the qualified probe below need this name.
-    if (tokens[index - 3]?.value === "serde_json") return true;
-    const prefix = tokens.slice(Math.max(0, index - 8), index).map((token) => token.value).join(" ");
-    return /use serde : : de : :(?: \{)?$/u.test(prefix);
-  }
-  if (value !== "serde_json") return false;
-  // The number-representation probe only parses a literal, never caller input.
-  return tokens.slice(index, index + 10).map((token) => token.value).join(" ") ===
-    "serde_json : : Deserializer : : from_str ( <literal> )";
-}
-
-export function rustSourcePolicy(path, tokens, rejectAt, maxDepth, index) {
-  const bindings = nativeDeclarations(tokens, rejectAt, maxDepth, index);
-  return {
-    isExport: (position) => bindings.has(position),
-    jsonPrimitive: (position) => jcsPrimitive(path, tokens, position),
-  };
 }

@@ -73,6 +73,8 @@ if (
     "docs/",
     "scripts/protobuf-source.mjs",
     "scripts/protobuf-rust.mjs",
+    "scripts/protobuf-json.mjs",
+    "scripts/protobuf-typescript.mjs",
     "scripts/public-ci.mjs",
     "scripts/public-release.mjs",
     "scripts/public-repo-policy.mjs",

@@ -270,25 +270,21 @@ test("a packaged Swift copy must match a tracked generated output, independent o
   ]) assert.throws(() => check(files), /handwritten public API/u);
 });
 
-test("JCS can operate on generic JSON without permitting application codecs", () => {
+test("JCS follows the same JSON and declaration checks as other production Rust", () => {
   const path = "crates/jcs/src/canonicalize.rs";
-  const canonicalize = `use serde_json::Value;
-    pub(crate) fn canonicalize_trusted_json_value(value: &Value) -> Result<String, JcsError> {
-      render(value)
-    }
-    fn canonicalize_json_text(input: &str) -> Result<String, JcsError> {
-      render_text(input)
-    }
-    fn number(value: &serde_json::Number) {}
-    fn object(values: &serde_json::Map<String, Value>) {}`;
+  const parser = "crates/jcs/src/parse_json.rs";
   check([
-    [path, canonicalize],
+    [path, "pub(crate) fn canonicalize(input: &Value) { render(input) }"],
     ["crates/jcs/src/error.rs", "pub(crate) enum JcsError { InvalidJson }"],
     ["crates/jcs/src/limits.rs", "const MAX_NESTING_DEPTH: usize = 128;"],
-    ["crates/jcs/src/parse_json.rs", 'use serde::de::Deserializer; fn probe() { serde_json::Deserializer::from_str("1.5"); }'],
   ]);
   for (const [file, code, reason] of [
-    [path, canonicalize.replace("pub(crate)", "pub"), /handwritten public API/u],
+    [path, "fn extra(value: &serde_json::Value) {}", /handwritten JSON/u],
+    [path, "fn number(value: &serde_json::Number) {}", /handwritten JSON/u],
+    [path, "fn object(values: &serde_json::Map<String, Value>) {}", /handwritten JSON/u],
+    [path, "use serde_json::Value;", /handwritten JSON/u],
+    [parser, "use serde::de::Deserializer;", /handwritten JSON/u],
+    [parser, 'fn probe() { serde_json::Deserializer::from_str("1.5"); }', /handwritten JSON/u],
     [path, "pub fn canonicalize_json_text(input: &str) -> Result<String, JcsError> {}", /handwritten public API/u],
     ["crates/jcs/src/error.rs", "pub enum JcsError { InvalidJson }", /handwritten public API/u],
     ["crates/jcs/src/limits.rs", "pub const MAX_NESTING_DEPTH: usize = 128;", /handwritten public API/u],
@@ -301,7 +297,166 @@ test("JCS can operate on generic JSON without permitting application codecs", ()
     [path, "fn build() { json!({}); }", /handwritten JSON/u],
     ["crates/jcs/src/parse_json.rs", "serde_json::Deserializer::from_str(input);", /handwritten JSON/u],
     ["crates/jcs/src/adapter.rs", "use serde_json::Value;", /handwritten JSON/u],
-    ["crates/adapter/src/canonicalize.rs", canonicalize, /handwritten JSON/u],
+    ["crates/adapter/src/canonicalize.rs", "use serde_json::Value;", /handwritten JSON/u],
     ["crates/jcs/src/error.rs", "pub enum Other { Invalid }", /handwritten public API/u],
   ]) assert.throws(() => check([[file, code]]), reason, code);
+});
+
+test("JNI lifetime declarations and every reference must match the generated signature", () => {
+  const signature = "Java_me_really_process<'local>(env: EnvUnowned<'local>, bytes: JByteArray<'local>) -> jbyteArray";
+  const evidence = (declaration) => [nativeConfig, [nativePath, nativeSource +
+    'unsafe extern "system" { pub safe fn ' + declaration + "; }"]];
+  const binding = (declaration) => ["src/adapter.rs",
+    '#[unsafe(no_mangle)] pub extern "system" fn ' + declaration + " { process(env, bytes) }"];
+  check([...evidence(signature), binding(signature)]);
+  for (const changed of [
+    signature.replaceAll("'local", "'other"),
+    signature.replace("JByteArray<'local>", "JByteArray<'static>"),
+    signature.replace("<'local>", ""),
+    signature.replace("<'local>", "<'local, 'extra>"),
+  ]) assert.throws(() => check([...evidence(signature), binding(changed)]), /matching generated native declaration/u);
+  for (const parameters of ["<T>", "<const N: usize>", "<'local, T>", "<'local: 'a>", "<'local, 'local>", "<>"]) {
+    const unsupported = signature.replace("<'local>", parameters);
+    assert.throws(() => check([...evidence(unsupported), binding(unsupported)]), /matching generated native declaration/u);
+  }
+});
+
+const codecOutput = "crates/proto/src/generated/buffa/reallyme.codec.v1.codec.rs";
+const codecSchema = "reallyme/codec/v1/codec.proto";
+const codecMessages = ["CodecJsonDecodeRequest", "CodecJsonDecodeResult", "CodecJsonLimits", "CodecJsonValue"];
+const framingPath = "crates/codec/src/json/decode.rs";
+const crateCargo = "[dependencies]\nbuffa = { workspace = true, optional = true }";
+function codecFiles(kind) {
+  const scalar = kind.toLowerCase();
+  const owner = "crate::guarded::Secret" + kind;
+  return new Map([
+    ["Cargo.toml", '[workspace.dependencies]\nbuffa = { package = "reallyme-buffa", version = "^0.1.3", features = ["json", "zeroize"] }'],
+    ["crates/proto/Cargo.toml", crateCargo],
+    ["crates/codec/Cargo.toml", crateCargo],
+    [codecSchema, codecMessages.map((name) => "message " + name + " {}").join("\n")],
+    ["buf.gen.yaml", `plugins:
+  - local: protoc-gen-reallyme-buffa
+    out: crates/proto/src/generated/buffa
+    opt:
+      - json=true
+      - zeroize=true
+      - ${scalar}_type_custom_in=.reallyme.codec.v1=${owner}
+      - json_policy_type=${owner}`],
+    [codecOutput, `// @generated by reallyme-buffa-codegen 0.1.3. DO NOT EDIT.
+// source: ${codecSchema}
+${codecMessages.map((name) => "impl ::buffa::Message for " + name + " {}").join("\n")}
+fn policy() {
+  __requires_wipe_owner::<${owner}>();
+  ::buffa::json_helpers::${scalar}_policy::deserialize(d)
+}`],
+  ]);
+}
+
+test("only configured reallyme-buffa scalar policy methods can use Serde signatures", () => {
+  for (const kind of ["Bytes", "String"]) {
+    const path = "crates/proto/src/guarded/json_" + kind.toLowerCase() + ".rs";
+    const bytes = kind === "Bytes";
+    const code = `use super::Secret${kind};
+      use buffa::json_helpers::Proto${kind}Json;
+      impl Proto${kind}Json for Secret${kind} {
+        fn serialize_json<S: serde::Serializer>(${bytes ? "value: &[u8], serializer: S," : "text: &str, serializer: S"})
+          -> Result<S::Ok, S::Error> {
+          ${bytes ? "serializer.collect_str(&Base64Text(value))" : "serializer.serialize_str(text)"}
+        }
+        fn deserialize_json<'de, D: serde::Deserializer<'de>>(deserializer: D,) -> Result<Self, D::Error> {
+          struct Visitor;
+          impl<'de> serde::de::Visitor<'de> for Visitor { type Value = Secret${kind}; }
+          deserializer.deserialize_any(Visitor)
+        }
+      }`;
+    const files = codecFiles(kind);
+    check([...files, [path, code]]);
+    for (const changed of [
+      code.replace("impl Proto", "impl Other"),
+      code.replace("for Secret", "for Other"),
+      code.replace("use buffa", "use other"),
+      code.replace("struct Visitor;", "serde_json::from_slice(input); struct Visitor;"),
+      code.replace("struct Visitor;", "decoder.deserialize_map(visitor); struct Visitor;"),
+      code + " fn serialize_json() {}",
+      code + " fn other<S: serde::Serializer>() {}",
+    ]) assert.throws(() => check([...files, [path, changed]]), /handwritten JSON/u);
+    assert.throws(() => check([...files, [path, code + " pub fn bypass() {}"]]), /public API/u);
+    for (const [file, before, after] of [
+      ["Cargo.toml", "reallyme-buffa", "buffa"],
+      ["crates/proto/Cargo.toml", "[dependencies]", "[dev-dependencies]"],
+      ["buf.gen.yaml", "protoc-gen-reallyme-buffa", "protoc-gen-buffa"],
+      ["buf.gen.yaml", "      - json_policy_type", "  - local: other\n      - json_policy_type"],
+      ["buf.gen.yaml", "zeroize=true", "zeroize=false"],
+      [codecOutput, "__requires_wipe_owner", "unused"],
+      [codecOutput, "0.1.3", "0.1.2"],
+      [codecOutput, codecSchema, "other.proto"],
+    ]) {
+      const modified = new Map(files);
+      modified.set(file, modified.get(file).replace(before, after));
+      assert.throws(() => check([...modified, [path, code]]), /handwritten JSON/u);
+    }
+  }
+});
+
+const framing = `use serde::Deserializer;
+use serde_json::value::RawValue;
+fn decode(input: &[u8], limits: Option<&Limits>) -> Result<DecodeResult, JsonError> {
+  let mut budget = Budget::new(limits)?;
+  if input.len() > budget.input { return Err(limit()); }
+  budget.scan(input.len())?;
+  let raw: &RawValue = serde_json::from_slice(input).map_err(|_| invalid_json())?;
+  let value = parse(raw, &mut budget, 0)?;
+  Ok(DecodeResult { value: MessageField::some(value), })
+}
+fn parse(raw: &RawValue, budget: &mut Budget, depth: usize) -> Result<Value, JsonError> {
+  let text = raw.get();
+  budget.scan(text.len())?;
+  budget.node()?;
+  string::decode(text, budget)?;
+  let next = depth.checked_add(1).ok_or_else(overflow)?;
+  if next > budget.depth { return Err(limit()); }
+  let mut parser = serde_json::Deserializer::from_str(text);
+  parser.deserialize_seq(ArrayVisitor { budget });
+  parser.deserialize_map(ObjectVisitor { budget });
+  parser.end().map_err(|_| invalid_json())?;
+}
+impl<'de> Visitor<'de> for ObjectVisitor<'_> {
+  fn visit_map<A: MapAccess<'de>>(self, mut input: A) -> Result<Kind, A::Error> {
+    while let Some(raw) = input.next_key::<&RawValue>()? {
+      let name = string::decode(raw.get(), self.budget)?;
+      if member.name == name { return Err(self.budget.reject(JsonError::new(
+        R::CODEC_ERROR_REASON_CANONICAL_JSON_DUPLICATE_PROPERTY,))); }
+      let raw = input.next_value::<&RawValue>()?;
+    }
+  }
+}`;
+
+test("RFC 8259 framing requires borrowed input, limits, decoded key checks and generated messages", () => {
+  const files = codecFiles("Bytes");
+  check([...files, [framingPath, framing]]);
+  for (const changed of [
+    framing.replace("&RawValue", "Record"),
+    framing.replace("budget.scan(input.len())?;", "// budget.scan(input.len())?;"),
+    framing.replace("next > budget.depth", "false"),
+    framing.replace("member.name == name", "false"),
+    framing.replace("string::decode(raw.get(), self.budget)", "raw.get()"),
+    framing.replace("budget.node()?;", "budget.node()?; serde_json::json!({});"),
+    framing + " fn other() { parser.deserialize_map(OtherVisitor); }",
+    framing + " fn other() { let raw: &RawValue = serde_json::from_slice(input).map_err(|_| invalid_json())?; }",
+  ]) assert.throws(() => check([...files, [framingPath, changed]]), /handwritten JSON/u);
+  assert.throws(() => check([...files, ["src/wrapper.rs", framing]]), /handwritten JSON/u);
+  assert.throws(() => check([...files, [framingPath, framing.replace("fn decode", "pub fn decode")]]), /public API/u);
+  files.delete(codecOutput);
+  assert.throws(() => check([...files, [framingPath, framing]]), /handwritten JSON/u);
+});
+
+test("wire guards can enforce limits without defining ProtoJSON fields or numeric syntax", () => {
+  const path = "crates/proto/src/wire.rs";
+  check([[path, "fn validate(bytes: &[u8]) { if bytes.len() > MAX { return Err(limit()); } }"]]);
+  for (const source of [
+    'const FIELD: &[u8] = b"accountId";',
+    "match b { b'.' | b'e' | b'E' if in_number => return Err(malformed()), _ => {} }",
+    "fn decode_json() {}",
+    "fn parse() { serde_json::from_slice(bytes) }",
+  ]) assert.throws(() => check([[path, source]]), /handwritten (?:Proto)?JSON/u);
 });

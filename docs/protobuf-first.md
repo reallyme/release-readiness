@@ -74,14 +74,25 @@ wrappers remain subject to the contract checks.
 Rust C, JNI, and WebAssembly exports require matching top-level declarations
 in tracked Rust generator output. The generator header must identify a unique
 tracked schema with `// source: path/to/schema.proto`. Match the Rust name,
-export name, ABI, safety, parameter names and types, return type, and
+export name, ABI, safety, named lifetime parameters and their uses,
+parameter names and types, return type, and
 WebAssembly binding options. C and JNI declarations may use an `extern`
 block. Unsupported or conditional declarations cannot authorize an export.
 The checker still inspects the body and adjacent declarations.
 
-The JCS canonicalizer in `crates/jcs/src` may use generic JSON value types
-internally for RFC 8785. Its public functions, constants, and errors remain
-subject to the same generation rules as other APIs.
+The RFC 8259 decoder may borrow `RawValue` for bounded framing into
+generated codec messages. Keep the input, depth, Unicode, and duplicate-key
+checks. Only the configured `reallyme-buffa` scalar traits for `SecretBytes`
+and `SecretString` may bind Serde to those storage owners. The checker
+matches specific Rust tokens and generator settings. Changes to these
+patterns require review. Generate ProtoJSON entry points, field mappings,
+and numeric rules. Keep resource limits in place when moving these rules.
+
+In `@reallyme/codec`, keep `serializeExactBinary` private to the TypeScript
+package. Only `operationContract.ts` and tests may import it. Use the
+generated request descriptor, write into one exact-size buffer, and wipe
+it on failure and after use. Do not expose the writer through npm subpaths
+or re-exports.
 
 The check rejects handwritten public declarations, schema name collisions,
 contract-shaped type names, matching record field sets of two or more fields,
