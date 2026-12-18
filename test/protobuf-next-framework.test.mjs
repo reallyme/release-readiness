@@ -56,9 +56,19 @@ test("explicitly static GET hooks keep their body and method checks", () => {
   }
   assert.equal(check(header + read), "");
   assert.match(check(header + "export function POST() {}"), /handwritten public API/u);
+  assert.match(check(header + "export const GET = index, POST = mutate;"), /handwritten public API/u);
   assert.match(check(header + "export function GET() { return JSON.parse(value); }"), /JSON construction/u);
   assert.match(check(header.replace("false", "60") + read), /handwritten public API/u);
   assert.match(check(header.replace('"force-static"', '"force-" + "static"') + read), /handwritten public API/u);
+  assert.match(check(header.replace('"force-static"', '`force-static`') + read), /handwritten public API/u);
+});
+
+test("a metadata declaration cannot authorize an adjacent public export", () => {
+  const prefix = "applications/support/";
+  const route = prefix + "src/app/layout.tsx";
+  const pkg = [prefix + "package.json", JSON.stringify(manifest)];
+  assert.equal(inspect([pkg, [route, 'export const metadata = { title: "A", description: "B" };']]), "");
+  assert.match(inspect([pkg, [route, 'export const metadata = {}, extraApi = {};']]), /handwritten public API/u);
 });
 
 test("the MDX build hook requires a declared Fumadocs dependency", () => {

@@ -26,6 +26,7 @@ const nextRouteFile = /^(?:src\/)?app\/(?:[^/]+\/)*route\.[jt]s$/u;
 const nextPageData = new Set(["metadata", "generateMetadata", "generateStaticParams", "generateViewport", "viewport"]);
 const nextConfigs = ["next.config.js", "next.config.mjs", "next.config.ts"];
 const packageEntrypoints = ["exports", "main", "types", "typings", "typesVersions", "module", "browser", "bin", "publishConfig"];
+const MAX_NEXT_BINDING_TOKENS = 2048;
 
 function nextApplications(trackedFiles, readText) {
   const packages = new Map();
@@ -75,13 +76,30 @@ function nextStaticRoute(file, tokens) {
         const configured = tokens[index + 4];
         const following = tokens[index + 5];
         if (settings.has(name) || assignment !== "=" || !configured || (following && following.value !== ";")) return false;
-        settings.set(name, name === "dynamic" ? configured.literal : configured.value);
+        const stringLiteral = configured.quote === '"' || configured.quote === "'";
+        settings.set(name, name === "dynamic" && stringLiteral ? configured.literal : configured.value);
       }
     }
     if (["{", "[", "("].includes(value)) depth++;
     if (["}", "]", ")"].includes(value)) depth--;
   }
   return settings.get("dynamic") === "force-static" && (!settings.has("revalidate") || settings.get("revalidate") === "false");
+}
+
+function nextSingleBinding(tokens, declaration) {
+  let depth = 0;
+  const end = Math.min(tokens.length, declaration + MAX_NEXT_BINDING_TOKENS);
+  for (let index = declaration + 2; index < end; index++) {
+    const { value } = tokens[index];
+    if (depth === 0 && value === ";") return true;
+    // A second declarator would export an additional name under the same
+    // export token that was matched against the framework's known hook.
+    if (depth === 0 && (value === "," || value === "export")) return false;
+    if (["{", "[", "("].includes(value)) depth++;
+    if (["}", "]", ")"].includes(value)) depth--;
+    if (depth < 0) return false;
+  }
+  return false;
 }
 
 // Next imports these modules for its own runtime or build. Only the export
@@ -94,15 +112,16 @@ function nextFrameworkExport({ file, fumadocs }, staticRoute, tokens, index) {
   if (tokens[item]?.value === "async") item++;
   const kind = tokens[item]?.value;
   const name = tokens[item + 1]?.value;
+  const singleConstant = kind === "const" && nextSingleBinding(tokens, item);
   if (staticRoute && !defaults) {
-    return (name === "GET" && (kind === "function" || kind === "const")) ||
-      (kind === "const" && (name === "dynamic" || name === "revalidate"));
+    return (name === "GET" && kind === "function") ||
+      (singleConstant && (name === "GET" || name === "dynamic" || name === "revalidate"));
   }
   const page = nextPageFile.exec(file)?.[1];
   if (!page) return false;
   if (defaults) return kind === "function";
   return (page === "page" || page === "layout") &&
-    (kind === "function" || kind === "const") && nextPageData.has(name);
+    (kind === "function" || singleConstant) && nextPageData.has(name);
 }
 
 // Match dedicated test targets and repository tools, not arbitrary path
