@@ -9,6 +9,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { createReleaseReadinessContext, RELEASE_READINESS_VERSION } from "../core.mjs";
+import { assertProtobufSources } from "./protobuf-source.mjs";
 import { readPublicCiConfig, renderPublicCi } from "./public-ci.mjs";
 import {
   assertOnMain, assertPublicCiRun, assertPublicPreflightDispatch, assertPublicPreflightRun, assertPublicToolingRuns,
@@ -130,6 +131,9 @@ if (workflowCommand !== undefined &&
   failure(`${workflowCommand} must be used on its own`);
 }
 if ([undefined, "--check-dependencies", "--check-release", "--check-workflows", "--check-package-dependencies"].includes(workflowCommand)) {
+  // Check the tracked tree before executing consumer code. A checker that
+  // omits its optional protobuf configuration must not disable this gate.
+  assertProtobufSources({ trackedFiles, readText: repositoryContext.readText, fail: failure });
   enforceCargoCarets();
   enforceDependencyRanges(() => checkDependencySources(repositoryContext, trackedFiles, dependencyCommand(repositoryRoot)));
 }

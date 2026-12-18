@@ -46,6 +46,14 @@ hooks when upgrading or if the pinned checkout moves to a different local
 path. The installer can upgrade its own exact previous hook; it still rejects
 custom hooks and hook managers.
 
+For pushes that create or update refs, every outgoing branch or tag must
+resolve to the current HEAD. After privacy and documentation checks, the
+hook runs the packaged `check-before-push.mjs` once with that commit ID.
+It requires a clean checkout before and after the live dependency scan.
+Review the checkout before pushing because the hook runs repository
+conformance and upstream pin checks when present. Deletion-only pushes
+skip the candidate check.
+
 The commit hook checks the exact index. The push hook checks each outgoing
 commit, including commits that introduced a private file and then removed it
 before the tip. Each historical tree is checked against its own ignore rules

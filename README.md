@@ -52,8 +52,9 @@ policy fixes from remaining trapped in stale local copies.
   third-party exclusions that can be required to match current tracked files.
 - Protobuf schema contracts, generated output freshness, and adapter boundary
   checks.
-- Opt-in protobuf-first verification for any repository archetype, including
-  shared conformance fixtures and native CI checks for repositories with SDKs.
+- Automatic [protobuf source checks](docs/protobuf-first.md#source-checks)
+  in repositories with tracked schemas. Declare additional contract verification
+  and SDK conformance lanes with `assertProtobufFirstPolicy`.
 - Granular provider contracts with exact descriptor/request/result/error/response
   surfaces, unique operation parity, correlation, typed outcomes,
   service-separation, codec, runtime, and adapter checks.
@@ -71,7 +72,7 @@ current marker is:
 ```js
 assertContains(
   "core.mjs",
-  'RELEASE_READINESS_VERSION = "0.9.18"',
+  'RELEASE_READINESS_VERSION = "0.9.19"',
 );
 ```
 
@@ -211,6 +212,12 @@ individual version holds with a reason and expiry; security audit failures
 still block release. Use `--check-dependencies --validate` to run the full Rust
 validation pass locally without repeating those builds during preflight.
 
+The installed [pre-push hook](docs/repository-privacy.md) requires a clean
+checkout and runs the live dependency scan for every consumer. To run the
+same candidate check manually from a consumer with a sibling checkout, use
+`node ../release-readiness/scripts/check-before-push.mjs "$(git rev-parse HEAD)"`.
+The check requires registry access and leaves GitHub preflight checks in place.
+
 Other exact requirements are intentional toolchain and release contracts:
 
 | Requirement | Declaration | Update path |
@@ -219,7 +226,7 @@ Other exact requirements are intentional toolchain and release contracts:
 | ReallyMe Buffa runtime and generators | Exact workflow `BUFFA_VERSION`. Cargo accepts a matching exact requirement or a caret requirement locked to that version. | Update the workflow, Cargo requirement, lockfile where used, and generated output together |
 | cargo-fuzz template | Exact workflow `CARGO_FUZZ_VERSION` | Update the workflow value; both install lanes use that variable |
 | Node runtime | 26 in this repository and template; consumer minimum and package engine `>=26` | Review a runtime-major migration in this repository's workflow, checker, template, and package engine |
-| Release-readiness package | 0.9.18 | Publish a new package revision and update consumer pins |
+| Release-readiness package | 0.9.19 | Publish a new package revision and update consumer pins |
 
 Dependabot does not update version literals embedded in checker source. The
 shared core validates Buf, the ReallyMe Buffa toolchain, and template cargo-fuzz
@@ -317,6 +324,11 @@ Use the public [archetype matrix](docs/archetype-matrix.md) to select a
 repository responsibility, then apply the exact lane and ownership rules in
 [the repository-shape contract](docs/repository-shapes.md).
 
+**Every contract type and API declaration must be generated from protobuf.**
+Handwritten code may implement a generated interface or bind it to a runtime.
+It may never declare a parallel API, duplicate a contract type, or construct
+or parse JSON by hand. Calling something an adapter doesn’t exempt it.
+
 Generated protobuf freshness checks run `buf lint`, `buf generate`, and
 formatting, then compare the outputs and every tracked or non-ignored file
 outside the declared generated directories. The ReallyMe Buffa generator
@@ -382,11 +394,12 @@ cover `format`, `static-analysis`, `compile`, and `test`.
 For ReallyMe Gradle builds with authored Kotlin, set
 `kotlinSource.houseStyle.gradleBuildFiles` to the Kotlin build scripts for each
 project that owns authored Kotlin sources. The policy checks project coverage,
-the root `.editorconfig` profile, and ktlint pins. Repository source and public
-contract policies govern file, function, and property names. Use the wrapper's
-`check` task for verification and `ktlintCheck` for lint-only runs. Direct Gradle
-verification commands must execute the declared tasks and preserve source
-files. Use `ktlintFormat` to apply fixes locally.
+the root `.editorconfig` profile, and ktlint pins. Pin the Gradle plugin to an
+exact stable version satisfying `^15.0.1` and the engine to `2.0.0`.
+Repository source and public contract policies govern file, function, and
+property names. Use the wrapper's `check` task for verification and
+`ktlintCheck` for lint-only runs. Direct Gradle verification commands must
+execute the declared tasks and preserve source files. Use `ktlintFormat` to apply fixes locally.
 
 One verification command may satisfy multiple roles when a repository-native
 command performs all of them. Generated source must be excluded explicitly;
@@ -423,6 +436,10 @@ to Rust repositories of any archetype. See the [Cargo Deny setup](templates/READ
 for applying the baseline to a repository's locked release graph.
 
 ## Protobuf Notes
+
+Follow the [mandatory protobuf-first architecture](docs/protobuf-first.md#protobuf-first-architecture--mandatory).
+See [Engineering Philosophy](https://github.com/reallyme/.github/blob/HEAD/ENGINEERING_PHILOSOPHY.md)
+and [Architecture Standards](https://github.com/reallyme/.github/blob/e06ea96b209f3e2037f3414024508b78832d0986/ARCHITECTURE.md).
 
 Use [`assertProtobufFirstPolicy`](docs/protobuf-first.md) to declare a
 protobuf-first boundary, its tracked contract and CI verification, and any

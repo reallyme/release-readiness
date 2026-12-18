@@ -1,29 +1,105 @@
 # Protobuf-first release checks
 
-Protocol Buffers are the authoritative definition for data exchanged across a
-protobuf boundary. Changes to that contract start with the `.proto` schema.
-Regenerate the bindings from the reviewed schema and keep externally specified
-protocols on their required wire formats. The organization-wide guidance is in
-[Engineering Philosophy](https://github.com/reallyme/.github/blob/main/ENGINEERING_PHILOSOPHY.md)
-and [Architecture Standards](https://github.com/reallyme/.github/blob/main/ARCHITECTURE.md).
+## Protobuf-first architecture — mandatory
+
+**Contract generation is mandatory.** Protocol Buffers are the single source
+of truth for externally observable data models, APIs, and wire formats.
+Define the contract in `.proto` first, then generate the corresponding code
+for every supported language. This includes idiomatic SDK APIs, SDK-specific
+domain types, and public error codes.
+
+See [Engineering Philosophy](https://github.com/reallyme/.github/blob/HEAD/ENGINEERING_PHILOSOPHY.md)
+and [Architecture Standards](https://github.com/reallyme/.github/blob/e06ea96b209f3e2037f3414024508b78832d0986/ARCHITECTURE.md).
+
+### What the schema must define and generators must produce
+
+- Public APIs, operations, services, and method signatures.
+- Requests, responses, results, options, and policies.
+- Data models, enums, constants, identifiers, and error codes.
+- Events, persisted records, and inter-service messages.
+- JSON representations, field names, serializers, and deserializers.
+- Cross-language interfaces, SDK models, and FFI contracts.
+- Provider interfaces and capability contracts.
+
+### Permitted handwritten code
+
+- Business logic, algorithms, semantic validation, and security checks.
+- Private types that enforce invariants without duplicating contract types
+  or defining a wire format.
+- Cryptographic provider integration.
+- Memory ownership, zeroization, and resource management.
+- Platform integration, I/O, and runtime orchestration.
+- Thin adapters that implement generated interfaces or bind them to a runtime.
+- Tests and independent conformance verification.
+
+### Prohibited implementations
+
+- Constructing, parsing, or serializing JSON by hand.
+- Declaring handwritten APIs, DTOs, request models, or response models.
+- Duplicating a protobuf-defined type or maintaining a parallel representation.
+- Maintaining field mappings, enum tables, or wire constants by hand when
+  they can be generated.
+- Adding convenience APIs that introduce another contract.
+- Editing generated code directly.
+
+These rules apply equally to adapters, wrappers, and facades.
+
+### When standard generation is insufficient
+
+Extend the schema, annotations, or generator and regenerate the required
+representation. Preserve the wire format mandated by each external standard,
+including JSON, CBOR, and other protocol-specific encodings. Derive those
+representations from the schema.
+
+### Enforcement
+
+CI must reject generated-code drift, undeclared public APIs, handwritten
+contract definitions, and unauthorized serialization implementations.
+Regenerate and compare outputs. Use compiler or lint checks for each supported
+language to verify that public declarations and codecs come from the schema.
+
+**Protobuf defines the contract. Generators produce the interface. Rust
+implements the behaviour. Adapters integrate the runtime.**
+
+## Source checks
+
+Starting with `0.9.19`, the shared runner checks repositories with tracked
+`.proto` files before invoking the consumer checker. This also runs in workflow,
+dependency, and release checks. It covers tracked Rust, TypeScript, JavaScript,
+Swift, Kotlin, and Java sources, including tests, adapters, and wrappers.
+Only the release checker entry point and its vendored policy modules are
+reserved for tooling.
+
+The check rejects handwritten public declarations, schema name collisions,
+contract-shaped type names, matching record field sets of two or more fields,
+and common JSON codecs and literal constructions. Diagnostics identify the
+file and line. Keep invariant types private and implement the generated
+interface directly. Regenerate missing API declarations from the schema.
+
+For generated sources, use a `gen` or `generated` directory under a tracked
+Buf generator output (`out` in `buf.gen.yaml`) and retain the generator's
+header. Other files are checked as authored code. Verify generated output
+by regenerating it in CI. Source checks inspect tokens and cannot prove
+generator provenance, resolve all aliases, or expand macros. Keep native
+compiler and lint checks in each SDK lane.
 
 ## Repository contract
 
 Any archetype that opts in declares its shared schemas, a tracked contract
 document, and a named CI verification step. Use `contracts/README.md` or the
 tracked document that owns the boundary, such as an application contract's
-README. Link both engineering references above in that document. Record the
-boundary's schema ownership, supported transports, compatibility commitments,
-and verification commands there. CI reads the tracked contract. A local,
-ignored `AGENTS.md` may link to it for developer guidance.
+README. Use the exact links above, including `HEAD` for Engineering Philosophy and
+the pinned commit for Architecture Standards. Replace older `main` links
+when upgrading to `0.9.19`. Record schema ownership, supported transports,
+compatibility commitments, and verification commands there. CI reads the
+tracked contract. A local, ignored `AGENTS.md` may link to it for developer guidance.
 
 The verification command runs Buf schema checks, checks compatibility
 against the appropriate reviewed baseline, and verifies that regenerated output
 matches the sources. It also runs the owning boundary's build or native
 verification with generated request and response types. Use a schema-aware
-ProtoJSON codec wherever the boundary accepts or returns JSON. Keep handwritten
-wire DTOs and handwritten JSON codecs out of that path. Public convenience and
-domain types may map to generated messages at the boundary.
+ProtoJSON codec wherever the boundary accepts or returns JSON. Use generated
+contract types directly in public signatures and runtime bindings.
 
 For a published schema, run `buf breaking` against a reviewed baseline for the
 last published contract. Keep that check required alongside generation and SDK
@@ -54,8 +130,8 @@ separate generator and freshness checks.
 
 | Failure | Contract |
 | --- | --- |
-| Shared operation | The same failure has the same protobuf error branch and reason across every shipped SDK, including Swift, TypeScript/WASM, and Kotlin/JNI where applicable. Map the reason into each SDK's existing public error type. |
-| Local provider setup | Use an SDK-owned code when callers can diagnose the failure or recover differently. Swift's `symbolNotFound` points callers to the native library's exports. Use a generic provider failure when every caller has the same recovery path and the distinction adds no diagnostic value. |
+| Shared operation | The same failure has the same protobuf error branch and reason across every shipped SDK, including Swift, TypeScript/WASM, and Kotlin/JNI where applicable. Map the reason into each SDK's generated public error type. |
+| Local provider setup | Define an SDK-specific code in protobuf when callers can diagnose the failure or recover differently. Swift's `symbolNotFound` points callers to the native library's exports. Use a generic provider failure when every caller has the same recovery path and the distinction adds no diagnostic value. |
 | Shared provider setup | Define a protobuf reason when consumers across a shared boundary need to distinguish the failure. |
 | Platform-specific codes | Keep codes unique within the owning SDK's public error surface. Include the SDK namespace when multiple SDKs write local codes to a shared diagnostic stream. |
 

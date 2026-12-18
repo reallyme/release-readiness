@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { assertProtobufSources } from "./scripts/protobuf-source.mjs";
 import { lstatSync, readdirSync, readFileSync, realpathSync, writeSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { extname, isAbsolute, posix, relative, resolve, sep } from "node:path";
@@ -11,7 +12,7 @@ import { spawnSync } from "node:child_process";
 // This module is the release package's shared policy core. The public runner
 // supplies this exact immutable module to consumers so release-critical checks
 // cannot drift independently from the pinned package revision.
-export const RELEASE_READINESS_VERSION = "0.9.18";
+export const RELEASE_READINESS_VERSION = "0.9.19";
 
 const DEFAULT_FAILURE_PREFIX = "release readiness check failed";
 const MAX_PRODUCTION_SOURCE_LINES = 500;
@@ -41,7 +42,7 @@ const KOTLIN_STYLE_SECTION = [
   "ktlint_standard_when-entry-bracing = disabled",
   "ktlint_standard_blank-line-between-when-conditions = disabled",
 ].join("\n");
-const KTLINT_GRADLE_PLUGIN_VERSION = "15.0.0";
+const KTLINT_GRADLE_PLUGIN_RANGE = "^15.0.1";
 const KTLINT_VERSION = "2.0.0";
 const KOTLIN_SUPPRESS_ANNOTATION =
   /@\s*(?:[A-Za-z]+\s*:\s*)?(?:\[\s*)?(?:kotlin\s*\.\s*)?Suppress\s*\(/u;
@@ -58,8 +59,8 @@ const isUpstreamBuffaPackage = (name) =>
   typeof name === "string" &&
   /^(?:buffa(?:-[a-z0-9_-]+)?|protoc-gen-buffa(?:-packaging)?)$/u.test(name);
 const REALLYME_ENGINEERING_REFERENCES = [
-  "https://github.com/reallyme/.github/blob/main/ENGINEERING_PHILOSOPHY.md",
-  "https://github.com/reallyme/.github/blob/main/ARCHITECTURE.md",
+  "https://github.com/reallyme/.github/blob/HEAD/ENGINEERING_PHILOSOPHY.md",
+  "https://github.com/reallyme/.github/blob/e06ea96b209f3e2037f3414024508b78832d0986/ARCHITECTURE.md",
 ];
 const DEFAULT_REALLYME_LATEST_STABLE_DEPENDENCIES = [
   "reallyme-crypto",
@@ -527,6 +528,32 @@ export const scrubCommentsForAssertion = (path, source) => {
     return scrubHtmlComments(source);
   }
   return source;
+};
+
+const parseSemver = (version) => {
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.exec(version);
+  if (match === null) {
+    return null;
+  }
+  const parts = match.slice(1).map(Number);
+  return parts.every(Number.isSafeInteger) ? parts : null;
+};
+const caretIncludes = (requirement, version) => {
+  if (!requirement.startsWith("^")) {
+    return requirement === version || requirement === `=${version}`;
+  }
+  const minimum = parseSemver(requirement.slice(1));
+  const actual = parseSemver(version);
+  if (minimum === null || actual === null || actual[0] !== minimum[0]) {
+    return false;
+  }
+  if (minimum[0] === 0 && actual[1] !== minimum[1]) {
+    return false;
+  }
+  return (
+    actual[1] > minimum[1] ||
+    (actual[1] === minimum[1] && actual[2] >= minimum[2])
+  );
 };
 
 export function createReleaseReadinessContext(options) {
@@ -1355,30 +1382,6 @@ export function createReleaseReadinessContext(options) {
       workspaceIds.has(cargoPackage.id),
     );
     const publishableByName = new Map();
-    const parseSemver = (version) => {
-      const match = /^(\d+)\.(\d+)\.(\d+)$/u.exec(version);
-      if (match === null) {
-        return null;
-      }
-      return match.slice(1).map((part) => Number.parseInt(part, 10));
-    };
-    const caretIncludes = (requirement, version) => {
-      if (!requirement.startsWith("^")) {
-        return requirement === version || requirement === `=${version}`;
-      }
-      const minimum = parseSemver(requirement.slice(1));
-      const actual = parseSemver(version);
-      if (minimum === null || actual === null || actual[0] !== minimum[0]) {
-        return false;
-      }
-      if (minimum[0] === 0 && actual[1] !== minimum[1]) {
-        return false;
-      }
-      return (
-        actual[1] > minimum[1] ||
-        (actual[1] === minimum[1] && actual[2] >= minimum[2])
-      );
-    };
     for (const cargoPackage of workspacePackages) {
       const manifestPath = relative(root, cargoPackage.manifest_path).replaceAll("\\", "/");
       const manifest = readText(manifestPath);
@@ -3235,11 +3238,6 @@ export function createReleaseReadinessContext(options) {
       }
     }
 
-    const plugin = `id("org.jlleitschuh.gradle.ktlint") version "${KTLINT_GRADLE_PLUGIN_VERSION}"`;
-    const pinnedPlugin = new RegExp(
-      `^[ \\t]*${escapeRegExpLiteral(plugin)}[ \\t]*$`,
-      "mu",
-    );
     const engineVersion = escapeRegExpLiteral(KTLINT_VERSION);
     const pinnedEngine = new RegExp(
       `(?:^|\\n)[ \\t]*ktlint[ \\t]*\\{\\s*version\\.set\\("${engineVersion}"\\)`,
@@ -3247,8 +3245,10 @@ export function createReleaseReadinessContext(options) {
     );
     for (const path of gradleBuildFiles) {
       const build = scrubCommentsForAssertion(path, readText(path));
-      if (!pinnedPlugin.test(build) || !pinnedEngine.test(build)) {
-        fail(`${path} must apply the ReallyMe ktlint plugin and engine pins`);
+      // Capture the resolved pin. Only the shared policy may specify a range.
+      const plugin = /^[ \t]*id\("org\.jlleitschuh\.gradle\.ktlint"\) version "([^"\r\n]+)"[ \t]*$/mu.exec(build);
+      if (!plugin || !caretIncludes(KTLINT_GRADLE_PLUGIN_RANGE, plugin[1]) || !pinnedEngine.test(build)) {
+        fail(`${path} must apply the ReallyMe ktlint plugin and engine pins (exact plugin version satisfying ${KTLINT_GRADLE_PLUGIN_RANGE}, engine ${KTLINT_VERSION})`);
       }
       if (/\b(?:ignoreFailures|baseline|additionalEditorconfig(?:File|Properties)?)\s*[.=({]/u.test(build)) {
         fail(`${path} must not configure a ktlint bypass or EditorConfig override`);
@@ -4082,6 +4082,8 @@ export function createReleaseReadinessContext(options) {
     const { generatedPaths } = validateGeneratedArtifactsPolicy(generatedFreshness);
     if (protobufFirst !== undefined) {
       assertProtobufFirstPolicy(protobufFirst, checkerPath);
+    } else if (requireTrackedFiles) {
+      assertProtobufSources({ trackedFiles: loadTrackedFiles(), readText, fail });
     }
 
     if (installBufUses !== null && installBufAction !== null) {
@@ -5341,6 +5343,7 @@ export function createReleaseReadinessContext(options) {
       }
       assertProtoContract(path);
     }
+    assertProtobufSources({ trackedFiles: loadTrackedFiles(), readText, fail });
     const contractInputs = [contractPath, checkerPath, ...schemaPaths];
     assertRequiredVerificationStep(verification, "protobuf-first verification", contractInputs);
 

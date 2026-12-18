@@ -322,6 +322,41 @@ test("privacy CLI rejects unknown arguments and missing repositories", (t) => {
   assert.equal(invoke([]).status, 1);
 });
 
+test("installed pre-push hook checks the exact clean candidate once and propagates failures", (t) => {
+  const { root, env, git, write, commit } = fixture(t);
+  const base = commit("Baseline");
+  write("scripts/check_conformance_coverage.mjs", 'console.log("coverage ran");');
+  git("add", "scripts");
+  const head = commit("Add coverage check");
+  git("tag", "-a", "release", "-m", "Candidate");
+  const tag = git("rev-parse", "release");
+  installPrivacyHooks({ root, env });
+  const hook = join(root, ".git/hooks/pre-push");
+  const zero = "0".repeat(head.length);
+  const update = `refs/heads/main ${head} refs/heads/main ${base}\n`;
+  const runHook = (input) => spawnSync(hook, [], { cwd: root, env, input, encoding: "utf8", timeout: 30_000 });
+  const passed = runHook(update + `refs/tags/release ${tag} refs/tags/release ${zero}\n`);
+  assert.equal(passed.status, 0, passed.stderr);
+  assert.equal(passed.stdout.split("coverage ran").length, 2);
+  assert.ok(passed.stdout.includes(`Release candidate checks passed for ${head}`));
+  const mixed = runHook(update + `refs/heads/old ${base} refs/heads/old ${zero}\n`);
+  assert.equal(mixed.status, 1);
+  assert.match(mixed.stderr, /PUSH_REQUIRES_CHECKED_OUT_TIP/u);
+  write("untracked");
+  const dirty = runHook(update);
+  assert.equal(dirty.status, 1);
+  assert.match(dirty.stderr, /CHECK_OUT_CLEAN_CANDIDATE/u);
+  const deletion = runHook(`(delete) ${zero} refs/heads/main ${base}\n`);
+  assert.equal(deletion.status, 0, deletion.stderr);
+  assert.equal(deletion.stdout, "");
+  rmSync(join(root, "untracked"));
+  write("scripts/check_conformance_coverage.mjs", "process.exit(1);");
+  git("add", "scripts");
+  const failed = runHook(update.replace(head, commit("Reject candidate")));
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /CONFORMANCE_COVERAGE_FAILED/u);
+});
+
 test("installed pre-push hook rejects a private intermediate commit before a real local push", (t) => {
   const { root, env, git, run, write, commit } = fixture(t);
   commit("Public baseline");

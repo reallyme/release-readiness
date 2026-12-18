@@ -132,7 +132,12 @@ export function assertRepositoryPrivacy({ root = process.cwd(), revision, policy
   }
 }
 
-export function assertPushPrivacy({ root = process.cwd(), updates, remote, env = process.env } = {}) {
+export function assertPushPrivacy(options) {
+  return inspectPush(options).commitCount;
+}
+
+function inspectPush({ root = process.cwd(), updates, remote, env = process.env } = {}) {
+  const tips = new Set();
   const commits = new Map();
   const approvalCommits = new Map();
   const trees = new Map();
@@ -180,6 +185,7 @@ export function assertPushPrivacy({ root = process.cwd(), updates, remote, env =
     const [, local, , remoteOid] = fields;
     if (/^0+$/u.test(local)) continue;
     const candidate = decode(git(root, ["rev-parse", "--verify", `${local}^{commit}`], { env })).trim();
+    tips.add(candidate);
     const previous = /^0+$/u.test(remoteOid) ? undefined : remoteOid;
     const defaultBase = documentationPushBase({ root, remote, env });
     // A feature branch's earlier commit is not an approval authority. The
@@ -223,7 +229,24 @@ export function assertPushPrivacy({ root = process.cwd(), updates, remote, env =
     // exclusions in every outgoing tree regardless of its historical settings.
     for (const approval of approvals.values()) checkDocumentation(revision, false, approval, false);
   }
-  return commits.size;
+  return { commitCount: commits.size, tips };
+}
+
+function checkPushCandidate(tips) {
+  // Deletions have no candidate. Branches and peeled tags can share one
+  // live check only when every outgoing tip matches the checked-out tree.
+  if (tips.size === 0) return;
+  const head = decode(git(process.cwd(), ["rev-parse", "--verify", "HEAD"])).trim();
+  if (tips.size !== 1 || !tips.has(head)) {
+    throw new RepositoryPrivacyError("PUSH_REQUIRES_CHECKED_OUT_TIP");
+  }
+  const script = fileURLToPath(new URL("./check-before-push.mjs", import.meta.url));
+  const result = spawnSync(process.execPath, [script, head], {
+    stdio: ["ignore", "inherit", "inherit"],
+  });
+  if (result.error !== undefined || result.status !== 0) {
+    throw new RepositoryPrivacyError("PUSH_CANDIDATE_CHECK_FAILED");
+  }
 }
 
 function installLocalExcludes({ root = process.cwd(), env = process.env } = {}) {
@@ -401,7 +424,8 @@ function main(args) {
     } else if (args.length === 1 && args[0] === "--install-local-excludes") {
       installLocalExcludes();
     } else if ([1, 3].includes(args.length) && args[0] === "--pre-push") {
-      assertPushPrivacy({ updates: readFileSync(0, "utf8"), remote: args[1] });
+      const { tips } = inspectPush({ updates: readFileSync(0, "utf8"), remote: args[1] });
+      checkPushCandidate(tips);
     } else if (args.length === 1 && args[0] === "--npm-package") {
       checkNpmPublication();
     } else if ((args.length === 2 || args.length === 4) && args[0] === "--artifact" &&

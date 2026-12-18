@@ -60,11 +60,19 @@ const createContext = (root) =>
     requireTrackedFiles: false,
   });
 
+function copyFixtureCore(root) {
+  const directory = join(root, "scripts", "release-readiness");
+  mkdirSync(join(directory, "scripts"), { recursive: true });
+  for (const path of ["core.mjs", "scripts/protobuf-source.mjs"]) {
+    copyFileSync(new URL(`../${path}`, import.meta.url), join(directory, path));
+  }
+}
+
 const createTrackedFixture = () => {
   const root = createFixture();
   mkdirSync(join(root, "scripts", "release-readiness"), { recursive: true });
   mkdirSync(join(root, "generated"), { recursive: true });
-  copyFileSync(new URL("../core.mjs", import.meta.url), join(root, "scripts", "release-readiness", "core.mjs"));
+  copyFixtureCore(root);
   writeFileSync(join(root, "generated", "output.txt"), "generated\n");
   const gitInit = spawnSync("git", ["init", "--quiet"], { cwd: root, encoding: "utf8" });
   assert.equal(gitInit.status, 0, gitInit.stderr);
@@ -86,10 +94,7 @@ const createProtocolShapeFixture = () => {
   ]) {
     mkdirSync(join(root, directory), { recursive: true });
   }
-  copyFileSync(
-    new URL("../core.mjs", import.meta.url),
-    join(root, "scripts", "release-readiness", "core.mjs"),
-  );
+  copyFixtureCore(root);
   writeFileSync(join(root, "Cargo.toml"), "[workspace]\nmembers = []\n");
   writeFileSync(join(root, "conformance", "README.md"), "conformance\n");
   writeFileSync(join(root, "contracts", "api.md"), "contract\n");
@@ -136,10 +141,7 @@ const createApplicationShapeFixture = () => {
   ]) {
     mkdirSync(join(root, directory), { recursive: true });
   }
-  copyFileSync(
-    new URL("../core.mjs", import.meta.url),
-    join(root, "scripts", "release-readiness", "core.mjs"),
-  );
+  copyFixtureCore(root);
   writeFileSync(join(root, "Cargo.toml"), "[workspace]\nmembers = []\n");
   writeFileSync(join(root, "conformance", "README.md"), "conformance\n");
   writeFileSync(join(root, "contracts", "public-api.md"), "contract\n");
@@ -185,10 +187,7 @@ const createTypeScriptApplicationShapeFixture = () => {
   ]) {
     mkdirSync(join(root, directory), { recursive: true });
   }
-  copyFileSync(
-    new URL("../core.mjs", import.meta.url),
-    join(root, "scripts", "release-readiness", "core.mjs"),
-  );
+  copyFixtureCore(root);
   writeFileSync(
     join(root, "app", "contract", "proto", "application.proto"),
     'syntax = "proto3";\n',
@@ -229,10 +228,7 @@ const createApplicationCollectionShapeFixture = () => {
   ]) {
     mkdirSync(join(root, directory), { recursive: true });
   }
-  copyFileSync(
-    new URL("../core.mjs", import.meta.url),
-    join(root, "scripts", "release-readiness", "core.mjs"),
-  );
+  copyFixtureCore(root);
   writeFileSync(join(root, "Cargo.toml"), "[workspace]\nmembers = []\n");
   writeFileSync(join(root, "apps", "catalog", "README.md"), "catalog application\n");
   writeFileSync(
@@ -281,10 +277,7 @@ const createProductWorkspaceShapeFixture = ({ includeFacade = true } = {}) => {
   ]) {
     mkdirSync(join(root, directory), { recursive: true });
   }
-  copyFileSync(
-    new URL("../core.mjs", import.meta.url),
-    join(root, "scripts", "release-readiness", "core.mjs"),
-  );
+  copyFixtureCore(root);
   writeFileSync(join(root, "Cargo.toml"), "[workspace]\nmembers = []\n");
   for (const application of ["agent", "controller", "web"]) {
     writeFileSync(join(root, "apps", application, "README.md"), `${application}\n`);
@@ -350,10 +343,7 @@ const createDirectoryShapeFixture = ({ directories, files = [] }) => {
     writeFileSync(join(root, directory, "README.md"), `${directory}\n`);
   }
   mkdirSync(join(root, "scripts", "release-readiness"), { recursive: true });
-  copyFileSync(
-    new URL("../core.mjs", import.meta.url),
-    join(root, "scripts", "release-readiness", "core.mjs"),
-  );
+  copyFixtureCore(root);
   writeFileSync(join(root, "scripts", "check_release_readiness.mjs"), "export {};\n");
   for (const [path, contents] of files) {
     mkdirSync(join(root, path, ".."), { recursive: true });
@@ -441,10 +431,7 @@ const createPlatformWorkspaceShapeFixture = () => {
   ]) {
     mkdirSync(join(root, directory), { recursive: true });
   }
-  copyFileSync(
-    new URL("../core.mjs", import.meta.url),
-    join(root, "scripts", "release-readiness", "core.mjs"),
-  );
+  copyFixtureCore(root);
   writeFileSync(join(root, "Cargo.toml"), "[workspace]\nmembers = []\n");
   writeFileSync(join(root, "apps", "example", "README.md"), "example app\n");
   writeFileSync(
@@ -1429,8 +1416,8 @@ jobs:
 });
 
 const engineeringLinks = `
-[Engineering Philosophy](https://github.com/reallyme/.github/blob/main/ENGINEERING_PHILOSOPHY.md)
-[Architecture Standards](https://github.com/reallyme/.github/blob/main/ARCHITECTURE.md)
+[Engineering Philosophy](https://github.com/reallyme/.github/blob/HEAD/ENGINEERING_PHILOSOPHY.md)
+[Architecture Standards](https://github.com/reallyme/.github/blob/e06ea96b209f3e2037f3414024508b78832d0986/ARCHITECTURE.md)
 `;
 
 const createProtobufFirstFixture = () => {
@@ -1503,6 +1490,20 @@ jobs:
   return { root, policy, sdkConformance, check, schema, protoWorkflow, sdkWorkflow };
 };
 
+test("the standalone protobuf policy checks tracked bindings outside declared SDK lanes", () => {
+  const { root, policy, check } = createProtobufFirstFixture();
+  const adapter = "sdk/ts/wrapper.ts";
+  writeFileSync(join(root, adapter), "interface Request { sequence: number }");
+  const staged = spawnSync("git", ["add", adapter], { cwd: root, encoding: "utf8" });
+  assert.equal(staged.status, 0, staged.stderr);
+  const rejected = check(policy);
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /duplicate or handwritten contract type/u);
+  writeFileSync(join(root, adapter), "const bind = (request: Request) => runtime(request);");
+  const passed = check(policy);
+  assert.equal(passed.status, 0, passed.stderr);
+});
+
 test("protobuf-first verification works independently of repository archetype or SDKs", () => {
   const { root, policy, check, schema, protoWorkflow } = createProtobufFirstFixture();
   const passed = check(policy);
@@ -1510,8 +1511,8 @@ test("protobuf-first verification works independently of repository archetype or
 
   for (const [path, content, diagnostic] of [
     ["contracts/README.md", `<!--${engineeringLinks}-->`, /does not contain.*ENGINEERING_PHILOSOPHY/u],
-    ["contracts/README.md", engineeringLinks.replace("/main/ARCHITECTURE.md", "/HEAD/ARCHITECTURE.md"), /does not contain.*ARCHITECTURE/u],
-    ["contracts/README.md", engineeringLinks.replace("/main/ENGINEERING_PHILOSOPHY.md", "/HEAD/ENGINEERING_PHILOSOPHY.md"), /does not contain.*ENGINEERING_PHILOSOPHY/u],
+    ["contracts/README.md", engineeringLinks.replace("/e06ea96b209f3e2037f3414024508b78832d0986/", "/main/"), /does not contain.*ARCHITECTURE/u],
+    ["contracts/README.md", engineeringLinks.replace("/HEAD/", "/main/"), /does not contain.*ENGINEERING_PHILOSOPHY/u],
     [policy.schemaPaths[0], schema.replace("sequence = 1;", "sequence = 1;\n  uint32 duplicate = 1;"), /reuses field number 1/u],
     [policy.verification.workflow, protoWorkflow.replace("      - app/contract/proto/operation.proto\n", ""), /does not cover changes to app\/contract/u],
     [policy.verification.workflow, protoWorkflow.replace(/on:[\s\S]+?(?=jobs:)/u, "on:\n  push:\n    'tags': ['v*']\n"), /does not cover changes/u],
@@ -2327,10 +2328,7 @@ test("repository shape policy rejects a facade with nothing to aggregate", () =>
   for (const directory of ["crates/product", "contracts", "docs", "scripts/release-readiness"]) {
     mkdirSync(join(root, directory), { recursive: true });
   }
-  copyFileSync(
-    new URL("../core.mjs", import.meta.url),
-    join(root, "scripts", "release-readiness", "core.mjs"),
-  );
+  copyFixtureCore(root);
   writeFileSync(join(root, "Cargo.toml"), "[workspace]\nmembers = []\n");
   writeFileSync(
     join(root, "crates", "product", "Cargo.toml"),
@@ -2748,10 +2746,7 @@ test("repository shape policy accepts a fully declared developer-platform layout
     writeFileSync(join(root, lane, "README.md"), `${lane}\n`);
   }
   mkdirSync(join(root, "scripts", "release-readiness"), { recursive: true });
-  copyFileSync(
-    new URL("../core.mjs", import.meta.url),
-    join(root, "scripts", "release-readiness", "core.mjs"),
-  );
+  copyFixtureCore(root);
   writeFileSync(join(root, "scripts", "check_release_readiness.mjs"), "export {};\n");
   const gitInit = spawnSync("git", ["init", "--quiet"], { cwd: root, encoding: "utf8" });
   assert.equal(gitInit.status, 0, gitInit.stderr);
@@ -2794,10 +2789,7 @@ test("repository shape policy accepts a runtime-composition layout", () => {
   ]) {
     mkdirSync(join(root, directory), { recursive: true });
   }
-  copyFileSync(
-    new URL("../core.mjs", import.meta.url),
-    join(root, "scripts", "release-readiness", "core.mjs"),
-  );
+  copyFixtureCore(root);
   writeFileSync(join(root, "Cargo.toml"), "[workspace]\nmembers = []\n");
   writeFileSync(join(root, "configs", "server.jsonc"), "{}\n");
   writeFileSync(join(root, "contracts", "composition.md"), "contract\n");
@@ -2850,10 +2842,7 @@ test("repository shape policy accepts an organization-neutral infrastructure lay
     mkdirSync(join(root, directory), { recursive: true });
     writeFileSync(join(root, directory, "README.md"), `${directory}\n`);
   }
-  copyFileSync(
-    new URL("../core.mjs", import.meta.url),
-    join(root, "scripts", "release-readiness", "core.mjs"),
-  );
+  copyFixtureCore(root);
   writeFileSync(join(root, "scripts", "check_release_readiness.mjs"), "export {};\n");
   const gitInit = spawnSync("git", ["init", "--quiet"], { cwd: root, encoding: "utf8" });
   assert.equal(gitInit.status, 0, gitInit.stderr);
@@ -3605,7 +3594,7 @@ test("ReallyMe Kotlin house style requires the profile and applied ktlint pins",
   const root = createTrackedFixture();
   const buildFile = "build.gradle.kts";
   const build = `plugins {
-    id("org.jlleitschuh.gradle.ktlint") version "15.0.0"
+    id("org.jlleitschuh.gradle.ktlint") version "15.0.1"
 }
 ktlint {
     version.set("2.0.0")
@@ -3660,6 +3649,22 @@ ktlint_standard_blank-line-between-when-conditions = disabled
   );
   assert.equal(runPolicy().status, 0);
 
+  for (const version of ["15.0.2", "15.0.10", "15.1.0", "15.12.34"]) {
+    writeFileSync(join(root, buildFile), build.replace("15.0.1", version));
+    const result = runPolicy();
+    assert.equal(result.status, 0, result.stderr);
+  }
+  for (const version of [
+    "14.99.99", "15.0.0", "16.0.0", "150.0.1", "^15.0.1", "15.+", "[15.0.1,16.0.0)",
+    "15.1", "15.00.1", "15.0.01", "15.1.0-rc.1", "15.0.1+build", "15.9007199254740992.0",
+  ]) {
+    writeFileSync(join(root, buildFile), build.replace("15.0.1", version));
+    const result = runPolicy();
+    assert.equal(result.status, 1, version);
+    assert.match(result.stderr, /exact plugin version satisfying \^15\.0\.1/u);
+  }
+  writeFileSync(join(root, buildFile), build);
+
   for (const changedProfile of [
     profile.replace("max_line_length = 120", "max_line_length = 140"),
     `${profile}\n[*]\nindent_size = 2\n`,
@@ -3674,7 +3679,7 @@ ktlint_standard_blank-line-between-when-conditions = disabled
   writeFileSync(join(root, ".editorconfig"), profile);
 
   for (const [changedBuild, expected] of [
-    [build.replace('"15.0.0"', '"15.0.0" apply false'), /must apply .* pins/u],
+    [build.replace('"15.0.1"', '"15.0.1" apply false'), /must apply .* pins/u],
     [build.replace('"2.0.0"', '"1.8.0"'), /must apply .* pins/u],
     [build.replace('    version.set("2.0.0")', '    // version.set("2.0.0")'), /must apply .* pins/u],
     [build.replace('    version.set("2.0.0")', '    version.set("2.0.0")\n    ignoreFailures.set(true)'), /must not configure a ktlint bypass/u],
@@ -5128,7 +5133,7 @@ test("vendored core policy rejects assertions hidden in strings", () => {
   const root = createTrackedFixture();
   writeFileSync(
     join(root, "scripts", "release-readiness", "core.mjs"),
-    `export const RELEASE_READINESS_VERSION = "0.9.18";
+    `export const RELEASE_READINESS_VERSION = "0.9.19";
 const assertReallyMeVendoredCorePolicy = () => {
   "assertGeneratedArtifactsFresh";
   "assertGeneratedProtoHardeningPolicy";
