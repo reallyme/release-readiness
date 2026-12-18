@@ -103,8 +103,10 @@ interface directly. Regenerate missing API declarations from the schema.
 A private Next.js application with no package entry points may export its
 recognized App Router UI hooks and internal component and library helpers.
 Use the nearest tracked package manifest to establish ownership. The
-source check still validates their bodies and types and checks Route
-Handler exports as application API declarations.
+source check still validates their bodies and types. A route that declares
+`force-static` and disables revalidation may export a GET hook. Dynamic routes
+and other methods retain the application API checks. A configured Fumadocs
+application may also export its MDX build configuration.
 
 Keep borrowed readers and validated native helpers private. A protobuf
 message alone does not authorize a public method. Rust functions may bind

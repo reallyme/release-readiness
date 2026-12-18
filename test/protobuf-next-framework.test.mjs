@@ -44,6 +44,31 @@ test("Next.js hooks do not exempt arbitrary routes, protobuf contracts, or handw
   assert.match(result, /Bad\.tsx.*parallel protobuf operation/u);
 });
 
+test("explicitly static GET hooks keep their body and method checks", () => {
+  const prefix = "applications/support/";
+  const header = `export const dynamic = "force-static"; export const revalidate = false;`;
+  const read = "export async function GET() { return siteIndex(); }";
+  function check(source) {
+    return inspect([
+      [prefix + "package.json", JSON.stringify(manifest)],
+      [prefix + "src/app/help/search/route.ts", source],
+    ]);
+  }
+  assert.equal(check(header + read), "");
+  assert.match(check(header + "export function POST() {}"), /handwritten public API/u);
+  assert.match(check(header + "export function GET() { return JSON.parse(value); }"), /JSON construction/u);
+  assert.match(check(header.replace("false", "60") + read), /handwritten public API/u);
+  assert.match(check(header.replace('"force-static"', '"force-" + "static"') + read), /handwritten public API/u);
+});
+
+test("the MDX build hook requires a declared Fumadocs dependency", () => {
+  const prefix = "apps/knowledge/";
+  const file = [prefix + "source.config.ts", "export default defineConfig({});"];
+  const enabled = { ...manifest, devDependencies: { "fumadocs-mdx": "16.1.2" } };
+  assert.equal(inspect([[prefix + "package.json", JSON.stringify(enabled)], file]), "");
+  assert.match(inspect([[prefix + "package.json", JSON.stringify(manifest)], file]), /handwritten public API/u);
+});
+
 test("public packages, alternative entry points and nested packages retain the public API checks", () => {
   const layout = "export default function Layout() {}";
   for (const pkg of [

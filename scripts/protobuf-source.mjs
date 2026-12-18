@@ -22,6 +22,7 @@ const TYPE_KEYWORDS = new Set([
 const CONTRACT_SUFFIX = /(?:Dto|DTO|Request|Response|Payload|Message|Options|Policy|Event|Contract|Service|ErrorCode)$/u;
 
 const nextPageFile = /^(?:src\/)?app\/(?:[^/]+\/)*(page|layout|template|loading|error|global-error|not-found|global-not-found|default)\.[jt]sx?$/u;
+const nextRouteFile = /^(?:src\/)?app\/(?:[^/]+\/)*route\.[jt]s$/u;
 const nextPageData = new Set(["metadata", "generateMetadata", "generateStaticParams", "generateViewport", "viewport"]);
 const nextConfigs = ["next.config.js", "next.config.mjs", "next.config.ts"];
 const packageEntrypoints = ["exports", "main", "types", "typings", "typesVersions", "module", "browser", "bin", "publishConfig"];
@@ -40,7 +41,9 @@ function nextApplications(trackedFiles, readText) {
       if (pkg?.private !== true || packageEntrypoints.some(key => Object.hasOwn(pkg, key)) ||
           typeof (pkg.dependencies?.next ?? pkg.devDependencies?.next) !== "string" ||
           !["next build", "next build --webpack", "next build --turbopack"].includes(pkg.scripts?.build)) continue;
-      packages.set(directory, true);
+      packages.set(directory, {
+        fumadocs: typeof (pkg.dependencies?.["fumadocs-mdx"] ?? pkg.devDependencies?.["fumadocs-mdx"]) === "string",
+      });
     } catch {
       // A manifest that cannot establish package ownership grants no allowance.
     }
@@ -55,23 +58,51 @@ function nextApplicationFile(path, packages) {
     if (parent === directory) return undefined;
     directory = parent;
   }
-  return packages.get(directory) ? posix.relative(directory, path) : undefined;
+  const application = packages.get(directory);
+  return application && { file: posix.relative(directory, path), fumadocs: application.fumadocs };
+}
+
+function nextStaticRoute(file, tokens) {
+  if (!nextRouteFile.test(file)) return false;
+  let depth = 0;
+  const settings = new Map();
+  for (let index = 0; index < tokens.length; index++) {
+    const { value } = tokens[index];
+    if (depth === 0 && value === "export" && tokens[index + 1]?.value === "const") {
+      const name = tokens[index + 2]?.value;
+      if (name === "dynamic" || name === "revalidate") {
+        const assignment = tokens[index + 3]?.value;
+        const configured = tokens[index + 4];
+        const following = tokens[index + 5];
+        if (settings.has(name) || assignment !== "=" || !configured || (following && following.value !== ";")) return false;
+        settings.set(name, name === "dynamic" ? configured.literal : configured.value);
+      }
+    }
+    if (["{", "[", "("].includes(value)) depth++;
+    if (["}", "]", ")"].includes(value)) depth--;
+  }
+  return settings.get("dynamic") === "force-static" && (!settings.has("revalidate") || settings.get("revalidate") === "false");
 }
 
 // Next imports these modules for its own runtime or build. Only the export
 // declaration is a framework concern. Continue checking every type and body.
-function nextFrameworkExport(file, tokens, index) {
+function nextFrameworkExport({ file, fumadocs }, staticRoute, tokens, index) {
   const defaults = tokens[index + 1]?.value === "default";
-  if (nextConfigs.includes(file)) return defaults;
+  if (nextConfigs.includes(file) || (fumadocs && file === "source.config.ts")) return defaults;
   if (/^(?:src\/)?(?:components|lib)\//u.test(file)) return true;
   let item = index + (defaults ? 2 : 1);
   if (tokens[item]?.value === "async") item++;
   const kind = tokens[item]?.value;
+  const name = tokens[item + 1]?.value;
+  if (staticRoute && !defaults) {
+    return (name === "GET" && (kind === "function" || kind === "const")) ||
+      (kind === "const" && (name === "dynamic" || name === "revalidate"));
+  }
   const page = nextPageFile.exec(file)?.[1];
   if (!page) return false;
   if (defaults) return kind === "function";
   return (page === "page" || page === "layout") &&
-    (kind === "function" || kind === "const") && nextPageData.has(tokens[item + 1]?.value);
+    (kind === "function" || kind === "const") && nextPageData.has(name);
 }
 
 // Match dedicated test targets and repository tools, not arbitrary path
@@ -313,6 +344,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
   const swift = language === "swift";
   const javascript = /^[cm]?[jt]sx?$/u.test(language);
   const nextFile = javascript ? nextApplicationFile(path, contract.nextApplications) : undefined;
+  const staticRoute = nextFile && nextStaticRoute(nextFile.file, tokens);
   const scopes = [];
   let restricted = false;
   let override = false;
@@ -376,7 +408,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
       rejectAt(line, "handwritten public API");
     }
     if (javascript && value === "export" && before !== "." &&
-        !(nextFile && scopes.length === 0 && nextFrameworkExport(nextFile, tokens, i)) &&
+        !(nextFile && scopes.length === 0 && nextFrameworkExport(nextFile, staticRoute, tokens, i)) &&
         !(path === writerPath && contract.writerExport === i) &&
         !(scopes.length === 0 && privateHelperExport(tokens, i, contract.helpers.get(path), operations))) {
       // A direct re-export of a generated module introduces no declaration.
