@@ -4,9 +4,11 @@
 
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
-import { privateWriterExport, writerPath } from "./protobuf-typescript.mjs";
-import { codecEvidence, codecPrimitives } from "./protobuf-json.mjs";
-import { indexGeneratedRust, nativeDeclarations } from "./protobuf-rust.mjs";
+import { privateHelperExport, privateHelpers, privateWriterExport, writerPath } from "./protobuf-typescript.mjs";
+import { codecEvidence, codecPrimitives, storageBindings } from "./protobuf-json.mjs";
+import { sdkBindings, sdkEvidence } from "./protobuf-sdk.mjs";
+import { readerBindings } from "./protobuf-readers.mjs";
+import { bindFunctions, checkedFunctions, indexFunctionChecks, indexGeneratedRust, nativeDeclarations } from "./protobuf-rust.mjs";
 
 const SOURCE = /\.(?:rs|[cm]?[jt]sx?|swift|kt|java)$/iu;
 const GENERATED_DIRECTORY = /(?:^|\/)(?:gen|generated)(?:[._-][\w.-]+)?\//iu;
@@ -239,6 +241,19 @@ function checkJson(token, before, after, language, rejectAt) {
   }
 }
 
+// Android must instantiate this launcher by its manifest name. Authorize only
+// its exact top-level declaration, leaving every member subject to the scan.
+const smokeRoot = "packages/kotlin-android/consumer-r8-runtime/src/main/";
+const smokePath = smokeRoot + "java/me/really/codec/consumer/r8/ConsumerR8RuntimeActivity.java";
+
+function launcher(tokens, index) {
+  const values = tokens.slice(0, index).map((token) => token.value).join(" ");
+  return values.startsWith("package me . really . codec . consumer . r8 ; ") &&
+    values.includes(" import android . app . Activity ;") &&
+    tokens.slice(index, index + 7).map((token) => token.value).join(" ") ===
+      "public final class ConsumerR8RuntimeActivity extends Activity {";
+}
+
 function checkSource(path, tokens, language, contract, rejectAt, generatedModule) {
   const { names, operations, shapes } = contract;
   checkRecordShapes(tokens, shapes, rejectAt);
@@ -246,6 +261,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
   const kotlin = language === "kt";
   const swift = language === "swift";
   const javascript = /^[cm]?[jt]sx?$/u.test(language);
+  const sdk = kotlin || swift ? sdkBindings(path, tokens, contract, (code) => tokenize(code, language, rejectAt)) : undefined;
   const scopes = [];
   let restricted = false;
   let override = false;
@@ -253,6 +269,12 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
   let parens = 0;
   const primitives = rust ? codecPrimitives(path, tokens, contract, (code) => tokenize(code, "rs", rejectAt), rejectAt) : undefined;
   const bindings = rust ? nativeDeclarations(tokens, rejectAt, MAX_DEPTH, contract.native) : undefined;
+  if (rust) {
+    bindFunctions(tokens, contract.checks.sources.get(path), bindings);
+    const lex = (code) => tokenize(code, "rs", rejectAt);
+    storageBindings(path, tokens, contract, lex, bindings);
+    readerBindings(path, tokens, contract, lex, bindings);
+  }
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
     const { value, line } = token;
@@ -304,7 +326,8 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
       rejectAt(line, "handwritten public API");
     }
     if (javascript && value === "export" && before !== "." &&
-        !(path === writerPath && contract.writerExport === i)) {
+        !(path === writerPath && contract.writerExport === i) &&
+        !(scopes.length === 0 && privateHelperExport(tokens, i, contract.helpers.get(path), operations))) {
       // A direct re-export of a generated module introduces no declaration.
       let j = i + 1;
       if (tokens[j]?.value === "type") j++;
@@ -322,18 +345,19 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
         (value === "public" && before !== "." && after !== ":"))) {
       rejectAt(line, "handwritten public API");
     }
-    if (swift && (["public", "_cdecl", "_silgen_name"].includes(value) ||
+    if (swift && !sdk.has(i) && (["public", "_cdecl", "_silgen_name"].includes(value) ||
         (["package", "open"].includes(value) && before !== "." && /^[a-zA-Z_]/u.test(after ?? "")))) {
       rejectAt(line, "handwritten public API");
     }
-    if (language === "java" && ["public", "protected"].includes(value) && !override) {
+    if (language === "java" && ["public", "protected"].includes(value) && !override &&
+        !(path === smokePath && contract.launcher && scopes.length === 0 && launcher(tokens, i))) {
       rejectAt(line, "handwritten public API");
     }
     // Kotlin declarations are public by default. Local variables and members
     // confined to an internal implementation class have no external surface.
     if (kotlin && ["fun", "val", "var", "class", "interface", "typealias", "object", "constructor"].includes(value)) {
       const local = scopes.includes("block") || scopes.includes("private");
-      if (!local && !restricted && !override && parens === 0 && !(value === "object" && after === ":")) {
+      if (!sdk.has(i) && !local && !restricted && !override && parens === 0 && !(value === "object" && after === ":")) {
         rejectAt(line, "handwritten public API");
       }
       if (value === "fun") pendingScope = "block";
@@ -356,6 +380,7 @@ export function assertProtobufSources({ trackedFiles, readText, fail }) {
   const schemas = [...trackedFiles].filter((path) => path.endsWith(".proto"));
   if (schemas.length === 0) return;
   const contract = { names: new Set(), operations: new Set(), shapes: new Set(), fieldsByName: new Set(), native: new Map() };
+  contract.checks = { generated: new Map(), sources: new Map() };
   contract.codec = codecEvidence(trackedFiles, readText);
   const authored = new Set();
   const generated = new Set();
@@ -379,11 +404,13 @@ export function assertProtobufSources({ trackedFiles, readText, fail }) {
     const fingerprint = posix.extname(path) + ":" + createHash("sha256").update(source).digest("hex");
     if ([...outputs].some((out) => path.startsWith(out + "/"))) {
       if (path === contract.codec?.output && hasSchemaOrigin(source, schemas)) contract.codec.index(source);
-      if (path.endsWith(".rs") && /\b(?:extern|wasm_bindgen)\b/u.test(source)) {
+      if (path.endsWith(".rs") && /\b(?:extern|wasm_bindgen|const\s+_\s*:\s*(?:fn|for))\b/u.test(source)) {
         if (hasSchemaOrigin(source, schemas)) {
           const rejectAt = (line, reason) => reject(fail, path, line, reason);
           if (Buffer.byteLength(source) > MAX_SOURCE_BYTES) rejectAt(1, "oversized native declaration source");
-          indexGeneratedRust(tokenize(source, "rs", rejectAt), contract.native, rejectAt, MAX_DEPTH);
+          const tokens = tokenize(source, "rs", rejectAt);
+          indexGeneratedRust(tokens, contract.native, rejectAt, MAX_DEPTH);
+          contract.checks.generated.set(path, indexFunctionChecks(tokens));
         }
       }
       fingerprints.add(fingerprint);
@@ -400,6 +427,21 @@ export function assertProtobufSources({ trackedFiles, readText, fail }) {
   for (const path of generated) {
     authored.delete(path);
   }
+  // Index inclusions before checking declarations so file iteration order
+  // cannot change the result. Never accept a match in an unrelated crate.
+  for (const path of authored) {
+    if (!path.endsWith(".rs") || !contract.checks.generated.size) continue;
+    const source = readText(path);
+    if (!source.includes("include") || Buffer.byteLength(source) > MAX_SOURCE_BYTES) continue;
+    const tokens = tokenize(source, "rs", (line, reason) => reject(fail, path, line, reason));
+    checkedFunctions(path, tokens, contract.checks, (relative) => posix.join(posix.dirname(path), relative));
+  }
+  const manifest = smokeRoot + "AndroidManifest.xml";
+  contract.launcher = trackedFiles.has(smokePath) && trackedFiles.has(manifest) &&
+    /<activity\s+android:name="\.ConsumerR8RuntimeActivity"\s+android:exported="true">/u.test(
+      readText(manifest).replace(/<!--[\s\S]*?-->/gu, ""));
+  contract.sdk = sdkEvidence(generated, readText, schemas, hasSchemaOrigin);
+  contract.helpers = privateHelpers({ trackedFiles, generated, readText, schemas, hasSchemaOrigin });
   for (const path of [...schemas, ...authored]) {
     const source = readText(path);
     const rejectAt = (line, reason) => reject(fail, path, line, reason);

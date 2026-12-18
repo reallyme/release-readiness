@@ -63,7 +63,7 @@ const createContext = (root) =>
 function copyFixtureCore(root) {
   const directory = join(root, "scripts", "release-readiness");
   mkdirSync(join(directory, "scripts"), { recursive: true });
-  for (const path of ["core.mjs", "scripts/protobuf-source.mjs", "scripts/protobuf-rust.mjs", "scripts/protobuf-json.mjs", "scripts/protobuf-typescript.mjs"]) {
+  for (const path of ["core.mjs", "scripts/protobuf-source.mjs", "scripts/protobuf-rust.mjs", "scripts/protobuf-readers.mjs", "scripts/protobuf-sdk.mjs", "scripts/protobuf-json.mjs", "scripts/protobuf-typescript.mjs"]) {
     copyFileSync(new URL(`../${path}`, import.meta.url), join(directory, path));
   }
 }
@@ -5133,7 +5133,7 @@ test("vendored core policy rejects assertions hidden in strings", () => {
   const root = createTrackedFixture();
   writeFileSync(
     join(root, "scripts", "release-readiness", "core.mjs"),
-    `export const RELEASE_READINESS_VERSION = "0.9.20";
+    `export const RELEASE_READINESS_VERSION = "0.9.21";
 const assertReallyMeVendoredCorePolicy = () => {
   "assertGeneratedArtifactsFresh";
   "assertGeneratedProtoHardeningPolicy";

@@ -178,3 +178,120 @@ export function nativeDeclarations(tokens, rejectAt, maxDepth, index) {
   }
   return exports;
 }
+
+// A generated function-pointer assignment checks the implementation at compile
+// time, without introducing a second callable function. Keep evidence local to
+// the including module or its explicitly named, private, direct child.
+function functionType(tokens, start, end, named) {
+  const parts = [];
+  let depth = 0;
+  if (tokens[start]?.value !== "(" || end - start > 256) return undefined;
+  for (let i = start; i < end; i++) {
+    const { value, literal } = tokens[i];
+    if (literal !== undefined || !/^(?:[a-zA-Z_]\w*|[(),'&<>:\[\]-])$/u.test(value) ||
+        ["unsafe", "extern", "pub", "fn", "impl", "where", "self", "Self"].includes(value)) return undefined;
+    if (value === "(" || value === "<" || value === "[") depth++;
+    if (value === ")" || value === "]" || (value === ">" && tokens[i - 1]?.value !== "-")) depth--;
+    if (depth < 0) return undefined;
+    if (named && depth === 1 && ["(", ","].includes(tokens[i - 1]?.value) &&
+        tokens[i + 1]?.value === ":" && tokens[i + 2]?.value !== ":") {
+      i++;
+      continue;
+    }
+    if (value === "," && tokens[i + 1]?.value === ")") continue;
+    parts.push(value);
+  }
+  return depth === 0 ? parts.join(" ") : undefined;
+}
+
+function topLevel(tokens, visit) {
+  let depth = 0;
+  let start = 0;
+  // Unconditional crate-wide lint settings may precede the first module.
+  while (tokens[start]?.value === "#" && tokens[start + 1]?.value === "!" &&
+      tokens[start + 2]?.value === "[" && ["forbid", "deny"].includes(tokens[start + 3]?.value) &&
+      tokens[start + 4]?.value === "(" && tokens[start + 5]?.value === "unsafe_code" &&
+      tokens[start + 6]?.value === ")" && tokens[start + 7]?.value === "]") start += 8;
+  for (let i = start; i < tokens.length; i++) {
+    const value = tokens[i].value;
+    if (depth === 0 && (i === start || [";", "}"].includes(tokens[i - 1].value))) visit(i);
+    if (["{", "(", "["].includes(value)) depth++;
+    if (["}", ")", "]"].includes(value)) depth--;
+    if (depth < 0) return false;
+  }
+  return depth === 0;
+}
+
+export function indexFunctionChecks(tokens) {
+  const checks = [];
+  const valid = topLevel(tokens, (i) => {
+    if (tokens[i].value !== "const" || tokens[i + 1]?.value !== "_" ||
+        tokens[i + 2]?.value !== ":" || tokens[i + 3]?.value !== "fn" && tokens[i + 3]?.value !== "for") return;
+    let end = i + 4;
+    while (end < tokens.length && end - i < 256 && tokens[end].value !== "=") end++;
+    const lifetime = tokens.slice(i + 3, i + 9).map(({ value }) => value).join("") === "for<'a>fn";
+    if (!lifetime && tokens[i + 3]?.value !== "fn") return;
+    const type = functionType(tokens, i + (lifetime ? 9 : 4), end, false);
+    const module = tokens[end + 1]?.value;
+    const name = tokens[end + 4]?.value;
+    if (type && tokens[end]?.value === "=" && tokens[end + 2]?.value === ":" &&
+        tokens[end + 3]?.value === ":" && tokens[end + 5]?.value === ";" &&
+        /^[a-z]\w*$/u.test(module ?? "") && /^[a-z]\w*$/u.test(name ?? "")) {
+      checks.push({ module, name, type: (lifetime ? "for " : "") + type });
+    }
+  });
+  return valid ? checks : [];
+}
+
+export function checkedFunctions(path, tokens, checks, resolve) {
+  const children = new Set();
+  const includes = [];
+  const valid = topLevel(tokens, (i) => {
+    if (tokens[i].value === "mod" && tokens[i + 2]?.value === ";") children.add(tokens[i + 1].value);
+    if (tokens[i].value === "include" && tokens[i + 1]?.value === "!" && tokens[i + 2]?.value === "(" &&
+        tokens[i + 3]?.quote === '"' && tokens[i + 4]?.value === ")" && tokens[i + 5]?.value === ";") {
+      includes.push(tokens[i + 3].literal);
+    }
+  });
+  if (!valid) return;
+  for (const relative of includes) {
+    if (!/^(?:\.\.\/)*generated\/[a-z_0-9]+\.rs$/u.test(relative)) continue;
+    for (const { module, name, type } of checks.generated.get(resolve(relative)) ?? []) {
+      const local = module === "self";
+      if (!local && (!children.has(module) || !/(?:^|\/)(lib|mod)\.rs$/u.test(path))) continue;
+      const target = local ? path : resolve(module + ".rs");
+      if (!checks.sources.has(target)) checks.sources.set(target, new Map());
+      const entries = checks.sources.get(target);
+      entries.set(name, entries.has(name) ? undefined : type);
+    }
+  }
+}
+
+export function bindFunctions(tokens, types, bindings) {
+  if (!types?.size) return;
+  const candidates = new Map();
+  let depth = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const value = tokens[i].value;
+    if (["{", "(", "["].includes(value)) depth++;
+    if (["}", ")", "]"].includes(value)) depth--;
+    if (depth || value !== "pub" || tokens[i + 1]?.value !== "fn") continue;
+    const name = tokens[i + 2]?.value;
+    if (!types.get(name)) continue;
+    if (candidates.has(name)) {
+      candidates.set(name, undefined);
+      continue;
+    }
+    let end = i + 3;
+    while (end < tokens.length && end - i < 256 && tokens[end].value !== "{") end++;
+    const lifetime = tokens.slice(i + 3, i + 7).map(({ value }) => value).join("") === "<'a>";
+    const type = functionType(tokens, i + (lifetime ? 7 : 3), end, true);
+    candidates.set(name, tokens[end]?.value === "{" && types.get(name) === (lifetime ? "for " : "") + type ? i : undefined);
+  }
+  for (const i of candidates.values()) {
+    if (i !== undefined) {
+      bindings.add(i);
+      bindings.add(i + 1);
+    }
+  }
+}
