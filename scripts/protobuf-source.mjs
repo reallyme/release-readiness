@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createHash } from "node:crypto";
-import { rustSourcePolicy } from "./protobuf-rust.mjs";
 import { posix } from "node:path";
+import { indexGeneratedRust, rustSourcePolicy } from "./protobuf-rust.mjs";
 
 const SOURCE = /\.(?:rs|[cm]?[jt]sx?|swift|kt|java)$/iu;
 const GENERATED_DIRECTORY = /(?:^|\/)(?:gen|generated)(?:[._-][\w.-]+)?\//iu;
@@ -45,6 +45,19 @@ function hasGeneratorHeader(source) {
   for (const line of source.slice(0, 1024).split(/\r?\n/u)) {
     if (GENERATOR.test(line)) return true;
     if (line.trim() && !line.startsWith("//")) return false;
+  }
+  return false;
+}
+
+// Native signatures need an unambiguous schema attribution in the leading
+// comments. Text in a function body or a string cannot establish ownership.
+function hasSchemaOrigin(source, schemas) {
+  for (const line of source.slice(0, 1024).split(/\r?\n/u)) {
+    if (line.trim() && !line.startsWith("//")) break;
+    const origin = /^\/\/[ \t]*source:[ \t]*([\w./-]+\.proto)[ \t]*$/iu.exec(line)?.[1];
+    if (origin) {
+      return schemas.filter((schema) => schema === origin || schema.endsWith("/" + origin)).length === 1;
+    }
   }
   return false;
 }
@@ -97,6 +110,7 @@ function tokenize(source, language, rejectAt) {
     }
     // Rust lifetime and label apostrophes are not character delimiters.
     if (rust && ch === "'" && source[i + 2] !== "'" && source[i + 1] !== "\\") {
+      tokens.push({ value: ch, line });
       i++;
       continue;
     }
@@ -231,7 +245,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
   let override = false;
   let pendingScope;
   let parens = 0;
-  const bindings = rust ? rustSourcePolicy(path, tokens, rejectAt, MAX_DEPTH) : undefined;
+  const bindings = rust ? rustSourcePolicy(path, tokens, rejectAt, MAX_DEPTH, contract.native) : undefined;
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
     const { value, line } = token;
@@ -259,7 +273,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
         !(value === "type" && javascript && tokens[i + 2]?.value !== "=" && tokens[i + 2]?.value !== "<")) {
       const key = nameKey(after);
       if (names.has(key) || names.has(key.replace(/(?:dto|model|wire|record|data)$/u, "")) ||
-          (CONTRACT_SUFFIX.test(after) && !bindings?.bufferGroup(i))) {
+          CONTRACT_SUFFIX.test(after)) {
         rejectAt(line, "duplicate or handwritten contract type");
       }
       if (kotlin || swift) pendingScope = restricted ? "private" : "type";
@@ -274,7 +288,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
       }
     }
     if (rust && value === "pub" && !["(", "mod", "use"].includes(after)) {
-      if (!bindings.publicItem(i)) {
+      if (!bindings.isExport(i)) {
         rejectAt(line, "handwritten public API");
       }
     }
@@ -333,7 +347,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
 export function assertProtobufSources({ trackedFiles, readText, fail }) {
   const schemas = [...trackedFiles].filter((path) => path.endsWith(".proto"));
   if (schemas.length === 0) return;
-  const contract = { names: new Set(), operations: new Set(), shapes: new Set() };
+  const contract = { names: new Set(), operations: new Set(), shapes: new Set(), native: new Map() };
   const authored = new Set();
   const generated = new Set();
   const fingerprints = new Set();
@@ -355,6 +369,13 @@ export function assertProtobufSources({ trackedFiles, readText, fail }) {
     if (source.includes("\uFFFD") || source.includes("\0")) reject(fail, path, 1, "invalid generated source");
     const fingerprint = posix.extname(path) + ":" + createHash("sha256").update(source).digest("hex");
     if ([...outputs].some((out) => path.startsWith(out + "/"))) {
+      if (path.endsWith(".rs") && /\b(?:extern|wasm_bindgen)\b/u.test(source)) {
+        if (hasSchemaOrigin(source, schemas)) {
+          const rejectAt = (line, reason) => reject(fail, path, line, reason);
+          if (Buffer.byteLength(source) > MAX_SOURCE_BYTES) rejectAt(1, "oversized native declaration source");
+          indexGeneratedRust(tokenize(source, "rs", rejectAt), contract.native, rejectAt, MAX_DEPTH);
+        }
+      }
       fingerprints.add(fingerprint);
       generated.add(path);
     } else {

@@ -71,10 +71,17 @@ fixture directories, and repository tooling such as `scripts/` and `tools/`
 can use JSON for verification and diagnostics. Production adapters and
 wrappers remain subject to the contract checks.
 
-Rust C, JNI, and WebAssembly export attributes apply only to their attached
-binding. The checker still inspects the function body and adjacent declarations.
-The JCS primitive in `crates/jcs/src` may canonicalize generic JSON values
-under RFC 8785. Application JSON codecs remain prohibited.
+Rust C, JNI, and WebAssembly exports require matching top-level declarations
+in tracked Rust generator output. The generator header must identify a unique
+tracked schema with `// source: path/to/schema.proto`. Match the Rust name,
+export name, ABI, safety, parameter names and types, return type, and
+WebAssembly binding options. C and JNI declarations may use an `extern`
+block. Unsupported or conditional declarations cannot authorize an export.
+The checker still inspects the body and adjacent declarations.
+
+The JCS canonicalizer in `crates/jcs/src` may use generic JSON value types
+internally for RFC 8785. Its public functions, constants, and errors remain
+subject to the same generation rules as other APIs.
 
 The check rejects handwritten public declarations, schema name collisions,
 contract-shaped type names, matching record field sets of two or more fields,
