@@ -175,6 +175,7 @@ export function nativeDeclarations(tokens, rejectAt, maxDepth, index) {
     if (!declaration || tokens[declaration.end].value !== "{" ||
         index.get(declaration.key) !== declaration.signature) {
       rejectAt(line, "handwritten public API without matching generated native declaration");
+      continue;
     }
     exports.add(item);
     exports.add(declaration.fn);
