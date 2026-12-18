@@ -100,13 +100,13 @@ and common JSON codecs and literal constructions. Diagnostics identify the
 file and line. Keep invariant types private and implement the generated
 interface directly. Regenerate missing API declarations from the schema.
 
-Codec adapters may borrow input, validate a native invariant, own storage
-that needs wiping, or load a provider. Keep the binding narrow. In Rust,
-a generated function-pointer check must name the implementation and match
-its signature. In TypeScript, use direct generated exports and keep internal
-validation helpers out of package entry points. Swift and Kotlin adapters
-must use the generated operations and values. These rules apply to specific
-declarations. They do not exempt a file, a second contract or a JSON codec.
+Keep borrowed readers and validated native helpers private. A protobuf
+message alone does not authorize a public method. Rust functions may bind
+to generated function-pointer checks that identify the implementation and
+match its signature. Guarded Buffa storage requires unconditional production
+wiping. Swift and Kotlin public declarations must come from generated code.
+A TypeScript re-export cannot establish an implementation's parameter or
+return types. Keep internal validation helpers out of package entry points.
 
 For generated sources, use a `gen` or `generated` directory under a tracked
 Buf generator output (`out` in `buf.gen.yaml`) and retain the generator's

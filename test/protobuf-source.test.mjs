@@ -488,6 +488,10 @@ test("compiled Rust function checks bind only exact top-level signatures in the 
       ["buf.gen.yaml", "plugins:\n  - local: protoc-gen-bindings\n    out: src/generated"]]);
   }
   verify(implementation);
+  const tuple = implementation.replace("&[u8]", "(&[u8],)");
+  const tupleProof = signature.replace("&[u8]", "(&[u8],)");
+  verify(tuple, tupleProof);
+  assert.throws(() => verify(tuple, signature.replace("&[u8]", "(&[u8])")), /public API/u);
   const borrow = "pub fn read<'a>(input: &'a [u8], limit: &Limit) -> Frame<'a> { read_frame(input, limit) }";
   const proof = "const _: for<'a> fn(&'a [u8], &Limit) -> Frame<'a> = parse::read;";
   verify(borrow, proof);
@@ -500,10 +504,15 @@ test("compiled Rust function checks bind only exact top-level signatures in the 
     implementation.replace("run(input, name)", "serde_json::from_slice(input)"),
   ]) assert.throws(() => verify(body), /protobuf-first/u);
   for (const proof of [
+    "#![cfg(test)] use crate::Fault; " + signature,
+    '#![cfg_attr(feature = "skip", cfg(test))] use crate::Fault; ' + signature,
     "#[cfg(test)] " + signature, "mod tests { " + signature + " }",
     signature.replace("parse::", "other::"), signature.replace("fn(", "unsafe fn("),
     signature.replace("Option<&str>", "&str"),
   ]) assert.throws(() => verify(implementation, proof), /handwritten public API/u);
+  assert.throws(() => verify(implementation, signature, "#![cfg(test)] use crate::Fault; " + root), /public API/u);
+  assert.throws(() => verify(implementation.replace("Result<Vec<u8>, Fault>", "(u8,)"),
+    signature.replace("Result<Vec<u8>, Fault>", "(u8)")), /public API/u);
   assert.throws(() => verify(implementation, signature, root, "another/src/parse.rs"), /handwritten public API/u);
   assert.throws(() => verify(implementation, signature, root.replace("include!", "#[cfg(test)] include!")), /handwritten public API/u);
 });
@@ -516,13 +525,31 @@ test("Buffa storage access is limited to configured wipe owners and fixed alloca
     const files = codecFiles(kind);
     const owner = "Secret" + kind;
     const path = "crates/proto/src/guarded/" + kind.toLowerCase() + ".rs";
-    const code = `pub struct ${owner}(${type});
+    const code = `use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+      pub struct ${owner}(${type});
       impl ${owner} { ${view} pub fn clear(&mut self) { self.zeroize(); } }
       impl Zeroize for ${owner} { fn zeroize(&mut self) { self.0.zeroize(); } }
       impl Drop for ${owner} { fn drop(&mut self) { self.zeroize(); } }
       impl ZeroizeOnDrop for ${owner} {}`;
     check([...files, [path, code]]);
+    check([...files, [path, code + " fn differs(n: &usize) -> bool { *n != 0 }"]]);
     for (const changed of [
+      code.replace("impl Drop", "#[cfg(test)] impl Drop"),
+      code.replace("impl Zeroize for", "#[cfg(feature = \"wipe\")] impl Zeroize for"),
+      code.replace("impl ZeroizeOnDrop", "#[cfg_attr(test, cfg(test))] impl ZeroizeOnDrop"),
+      code.replace("use zeroize", "#[cfg(test)] use zeroize"),
+      code.replace("fn drop", "#[cfg(test)] fn drop"),
+      code.replace("impl Drop", "#[remove_if_release] impl Drop"),
+      "trait Drop { fn drop(&mut self); } " + code,
+      "use crate::decoy::Drop; " + code,
+      "mod zeroize; " + code,
+      "use crate::decoy::*; " + code,
+      'include!("decoy.rs"); ' + code,
+      code.replace("use zeroize", "use substitute"),
+      "use crate::cleanup::OptionalDrop as Drop; " + code,
+      "use crate::replacement as zeroize; " + code,
+      "mod zeroize { use crate::replacement::*; } " + code,
+      code.replace("pub fn clear", "fn zeroize(&mut self) {} pub fn clear"),
       code.replace("(" + type, "(pub " + type), code.replace("self.0.zeroize();", ""),
       code.replace("fn clear", "fn append"), code.replace("self.zeroize();", "self.0.clear();"),
       code + " pub fn send() {}", code + " fn decode() { serde_json::from_str(data) }",
@@ -532,32 +559,46 @@ test("Buffa storage access is limited to configured wipe owners and fixed alloca
   }
 });
 
-test("borrowed reader recognition checks the owner, exact accessor, and generated request", () => {
+test("generated messages alone cannot authorize public DER readers or decoders", () => {
   const files = codecFiles("Bytes");
-  const path = "crates/codec/src/der/read.rs";
-  const request = "CodecDerReadRequest";
-  files.set(codecSchema, files.get(codecSchema) + "\nmessage " + request + " {}");
-  files.set(codecOutput, files.get(codecOutput) + "\nimpl ::buffa::Message for " + request + " {}");
-  const code = `pub struct DerReader<'a> {
-      input: &'a [u8], inner: SliceReader<'a>, limits: DerLimits, container: Container, depth: usize,
-      elements: usize, values: usize, previous: Option<&'a [u8]>, failed: Option<DerErrorReason>,
-    }
-    impl<'a> DerReader<'a> {
-      pub fn read_boolean(&mut self) -> Result<bool, DerError> { self.decode::<bool>(None) }
-    }`;
-  check([...files, [path, code]]);
-  for (const changed of [
-    code.replace("input:", "pub input:"), code.replace("read_boolean", "read_message"),
-    code.replace("Result<bool", "Result<Transfer"), code.replace("impl<'a> DerReader", "impl<'a> Other"),
-    code.replace("self.decode::<bool>(None)", "serde_json::from_str(input)"),
-    code + " struct Copy { account_id: u64, amount: u64 }", code + " pub fn extra() {}",
-  ]) assert.throws(() => check([...files, [path, changed]]), /protobuf-first/u);
-  assert.throws(() => check([...files, ["src/read.rs", code]]), /public API/u);
-  files.delete(codecOutput);
-  assert.throws(() => check([...files, [path, code]]), /public API/u);
+  for (const name of ["CodecDerReadRequest", "CodecDerDecodeRequest"]) {
+    files.set(codecSchema, files.get(codecSchema) + "\nmessage " + name + " {}");
+    files.set(codecOutput, files.get(codecOutput) + "\nimpl ::buffa::Message for " + name + " {}");
+  }
+  const root = "crates/codec/src/der/";
+  const decoder = `fn decode_der<'a, T>(input: &'a [u8], limits: DerLimits,
+    decode: impl FnOnce(&mut DerReader<'a>) -> Result<T, DerError>,) -> Result<T, DerError> {
+    decode(&mut DerReader::new(input, limits)?)
+  }`;
+  check([...files, [root + "decode.rs", decoder]]);
+  assert.throws(() => check([...files, [root + "decode.rs", "pub " + decoder]]), /public API/u);
+  const reader = `struct DerReader<'a> {
+    input: &'a [u8], inner: SliceReader<'a>, limits: DerLimits, container: Container, depth: usize,
+    elements: usize, values: usize, previous: Option<&'a [u8]>, failed: Option<DerErrorReason>,
+  }`;
+  check([...files, [root + "read.rs", reader]]);
+  assert.throws(() => check([...files, [root + "read.rs", "pub " + reader]]), /public API/u);
 });
 
-test("Swift data overloads must call the matching generated codec operation", () => {
+test("generated Kotlin values do not authorize handwritten public factories", () => {
+  const files = codecFiles("Bytes");
+  const root = "packages/kotlin/src/main/kotlin/me/really/codec/";
+  files.set("buf.gen.yaml", files.get("buf.gen.yaml") + "\n  - local: protoc-gen-kotlin\n    out: " + root + "generated");
+  for (const name of ["CodecApiOperationRequest", "CodecApiOperationResult", "CodecDeterministicCborValue"]) {
+    files.set(codecSchema, files.get(codecSchema) + "\nmessage " + name + " {}");
+    files.set(codecOutput, files.get(codecOutput) + "\nimpl ::buffa::Message for " + name + " {}");
+  }
+  files.set(root + "generated/CodecCborViews.kt", `// Generated by protoc-gen-codec-views
+// source: ${codecSchema}
+public sealed class ReallyMeDeterministicCborValue`);
+  const run = (suffix) => check([...files, [root + "DeterministicCbor.kt", `public object ReallyMeDeterministicCbor {
+    public fun nullValue(): ReallyMeDeterministicCborValue${suffix}
+  }`]]);
+  assert.throws(() => run("? = null"), /public API/u);
+  assert.throws(() => run(" = createValue()"), /public API/u);
+});
+
+test("calling a generated operation does not authorize a handwritten Swift public overload", () => {
   const files = codecFiles("Bytes");
   const root = "packages/swift/Sources/ReallyMeCodec/";
   const path = root + "DataErgonomics.swift";
@@ -574,7 +615,7 @@ struct ReallyMeProtoCodecApiOperationRequest: Sendable {
 struct ReallyMeProtoCodecApiOperationResponse: Sendable {}`);
   const method = "public func base64Encode(_ data: Data) throws(ReallyMeCodecError) -> String { try base64Encode(bytes) }";
   const run = (body) => check([...files, [path, "extension ReallyMeCodec { " + body + " }"]]);
-  run(method);
+  assert.throws(() => run(method), /public API/u);
   for (const invalid of [
     method.replace("try base64Encode", "try sign"),
     method.replace("-> String", "-> Int"),

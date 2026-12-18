@@ -61,8 +61,8 @@ allow = [
 if (packageJson.version !== RELEASE_READINESS_VERSION) {
   fail("package version must match the shared core release version");
 }
-if (RELEASE_READINESS_VERSION !== "0.9.21") {
-  fail("package version must remain 0.9.21 for this release");
+if (RELEASE_READINESS_VERSION !== "0.9.22") {
+  fail("package version must remain 0.9.22 for this release");
 }
 if (
   JSON.stringify(packageJson.files) !==
@@ -73,8 +73,6 @@ if (
     "docs/",
     "scripts/protobuf-source.mjs",
     "scripts/protobuf-rust.mjs",
-    "scripts/protobuf-readers.mjs",
-    "scripts/protobuf-sdk.mjs",
     "scripts/protobuf-json.mjs",
     "scripts/protobuf-typescript.mjs",
     "scripts/public-ci.mjs",
@@ -106,7 +104,7 @@ for (const field of ["dependencies", "optionalDependencies", "peerDependencies"]
   }
 }
 
-assertContains("core.mjs", 'RELEASE_READINESS_VERSION = "0.9.21"');
+assertContains("core.mjs", 'RELEASE_READINESS_VERSION = "0.9.22"');
 assertNotContains("core.mjs", "RELEASE_READINESS_CORE_CONTRACT_VERSION");
 assertContains("package.json", '"reallyme-release-readiness": "scripts/run-consumer-check.mjs"');
 assertContains("scripts/run-consumer-check.mjs", "RELEASE_READINESS_CORE_URL");
@@ -262,7 +260,7 @@ assertContains("README.md", "buf generate");
 assertContains("README.md", "ReallyMe Buffa generator");
 assertContains("README.md", "actions/workflows/ci.yml/badge.svg");
 assertContains("README.md", "docs/public-ci.md");
-assertContains("README.md", 'RELEASE_READINESS_VERSION = "0.9.21"');
+assertContains("README.md", 'RELEASE_READINESS_VERSION = "0.9.22"');
 assertContains("README.md", "repository: reallyme/release-readiness");
 assertContains("README.md", "ref: FULL_RELEASE_READINESS_COMMIT_SHA");
 assertContains("README.md", "persist-credentials: false");
@@ -290,7 +288,7 @@ for (const needle of [
   "validatePublishablePathDependencies: true",
   "rustRelease: {",
   "rustSource: {",
-  'version: "0.9.21"',
+  'version: "0.9.22"',
   "repositoryShape: {",
   'archetype: "protocol-engine"',
   "typescriptSource: {",

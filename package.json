@@ -1,6 +1,6 @@
 {
   "name": "@reallyme/release-readiness",
-  "version": "0.9.21",
+  "version": "0.9.22",
   "private": true,
   "type": "module",
   "description": "Shared release-readiness guardrails for ReallyMe repositories.",
@@ -15,8 +15,6 @@
     "docs/",
     "scripts/protobuf-source.mjs",
     "scripts/protobuf-rust.mjs",
-    "scripts/protobuf-readers.mjs",
-    "scripts/protobuf-sdk.mjs",
     "scripts/protobuf-json.mjs",
     "scripts/protobuf-typescript.mjs",
     "scripts/public-ci.mjs",
@@ -44,7 +42,7 @@
     "check:dependencies": "node scripts/run-consumer-check.mjs --check-dependencies",
     "privacy:install-hooks": "node scripts/repository-privacy.mjs --install-hooks",
     "prepack": "node scripts/repository-privacy.mjs --npm-package",
-    "check": "node scripts/documentation-policy.mjs && node --check scripts/documentation-policy.mjs && node --check scripts/dependency-maintenance.mjs && node --check scripts/dependency-compatibility.mjs && node --check scripts/dependency-versions.mjs && node --check scripts/secondary-dependencies.mjs && node --check scripts/cargo-dependencies.mjs && node --check scripts/dependency-updates.mjs && node --check scripts/repository-privacy.mjs && node --check scripts/check-before-push.mjs && node --check scripts/protobuf-source.mjs && node --check scripts/protobuf-rust.mjs && node --check scripts/protobuf-readers.mjs && node --check scripts/protobuf-sdk.mjs && node --check scripts/protobuf-json.mjs && node --check scripts/protobuf-typescript.mjs && node --check core.mjs && node --check scripts/check_release_readiness.mjs && node --check scripts/public-ci.mjs && node --check scripts/public-release.mjs && node --check scripts/public-repo-policy.mjs && node --check scripts/tooling-compatibility.mjs && node --check scripts/run-consumer-check.mjs && node --check scripts/android-publication.mjs && node --check scripts/android-runtime.mjs && node --test test/*.test.mjs && node scripts/check_release_readiness.mjs"
+    "check": "node scripts/documentation-policy.mjs && node --check scripts/documentation-policy.mjs && node --check scripts/dependency-maintenance.mjs && node --check scripts/dependency-compatibility.mjs && node --check scripts/dependency-versions.mjs && node --check scripts/secondary-dependencies.mjs && node --check scripts/cargo-dependencies.mjs && node --check scripts/dependency-updates.mjs && node --check scripts/repository-privacy.mjs && node --check scripts/check-before-push.mjs && node --check scripts/protobuf-source.mjs && node --check scripts/protobuf-rust.mjs && node --check scripts/protobuf-json.mjs && node --check scripts/protobuf-typescript.mjs && node --check core.mjs && node --check scripts/check_release_readiness.mjs && node --check scripts/public-ci.mjs && node --check scripts/public-release.mjs && node --check scripts/public-repo-policy.mjs && node --check scripts/tooling-compatibility.mjs && node --check scripts/run-consumer-check.mjs && node --check scripts/android-publication.mjs && node --check scripts/android-runtime.mjs && node --test test/*.test.mjs && node scripts/check_release_readiness.mjs"
   },
   "engines": {
     "node": ">=26"

@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { posix } from "node:path";
+
 const root = "packages/ts/";
 const symbol = "serializeExactBinary";
 export const writerPath = root + "src/" + symbol + ".ts";
@@ -83,14 +85,22 @@ function approvedCaller(tokens, lex) {
     positions[2][0] < positions[3][0] && positions[3][0] < positions[4][0];
 }
 
-// Resolve escaped module literals too. Static re-exports can spell a module
-// with JavaScript string escapes or URL percent encoding.
+// JS string escapes are evaluated before URL escapes. A single pass misses
+// escaped percent signs, identity escapes and continued string literals.
+function decodeReference(text) {
+  return text.replace(/\\(?:x([\da-fA-F]{2})|u([\da-fA-F]{4})|u\{([\da-fA-F]{1,6})\}|(\r\n|[\r\n\u2028\u2029])|(.))/gu,
+    (_, hex, unicode, point, continuation, identity) => {
+      if (continuation) return "";
+      if (identity) return identity;
+      const code = Number.parseInt(hex ?? unicode ?? point, 16);
+      return code <= 0x10ffff ? String.fromCodePoint(code) : "\uFFFD";
+    })
+    .replace(/%([\da-f]{2})/giu, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)))
+    .replaceAll("\\", "/").toLowerCase();
+}
+
 function referencesWriter({ value, literal }) {
-  if (value === symbol) return true;
-  if (!literal) return false;
-  const decoded = literal.replace(/\\(?:x([\da-f]{2})|u([\da-f]{4})|u\{([\da-f]{1,6})\})|%([\da-f]{2})/giu,
-    (_, hex, unicode, point, percent) => String.fromCharCode(Number.parseInt(hex ?? unicode ?? point ?? percent, 16))).toLowerCase();
-  return decoded.includes(symbol.toLowerCase());
+  return value === symbol || Boolean(literal && decodeReference(literal).includes(symbol.toLowerCase()));
 }
 
 // Verification scripts compare source text and hash the writer file. A
@@ -154,7 +164,9 @@ export function privateWriterExport({ tokens, trackedFiles, generated, readText,
     if (path === writerPath || path === caller || !/\.[cm]?[jt]sx?$/iu.test(path)) continue;
     if (isVerificationSource(path) && /^packages\/ts\/tests?\//u.test(path)) continue;
     const source = readText(path);
-    if (!/serializeExactBinary|\\[xu]|%[\da-f]{2}/iu.test(source)) continue;
+    // Avoid lexing unrelated tooling (including JS regex literals) as TS.
+    if (!/serializeExactBinary/iu.test(source) &&
+        (!/[\\%]/u.test(source) || !decodeReference(source).includes(symbol.toLowerCase()))) continue;
     const verification = isVerificationSource(path);
     const other = lex(source);
     if (other.some((token, i) => referencesWriter(token) &&
@@ -200,75 +212,54 @@ const internalHelpers = new Map([
 
 // A generated barrel can expose an otherwise private module. Treat a reference
 // from any package entry or generated file as loss of evidence for that helper.
-export function privateHelpers({ trackedFiles, generated, readText, schemas, hasSchemaOrigin }) {
+export function privateHelpers({ trackedFiles, generated, readText }) {
   const allowed = new Map();
   if (!trackedFiles.has(manifest) || !trackedFiles.has(root + "src/index.ts") ||
       !generated.has(descriptor) || !closedPackage(readText(manifest)) ||
       !/^export const CodecApiOperationRequestSchema: GenMessage<CodecApiOperationRequest> =/mu.test(readText(descriptor))) {
     return allowed;
   }
+  const helperPaths = new Map();
   const entries = new Set([root + "src/index.ts", root + "src/proto.ts"]);
   for (const path of generated) {
-    if (path.startsWith(root) && /\.[cm]?[jt]sx?$/iu.test(path)) entries.add(path);
+    if (/\.[cm]?[jt]sx?$/iu.test(path)) entries.add(path);
   }
   for (const [module, names] of internalHelpers) {
     const path = root + "src/" + module + ".ts";
-    if (trackedFiles.has(path)) allowed.set(path, new Set(names));
+    if (trackedFiles.has(path)) {
+      allowed.set(path, new Set(names));
+      helperPaths.set(path.slice(0, -3).toLowerCase(), path);
+    }
   }
-  const bindings = new Map();
   for (const path of entries) {
     if (!trackedFiles.has(path)) continue;
     const source = readText(path);
     if (source.length > 8 * 1024 * 1024) return new Map();
-    // The generated ownership walker snapshots borrowed bytes before wiping
-    // the source. A second reference to the module or an export still fails.
-    let inspected = path === root + "src/proto/generated/resultOwners.ts" &&
-      !/export[^;]*snapshotProviderBytes/u.test(source) ?
-      source.replace('import { snapshotProviderBytes } from "../../readOutput.js";', "") : source;
-    // Only direct named re-exports in the schema generator's operation list
-    // establish a binding. A renamed export or package wildcard cannot do so.
-    const api = root + "src/proto/generated/api.ts";
-    const operations = root + "src/proto/generated/operations.ts";
-    if ((path === api || path === operations) && generated.has(path) && hasSchemaOrigin(source, schemas) &&
-        source.split("\n").every((line) => !line || line.startsWith("//") ||
-          line === 'export * as ReallyMeCodec from "./operations.js";' ||
-          /^export \{ [a-zA-Z]\w* \} from "\.\.\/\.\.\/\w+\.js";$/u.test(line)) &&
-        /^\/\/ Generated by protoc-gen-codec-views from reallyme\/codec\/v1\/codec\.proto\. Do not edit\.\n\/\/ source: reallyme\/codec\/v1\/codec\.proto$/mu.test(source)) {
-      inspected = inspected.replace(/^export \{ ([a-zA-Z]\w*) \} from "\.\.\/\.\.\/(\w+)\.js";$/gmu,
-        (statement, name, module) => {
-          if (path === api ? module !== "wasmProvider" || name !== "installReallyMeCodecWasmProvider" :
-            !["baseEncoding", "jcs", "multiformat", "processCbor", "pem", "operationContract", "constructCbor"].includes(module)) return statement;
-          const target = root + "src/" + module + ".ts";
-          if (!bindings.has(target)) bindings.set(target, new Set());
-          bindings.get(target).add(name);
-          return "";
-        });
+    // Only the generated ownership walker's direct field snapshots may
+    // cross this boundary. A reference assigned to an alias can escape via
+    // a later export, even if the export never mentions the original name.
+    const walker = path === root + "src/proto/generated/resultOwners.ts";
+    const inspected = walker ? source
+      .replace(/^import \{ snapshotProviderBytes \} from "\.\.\/\.\.\/readOutput\.js";$/mu, "")
+      .replace(/^[ \t]*message\.(\w+) = snapshotProviderBytes\(message\.\1\);$/gmu, "") : source;
+    const decoded = decodeReference(inspected);
+    // An entry point may re-export generated code outside the package.
+    // Resolve its paths so an unrelated module with the same basename
+    // in a different package does not invalidate a private helper.
+    if (!path.startsWith(root)) {
+      for (const [, specifier] of decoded.matchAll(/["'`](\.{1,2}\/[^"'`\r\n]+)["'`]/gu)) {
+        const target = posix.join(posix.dirname(path), specifier).toLowerCase();
+        const module = target.replace(/[?#].*$/u, "").replace(/\.[cm]?[jt]sx?$/u, "");
+        allowed.delete(helperPaths.get(module));
+      }
+      continue;
     }
-    const decoded = inspected.replace(/\\(?:x([\da-f]{2})|u([\da-f]{4})|u\{([\da-f]{1,6})\})|%([\da-f]{2})/giu,
-      (_, hex, unicode, point, percent) => String.fromCharCode(Number.parseInt(hex ?? unicode ?? point ?? percent, 16))).toLowerCase();
+    if (walker && decoded.includes("snapshotproviderbytes")) allowed.delete(root + "src/readOutput.ts");
     for (const module of internalHelpers.keys()) {
       if (decoded.includes("/" + module.toLowerCase())) allowed.delete(root + "src/" + module + ".ts");
     }
   }
-  for (const [path, names] of bindings) allowed.set(path, new Set([...names, ...(allowed.get(path) ?? [])]));
   return allowed;
-}
-
-function constructors(tokens, start, name) {
-  if (tokens[start]?.value !== "{") return false;
-  const methods = name === "ReallyMeDeterministicCbor" ?
-    ["null", "bool", "unsigned", "negative", "text", "bytes", "array", "mapInt", "mapText", "intKey", "textKey", "entry"] :
-    ["null", "bool", "int", "unsigned", "negative", "text", "bytes", "array", "mapText"];
-  let depth = 0;
-  for (let j = start; j < tokens.length; j++) {
-    const value = tokens[j].value;
-    if (depth === 1 && (j === start + 1 || tokens[j - 1].value === ",") && value !== "}" &&
-        (value !== methods.shift() || tokens[j + 1]?.value !== "(")) return false;
-    if (["(", "{", "["].includes(value)) depth++;
-    if ([")", "}", "]"].includes(value)) depth--;
-    if (!depth) return !methods.length && tokens.slice(j + 1, j + 4).map((t) => t.value).join(" ") === "as const ;";
-  }
-  return false;
 }
 
 export function privateHelperExport(tokens, i, names, operations) {
@@ -280,7 +271,6 @@ export function privateHelperExport(tokens, i, names, operations) {
   const name = tokens[i + 2].value;
   if (!names.has(name) || operations.has(name.replaceAll("_", "").toLowerCase())) return false;
   let start = i + 4;
-  if (["ReallyMeDeterministicCbor", "ReallyMeDagCbor"].includes(name)) return constructors(tokens, start, name);
   if (name === "withSnapshotBytesInput" && tokens[start]?.value === "<" &&
       tokens[start + 1]?.value === "T" && tokens[start + 2]?.value === ">") start += 3;
   if (tokens[start]?.value !== "(") return false;

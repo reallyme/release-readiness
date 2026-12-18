@@ -6,8 +6,6 @@ import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { privateHelperExport, privateHelpers, privateWriterExport, writerPath } from "./protobuf-typescript.mjs";
 import { codecEvidence, codecPrimitives, storageBindings } from "./protobuf-json.mjs";
-import { sdkBindings, sdkEvidence } from "./protobuf-sdk.mjs";
-import { readerBindings } from "./protobuf-readers.mjs";
 import { bindFunctions, checkedFunctions, indexFunctionChecks, indexGeneratedRust, nativeDeclarations } from "./protobuf-rust.mjs";
 
 const SOURCE = /\.(?:rs|[cm]?[jt]sx?|swift|kt|java)$/iu;
@@ -261,7 +259,6 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
   const kotlin = language === "kt";
   const swift = language === "swift";
   const javascript = /^[cm]?[jt]sx?$/u.test(language);
-  const sdk = kotlin || swift ? sdkBindings(path, tokens, contract, (code) => tokenize(code, language, rejectAt)) : undefined;
   const scopes = [];
   let restricted = false;
   let override = false;
@@ -273,7 +270,6 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
     bindFunctions(tokens, contract.checks.sources.get(path), bindings);
     const lex = (code) => tokenize(code, "rs", rejectAt);
     storageBindings(path, tokens, contract, lex, bindings);
-    readerBindings(path, tokens, contract, lex, bindings);
   }
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
@@ -345,7 +341,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
         (value === "public" && before !== "." && after !== ":"))) {
       rejectAt(line, "handwritten public API");
     }
-    if (swift && !sdk.has(i) && (["public", "_cdecl", "_silgen_name"].includes(value) ||
+    if (swift && (["public", "_cdecl", "_silgen_name"].includes(value) ||
         (["package", "open"].includes(value) && before !== "." && /^[a-zA-Z_]/u.test(after ?? "")))) {
       rejectAt(line, "handwritten public API");
     }
@@ -357,7 +353,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
     // confined to an internal implementation class have no external surface.
     if (kotlin && ["fun", "val", "var", "class", "interface", "typealias", "object", "constructor"].includes(value)) {
       const local = scopes.includes("block") || scopes.includes("private");
-      if (!sdk.has(i) && !local && !restricted && !override && parens === 0 && !(value === "object" && after === ":")) {
+      if (!local && !restricted && !override && parens === 0 && !(value === "object" && after === ":")) {
         rejectAt(line, "handwritten public API");
       }
       if (value === "fun") pendingScope = "block";
@@ -440,8 +436,7 @@ export function assertProtobufSources({ trackedFiles, readText, fail }) {
   contract.launcher = trackedFiles.has(smokePath) && trackedFiles.has(manifest) &&
     /<activity\s+android:name="\.ConsumerR8RuntimeActivity"\s+android:exported="true">/u.test(
       readText(manifest).replace(/<!--[\s\S]*?-->/gu, ""));
-  contract.sdk = sdkEvidence(generated, readText, schemas, hasSchemaOrigin);
-  contract.helpers = privateHelpers({ trackedFiles, generated, readText, schemas, hasSchemaOrigin });
+  contract.helpers = privateHelpers({ trackedFiles, generated, readText });
   for (const path of [...schemas, ...authored]) {
     const source = readText(path);
     const rejectAt = (line, reason) => reject(fail, path, line, reason);

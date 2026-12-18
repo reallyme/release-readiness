@@ -51,6 +51,7 @@ function signature(tokens, fn, abi, unsafe, symbol) {
       !hasParameterList(tokens, fn + 2)) return undefined;
   const parts = [];
   let depth = 0;
+  let parameters = true;
   for (let i = fn + 2; i < tokens.length; i++) {
     const { value, literal } = tokens[i];
     if (depth === 0 && (value === "{" || value === ";")) {
@@ -65,7 +66,9 @@ function signature(tokens, fn, abi, unsafe, symbol) {
     if (value === "(") depth++;
     if (value === ")") depth--;
     if (depth < 0) return undefined;
-    if (value === "," && tokens[i + 1]?.value === ")") continue;
+    // A trailing comma in a tuple type distinguishes (T,) from (T).
+    if (parameters && depth === 1 && value === "," && tokens[i + 1]?.value === ")") continue;
+    if (value === ")" && depth === 0) parameters = false;
     parts.push(literal === undefined ? value : [literal]);
   }
   return undefined;
@@ -185,6 +188,7 @@ export function nativeDeclarations(tokens, rejectAt, maxDepth, index) {
 function functionType(tokens, start, end, named) {
   const parts = [];
   let depth = 0;
+  let parameters = true;
   if (tokens[start]?.value !== "(" || end - start > 256) return undefined;
   for (let i = start; i < end; i++) {
     const { value, literal } = tokens[i];
@@ -193,12 +197,13 @@ function functionType(tokens, start, end, named) {
     if (value === "(" || value === "<" || value === "[") depth++;
     if (value === ")" || value === "]" || (value === ">" && tokens[i - 1]?.value !== "-")) depth--;
     if (depth < 0) return undefined;
-    if (named && depth === 1 && ["(", ","].includes(tokens[i - 1]?.value) &&
+    if (parameters && named && depth === 1 && ["(", ","].includes(tokens[i - 1]?.value) &&
         tokens[i + 1]?.value === ":" && tokens[i + 2]?.value !== ":") {
       i++;
       continue;
     }
-    if (value === "," && tokens[i + 1]?.value === ")") continue;
+    if (parameters && depth === 1 && value === "," && tokens[i + 1]?.value === ")") continue;
+    if (value === ")" && depth === 0) parameters = false;
     parts.push(value);
   }
   return depth === 0 ? parts.join(" ") : undefined;
@@ -214,6 +219,10 @@ function topLevel(tokens, visit) {
       tokens[start + 6]?.value === ")" && tokens[start + 7]?.value === "]") start += 8;
   for (let i = start; i < tokens.length; i++) {
     const value = tokens[i].value;
+    // An inner condition applies to every subsequent item in the module,
+    // including proofs after unrelated imports or declarations.
+    if (depth === 0 && value === "#" && tokens[i + 1]?.value === "!" &&
+        ["cfg", "cfg_attr"].includes(tokens[i + 3]?.value)) return false;
     if (depth === 0 && (i === start || [";", "}"].includes(tokens[i - 1].value))) visit(i);
     if (["{", "(", "["].includes(value)) depth++;
     if (["}", ")", "]"].includes(value)) depth--;
