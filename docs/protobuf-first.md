@@ -100,6 +100,12 @@ and common JSON codecs and literal constructions. Diagnostics identify the
 file and line. Keep invariant types private and implement the generated
 interface directly. Regenerate missing API declarations from the schema.
 
+A private Next.js application with no package entry points may export its
+recognized App Router UI hooks and internal component and library helpers.
+Use the nearest tracked package manifest to establish ownership. The
+source check still validates their bodies and types and checks Route
+Handler exports as application API declarations.
+
 Keep borrowed readers and validated native helpers private. A protobuf
 message alone does not authorize a public method. Rust functions may bind
 to generated function-pointer checks that identify the implementation and

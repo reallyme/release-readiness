@@ -21,6 +21,59 @@ const TYPE_KEYWORDS = new Set([
 ]);
 const CONTRACT_SUFFIX = /(?:Dto|DTO|Request|Response|Payload|Message|Options|Policy|Event|Contract|Service|ErrorCode)$/u;
 
+const nextPageFile = /^(?:src\/)?app\/(?:[^/]+\/)*(page|layout|template|loading|error|global-error|not-found|global-not-found|default)\.[jt]sx?$/u;
+const nextPageData = new Set(["metadata", "generateMetadata", "generateStaticParams", "generateViewport", "viewport"]);
+const nextConfigs = ["next.config.js", "next.config.mjs", "next.config.ts"];
+const packageEntrypoints = ["exports", "main", "types", "typings", "typesVersions", "module", "browser", "bin", "publishConfig"];
+
+function nextApplications(trackedFiles, readText) {
+  const packages = new Map();
+  for (const path of trackedFiles) {
+    if (posix.basename(path) !== "package.json") continue;
+    const directory = posix.dirname(path);
+    // Even an invalid or public nested manifest is a package boundary.
+    packages.set(directory, undefined);
+    const text = readText(path);
+    if (Buffer.byteLength(text) > 64 * 1024) continue;
+    try {
+      const pkg = JSON.parse(text);
+      if (pkg?.private !== true || packageEntrypoints.some(key => Object.hasOwn(pkg, key)) ||
+          typeof (pkg.dependencies?.next ?? pkg.devDependencies?.next) !== "string" ||
+          !["next build", "next build --webpack", "next build --turbopack"].includes(pkg.scripts?.build)) continue;
+      packages.set(directory, true);
+    } catch {
+      // A manifest that cannot establish package ownership grants no allowance.
+    }
+  }
+  return packages;
+}
+
+function nextApplicationFile(path, packages) {
+  let directory = posix.dirname(path);
+  while (!packages.has(directory)) {
+    const parent = posix.dirname(directory);
+    if (parent === directory) return undefined;
+    directory = parent;
+  }
+  return packages.get(directory) ? posix.relative(directory, path) : undefined;
+}
+
+// Next imports these modules for its own runtime or build. Only the export
+// declaration is a framework concern. Continue checking every type and body.
+function nextFrameworkExport(file, tokens, index) {
+  const defaults = tokens[index + 1]?.value === "default";
+  if (nextConfigs.includes(file)) return defaults;
+  if (/^(?:src\/)?(?:components|lib)\//u.test(file)) return true;
+  let item = index + (defaults ? 2 : 1);
+  if (tokens[item]?.value === "async") item++;
+  const kind = tokens[item]?.value;
+  const page = nextPageFile.exec(file)?.[1];
+  if (!page) return false;
+  if (defaults) return kind === "function";
+  return (page === "page" || page === "layout") &&
+    (kind === "function" || kind === "const") && nextPageData.has(tokens[item + 1]?.value);
+}
+
 // Match dedicated test targets and repository tools, not arbitrary path
 // substrings. In particular, src/tools and src/fixtures can ship in an SDK.
 function isVerificationSource(path) {
@@ -259,6 +312,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
   const kotlin = language === "kt";
   const swift = language === "swift";
   const javascript = /^[cm]?[jt]sx?$/u.test(language);
+  const nextFile = javascript ? nextApplicationFile(path, contract.nextApplications) : undefined;
   const scopes = [];
   let restricted = false;
   let override = false;
@@ -322,6 +376,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
       rejectAt(line, "handwritten public API");
     }
     if (javascript && value === "export" && before !== "." &&
+        !(nextFile && scopes.length === 0 && nextFrameworkExport(nextFile, tokens, i)) &&
         !(path === writerPath && contract.writerExport === i) &&
         !(scopes.length === 0 && privateHelperExport(tokens, i, contract.helpers.get(path), operations))) {
       // A direct re-export of a generated module introduces no declaration.
@@ -376,6 +431,7 @@ export function assertProtobufSources({ trackedFiles, readText, fail }) {
   const schemas = [...trackedFiles].filter((path) => path.endsWith(".proto"));
   if (schemas.length === 0) return;
   const contract = { names: new Set(), operations: new Set(), shapes: new Set(), fieldsByName: new Set(), native: new Map() };
+  contract.nextApplications = nextApplications(trackedFiles, readText);
   contract.checks = { generated: new Map(), sources: new Map() };
   contract.codec = codecEvidence(trackedFiles, readText);
   const authored = new Set();
