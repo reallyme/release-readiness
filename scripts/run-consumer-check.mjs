@@ -255,7 +255,8 @@ async function reviewDependencies(validate, releaseEcosystem) {
   for (const entry of result.held) console.log(`Dependency hold: ${JSON.stringify(entry)}`);
   for (const entry of result.notices) console.warn(`Dependency advisory notice: ${JSON.stringify(entry)}`);
   for (const entry of result.observations) {
-    const label = entry.classification === "pre-1.0-minor-upgrade" ? "Dependency upgrade available" : "Dependency constraint";
+    const label = entry.classification === "pre-1.0-minor-upgrade" || entry.classification === "major-upgrade"
+      ? "Dependency upgrade available" : "Dependency constraint";
     console.log(`${label}: ${JSON.stringify(entry)}`);
   }
   for (const entry of result.updates) console.error(`Dependency update required: ${JSON.stringify(entry)}`);

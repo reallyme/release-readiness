@@ -38,6 +38,7 @@ export function dependencyUpdateProjects(context, trackedFiles) {
     npmManifests.set(parent(path), { manifest, workspaces });
   }
   const gradleRoots = [...trackedFiles].filter((path) => /(?:^|\/)settings\.gradle(?:\.kts)?$/u.test(path)).map(parent);
+  const nugetDirectories = new Set();
   for (const path of [...trackedFiles].sort()) {
     if (/(?:^|\/)Cargo\.toml$/u.test(path)) add("cargo", rootDirectory(path, cargoRoots));
     else if (/(?:^|\/)Package\.swift$/u.test(path)) add("swift", parent(path));
@@ -46,6 +47,18 @@ export function dependencyUpdateProjects(context, trackedFiles) {
     }
     else if (/(?:^|\/)(?:settings|build)\.gradle(?:\.kts)?$/u.test(path)) add("gradle", rootDirectory(path, gradleRoots));
     else if (/(?:^|\/)pom\.xml$/u.test(path)) add("maven", parent(path));
+    else if (/(?:^|\/)go\.mod$/u.test(path)) add("gomod", parent(path));
+    else if (/(?:^|\/)(?:pyproject\.toml|requirements(?:-[A-Za-z0-9_.-]+)?\.txt|Pipfile\.lock|poetry\.lock|uv\.lock)$/u.test(path)) {
+      const directory = parent(path);
+      add(trackedFiles.has(posix.join(directory, "uv.lock")) ? "uv" : "pip", directory);
+    }
+    else if (/(?:^|\/)(?:[^/]+\.(?:csproj|fsproj|vbproj)|Directory\.Packages\.props|packages\.lock\.json)$/u.test(path)) {
+      const directory = parent(path);
+      if (!nugetDirectories.has(directory)) {
+        nugetDirectories.add(directory);
+        add("nuget", directory);
+      }
+    }
     else if (/(?:^|\/)package\.json$/u.test(path)) {
       const directory = parent(path);
       const { manifest, workspaces } = npmManifests.get(directory);

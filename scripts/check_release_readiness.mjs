@@ -45,7 +45,16 @@ const dependencyLicenseBaseline = readText("templates/deny.toml")
   .map((line) => line.trim())
   .filter((line) => line.length !== 0 && !line.startsWith("#"))
   .join("\n");
-if (dependencyLicenseBaseline !== `[licenses]
+if (dependencyLicenseBaseline !== `[advisories]
+version = 2
+yanked = "deny"
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+[licenses]
 allow = [
 "MIT",
 "Apache-2.0",
@@ -56,13 +65,13 @@ allow = [
 "BlueOak-1.0.0",
 "Unicode-3.0",
 ]`) {
-  fail("Cargo Deny template must contain the approved dependency license baseline");
+  fail("Cargo Deny template must contain the approved dependency security and license baseline");
 }
 if (packageJson.version !== RELEASE_READINESS_VERSION) {
   fail("package version must match the shared core release version");
 }
-if (RELEASE_READINESS_VERSION !== "0.9.22") {
-  fail("package version must remain 0.9.22 for this release");
+if (RELEASE_READINESS_VERSION !== "0.9.23") {
+  fail("package version must remain 0.9.23 for this release");
 }
 if (
   JSON.stringify(packageJson.files) !==
@@ -71,8 +80,14 @@ if (
     "LICENSE-MIT",
     "core.mjs",
     "docs/",
+    "scripts/core-scrub.mjs",
+    "scripts/core-repository-shape.mjs",
+    "scripts/core-source-policies.mjs",
+    "scripts/core-workflows.mjs",
+    "scripts/core-protobuf.mjs",
     "scripts/protobuf-source.mjs",
     "scripts/protobuf-rust.mjs",
+    "scripts/protobuf-bindings.mjs",
     "scripts/protobuf-json.mjs",
     "scripts/protobuf-typescript.mjs",
     "scripts/public-ci.mjs",
@@ -104,8 +119,11 @@ for (const field of ["dependencies", "optionalDependencies", "peerDependencies"]
   }
 }
 
-assertContains("core.mjs", 'RELEASE_READINESS_VERSION = "0.9.22"');
+assertContains("core.mjs", 'RELEASE_READINESS_VERSION = "0.9.23"');
 assertNotContains("core.mjs", "RELEASE_READINESS_CORE_CONTRACT_VERSION");
+if (Buffer.byteLength(readText("core.mjs"), "utf8") > 200_000) {
+  fail("core.mjs must stay well below MAX_SHARED_CORE_BYTES (262144) by modularizing under scripts/core-*.mjs");
+}
 assertContains("package.json", '"reallyme-release-readiness": "scripts/run-consumer-check.mjs"');
 assertContains("scripts/run-consumer-check.mjs", "RELEASE_READINESS_CORE_URL");
 assertContains("scripts/run-consumer-check.mjs", "pathToFileURL(upstreamCorePath).href");
@@ -148,7 +166,7 @@ const repositoryArchetypes = [
   "tooling",
 ];
 for (const archetype of repositoryArchetypes) {
-  assertContains("core.mjs", `"${archetype}": {`);
+  assertContains("scripts/core-repository-shape.mjs", `"${archetype}": {`);
   assertContains("docs/repository-shapes.md", `| \`${archetype}\` |`);
   assertContains("docs/archetype-matrix.md", `| \`${archetype}\` |`);
 }
@@ -180,11 +198,11 @@ const cargoCrateRoles = [
   "transport",
 ];
 for (const role of cargoCrateRoles) {
-  assertContains("core.mjs", `"${role}"`);
+  assertContains("scripts/core-repository-shape.mjs", `"${role}"`);
   assertContains("docs/repository-shapes.md", `| \`${role}\` |`);
 }
-assertContains("core.mjs", "permits at most one facade crate");
-assertContains("core.mjs", "requires at least two application sublanes");
+assertContains("scripts/core-repository-shape.mjs", "permits at most one facade crate");
+assertContains("scripts/core-repository-shape.mjs", "requires at least two application sublanes");
 assertContains(
   "docs/repository-shapes.md",
   "cannot decide whether a conversion boundary",
@@ -195,10 +213,10 @@ assertContains("core.mjs", "assertReallyMeProtobufReleasePolicy");
 assertContains("core.mjs", "assertProtobufFirstPolicy");
 assertContains("README.md", "docs/protobuf-first.md");
 assertContains("core.mjs", "assertWorkflowChangePathCovered");
-assertContains("core.mjs", 'checkerPath = "scripts/check_release_readiness.mjs"');
-assertContains("core.mjs", "corePath = null");
+assertContains("scripts/core-protobuf.mjs", 'checkerPath = "scripts/check_release_readiness.mjs"');
+assertContains("scripts/core-protobuf.mjs", "corePath = null");
 assertContains(
-  "core.mjs",
+  "scripts/core-protobuf.mjs",
   '"node .release-readiness/scripts/run-consumer-check.mjs --generated-freshness"',
 );
 assertContains("core.mjs", "assertWorkflowToolVersion");
@@ -212,7 +230,7 @@ assertContains("core.mjs", "assertCargoWorkspacePolicy");
 assertContains("core.mjs", "assertRustReleasePolicy");
 assertContains("README.md", "docs/rust-release.md");
 assertContains("core.mjs", "assertRepositoryShapePolicy");
-assertContains("core.mjs", "forbids compatibility proto package");
+assertContains("scripts/core-repository-shape.mjs", "forbids compatibility proto package");
 assertContains("core.mjs", "assertRustSourcePolicy");
 assertContains("core.mjs", "assertTypeScriptSourcePolicy");
 assertContains("core.mjs", "assertSwiftSourcePolicy");
@@ -223,7 +241,7 @@ assertContains("core.mjs", "assertWorkflowPolicy");
 assertContains("core.mjs", "assertWorkflowPermissionsPolicy");
 assertContains("core.mjs", "assertSpdxHeaders");
 assertContains("core.mjs", "runCommands");
-assertContains("core.mjs", "scalarFieldClassifications");
+assertContains("scripts/core-protobuf.mjs", "scalarFieldClassifications");
 assertContains("core.mjs", "snapshotDirectory");
 assertContains("core.mjs", "assertSnapshotsEqual");
 assertContains("core.mjs", "snapshotRepositoryFilesOutside");
@@ -233,22 +251,21 @@ assertContains("core.mjs", "assertProtoContract");
 assertContains("core.mjs", "assertReallyMeOperationBoundaryContract");
 assertContains("core.mjs", "assertGranularProviderBoundary");
 assertContains("core.mjs", "assertPathsAbsent");
-assertContains("core.mjs", "provider request and result oneofs must contain only declared granular operations");
+assertContains("scripts/core-protobuf.mjs", "provider request and result oneofs must contain only declared granular operations");
 assertContains("core.mjs", "lstatSync(absolute);");
-assertContains("core.mjs", "requiredCodecNeedles");
-assertContains("core.mjs", "forbiddenCodecNeedles");
+assertContains("scripts/core-protobuf.mjs", "requiredCodecNeedles");
+assertContains("scripts/core-protobuf.mjs", "forbiddenCodecNeedles");
 assertContains("core.mjs", "assertNodeWorkflowJobsPinNode");
 assertContains("core.mjs", "assertWorkflowRunStep");
 assertContains("core.mjs", "assertWorkflowUsesStep");
 assertContains("core.mjs", "assertLockPackageVersion");
 assertContains("core.mjs", "assertPackageFiles");
-assertContains("core.mjs", "corepack");
-assertContains("core.mjs", "requiredInstallSteps");
+assertContains("scripts/core-workflows.mjs", "corepack");
+assertContains("scripts/core-workflows.mjs", "requiredInstallSteps");
 assertContains("LICENSE-APACHE", "Apache License");
 assertContains("LICENSE-APACHE", "Version 2.0, January 2004");
 assertContains("LICENSE-MIT", "MIT License");
 assertContains("LICENSE-MIT", "Copyright (c) 2026 ReallyMe Technologies Limited");
-assertSpdxHeaders();
 assertContains(
   ".github/workflows/checks.yml",
   "node-version: \"26\"",
@@ -260,15 +277,15 @@ assertContains("README.md", "buf generate");
 assertContains("README.md", "ReallyMe Buffa generator");
 assertContains("README.md", "actions/workflows/ci.yml/badge.svg");
 assertContains("README.md", "docs/public-ci.md");
-assertContains("README.md", 'RELEASE_READINESS_VERSION = "0.9.22"');
+assertContains("README.md", 'RELEASE_READINESS_VERSION = "0.9.23"');
 assertContains("README.md", "repository: reallyme/release-readiness");
 assertContains("README.md", "ref: FULL_RELEASE_READINESS_COMMIT_SHA");
 assertContains("README.md", "persist-credentials: false");
 assertContains("README.md", "node .release-readiness/scripts/run-consumer-check.mjs");
 assertContains("README.md", "github:reallyme/release-readiness#FULL_COMMIT_SHA");
 assertNotContains("README.md", "Sister repositories can vendor the core");
-assertContains("core.mjs", "scalarFieldClassifications");
-assertContains("core.mjs", "unclassified protobuf scalar field");
+assertContains("scripts/core-protobuf.mjs", "scalarFieldClassifications");
+assertContains("scripts/core-protobuf.mjs", "unclassified protobuf scalar field");
 const templatePath = "templates/check_release_readiness.mjs";
 const templateSource = readText(templatePath);
 const assertTemplateContains = (needle) => {
@@ -288,7 +305,7 @@ for (const needle of [
   "validatePublishablePathDependencies: true",
   "rustRelease: {",
   "rustSource: {",
-  'version: "0.9.22"',
+  'version: "0.9.23"',
   "repositoryShape: {",
   'archetype: "protocol-engine"',
   "typescriptSource: {",

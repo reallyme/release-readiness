@@ -107,7 +107,7 @@ function matcher(tokens, lex) {
     }
     return true;
   }
-  return { find, body, ordered };
+  return { find, body, ordered, atRoot: (index) => depths[index] === 0 };
 }
 
 function framing({ find, body, ordered }) {
@@ -152,6 +152,41 @@ function storage({ find, body }, kind) {
   return [write, read, dispatch];
 }
 
+// This trait implementation enforces access control. It discards the
+// serializer and cannot inspect the view or produce a serialized value.
+function guardedViewRefusal(tokens, lex) {
+  const { find, atRoot } = matcher(tokens, lex);
+  const refusal = (trailingComma) => `impl<V> serde::Serialize for GuardedOwnedView<V> {
+    fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+      Err(serde::ser::Error::custom(crate::error_types::CryptoError::PROVIDER_ACCESS_DENIED${trailingComma}))
+    }
+  }`;
+  const item = find(refusal(",")) ?? find(refusal(""));
+  // Reject attached attributes, including procedural macros and cfg gates.
+  if (!item || (item.start > 0 && ![";", "}"].includes(tokens[item.start - 1].value))) return;
+
+  const allowed = new Set();
+  let importing = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const { value } = tokens[i];
+    if (i >= item.start && i < item.end) {
+      if (value === "Serialize" || value === "Serializer") allowed.add(i);
+      continue;
+    }
+    // A module-level macro, include or import can shadow the prelude's Err
+    // even after the impl. Follow grouped imports, but ignore local scopes.
+    if (!importing && !atRoot(i)) continue;
+    if (value === "!" || (value === "#" && tokens[i + 2]?.value !== "cfg")) return;
+    if (value === "use") importing = true;
+    if (value === ";") importing = false;
+    if (importing && value === "*") return;
+    if (!["Err", "Result", "serde"].includes(value)) continue;
+    if (importing || ["as", "crate", "fn", "mod", "struct", "type", "enum", "const", "static", "mut", "trait", "union"]
+      .includes(tokens[i - 1]?.value)) return;
+  }
+  return allowed;
+}
+
 // A framing guard may count bytes and depth, but interpreting named fields
 // or rejecting fractional/exponent syntax changes the ProtoJSON contract.
 function checkWireGuard(tokens, fields, rejectAt) {
@@ -170,6 +205,7 @@ function checkWireGuard(tokens, fields, rejectAt) {
 }
 
 export function codecPrimitives(path, tokens, contract, lex, rejectAt) {
+  if (path === "crates/proto/src/guarded_view.rs") return guardedViewRefusal(tokens, lex);
   if (path === "crates/proto/src/wire.rs") checkWireGuard(tokens, contract.fieldsByName, rejectAt);
   const kind = owners.get(path);
   if (kind) {

@@ -213,9 +213,12 @@ export function reviewDependencyVersions(dependencies, latest, exceptions, { rel
       if (dependency.kind === "swift" && (!(release.revisions instanceof Map) || release.revisions.get(dependency.current) !== dependency.revision)) {
         reject("SWIFT_RELEASE_REVISION_MISMATCH", dependency.path);
       }
-      const { compatible, nextMinor } = selectSecondaryUpdates(dependency.current, release.stable);
+      const { compatible, nextMinor, nextMajor } = selectSecondaryUpdates(dependency.current, release.stable);
       if (nextMinor !== null) {
         observations.push({ ...dependency, latest: nextMinor, classification: "pre-1.0-minor-upgrade" });
+      }
+      if (nextMajor !== null) {
+        observations.push({ ...dependency, latest: nextMajor, classification: "major-upgrade" });
       }
       if (compatible === dependency.current) continue;
       const issue = { ...dependency, latest: compatible, classification: "compatible-lockfile-update" };
@@ -407,10 +410,94 @@ function cargoInventory(context, trackedFiles, root, run, { validate }) {
   return { dependencies, workspaces: [...workspaces.keys()], notices };
 }
 
+function validateSecondaryProjects(context, trackedFiles, root, run) {
+  const options = (directory, operation) => ({
+    cwd: resolve(root, directory),
+    timeout: 1_800_000,
+    operation,
+  });
+  const npmDirectories = new Set(
+    [...trackedFiles]
+      .filter((path) => /(?:^|\/)(?:package-lock|npm-shrinkwrap)\.json$/u.test(path))
+      .map((path) => posix.dirname(path)),
+  );
+  for (const directory of [...npmDirectories].sort()) {
+    const manifestPath = directory === "." ? "package.json" : `${directory}/package.json`;
+    if (!trackedFiles.has(manifestPath)) continue;
+    const pkg = context.readJson(manifestPath);
+    const scripts = record(pkg?.scripts) ? pkg.scripts : {};
+    if (typeof scripts.check === "string" && scripts.check.trim().length > 0) {
+      run("npm", ["run", "check"], options(directory, "NPM_VALIDATE"));
+      continue;
+    }
+    const candidates = ["format:check", "lint", "typecheck", "test"].filter(
+      (name) => typeof scripts[name] === "string" && scripts[name].trim().length > 0,
+    );
+    if (candidates.length === 0) {
+      reject("MISSING_NPM_VALIDATION_SCRIPT", manifestPath);
+    }
+    for (const script of candidates) {
+      run("npm", ["run", script], options(directory, "NPM_VALIDATE"));
+    }
+  }
+  const swiftDirectories = new Set(
+    [...trackedFiles]
+      .filter((path) => /(?:^|\/)Package\.resolved$/u.test(path))
+      .map((path) => posix.dirname(path))
+      .filter((dir) => trackedFiles.has(dir === "." ? "Package.swift" : `${dir}/Package.swift`)),
+  );
+  for (const directory of [...swiftDirectories].sort()) {
+    run("swift", ["test"], options(directory, "SWIFT_VALIDATE"));
+  }
+  const gradleWrappers = [...trackedFiles]
+    .filter((path) => /(?:^|\/)gradlew$/u.test(path))
+    .map((path) => posix.dirname(path))
+    .sort();
+  for (const directory of gradleWrappers) {
+    const inProject = (path) => directory === "." || path.startsWith(`${directory}/`);
+    const hasLock = [...trackedFiles].some(
+      (path) => inProject(path) && /(?:^|\/)(?:gradle\.lockfile|gradle\/dependency-locks\/[^/]+\.lockfile)$/u.test(path),
+    );
+    if (!hasLock) continue;
+    run("./gradlew", ["check"], options(directory, "GRADLE_VALIDATE"));
+  }
+  const mavenDirectories = [...trackedFiles]
+    .filter((path) => /(?:^|\/)pom\.xml$/u.test(path))
+    .map((path) => posix.dirname(path))
+    .sort();
+  for (const directory of mavenDirectories) {
+    run("mvn", ["-B", "test"], options(directory, "MAVEN_VALIDATE"));
+  }
+  const goDirectories = [...trackedFiles]
+    .filter((path) => /(?:^|\/)go\.mod$/u.test(path))
+    .map((path) => posix.dirname(path))
+    .sort();
+  for (const directory of goDirectories) {
+    run("go", ["test", "./..."], options(directory, "GO_VALIDATE"));
+  }
+  const pythonDirectories = [...trackedFiles]
+    .filter((path) => /(?:^|\/)pyproject\.toml$/u.test(path))
+    .map((path) => posix.dirname(path))
+    .sort();
+  for (const directory of pythonDirectories) {
+    const hasUvLock = trackedFiles.has(directory === "." ? "uv.lock" : `${directory}/uv.lock`);
+    if (hasUvLock) run("uv", ["run", "pytest"], options(directory, "PYTHON_VALIDATE"));
+    else run("pytest", [], options(directory, "PYTHON_VALIDATE"));
+  }
+  const dotnetDirectories = new Set(
+    [...trackedFiles]
+      .filter((path) => /(?:^|\/)[^/]+\.(?:sln|csproj|fsproj|vbproj)$/u.test(path))
+      .map((path) => posix.dirname(path)),
+  );
+  for (const directory of [...dotnetDirectories].sort()) {
+    run("dotnet", ["test"], options(directory, "DOTNET_VALIDATE"));
+  }
+}
+
 export async function checkDependencyMaintenance({ context, trackedFiles, root, validate = false, releaseEcosystem,
   run = dependencyCommand(root), lookup = createVersionLookup(run), fetchAdvisories, today } = {}) {
   const exceptions = readDependencyExceptions(context, trackedFiles, today);
-  const inputs = [...trackedFiles].filter((path) => secondaryDependencyInput(path) || /(?:^|\/)(?:Cargo\.(?:toml|lock)|rust-toolchain(?:\.toml)?|\.cargo\/config(?:\.toml)?|package-lock\.json|npm-shrinkwrap\.json|\.npmrc)$/u.test(path) ||
+  const inputs = [...trackedFiles].filter((path) => secondaryDependencyInput(path) || /(?:^|\/)(?:Cargo\.(?:toml|lock)|rust-toolchain(?:\.toml)?|\.cargo\/config(?:\.toml)?|package-lock\.json|npm-shrinkwrap\.json|\.npmrc|go\.sum|pyproject\.toml|Directory\.Packages\.props|[^/]+\.(?:csproj|fsproj|vbproj))$/u.test(path) ||
     path === DEPENDENCY_POLICY || path === DEPENDABOT_PATH || path === ".github/release-readiness.json" ||
     /(?:^|\/)(?:package\.json|Package\.swift|(?:build|settings)\.gradle(?:\.kts)?|pnpm-workspace\.yaml)$/u.test(path) ||
     /^\.github\/workflows\/[^/]+\.ya?ml$/u.test(path));
@@ -418,6 +505,9 @@ export async function checkDependencyMaintenance({ context, trackedFiles, root, 
   const before = fingerprint();
   const { dependencies, workspaces, notices } = cargoInventory(context, trackedFiles, root, run, { validate });
   const { dependencies: resolvedSecondary, ...audits } = await secondaryInventory(context, trackedFiles, root, run, fetchAdvisories);
+  if (validate) {
+    validateSecondaryProjects(context, trackedFiles, root, run);
+  }
   dependencies.push(...resolvedSecondary);
   for (const path of inputs.filter((path) => /^\.github\/workflows\/.+\.ya?ml$/u.test(path))) {
     dependencies.push(...workflowDependencies(context, path, { trackedFiles }));
@@ -430,7 +520,7 @@ export async function checkDependencyMaintenance({ context, trackedFiles, root, 
   // across all workspaces and CI installation lanes in this invocation.
   // Git tag advertisements use synchronous subprocesses. Finish those before
   // starting HTTP requests so they cannot stall the registry timeout clock.
-  for (const kind of ["action", "git", "swift", "crate", "npm", "maven"]) {
+  for (const kind of ["action", "git", "swift", "crate", "npm", "maven", "nuget", "go", "pypi"]) {
     const selected = requests.filter(([, request]) => request.kind === kind);
     for (let offset = 0; offset < selected.length; offset += 4) {
       await Promise.all(selected.slice(offset, offset + 4).map(async ([key, request]) => latest.set(key, await lookup(request.kind, request.name))));

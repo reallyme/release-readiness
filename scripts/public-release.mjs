@@ -7,6 +7,7 @@ import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
 import { hasToolingJobEvidence, selectToolingRun } from "./tooling-compatibility.mjs";
+import { assertValidIsoExpiry } from "./core-scrub.mjs";
 
 const ecosystems = ["crates", "npm", "swift", "maven"];
 const stableVersion = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/u;
@@ -50,12 +51,15 @@ export function readPublicRelease(context, trackedFiles, config, ciWorkflows) {
   if (Object.hasOwn(config, "otherReleases")) {
     if (!Array.isArray(config.otherReleases)) context.fail("otherReleases must list reviewed standalone release workflows");
     for (const entry of config.otherReleases) {
-      if (!onlyKeys(entry, ["workflow", "reason"]) ||
+      if (!onlyKeys(entry, ["workflow", "reason", "expires"]) ||
           typeof entry.workflow !== "string" || !workflowFile.test(entry.workflow) ||
           typeof entry.reason !== "string" || entry.reason.trim().length === 0 ||
           usedWorkflows.has(`${workflowRoot}${entry.workflow}`) ||
           !trackedFiles.has(`${workflowRoot}${entry.workflow}`) || packageWorkflows.has(entry.workflow)) {
         context.fail("otherReleases entries must identify distinct tracked standalone release workflows and explain their release type");
+      }
+      if (entry.expires !== undefined) {
+        assertValidIsoExpiry(context.fail, entry.expires, `otherReleases entry ${entry.workflow}`);
       }
       otherWorkflows.delete(entry.workflow);
       usedWorkflows.add(`${workflowRoot}${entry.workflow}`);
@@ -83,11 +87,14 @@ export function readPublicRelease(context, trackedFiles, config, ciWorkflows) {
     }
     const channel = release[name];
     const requiredManifest = name === "npm" ? "package.json" : name === "maven" ? "build.gradle.kts" : null;
-    const allowedKeys = ["preflight", "publish", "artifacts"];
+    const allowedKeys = ["preflight", "publish", "artifacts", "provenance"];
     if (name === tagOwner) allowedKeys.push("tagJob", "finalizeJob");
     if (requiredManifest !== null) allowedKeys.push("manifests");
     if (!onlyKeys(channel, allowedKeys)) {
       fail(`public release configuration for ${name} has unsupported fields`);
+    }
+    if (Object.hasOwn(channel, "provenance") && typeof channel.provenance !== "boolean") {
+      fail(`public release configuration for ${name} provenance must be a boolean`);
     }
     if (name === tagOwner && (typeof channel.tagJob !== "string" || !/^[A-Za-z_][A-Za-z0-9_-]*$/u.test(channel.tagJob))) {
       fail(`public ${name} release must name the ${name} publish workflow's canonical tag job`);
@@ -135,6 +142,9 @@ export function readPublicRelease(context, trackedFiles, config, ciWorkflows) {
         if (!blockingStep(swift) || swift.workingDirectory !== ".") {
           fail(`${path} must verify the final Swift manifest unconditionally from the repository root`);
         }
+      }
+      if (purpose === "publish" && channel.provenance === true) {
+        assertPublishProvenanceWorkflow(context, path, name);
       }
       const lastStep = purpose === "preflight" ? assertPreflightReceiptStep(context, path, step) : step;
       if (context.readText(path).split(/\r?\n/u).slice(step.index + 1, lastStep.end).some((line) =>
@@ -184,6 +194,28 @@ const publicationDirectory = (directory, publication) => directory === "." ||
     // Upload resolves relative paths from the workspace. Both checks must see
     // the same absolute paths if they run from a nested repository checkout.
     publication.split("\n").every((line) => /^\$\{\{ (?:runner\.temp|github\.workspace) \}\}\/[^\r\n]+$/u.test(line)));
+
+export function assertPublishProvenanceWorkflow(context, path, ecosystem) {
+  const steps = context.extractWorkflowSteps(path);
+  const attestSteps = steps.filter((step) =>
+    /^actions\/attest-build-provenance@/u.test(step.uses ?? "") &&
+    step.condition === null &&
+    (step.continueOnError === null || step.continueOnError === "false"),
+  );
+  for (const step of attestSteps) {
+    context.assertWorkflowUsesStepPinnedTo(path, step.name, "actions/attest-build-provenance", step.job);
+  }
+  const npmProvenanceSteps = ecosystem === "npm"
+    ? steps.filter((step) =>
+        blockingStep(step) &&
+        typeof step.run === "string" &&
+        /(?:^|[\n;&|])\s*npm\s+publish\b[^\n]*--provenance\b/u.test(step.run),
+      )
+    : [];
+  if (attestSteps.length === 0 && npmProvenanceSteps.length === 0) {
+    context.fail(`${path} with provenance enabled must attest build provenance unconditionally`);
+  }
+}
 
 export function assertPublicationPrivacyWorkflow(context, path, channel) {
   const steps = context.extractWorkflowSteps(path);

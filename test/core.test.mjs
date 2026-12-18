@@ -63,7 +63,19 @@ const createContext = (root) =>
 function copyFixtureCore(root) {
   const directory = join(root, "scripts", "release-readiness");
   mkdirSync(join(directory, "scripts"), { recursive: true });
-  for (const path of ["core.mjs", "scripts/protobuf-source.mjs", "scripts/protobuf-rust.mjs", "scripts/protobuf-json.mjs", "scripts/protobuf-typescript.mjs"]) {
+  for (const path of [
+    "core.mjs",
+    "scripts/core-scrub.mjs",
+    "scripts/core-repository-shape.mjs",
+    "scripts/core-source-policies.mjs",
+    "scripts/core-workflows.mjs",
+    "scripts/core-protobuf.mjs",
+    "scripts/protobuf-source.mjs",
+    "scripts/protobuf-rust.mjs",
+    "scripts/protobuf-bindings.mjs",
+    "scripts/protobuf-json.mjs",
+    "scripts/protobuf-typescript.mjs",
+  ]) {
     copyFileSync(new URL(`../${path}`, import.meta.url), join(directory, path));
   }
 }
@@ -4566,8 +4578,8 @@ message Response { string label = 1; }
       [schema.replace("bytes value = 1;", "bytes rawValue = 1;"), /unclassified protobuf scalar field Request\.rawValue:bytes/u],
       [schema.replace("optional string label", "optional bytes label"), /unclassified protobuf scalar field Request\.label:bytes/u],
       [schema.replace("bytes value = 1;", ""), /classification is stale for Request\.value:bytes/u],
-      [schema.replace("bytes value = 1;", "bytes value = 1; message Inner { bytes value = 1; }"), /nested messages or groups/u],
-      [schema.replace("bytes value = 1;", "map<string, int32> value = 1;"), /maps with bytes\/string members/u],
+      [schema.replace("bytes value = 1;", "bytes value = 1; message Inner { bytes value = 1; }"), /unclassified protobuf scalar field Request\.Inner\.value:bytes/u],
+      [schema.replace("bytes value = 1;", "map<string, int32> value = 1;"), /unclassified protobuf scalar field Request\.value\.key:string/u],
     ]],
     ["native.rs", rust, [
       [rust.replace("0.1.2", "0.1.1"), /must identify the pinned native Buffa generator/u],
@@ -5133,7 +5145,7 @@ test("vendored core policy rejects assertions hidden in strings", () => {
   const root = createTrackedFixture();
   writeFileSync(
     join(root, "scripts", "release-readiness", "core.mjs"),
-    `export const RELEASE_READINESS_VERSION = "0.9.22";
+    `export const RELEASE_READINESS_VERSION = "0.9.23";
 const assertReallyMeVendoredCorePolicy = () => {
   "assertGeneratedArtifactsFresh";
   "assertGeneratedProtoHardeningPolicy";

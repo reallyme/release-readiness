@@ -80,6 +80,26 @@ WebAssembly binding options. C and JNI declarations may use an `extern`
 block. Unsupported or conditional declarations cannot authorize an export.
 The checker still inspects the body and adjacent declarations.
 
+As of `0.9.23`, prefer unchanged Rust `pub use` re-exports for generated
+constants. A public integer constant may directly reference a generated
+constant of the same name and type through a verified module path. Generate
+renamed constants. Local Cargo path dependencies require Python 3.11 or
+newer to resolve tracked TOML manifests. A private Rust `extern` function
+still needs generated evidence if it exports a symbol. Hiding a public
+helper from documentation does not make it private.
+
+Generate Swift linkage declarations directly where possible. A handwritten
+`@_silgen_name` import must match one unconditional, schema-attributed Swift
+declaration in tracked Buf output. The checker compares the symbol, Swift
+name, ordered parameter types, pointer mutability and optionality, and result
+type. It accepts bodyless, non-public imports with primitive ABI types.
+Collected diagnostics are unique by file, line, and rule.
+
+The Rust `GuardedOwnedView` implementation in `crates/proto/src/guarded_view.rs`
+may implement `serde::Serialize` solely to deny access. It must ignore the
+serializer and unconditionally return `PROVIDER_ACCESS_DENIED` without
+reading the view. The public API checks still apply.
+
 The RFC 8259 decoder may borrow `RawValue` for bounded framing into
 generated codec messages. Keep the input, depth, Unicode, and duplicate-key
 checks. Only the configured `reallyme-buffa` scalar traits for `SecretBytes`

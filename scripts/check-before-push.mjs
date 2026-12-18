@@ -47,9 +47,21 @@ async function checkCandidate(commit) {
     run(coverage, [], "CONFORMANCE_COVERAGE_FAILED");
     if (existsSync(inventory)) {
       const { upstreamCheckoutPinFailures } = await import(pathToFileURL(resolve(pins)).href);
+      let workflowPath = ".github/workflows/rust-ci.yml";
+      if (!existsSync(workflowPath) && existsSync(".github/release-readiness.json")) {
+        try {
+          const config = JSON.parse(readFileSync(".github/release-readiness.json", "utf8"));
+          const codeWorkflow = config?.lanes?.code?.workflow;
+          if (typeof codeWorkflow === "string" && /^[a-z0-9][a-z0-9_-]*\.ya?ml$/u.test(codeWorkflow)) {
+            workflowPath = `.github/workflows/${codeWorkflow}`;
+          }
+        } catch {
+          // Fall through to default workflow path so missing/invalid config fails closed.
+        }
+      }
       const failures = upstreamCheckoutPinFailures(
         JSON.parse(readFileSync(inventory, "utf8")),
-        readFileSync(".github/workflows/rust-ci.yml", "utf8"),
+        readFileSync(workflowPath, "utf8"),
       );
       if (failures.length) throw new CandidateError("UPSTREAM_CHECKOUT_PIN_MISMATCH");
     }

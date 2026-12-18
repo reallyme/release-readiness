@@ -5,13 +5,17 @@
 import { devNull } from "node:os";
 import { isAbsolute, posix, relative, resolve } from "node:path";
 import {
-  dependencyJson, mavenPackageName, npmPackageName, readDependencyResponse, record, reject, validStableVersion,
+  dependencyJson, goModuleName, mavenPackageName, npmPackageName, nugetPackageName, pypiPackageName,
+  readDependencyResponse, record, reject, validStableVersion,
 } from "./dependency-versions.mjs";
 import { dependencyUpdateProjects } from "./dependency-updates.mjs";
 
 const npmLock = /(?:^|\/)(?:package-lock|npm-shrinkwrap)\.json$/u;
 const gradleLock = /(?:^|\/)(?:(?:buildscript-)?gradle\.lockfile|gradle\/dependency-locks\/[^/]+\.lockfile)$/u;
 const swiftLock = /(?:^|\/)Package\.resolved$/u;
+const goLock = /(?:^|\/)go\.mod$/u;
+const nugetLock = /(?:^|\/)packages\.lock\.json$/u;
+const pythonLock = /(?:^|\/)(?:requirements(?:-[A-Za-z0-9_.-]+)?\.txt|uv\.lock|poetry\.lock)$/u;
 const scannerInput = /(?:^|\/)(?:pom\.xml|pnpm-lock\.yaml|yarn\.lock|bun\.lock)$/u;
 const versionText = /^[A-Za-z0-9][-A-Za-z0-9_.+]{0,255}$/u;
 const revision = /^[a-f0-9]{40}$/u;
@@ -22,18 +26,24 @@ const dependencySections = ["dependencies", "devDependencies", "optionalDependen
 const getJson = (result, operation) => dependencyJson(result.stdout, operation);
 
 export const secondaryDependencyInput = (path) => npmLock.test(path) || gradleLock.test(path) ||
-  swiftLock.test(path) || scannerInput.test(path);
+  swiftLock.test(path) || goLock.test(path) || nugetLock.test(path) || pythonLock.test(path) || scannerInput.test(path);
 
 const hasVersions = (value) => typeof value === "string" && !/[\r\n]/u.test(value) && versionText.test(value);
 const firstParty = {
   npm: (name) => name.startsWith("@reallyme/"),
   maven: (name) => name.startsWith("me.really:") || name.startsWith("me.really."),
   swift: (name) => name.toLowerCase().startsWith("reallyme/"),
+  nuget: (name) => name.toLowerCase().startsWith("reallyme."),
+  go: (name) => name.toLowerCase().startsWith("github.com/reallyme/"),
+  pypi: (name) => /^reallyme[-_]/iu.test(name),
 };
 
 function addRelease(dependencies, entry) {
-  if (!firstParty[entry.kind](entry.name)) return;
-  if (!validStableVersion(entry.current)) reject("UNSTABLE_SECONDARY_DEPENDENCY", entry.path);
+  const isFirstParty = firstParty[entry.kind](entry.name);
+  if (!validStableVersion(entry.current)) {
+    if (isFirstParty) reject("UNSTABLE_SECONDARY_DEPENDENCY", entry.path);
+    return;
+  }
   dependencies.push(entry);
 }
 
@@ -258,11 +268,79 @@ function checkResolutionCoverage(context, trackedFiles, npm, gradle, scanner) {
   }
 }
 
+function inventoryGo(text, path, dependencies, queries) {
+  let inRequire = false;
+  const seen = new Set();
+  for (const rawLine of text.split(/\r?\n/u)) {
+    const line = rawLine.replace(/\/\/.*$/u, "").trim();
+    if (line.length === 0) continue;
+    if (/^require\s*\($/u.test(line)) { inRequire = true; continue; }
+    if (inRequire && line === ")") { inRequire = false; continue; }
+    const candidate = inRequire ? line : line.startsWith("require ") ? line.slice("require ".length).trim() : null;
+    if (candidate === null) continue;
+    const match = /^(\S+)\s+v([A-Za-z0-9][-A-Za-z0-9_.+]{0,255})$/u.exec(candidate);
+    if (match === null) continue;
+    const [, name, current] = match;
+    if (!goModuleName.test(name) || seen.has(`${name}@${current}`)) continue;
+    seen.add(`${name}@${current}`);
+    addRelease(dependencies, { kind: "go", path, name, current });
+    queries.push({ path, query: { package: { ecosystem: "Go", name }, version: current } });
+  }
+}
+
+function inventoryNuget(lock, path, dependencies, queries) {
+  if (!record(lock) || !record(lock.dependencies)) reject("INVALID_NUGET_LOCKFILE", path);
+  const seen = new Set();
+  for (const packages of Object.values(lock.dependencies)) {
+    if (!record(packages)) reject("INVALID_NUGET_LOCKFILE", path);
+    for (const [name, entry] of Object.entries(packages)) {
+      if (!record(entry)) reject("INVALID_NUGET_LOCKFILE", path);
+      if (entry.type === "Project") continue;
+      const current = entry.resolved;
+      if (!nugetPackageName.test(name) || !hasVersions(current)) reject("INVALID_NUGET_LOCKFILE", path);
+      const key = `${name.toLowerCase()}@${current}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      addRelease(dependencies, { kind: "nuget", path, name, current });
+      queries.push({ path, query: { package: { ecosystem: "NuGet", name }, version: current } });
+    }
+  }
+}
+
+function inventoryPython(text, path, dependencies, queries) {
+  const seen = new Set();
+  const recordPkg = (name, current) => {
+    if (!pypiPackageName.test(name) || !hasVersions(current)) return;
+    const key = `${name.toLowerCase()}@${current}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    addRelease(dependencies, { kind: "pypi", path, name, current });
+    queries.push({ path, query: { package: { ecosystem: "PyPI", name }, version: current } });
+  };
+  if (path.endsWith(".lock")) {
+    for (const block of text.split(/^\[\[package\]\]\s*$/mu).slice(1)) {
+      const name = /^name\s*=\s*"([^"\r\n]+)"/mu.exec(block)?.[1];
+      const version = /^version\s*=\s*"([^"\r\n]+)"/mu.exec(block)?.[1];
+      if (name && version) recordPkg(name, version);
+    }
+    return;
+  }
+  for (const rawLine of text.split(/\r?\n/u)) {
+    const line = rawLine.replace(/#.*$/u, "").trim();
+    if (line.length === 0 || line.startsWith("-")) continue;
+    const match = /^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*==\s*([A-Za-z0-9][-A-Za-z0-9_.+]*)/u.exec(line);
+    if (match !== null) recordPkg(match[1], match[2]);
+  }
+}
+
 export async function secondaryInventory(context, trackedFiles, root, run, fetchAdvisories = fetch) {
   const paths = [...trackedFiles].filter(secondaryDependencyInput).sort();
   const npm = paths.filter((path) => npmLock.test(path));
   const gradle = paths.filter((path) => gradleLock.test(path));
   const swift = paths.filter((path) => swiftLock.test(path));
+  const go = paths.filter((path) => goLock.test(path));
+  const nuget = paths.filter((path) => nugetLock.test(path));
+  const python = paths.filter((path) => pythonLock.test(path));
   const scanner = paths.filter((path) => scannerInput.test(path));
   const dependencies = [];
   const queries = [];
@@ -271,9 +349,12 @@ export async function secondaryInventory(context, trackedFiles, root, run, fetch
   const publications = gradle.length === 0 ? new Set() : localMavenPublications(context, trackedFiles);
   for (const path of gradle) inventoryGradle(context.readText(path), path, dependencies, queries, publications);
   for (const path of swift) inventorySwift(context.readJson(path), path, dependencies, queries);
+  for (const path of go) inventoryGo(context.readText(path), path, dependencies, queries);
+  for (const path of nuget) inventoryNuget(context.readJson(path), path, dependencies, queries);
+  for (const path of python) inventoryPython(context.readText(path), path, dependencies, queries);
   checkScannerInventory(scanner, root, run, dependencies);
   await auditResolvedPackages(queries, fetchAdvisories);
   const unique = new Map(dependencies.map((entry) => [JSON.stringify(entry), entry]));
   return { dependencies: [...unique.values()], npmAudits: npm.length, gradleAudits: gradle.length,
-    swiftAudits: swift.length, scannerAudits: scanner.length };
+    swiftAudits: swift.length, scannerAudits: scanner.length + go.length + nuget.length + python.length };
 }

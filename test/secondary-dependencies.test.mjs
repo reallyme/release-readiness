@@ -61,10 +61,17 @@ function fixture() {
       "npm:@reallyme/codec": ["0.4.7", "0.4.8"],
       "maven:me.really:crypto": ["0.5.1", "0.6.0", "0.6.10", "0.6.9"],
       "maven:me.really:crypto-android": ["0.5.1", "0.5.2"],
+      "maven:org.example:runtime": ["3.6.2", "3.6.5", "4.0.0"],
       "swift:reallyme/crypto": ["0.5.1", "0.5.4", "0.6.0"],
+      "swift:example/support": ["1.3.1", "1.4.0"],
     })[key];
     assert(stable, key);
-    return { stable, published: stable, ...(kind === "swift" ? { revisions: new Map([["0.5.1", pinned]]) } : {}) };
+    const swiftRevisions = key === "swift:reallyme/crypto"
+      ? new Map([["0.5.1", pinned]])
+      : key === "swift:example/support"
+        ? new Map([["1.3.1", patched]])
+        : undefined;
+    return { stable, published: stable, ...(swiftRevisions ? { revisions: swiftRevisions } : {}) };
   };
   const check = (options = {}) => checkDependencyMaintenance({
     context, trackedFiles: new Set(files.keys()), root, run, fetchAdvisories, lookup, ...options,
@@ -80,14 +87,20 @@ test("preflight checks each published Crypto channel independently and includes 
     ["npm", "@reallyme/crypto", "0.5.3", npmPath],
     ["npm", "@reallyme/codec", "0.4.8", npmPath],
     ["maven", "me.really:crypto-android", "0.5.2", androidPath],
+    ["maven", "org.example:runtime", "3.6.5", androidPath],
+    ["maven", "org.example:runtime", "3.6.5", jvmPath],
     ["swift", "ReallyMe/crypto", "0.5.4", swiftPath],
+    ["swift", "example/support", "1.4.0", swiftPath],
   ]);
   assert.deepEqual(result.observations.map(({ classification, kind, name, latest }) => [classification, kind, name, latest]), [
     ["pre-1.0-minor-upgrade", "npm", "@reallyme/crypto", "0.6.2"],
+    ["major-upgrade", "npm", "@reallyme/crypto", "1.0.0"],
+    ["major-upgrade", "maven", "org.example:runtime", "4.0.0"],
     ["pre-1.0-minor-upgrade", "maven", "me.really:crypto", "0.6.10"],
+    ["major-upgrade", "maven", "org.example:runtime", "4.0.0"],
     ["pre-1.0-minor-upgrade", "swift", "ReallyMe/crypto", "0.6.0"],
   ]);
-  assert.equal(result.checked, 5);
+  assert.equal(result.checked, 7);
   assert.equal(requests.filter(([kind, name]) => kind === "maven" && name === "me.really:crypto").length, 1);
   assert.equal(queries.filter((query) => query.package?.name === "org.example:runtime").length, 1);
   assert.deepEqual(queries.filter((query) => query.commit).map(({ commit }) => commit), [pinned, patched]);
@@ -104,10 +117,16 @@ test("channel preflight reports unrelated compatible upgrades without blocking o
   assert.deepEqual(result.updates.map(({ name }) => name), ["@reallyme/crypto", "@reallyme/codec"]);
   assert.deepEqual(result.observations.map(({ classification, name }) => [classification, name]), [
     ["pre-1.0-minor-upgrade", "@reallyme/crypto"],
+    ["major-upgrade", "@reallyme/crypto"],
     ["compatible-update-other-channel", "me.really:crypto-android"],
+    ["major-upgrade", "org.example:runtime"],
+    ["compatible-update-other-channel", "org.example:runtime"],
     ["pre-1.0-minor-upgrade", "me.really:crypto"],
+    ["major-upgrade", "org.example:runtime"],
+    ["compatible-update-other-channel", "org.example:runtime"],
     ["pre-1.0-minor-upgrade", "ReallyMe/crypto"],
     ["compatible-update-other-channel", "ReallyMe/crypto"],
+    ["compatible-update-other-channel", "example/support"],
   ]);
   await assert.rejects(() => check({ releaseEcosystem: "npm", fetchAdvisories: async (_url, options) => Response.json({
     results: JSON.parse(options.body).queries.map((query) => query.commit ? { vulns: [{ id: "GHSA-swift-issue" }] } : ({})),
@@ -161,7 +180,7 @@ test("secondary stable majors allow minor updates and reject invalid registry ca
   assert.deepEqual(review(["0.6.9", "2.0.0", "1.6.0", "1.5.1"]), {
     updates: [{ ...dependency, latest: "1.6.0", classification: "compatible-lockfile-update" }],
     held: [],
-    observations: [],
+    observations: [{ ...dependency, latest: "2.0.0", classification: "major-upgrade" }],
   });
   for (const versions of [null, [null], ["1.6.0-rc.1"], ["1.06.0"], ["1.6.0\n"], new Array(1)]) {
     assert.throws(() => review(versions), errorCode("INVALID_RELEASE_INVENTORY"));

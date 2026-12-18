@@ -35,7 +35,7 @@ const repositoryPolicy = {
   generatedFreshnessMode,
   releasePackage: {
     scriptPath: "scripts/check_release_readiness.mjs",
-    version: "0.9.22",
+    version: "0.9.23",
   },
   workflowActions: {},
   nodeWorkflows: { nodeVersion: "26" },
@@ -273,8 +273,18 @@ const repositoryPolicy = {
     //     step: "Check protobuf contract",
     //     run: "node scripts/check-protobuf-contract.mjs",
     //   },
+    //   breaking: {
+    //     workflow: ".github/workflows/protobuf-ci.yml",
+    //     job: "protobuf",
+    //     step: "Check protobuf breaking changes",
+    //     run: "buf breaking --against '.git#tag=v0.1.0'",
+    //   },
     //   sdkConformance: {
     //     sharedFixtures: ["conformance/operation-vectors.json"],
+    //     errorReasonEnum: {
+    //       schemaPath: "REPLACE_PROTO_SCHEMA",
+    //       enumName: "REPLACE_ERROR_REASON_ENUM",
+    //     },
     //     lanes: [
     //       {
     //         sdk: "swift",

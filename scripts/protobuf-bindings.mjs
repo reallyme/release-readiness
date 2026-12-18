@@ -1,0 +1,281 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { spawnSync } from "node:child_process";
+import { posix } from "node:path";
+
+const identifier = /^[A-Za-z_][A-Za-z_0-9]*$/u;
+const constant = /^[A-Z][A-Z0-9_]*$/u;
+const integer = /^(?:u|i)(?:8|16|32|64|128|size)$/u;
+const swiftScalar = /^(?:U?Int(?:8|16|32|64)?|Float|Double|Void)$/u;
+
+// Compare two Swift declarations in the same language. A C spelling alone
+// cannot establish pointer optionality, ownership or the Swift calling convention.
+function swiftDeclaration(tokens, start) {
+  const at = (i) => tokens[i]?.value;
+  const symbol = tokens[start + 3];
+  if (at(start) !== "@" || at(start + 1) !== "_silgen_name" || at(start + 2) !== "(" ||
+      symbol?.quote !== '"' || !identifier.test(symbol.literal) || at(start + 4) !== ")") return;
+  let i = start + 5;
+  if (["private", "fileprivate", "internal"].includes(at(i))) i++;
+  if (at(i++) !== "func" || !identifier.test(at(i) ?? "") || at(i + 1) !== "(") return;
+  const name = at(i);
+  i += 2;
+  const type = () => {
+    const base = at(i++);
+    if (swiftScalar.test(base ?? "")) return base;
+    let result = base;
+    if (["UnsafePointer", "UnsafeMutablePointer"].includes(base)) {
+      if (at(i++) !== "<" || !swiftScalar.test(at(i) ?? "") || at(i + 1) !== ">") return;
+      result += "<" + at(i) + ">";
+      i += 2;
+    } else if (!["UnsafeRawPointer", "UnsafeMutableRawPointer", "OpaquePointer"].includes(base)) return;
+    if (at(i) === "?") {
+      result += "?";
+      i++;
+    }
+    return result;
+  };
+  const parameters = [];
+  while (at(i) !== ")") {
+    if (at(i++) !== "_") return;
+    if (identifier.test(at(i) ?? "")) i++;
+    if (at(i++) !== ":") return;
+    const parameter = type();
+    if (!parameter || parameter === "Void") return;
+    parameters.push(parameter);
+    if (at(i) === ")") break;
+    if (at(i++) !== ",") return;
+  }
+  i++;
+  if (at(i++) !== "-" || at(i++) !== ">") return;
+  const result = type();
+  if (!result || (i < tokens.length && at(i) !== ";" &&
+      (tokens[i].line === tokens[i - 1].line || !["@", "#", "import", "func", "private", "internal", "fileprivate"].includes(at(i))))) return;
+  return { symbol: symbol.literal, signature: JSON.stringify([name, parameters, result]) };
+}
+
+function swiftDeclarations(tokens, generated, visit) {
+  // Conditional output cannot establish a binding for another build.
+  const conditional = generated && tokens.some(({ value }) => value === "#");
+  let depth = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const value = tokens[i].value;
+    if (value === "@" && tokens[i + 1]?.value === "_silgen_name") {
+      const declaration = !conditional && depth === 0 && swiftDeclaration(tokens, i);
+      if (declaration) visit(i + 1, declaration);
+      else if (generated && tokens[i + 3]?.literal) {
+        // A second, unsupported declaration must not leave a usable match.
+        visit(i + 1, { symbol: tokens[i + 3].literal, signature: undefined });
+      }
+    }
+    if (["(", "[", "{"].includes(value)) depth++;
+    if ([")", "]", "}"].includes(value)) depth--;
+  }
+}
+
+// Read only tracked manifests, without fetching dependencies or running a
+// consumer build. A crate name or matching filename alone is not provenance.
+function cargoManifests(files, readText) {
+  const paths = [...files].filter((path) => /(?:^|\/)Cargo\.toml$/u.test(path));
+  const manifests = new Map();
+  if (!paths.length) return manifests;
+  const result = spawnSync("python3", ["-I", "-c",
+    "import json,sys,tomllib; json.dump([tomllib.loads(s) for s in json.load(sys.stdin)],sys.stdout,default=str)"],
+  { input: JSON.stringify(paths.map((path) => readText(path))), encoding: "utf8", timeout: 10000, maxBuffer: 8 * 1024 * 1024 });
+  if (result.error || result.status !== 0) return manifests;
+  try {
+    const data = JSON.parse(result.stdout);
+    if (Array.isArray(data) && data.length === paths.length) {
+      paths.forEach((path, i) => manifests.set(posix.dirname(path), data[i]));
+    }
+  } catch {
+    // Unreadable metadata never grants permission for an external constant.
+    return manifests;
+  }
+  return manifests;
+}
+
+function dependencyRoot(manifests, directory, name) {
+  const owner = manifests.get(directory);
+  if (!owner?.package || (owner.lib?.path && owner.lib.path !== "src/lib.rs")) return;
+  let dependency = owner.dependencies?.[name];
+  if (dependency?.optional) return;
+  if (dependency?.workspace === true) {
+    while (!manifests.get(directory)?.workspace) {
+      if (directory === ".") return;
+      directory = posix.dirname(directory);
+    }
+    dependency = manifests.get(directory).workspace.dependencies?.[name];
+  }
+  if (typeof dependency?.path !== "string" || posix.isAbsolute(dependency.path) ||
+      dependency.git || dependency.registry || dependency.optional) return;
+  const root = posix.join(directory, dependency.path).replace(/\/$/u, "") || ".";
+  const target = manifests.get(root);
+  if (target?.package?.name !== (dependency.package ?? name) ||
+      target?.lib?.path && target.lib.path !== "src/lib.rs") return;
+  return root;
+}
+
+// Limit forwarded constants to a single qualified path with no conversion,
+// arithmetic, fallback, or new name. The declaration must end at the semicolon.
+function forward(tokens, start) {
+  const at = (i) => tokens[i]?.value;
+  const name = at(start + 2);
+  const type = at(start + 4);
+  if (at(start + 1) !== "const" || !constant.test(name ?? "") || at(start + 3) !== ":" ||
+      !integer.test(type ?? "") || at(start + 5) !== "=") return;
+  let i = start + 6;
+  const absolute = at(i) === ":" && at(i + 1) === ":";
+  if (absolute) i += 2;
+  const parts = [];
+  while (identifier.test(at(i) ?? "") && at(i + 1) === ":" && at(i + 2) === ":") {
+    if (parts.length >= 32) return;
+    parts.push(at(i));
+    i += 3;
+  }
+  if (parts.length && at(i) === name && at(i + 1) === ";") return { parts, name, type, absolute };
+}
+
+// Only unconditional module items can provide evidence. Ignore nested
+// functions, macros, implementations and tests while following module paths.
+function moduleItems(tokens, start, end) {
+  const items = new Map();
+  const includes = [];
+  let depth = 0;
+  for (let i = start; i < end; i++) {
+    const at = (offset) => tokens[i + offset]?.value;
+    const value = at(0);
+    if (depth === 0 && value === "#" && at(1) === "!" && ["cfg", "cfg_attr"].includes(at(3))) return;
+    if (depth === 0 && (i === start || [";", "}"].includes(at(-1)))) {
+      if (value === "include" && at(1) === "!" && at(2) === "(" && tokens[i + 3]?.quote === '"' &&
+          at(4) === ")" && at(5) === ";") includes.push(tokens[i + 3].literal);
+      let path;
+      if (value === "#" && at(1) === "[" && at(2) === "path" && at(3) === "=" &&
+          tokens[i + 4]?.quote === '"' && at(5) === "]") {
+        path = tokens[i + 4].literal;
+        i += 6;
+      }
+      const visibility = at(0) === "pub" ? 1 : 0;
+      const kind = at(visibility);
+      const name = at(visibility + 1);
+      if (kind === "mod" && at(visibility + 2) === ";") {
+        items.set(name, items.has(name) ? null : { path, visibility });
+      } else if (!path && kind === "mod" && at(visibility + 2) === "{") {
+        const first = i + visibility + 3;
+        let nesting = 1;
+        i = first;
+        while (i < end && nesting) {
+          if (tokens[i].value === "{") nesting++;
+          if (tokens[i].value === "}") nesting--;
+          if (nesting) i++;
+        }
+        if (nesting) return;
+        items.set(name, items.has(name) ? null : { first, end: i, visibility });
+        continue;
+      } else if (!path && visibility && kind === "const" && at(3) === ":" && at(5) === "=") {
+        items.set(name, items.has(name) ? null : { type: at(4) });
+      }
+    }
+    if (["(", "[", "{"].includes(value)) depth++;
+    if ([")", "]", "}"].includes(value)) depth--;
+  }
+  return depth === 0 ? { items, includes } : undefined;
+}
+
+function rustResolver(files, readText, lex, outputs) {
+  const cache = new Map();
+  const sources = new Map();
+  let manifests;
+  function resolve(path, modules, name, type, external, first = 0, end, hops = 0) {
+    if (hops > 32 || !files.has(path) || !path.endsWith(".rs")) return false;
+    const key = JSON.stringify([path, first, end]);
+    if (!cache.has(key)) {
+      if (!sources.has(path)) sources.set(path, lex(path, readText(path), "rs"));
+      const tokens = sources.get(path);
+      cache.set(key, moduleItems(tokens, first, end ?? tokens.length));
+    }
+    const scope = cache.get(key);
+    if (!scope) return false;
+    const [module, ...rest] = modules;
+    const item = scope.items.get(module ?? name);
+    const directory = posix.dirname(path);
+    if (!item && !scope.items.has(module ?? name) && scope.includes.length === 1) {
+      const include = scope.includes[0];
+      if (!/^[\w./-]+\.rs$/u.test(include) || posix.isAbsolute(include)) return false;
+      const target = posix.join(directory, include);
+      return outputs.has(target) && resolve(target, modules, name, type, external, 0, undefined, hops + 1);
+    }
+    if (!item) return false;
+    if (!module) return outputs.has(path) && item.type === type;
+    if (item.type || (external && !item.visibility)) return false;
+    if (item.first !== undefined) return resolve(path, rest, name, type, external, item.first, item.end, hops + 1);
+    if (first || item.path && (!/^[\w./-]+\.rs$/u.test(item.path) || posix.isAbsolute(item.path))) return false;
+    const base = /(?:^|\/)(lib|mod)\.rs$/u.test(path) ? directory : path.slice(0, -3);
+    const options = item.path ? [posix.join(directory, item.path)] :
+      [posix.join(base, module + ".rs"), posix.join(base, module, "mod.rs")];
+    const targets = options.filter((candidate) => files.has(candidate));
+    return targets.length === 1 && resolve(targets[0], rest, name, type, external, 0, undefined, hops + 1);
+  }
+  return (path, tokens, bindings) => {
+    if (!outputs.size) return;
+    const src = path.lastIndexOf("src/");
+    if (src < 0 || src && path[src - 1] !== "/") return;
+    const directory = posix.dirname(path.slice(0, src + 3));
+    const shadowed = new Set();
+    let importing = false;
+    // A local module or import can win resolution over a Cargo dependency.
+    // Collect names before checking aliases so source order cannot affect it.
+    for (let i = 0; i < tokens.length; i++) {
+      const value = tokens[i].value;
+      if (value === "use") importing = true;
+      if (value === ";") importing = false;
+      if ((importing && tokens[i + 1]?.value !== ":") ||
+          ["mod", "as", "crate", "type", "struct", "enum", "trait"].includes(tokens[i - 1]?.value)) {
+        shadowed.add(value);
+      }
+    }
+    let depth = 0;
+    for (let i = 0; i < tokens.length; i++) {
+      const value = tokens[i].value;
+      if (["(", "[", "{"].includes(value)) depth++;
+      if ([")", "]", "}"].includes(value)) depth--;
+      if (depth || value !== "pub" || tokens[i - 1]?.value === "]") continue;
+      const alias = forward(tokens, i);
+      if (!alias) continue;
+      const [root, ...modules] = alias.parts;
+      let target = directory;
+      if (root !== "crate") {
+        if (["self", "super"].includes(root)) continue;
+        if (!alias.absolute && (shadowed.has(root) || shadowed.has("*"))) continue;
+        manifests ??= cargoManifests(files, readText);
+        target = dependencyRoot(manifests, directory, root);
+        if (!target) continue;
+      }
+      if (resolve(posix.join(target, "src/lib.rs"), modules, alias.name, alias.type, root !== "crate")) bindings.add(i);
+    }
+  };
+}
+
+export function generatedBindings(files, readText, lex) {
+  const outputs = new Set();
+  const symbols = new Map();
+  return {
+    constants: rustResolver(files, readText, lex, outputs),
+    index(path, source) {
+      if (path.endsWith(".rs")) outputs.add(path);
+      if (!path.endsWith(".swift") || !source.includes("_silgen_name")) return;
+      swiftDeclarations(lex(path, source, "swift"), true, (_, { symbol, signature }) => {
+        symbols.set(symbol, symbols.has(symbol) ? undefined : signature);
+      });
+    },
+    swift(tokens) {
+      const allowed = new Set();
+      if (symbols.size) swiftDeclarations(tokens, false, (index, { symbol, signature }) => {
+        if (symbols.get(symbol) === signature) allowed.add(index);
+      });
+      return allowed;
+    },
+  };
+}

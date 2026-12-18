@@ -7,6 +7,7 @@ import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cargoDeclarations, cargoManifestPaths, readCargoManifests } from "./cargo-dependencies.mjs";
+import { scrubSlashCommentsPreservingStrings } from "./core-scrub.mjs";
 import { cargoPackageValue, cargoPublicationDeclarations, isPublishedCargoPackage, readDependencyPolicy } from "./dependency-maintenance.mjs";
 import { record, reject, stableVersion } from "./dependency-versions.mjs";
 
@@ -15,7 +16,7 @@ const coordinatePart = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/u;
 const runtimeSections = ["dependencies", "optionalDependencies", "peerDependencies"];
 const rangeFields = ["ecosystem", "manifest", "section", "dependency", "requirement"];
 const exceptionFields = [...rangeFields, "reason", "expires"];
-const ecosystems = ["cargo", "npm", "swift", "maven"];
+const ecosystems = ["cargo", "npm", "swift", "maven", "nuget", "go", "pypi"];
 const auditKey = (entry) => JSON.stringify(rangeFields.map((field) => entry[field]));
 const bounded = (value, limit) => typeof value === "string" && value.length > 0 &&
   value.length <= limit && !/[\x00-\x1f\x7f]/u.test(value);
@@ -111,12 +112,126 @@ function npmRangeFindings(path, entries, findings) {
 
 function npmFindings(path, manifest, findings) {
   const entries = npmRuntime(manifest, { source: true });
-  if (manifest.private !== true) npmRangeFindings(path, entries, findings);
+  if (manifest.private !== true) {
+    npmRangeFindings(path, entries, findings);
+  } else {
+    // Even in private packages, ReallyMe dependencies must use ^ to avoid cascading updates.
+    npmRangeFindings(path, entries.filter(({ dependency }) => dependency.startsWith("@reallyme/")), findings);
+  }
+  if (Object.hasOwn(manifest, "devDependencies")) {
+    if (!record(manifest.devDependencies)) reject("INVALID_NPM_MANIFEST");
+    const devReallyMe = [];
+    for (const [dependency, value] of Object.entries(manifest.devDependencies).sort(([left], [right]) => left.localeCompare(right))) {
+      if (!npmName.test(dependency) || !bounded(value, 512)) reject("INVALID_NPM_MANIFEST");
+      if (dependency.startsWith("@reallyme/")) {
+        devReallyMe.push({ section: "devDependencies", dependency, requirement: value.replace(/^workspace:/u, "") });
+      }
+    }
+    npmRangeFindings(path, devReallyMe, findings);
+  }
   for (const section of ["overrides", "resolutions", "bundledDependencies", "bundleDependencies"]) {
     if (!Object.hasOwn(manifest, section)) continue;
     const value = manifest[section];
     if (value === false || ((record(value) || Array.isArray(value)) && Object.keys(value).length === 0)) continue;
     override(findings, "npm", path, section, value);
+  }
+}
+
+function swiftReallyMeFindings(path, source, findings) {
+  const scrubbed = scrubSlashCommentsPreservingStrings(source);
+  for (const match of scrubbed.matchAll(/\.package\s*\(([^)]*)\)/gu)) {
+    const body = match[1];
+    const urlMatch = /url\s*:\s*"https:\/\/github\.com\/(reallyme\/[A-Za-z0-9_.-]+?)(?:\.git)?"/iu.exec(body);
+    if (urlMatch === null) continue;
+    const dependency = urlMatch[1].toLowerCase();
+    const rangeMatch = /"([^"]+)"\s*\.\.<\s*"([^"]+)"/u.exec(body);
+    if (rangeMatch !== null && stable(rangeMatch[1]) && upperBound(rangeMatch[1]) === rangeMatch[2]) {
+      continue;
+    }
+    const fromMatch = /\bfrom\s*:\s*"([^"]+)"/u.exec(body);
+    if (fromMatch !== null && stable(fromMatch[1]) && !fromMatch[1].startsWith("0.")) {
+      continue;
+    }
+    const reqMatch = /\b(?:exact|revision|branch|from)\s*:\s*"([^"]+)"|"([^"]+)"\s*\.\.[.<]\s*"([^"]+)"/u.exec(body);
+    const requirement = reqMatch === null ? "unbounded" : (reqMatch[1] ?? `${reqMatch[2]}..${reqMatch[3]}`);
+    findings.push({
+      ecosystem: "swift",
+      manifest: path,
+      section: "source/package",
+      dependency,
+      requirement: reportableRequirement(requirement),
+    });
+  }
+}
+
+function gradleReallyMeFindings(path, source, findings) {
+  const scrubbed = scrubSlashCommentsPreservingStrings(source);
+  for (const match of scrubbed.matchAll(/["'](me\.really(?:\.[A-Za-z0-9_-]+)*):([A-Za-z0-9_.-]+):([^"'\r\n]+)["']/gu)) {
+    const [, group, artifact, version] = match;
+    if (version.includes("$") || isCompatibleInterval(version)) continue;
+    findings.push({
+      ecosystem: "maven",
+      manifest: coordinate(group, artifact),
+      section: `source/${path}`,
+      dependency: coordinate(group, artifact),
+      requirement: reportableRequirement(version),
+    });
+  }
+}
+
+function pomReallyMeFindings(path, source, findings) {
+  const scrubbed = source.replace(/<!--[\s\S]*?-->/gu, "");
+  for (const match of scrubbed.matchAll(/<dependency>([\s\S]*?)<\/dependency>/gu)) {
+    const body = match[1];
+    const group = /<groupId>\s*(me\.really(?:\.[A-Za-z0-9_-]+)*)\s*<\/groupId>/u.exec(body)?.[1];
+    const artifact = /<artifactId>\s*([A-Za-z0-9_.-]+)\s*<\/artifactId>/u.exec(body)?.[1];
+    const version = /<version>\s*([^<\s]+)\s*<\/version>/u.exec(body)?.[1];
+    if (group === undefined || artifact === undefined || version === undefined) continue;
+    if (version.startsWith("${") || isCompatibleInterval(version)) continue;
+    findings.push({
+      ecosystem: "maven",
+      manifest: coordinate(group, artifact),
+      section: `source/${path}`,
+      dependency: coordinate(group, artifact),
+      requirement: reportableRequirement(version),
+    });
+  }
+}
+
+function nugetReallyMeFindings(path, source, findings) {
+  const scrubbed = source.replace(/<!--[\s\S]*?-->/gu, "");
+  for (const match of scrubbed.matchAll(/<Package(?:Reference|Version)\b[^>]*Include="(ReallyMe\.[A-Za-z0-9_.-]+)"[^>]*Version="([^"]+)"/giu)) {
+    const [, name, version] = match;
+    if (isCompatibleInterval(version) || (!version.startsWith("[") && stable(version))) continue;
+    findings.push({
+      ecosystem: "nuget",
+      manifest: path,
+      section: `source/${path}`,
+      dependency: name,
+      requirement: reportableRequirement(version),
+    });
+  }
+}
+
+function goModFindings(path, source, findings) {
+  for (const rawLine of source.split(/\r?\n/u)) {
+    const line = rawLine.replace(/\/\/.*$/u, "").trim();
+    if (line.startsWith("replace ")) {
+      override(findings, "go", path, `source/replace`, line);
+    }
+  }
+}
+
+function pythonReallyMeFindings(path, source, findings) {
+  for (const match of source.matchAll(/["'](reallyme[-_][A-Za-z0-9._-]+)\s*==\s*([0-9][A-Za-z0-9._+-]*)["']/giu)) {
+    const [, name, version] = match;
+    findings.push({
+      ecosystem: "pypi",
+      manifest: path,
+      section: `source/${path}`,
+      dependency: name.toLowerCase(),
+      requirement: reportableRequirement(`==${version}`),
+    });
   }
 }
 
@@ -130,6 +245,14 @@ export function checkDependencySources(context, trackedFiles, run, today = new D
         override(findings, "npm", path, "pnpm-resolution", source);
       }
     }
+    if (/(?:^|\/)Package\.swift$/u.test(path)) swiftReallyMeFindings(path, context.readText(path), findings);
+    if (/(?:^|\/)build\.gradle(?:\.kts)?$/u.test(path)) gradleReallyMeFindings(path, context.readText(path), findings);
+    if (/(?:^|\/)pom\.xml$/u.test(path)) pomReallyMeFindings(path, context.readText(path), findings);
+    if (/(?:^|\/)(?:[^/]+\.(?:csproj|fsproj|vbproj)|Directory\.Packages\.props)$/u.test(path)) {
+      nugetReallyMeFindings(path, context.readText(path), findings);
+    }
+    if (/(?:^|\/)go\.mod$/u.test(path)) goModFindings(path, context.readText(path), findings);
+    if (/(?:^|\/)pyproject\.toml$/u.test(path)) pythonReallyMeFindings(path, context.readText(path), findings);
   }
   const cargoPaths = [...cargoManifestPaths(trackedFiles), ...[...trackedFiles].filter((path) =>
     /(?:^|\/)\.cargo\/config(?:\.toml)?$/u.test(path)).sort()];
@@ -148,7 +271,7 @@ export function checkDependencySources(context, trackedFiles, run, today = new D
     }
   }
   return reviewRanges(context, trackedFiles, findings, ({ ecosystem, section }) =>
-    ecosystem === "cargo" || (ecosystem === "npm" && !section.startsWith("packed/")), today);
+    ecosystem === "cargo" || (ecosystem === "npm" && !section.startsWith("packed/")) || section.startsWith("source/"), today);
 }
 
 function cargoRuntime(entries) {

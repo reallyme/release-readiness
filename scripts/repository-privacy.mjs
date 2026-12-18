@@ -23,6 +23,30 @@ const OBJECT_ID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 const ARCHIVE_PATH = /\.(?:zip|jar|aar|crate|tgz|tar(?:\.(?:gz|xz|bz2))?)$/iu;
 export const LOCAL_ONLY_RULES = Object.freeze(["AGENTS.md", ".claude/", ".codex/", ".local/", ".build/"]);
 const localNames = new Set([...LOCAL_ONLY_RULES.map((rule) => rule.replace(/\/$/u, "").toLowerCase()), ".git"]);
+const AI_IDENTITY = /\b(?:gemini|antigravity|claude|codex|copilot|chatgpt|openai|anthropic|google\s+deepmind|deepmind)\b|noreply@(?:anthropic|openai)\.com|gemini@google\.com/iu;
+const AI_TRAILER = /^[ \t]*(?:co-authored-by|signed-off-by|authored-by|committed-by|generated-by|assisted-by)\s*:/iu;
+const AI_BANNER = /\b(?:generated\s+(?:with|by)|co-authored\s+by)\s+(?:\[[^\]]*\]|[^\r\n]{0,40})?\b(?:gemini|antigravity|claude|codex|copilot|chatgpt|openai|anthropic|deepmind)\b/iu;
+
+export function assertNoAiAttribution(text, label = "commit") {
+  if (typeof text !== "string") throw new RepositoryPrivacyError("FORBIDDEN_AI_ATTRIBUTION", [label]);
+  for (const line of text.split(/\r?\n/u)) {
+    if ((AI_TRAILER.test(line) && AI_IDENTITY.test(line)) || AI_BANNER.test(line)) {
+      throw new RepositoryPrivacyError("FORBIDDEN_AI_ATTRIBUTION", [label]);
+    }
+  }
+}
+
+export function assertCommitAttribution({ root = process.cwd(), revision, env = process.env } = {}) {
+  if (!OBJECT_ID.test(revision)) throw new RepositoryPrivacyError("INVALID_REVISION");
+  const raw = decode(git(root, ["log", "-1", "--format=%an <%ae>%n%cn <%ce>%n%B", revision], { env }));
+  const lines = raw.split(/\r?\n/u);
+  for (const identityLine of lines.slice(0, 2)) {
+    if (AI_IDENTITY.test(identityLine)) {
+      throw new RepositoryPrivacyError("FORBIDDEN_AI_ATTRIBUTION", [revision]);
+    }
+  }
+  assertNoAiAttribution(lines.slice(2).join("\n"), revision);
+}
 
 export class RepositoryPrivacyError extends Error {
   constructor(code, paths = []) {
@@ -219,6 +243,7 @@ function inspectPush({ root = process.cwd(), updates, remote, env = process.env 
   }
   for (const [revision, policies] of commits) {
     // Check historical files against their original rules and the outgoing tip's rules.
+    assertCommitAttribution({ root, revision, env });
     check(revision);
     checkDocumentation(revision, false);
     for (const policyRevision of policies) check(revision, policyRevision);
@@ -296,7 +321,8 @@ function installLocalExcludes({ root = process.cwd(), env = process.env } = {}) 
 
 function hookSource(script, mode) {
   const quoted = `'${script.replaceAll("'", "'\\''")}'`;
-  return `#!/bin/sh\n# Check the exact staged tree or outgoing commits before Git sends them.\nexec node ${quoted} ${mode}${mode === "--pre-push" ? ' "$@"' : ""}\n`;
+  const forwardArgs = mode === "--pre-push" || mode === "--commit-msg" ? ' "$@"' : "";
+  return `#!/bin/sh\n# Check the exact staged tree or outgoing commits before Git sends them.\nexec node ${quoted} ${mode}${forwardArgs}\n`;
 }
 
 export function installPrivacyHooks({ root = process.cwd(), env = process.env } = {}) {
@@ -306,7 +332,7 @@ export function installPrivacyHooks({ root = process.cwd(), env = process.env } 
   const script = realpathSync(fileURLToPath(import.meta.url));
   const hooks = decode(git(root, ["rev-parse", "--git-path", "hooks"], { env })).trim();
   const directory = resolve(root, hooks);
-  const definitions = [["pre-commit", "--staged"], ["pre-push", "--pre-push"]];
+  const definitions = [["pre-commit", "--staged"], ["commit-msg", "--commit-msg"], ["pre-push", "--pre-push"]];
   // Do not silently replace an existing hook manager or a user's executable
   // hook. Refuse the whole installation before changing either entry point.
   for (const [name, mode] of definitions) {
@@ -423,6 +449,13 @@ function main(args) {
       installPrivacyHooks();
     } else if (args.length === 1 && args[0] === "--install-local-excludes") {
       installLocalExcludes();
+    } else if (args.length === 2 && args[0] === "--commit-msg") {
+      const messagePath = resolve(process.cwd(), args[1]);
+      const status = lstatSync(messagePath);
+      if (!status.isFile() || status.isSymbolicLink() || status.size > MAX_IGNORE) {
+        throw new RepositoryPrivacyError("INVALID_COMMIT_MESSAGE");
+      }
+      assertNoAiAttribution(decode(readFileSync(messagePath)), "commit-msg");
     } else if ([1, 3].includes(args.length) && args[0] === "--pre-push") {
       const { tips } = inspectPush({ updates: readFileSync(0, "utf8"), remote: args[1] });
       checkPushCandidate(tips);

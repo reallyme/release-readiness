@@ -15,7 +15,10 @@ const crateName = /^[A-Za-z0-9_-]+$/u;
 const actionName = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u;
 export const npmPackageName = /^(?:@[a-z0-9][a-z0-9_.-]*\/)?[a-z0-9][a-z0-9_.-]*$/u;
 export const mavenPackageName = /^[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_][A-Za-z0-9_-]*)*:[A-Za-z0-9_][A-Za-z0-9_.-]*$/u;
-export const secondaryKinds = ["npm", "maven", "swift"];
+export const nugetPackageName = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/u;
+export const goModuleName = /^[A-Za-z0-9][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_.-]+)+$/u;
+export const pypiPackageName = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/u;
+export const secondaryKinds = ["npm", "maven", "swift", "nuget", "go", "pypi"];
 const maxResponseBytes = 16_777_216;
 
 export class DependencyMaintenanceError extends Error {
@@ -35,14 +38,22 @@ export const validStableVersion = (value) => typeof value === "string" && value.
 export function selectSecondaryUpdates(current, releases) {
   if (!validStableVersion(current) || !Array.isArray(releases)) reject("INVALID_RELEASE_INVENTORY");
   const [, currentMajor, currentMinor, currentPatch] = stableVersion.exec(current);
+  const currentMajorNumber = BigInt(currentMajor);
   const currentMinorNumber = BigInt(currentMinor);
   let compatible = current;
   let nextMinor = null;
   let nextMinorNumber = null;
+  let nextMajor = null;
   for (const version of releases) {
     if (!validStableVersion(version)) reject("INVALID_RELEASE_INVENTORY");
     const [, major, minor, patch] = stableVersion.exec(version);
-    if (major !== currentMajor) continue;
+    const majorNumber = BigInt(major);
+    if (majorNumber !== currentMajorNumber) {
+      if (majorNumber > currentMajorNumber && (nextMajor === null || compareVersions(version, nextMajor) > 0)) {
+        nextMajor = version;
+      }
+      continue;
+    }
     const sameLine = major !== "0" || (minor === currentMinor && (minor !== "0" || patch === currentPatch));
     if (sameLine) {
       if (compareVersions(version, compatible) > 0) compatible = version;
@@ -58,7 +69,7 @@ export function selectSecondaryUpdates(current, releases) {
       nextMinorNumber = minorNumber;
     }
   }
-  return { compatible, nextMinor };
+  return { compatible, nextMinor, nextMajor };
 }
 
 export async function readDependencyResponse(request, url, options, operation) {
@@ -156,7 +167,14 @@ export function createVersionLookup(run, { fetchRegistry = fetch } = {}) {
   const requests = new Map();
   return async (kind, name) => {
     if (!["crate", "action", "git", ...secondaryKinds].includes(kind)) reject("INVALID_DEPENDENCY_KIND");
-    const pattern = { crate: crateName, npm: npmPackageName, maven: mavenPackageName }[kind] ?? actionName;
+    const pattern = {
+      crate: crateName,
+      npm: npmPackageName,
+      maven: mavenPackageName,
+      nuget: nugetPackageName,
+      go: goModuleName,
+      pypi: pypiPackageName,
+    }[kind] ?? actionName;
     if (typeof name !== "string" || name.length > 256 || /[\x00-\x20\x7f]/u.test(name) || !pattern.test(name)) reject("INVALID_DEPENDENCY_NAME");
     const key = `${kind}:${name.toLowerCase()}`;
     if (!requests.has(key)) {
@@ -192,6 +210,38 @@ export function createVersionLookup(run, { fetchRegistry = fetch } = {}) {
           }
           const stable = data.filter(validStableVersion);
           if (stable.length === 0 || new Set(stable).size !== stable.length) reject("INVALID_MAVEN_REGISTRY_RESPONSE");
+          return { stable, published: stable };
+        }
+        if (kind === "nuget") {
+          const operation = "NUGET_REGISTRY";
+          const id = name.toLowerCase();
+          const data = dependencyJson(await readDependencyResponse(fetchRegistry,
+            `https://api.nuget.org/v3-flatcontainer/${encodeURIComponent(id)}/index.json`, {}, operation), operation);
+          if (!record(data) || !Array.isArray(data.versions) || data.versions.length === 0) {
+            reject("INVALID_NUGET_REGISTRY_RESPONSE");
+          }
+          const stable = data.versions.filter(validStableVersion);
+          if (stable.length === 0) reject("INVALID_NUGET_REGISTRY_RESPONSE");
+          return { stable, published: stable };
+        }
+        if (kind === "go") {
+          const operation = "GO_PROXY";
+          const escaped = name.replace(/[A-Z]/gu, (ch) => `!${ch.toLowerCase()}`);
+          const text = await readDependencyResponse(fetchRegistry,
+            `https://proxy.golang.org/${escaped}/@v/list`, {}, operation);
+          const stable = text.split(/\r?\n/u).map((line) => line.trim().replace(/^v/u, "")).filter(validStableVersion);
+          if (stable.length === 0) reject("INVALID_GO_PROXY_RESPONSE");
+          return { stable, published: stable };
+        }
+        if (kind === "pypi") {
+          const operation = "PYPI_REGISTRY";
+          const data = dependencyJson(await readDependencyResponse(fetchRegistry,
+            `https://pypi.org/pypi/${encodeURIComponent(name)}/json`, {}, operation), operation);
+          if (!record(data) || !record(data.releases)) reject("INVALID_PYPI_REGISTRY_RESPONSE");
+          const stable = Object.entries(data.releases)
+            .filter(([version, files]) => validStableVersion(version) && Array.isArray(files) && files.length > 0 && files.some((f) => !f?.yanked))
+            .map(([version]) => version);
+          if (stable.length === 0) reject("INVALID_PYPI_REGISTRY_RESPONSE");
           return { stable, published: stable };
         }
         if (kind !== "crate") {
@@ -373,7 +423,13 @@ export function workflowDependencies(context, path, { trackedFiles } = {}) {
 export function validDependency(value) {
   if (!record(value) || !["crate", "requirement", "git", "action", "action-version", "cargo-resolution", ...secondaryKinds].includes(value.kind) ||
       typeof value.name !== "string" || typeof value.current !== "string" || value.current.length > 256) return false;
-  const name = { npm: npmPackageName, maven: mavenPackageName }[value.kind] ??
+  const name = {
+    npm: npmPackageName,
+    maven: mavenPackageName,
+    nuget: nugetPackageName,
+    go: goModuleName,
+    pypi: pypiPackageName,
+  }[value.kind] ??
     (["crate", "requirement", "cargo-resolution"].includes(value.kind) ? crateName : actionName);
   if (!name.test(value.name)) return false;
   if (value.kind === "cargo-resolution") {

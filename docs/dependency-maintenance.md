@@ -39,20 +39,20 @@ push. Refresh a stale update branch before merging. See [GitHub's options](https
 
 ## Dependency checks outside Cargo
 
-The gate compares each resolved ReallyMe package with releases in its own
-channel. It uses the npm registry for `@reallyme/*`, Maven Central for
-`me.really:*` and its subgroups, and public Git tags for ReallyMe Swift
-packages. The newest compatible release in one channel can differ from the
-newest in another. The check includes transitive packages and compares
-Swift lock revisions with the published tags. It leaves the declared minimum
-and the committed lockfile available for reproducible builds.
+The gate compares every resolved direct and transitive package (both ReallyMe
+and third-party) with stable releases in its own channel. It uses the npm
+registry for npm packages, Maven Central for Gradle/Maven coordinates, and
+public Git tags for Swift packages. The newest compatible release in one channel
+can differ from the newest in another. The check compares Swift lock revisions
+with the published tags and leaves the declared minimum and the committed
+lockfile available for reproducible builds.
 Package preflight blocks on stale compatible versions in the target channel
 and reports other channels' routine updates for review. The standalone
 maintenance command checks freshness across all channels. Both report the
-latest stable patch in the next available pre-1.0 minor line for migration
-review. For example, a lock on `0.5.x` can require a patch update and report
-a `0.6.x` upgrade in the same run. Advisory findings still block preflight
-across the repository.
+latest stable patch in the next available pre-1.0 minor line and the latest
+stable major release for migration review. For example, a lock on `0.5.x` can
+require a patch update and report both a `0.6.x` and a `1.0.0` upgrade in the
+same run. Advisory findings still block preflight across the repository.
 
 Preflight audits tracked npm lockfiles with npm and checks Gradle locks and
 Swift pins through OSV. Gradle queries use the locked Maven coordinates. Swift
@@ -152,18 +152,26 @@ node .release-readiness/scripts/run-consumer-check.mjs --check-dependencies --va
 ```
 
 That mode adds `cargo fmt --all --check`, workspace Clippy with all targets and
-features and `-D warnings`, and workspace tests with all features. Clippy and
-tests use `--locked`. Fix API incompatibilities before submitting the changes;
-preserve public APIs and supported Rust versions. Preflight reuses the existing
-Required CI result instead of repeating those builds for every ecosystem.
-Keep repository-native formatting, linting, testing, conformance and MSRV
-checks in CI; the freshness gate does not replace them.
+features and `-D warnings`, and workspace tests with all features for Rust
+workspaces, plus native validation for tracked npm (`npm run check` or
+`format:check`/`lint`/`typecheck`/`test`), Swift (`swift test`), Gradle
+(`./gradlew check`), and Maven (`mvn -B test`) projects. Clippy and tests use
+`--locked`. Fix API incompatibilities before submitting the changes; preserve
+public APIs and supported language/toolchain versions. Preflight reuses the
+existing Required CI result instead of repeating those builds for every
+ecosystem. Keep repository-native formatting, linting, testing, conformance and
+MSRV checks in CI; the freshness gate does not replace them.
 
 ## Release package requirements
 
-Use `^0.5.3` in npm dependencies, optional dependencies and peer dependencies.
-Keep development tool pins and application lockfiles for reproducible builds.
-The npm advisory check includes development, optional and peer dependencies.
+Use `^0.5.3` in npm dependencies, optional dependencies and peer dependencies,
+and for every `@reallyme/*` dependency even in private packages and
+`devDependencies`. ReallyMe dependencies in `Package.swift`, `build.gradle(.kts)`,
+and `pom.xml` must likewise use caret-equivalent compatible ranges (`"0.5.3"..<"0.6.0"`
+or `from: "1.x.y"` for Swift, `[0.5.3,0.6.0)` for Gradle/Maven) to avoid
+cascading updates. Keep third-party development tool pins and application
+lockfiles for reproducible builds. The npm advisory check includes development,
+optional and peer dependencies.
 
 Pass the staged publication to the shared runner using the release ecosystem:
 
