@@ -522,6 +522,8 @@ test("the runner checks protobuf sources even when the consumer omits the policy
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(join(root, "api.proto"), 'syntax = "proto3"; message Payment {}');
   mkdirSync(join(root, "sdk/adapters"), { recursive: true });
+  writeFileSync(join(root, "scripts/check_ignored_files.mjs"), "console.error(JSON.stringify(path));");
+  writeFileSync(join(root, "parity.test.mjs"), `assert.equal(actual, '{"amount":"1"}');`);
   const wrapper = join(root, "sdk/adapters/wrapper.mjs");
   writeFileSync(wrapper, "const invoke = (input) => runtime(input);");
   stageFiles(root, ".");
@@ -1013,7 +1015,7 @@ test("runner supplies its immutable package core to the consumer", () => {
     `const coreUrl = process.env.RELEASE_READINESS_CORE_URL;
 if (typeof coreUrl !== "string") process.exit(2);
 const { RELEASE_READINESS_VERSION } = await import(coreUrl);
-if (RELEASE_READINESS_VERSION !== "0.9.19") process.exit(3);
+if (RELEASE_READINESS_VERSION !== "0.9.20") process.exit(3);
 `,
   );
   const result = runConsumer(root);
@@ -1125,7 +1127,7 @@ test("runner-bound core remains external inside the consumer checkout", () => {
   copyFileSync(publicCiPath, join(packageScripts, "public-ci.mjs"));
   copyFileSync(publicReleasePath, join(packageScripts, "public-release.mjs"));
   copyFileSync(privacyPath, join(packageScripts, "repository-privacy.mjs"));
-  for (const file of ["protobuf-source.mjs", "dependency-maintenance.mjs", "dependency-compatibility.mjs", "dependency-versions.mjs", "secondary-dependencies.mjs", "cargo-dependencies.mjs", "dependency-updates.mjs", "documentation-policy.mjs", "tooling-compatibility.mjs"]) {
+  for (const file of ["protobuf-source.mjs", "protobuf-rust.mjs", "dependency-maintenance.mjs", "dependency-compatibility.mjs", "dependency-versions.mjs", "secondary-dependencies.mjs", "cargo-dependencies.mjs", "dependency-updates.mjs", "documentation-policy.mjs", "tooling-compatibility.mjs"]) {
     copyFileSync(new URL(`../scripts/${file}`, import.meta.url), join(packageScripts, file));
   }
   writeFileSync(

@@ -66,9 +66,15 @@ implements the behaviour. Adapters integrate the runtime.**
 Starting with `0.9.19`, the shared runner checks repositories with tracked
 `.proto` files before invoking the consumer checker. This also runs in workflow,
 dependency, and release checks. It covers tracked Rust, TypeScript, JavaScript,
-Swift, Kotlin, and Java sources, including tests, adapters, and wrappers.
-Only the release checker entry point and its vendored policy modules are
-reserved for tooling.
+Swift, Kotlin, and Java sources. As of `0.9.20`, dedicated test targets,
+fixture directories, and repository tooling such as `scripts/` and `tools/`
+can use JSON for verification and diagnostics. Production adapters and
+wrappers remain subject to the contract checks.
+
+Rust C, JNI, and WebAssembly export attributes apply only to their attached
+binding. The checker still inspects the function body and adjacent declarations.
+The JCS primitive in `crates/jcs/src` may canonicalize generic JSON values
+under RFC 8785. Application JSON codecs remain prohibited.
 
 The check rejects handwritten public declarations, schema name collisions,
 contract-shaped type names, matching record field sets of two or more fields,
@@ -78,8 +84,10 @@ interface directly. Regenerate missing API declarations from the schema.
 
 For generated sources, use a `gen` or `generated` directory under a tracked
 Buf generator output (`out` in `buf.gen.yaml`) and retain the generator's
-header. Other files are checked as authored code. Verify generated output
-by regenerating it in CI. Source checks inspect tokens and cannot prove
+header. A packaged copy in another generated directory may be renamed if
+its contents and file extension match a tracked Buf output exactly. Other
+files are checked as authored code. Verify generated output by regenerating
+it in CI. Source checks inspect tokens and cannot prove
 generator provenance, resolve all aliases, or expand macros. Keep native
 compiler and lint checks in each SDK lane.
 

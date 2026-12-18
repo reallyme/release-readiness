@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { createHash } from "node:crypto";
+import { rustSourcePolicy } from "./protobuf-rust.mjs";
 import { posix } from "node:path";
 
 const SOURCE = /\.(?:rs|[cm]?[jt]sx?|swift|kt|java)$/iu;
@@ -16,11 +18,26 @@ const TYPE_KEYWORDS = new Set([
   "class", "struct", "record", "interface", "type", "typealias", "enum", "union", "trait", "protocol", "object",
 ]);
 const CONTRACT_SUFFIX = /(?:Dto|DTO|Request|Response|Payload|Message|Options|Policy|Event|Contract|Service|ErrorCode)$/u;
-const CHECKER_FILES = new Set([
-  "scripts/check_release_readiness.mjs",
-  "scripts/release-readiness/core.mjs",
-  "scripts/release-readiness/scripts/protobuf-source.mjs",
-]);
+
+// Match dedicated test targets and repository tools, not arbitrary path
+// substrings. In particular, src/tools and src/fixtures can ship in an SDK.
+function isVerificationSource(path) {
+  if (/(?:^|\/)(?:tests?|[^/]+_tests?)\.rs$/u.test(path) ||
+      /(?:\.(?:test|spec)|_tests?)\.[cm]?[jt]sx?$/u.test(path) ||
+      /(?:^|\/)src\/(?:test|testFixtures|[A-Za-z0-9_]+Test)\/.*\.(?:kt|java)$/u.test(path) ||
+      /(?:^|\/)(?:Tests|[A-Za-z0-9_-]+Tests)\/.*\.swift$/u.test(path)) return true;
+
+  const directories = path.split("/").slice(0, -1);
+  const suite = directories.findLastIndex((part) => ["test", "tests", "__tests__"].includes(part));
+  if (suite >= 0) {
+    // A runtime subtree under a test workspace is still production code.
+    return !directories.slice(suite + 1).some((part) =>
+      /^(?:src|Sources|adapters?|wrappers?|facades?)$/iu.test(part));
+  }
+  if (directories.some((part) => /^(?:adapters?|wrappers?|facades?)$/iu.test(part))) return false;
+  return /^(?:\.github\/scripts|scripts|tools|xtask|fixtures|__fixtures__|packages\/[^/]+\/(?:scripts|tools|fixtures))\//u.test(path) ||
+    (/(?:^|\/)build\.rs$/u.test(path) && !path.includes("/src/") && !path.startsWith("src/"));
+}
 
 // The header must precede all code. A comment embedded in an adapter or a
 // generated-looking path alone is never evidence of generator ownership.
@@ -202,7 +219,7 @@ function checkJson(token, before, after, language, rejectAt) {
   }
 }
 
-function checkSource(tokens, language, contract, rejectAt, generatedModule) {
+function checkSource(path, tokens, language, contract, rejectAt, generatedModule) {
   const { names, operations, shapes } = contract;
   checkRecordShapes(tokens, shapes, rejectAt);
   const rust = language === "rs";
@@ -214,13 +231,14 @@ function checkSource(tokens, language, contract, rejectAt, generatedModule) {
   let override = false;
   let pendingScope;
   let parens = 0;
+  const bindings = rust ? rustSourcePolicy(path, tokens, rejectAt, MAX_DEPTH) : undefined;
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
     const { value, line } = token;
     const before = tokens[i - 1]?.value;
     const next = tokens[i + 1];
     const after = next?.value;
-    checkJson(token, before, after, language, rejectAt);
+    if (!bindings?.jsonPrimitive(i)) checkJson(token, before, after, language, rejectAt);
     if (value === "(") parens++;
     if (value === ")") parens--;
     if (value === "{") {
@@ -241,7 +259,9 @@ function checkSource(tokens, language, contract, rejectAt, generatedModule) {
         !(value === "type" && javascript && tokens[i + 2]?.value !== "=" && tokens[i + 2]?.value !== "<")) {
       const key = nameKey(after);
       if (names.has(key) || names.has(key.replace(/(?:dto|model|wire|record|data)$/u, "")) ||
-          CONTRACT_SUFFIX.test(after)) rejectAt(line, "duplicate or handwritten contract type");
+          (CONTRACT_SUFFIX.test(after) && !bindings?.bufferGroup(i))) {
+        rejectAt(line, "duplicate or handwritten contract type");
+      }
       if (kotlin || swift) pendingScope = restricted ? "private" : "type";
     }
 
@@ -253,9 +273,13 @@ function checkSource(tokens, language, contract, rejectAt, generatedModule) {
         if (part === "as" || part === "pub") rejectAt(line, "handwritten public API");
       }
     }
-    if (rust && ((value === "pub" && after !== "(" && after !== "mod" && after !== "use") ||
-        ["no_mangle", "export_name", "wasm_bindgen"].includes(value) ||
-        (value === "extern" && next?.literal === "C" && tokens[i + 2]?.value === "fn"))) {
+    if (rust && value === "pub" && !["(", "mod", "use"].includes(after)) {
+      if (!bindings.publicItem(i)) {
+        rejectAt(line, "handwritten public API");
+      }
+    }
+    if (rust && value === "extern" && ["C", "system"].includes(next?.literal) &&
+        tokens[i + 2]?.value === "fn" && tokens[i + 3]?.value !== "(" && !bindings.isExport(i + 2)) {
       rejectAt(line, "handwritten public API");
     }
     if (javascript && value === "export" && before !== ".") {
@@ -299,7 +323,7 @@ function checkSource(tokens, language, contract, rejectAt, generatedModule) {
       rejectAt(line, "handwritten JSON codec");
     }
     if (["fn", "func", "fun", "function"].includes(value) && after &&
-        operations.has(nameKey(after)) && !override && !scopes.length && !restricted &&
+        !bindings?.isExport(i) && operations.has(nameKey(after)) && !override && !scopes.length && !restricted &&
         !(rust && tokens[i - 3]?.value === "crate")) {
       rejectAt(line, "parallel protobuf operation");
     }
@@ -312,6 +336,8 @@ export function assertProtobufSources({ trackedFiles, readText, fail }) {
   const contract = { names: new Set(), operations: new Set(), shapes: new Set() };
   const authored = new Set();
   const generated = new Set();
+  const fingerprints = new Set();
+  const copies = new Map();
   const outputs = new Set();
   for (const path of trackedFiles) {
     if (!/(?:^|\/)buf\.gen\.ya?ml$/u.test(path)) continue;
@@ -321,10 +347,27 @@ export function assertProtobufSources({ trackedFiles, readText, fail }) {
   }
   for (const path of trackedFiles) {
     if (!SOURCE.test(path)) continue;
-    if (CHECKER_FILES.has(path)) continue;
-    if (GENERATED_DIRECTORY.test(path) && [...outputs].some((out) => path.startsWith(out + "/")) &&
-        hasGeneratorHeader(readText(path))) generated.add(path);
-    else authored.add(path);
+    if (isVerificationSource(path)) continue;
+    authored.add(path);
+    if (!GENERATED_DIRECTORY.test(path)) continue;
+    const source = readText(path);
+    if (!hasGeneratorHeader(source)) continue;
+    if (source.includes("\uFFFD") || source.includes("\0")) reject(fail, path, 1, "invalid generated source");
+    const fingerprint = posix.extname(path) + ":" + createHash("sha256").update(source).digest("hex");
+    if ([...outputs].some((out) => path.startsWith(out + "/"))) {
+      fingerprints.add(fingerprint);
+      generated.add(path);
+    } else {
+      copies.set(path, fingerprint);
+    }
+  }
+  // SDK packaging may rename a hardened Buf output. Only an identical file
+  // in the same language inherits its status, independent of Git path order.
+  for (const [path, fingerprint] of copies) {
+    if (fingerprints.has(fingerprint)) generated.add(path);
+  }
+  for (const path of generated) {
+    authored.delete(path);
   }
   for (const path of [...schemas, ...authored]) {
     const source = readText(path);
@@ -338,7 +381,7 @@ export function assertProtobufSources({ trackedFiles, readText, fail }) {
     }
     const language = posix.extname(path).slice(1).toLowerCase();
     const tokens = tokenize(source, language, rejectAt);
-    checkSource(tokens, language, contract, rejectAt, (specifier) => {
+    checkSource(path, tokens, language, contract, rejectAt, (specifier) => {
       if (!specifier?.startsWith(".")) return false;
       const target = posix.join(posix.dirname(path), specifier);
       return generated.has(target) || generated.has(target.replace(/\.js$/u, ".ts"));
