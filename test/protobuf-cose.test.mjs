@@ -743,11 +743,12 @@ public class CosePreparedSign1 private constructor(
     closed = true
   }
   internal companion object {
-    @JvmSynthetic internal fun prepare(input: Sign1Proto.CoseSign1PrepareExternalRequest, algorithm: CoseSign1Algorithm, publicKey: ByteArray,): CosePreparedSign1 {
+    @JvmSynthetic internal fun prepare(builder: Sign1Proto.CoseSign1PrepareExternalRequest.Builder, algorithm: CoseSign1Algorithm, publicKey: ByteArray,): CosePreparedSign1 {
       val enrolled = publicKey.copyOf()
       var transferred = false
       try {
         CoseSign1.deriveKeyId(algorithm, enrolled).fill(0)
+        val input = builder.setAlgorithmValue(algorithm.selector).build()
         val request = CoseOperationRequest.newBuilder().setSign1PrepareExternal(input).build()
         val result = externalSign1(request)
         val snapshot = CosePreparedSign1(input.toByteArray(), enrolled, result.sign1PrepareExternal.signatureStructure.toByteArray(),)
@@ -757,7 +758,7 @@ public class CosePreparedSign1 private constructor(
     }
   }
 }
-internal fun prepareSign1() { return CosePreparedSign1.prepare(input, algorithm, publicKey) }`);
+internal fun prepareSign1() { return CosePreparedSign1.prepare(builder, algorithm, publicKey) }`);
   files.set(apple + "SecureEnclaveSigner.swift", `
 public struct SecureEnclaveSigner: CoseES256Signer {
   public let publicKeyX963: Data
@@ -878,6 +879,7 @@ test("mobile bindings reject mismatched keys, exported constructors, weak protec
     [apple + "CosePublicKey.swift", "public init", "} private struct Decoy { public init"],
     [apple + "CosePublicKey.swift", "Int32.min", "Int32.max"],
     [java + "CoseSign1Options.kt", "private constructor", "internal constructor"],
+    [java + "CoseSign1Options.kt", "setAlgorithmValue(algorithm.selector)", "setAlgorithmValue(201)"],
     [java + "CoseSign1Options.kt", "message.copyOf()", "message"],
     [apple + "CoseSign1Options.swift", "input.publicKey = publicKey", "input.publicKey = signature"],
     [apple + "SecureEnclaveSigner.swift", "public struct", "#if DEBUG\npublic struct"],

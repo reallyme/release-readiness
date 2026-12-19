@@ -242,12 +242,12 @@ function snapshots(code) {
       [1, "val result = externalSign1(CoseOperationRequest.newBuilder().setSign1FinishExternal(input).build())"],
       [1, "return result.sign1FinishExternal.coseSign1.toByteArray()"],
     ]) &&
-    jvm.has("internal companion object { @JvmSynthetic internal fun prepare(input: Sign1Proto.CoseSign1PrepareExternalRequest, algorithm: CoseSign1Algorithm, publicKey: ByteArray,): CosePreparedSign1 {", 1) &&
+    jvm.has("internal companion object { @JvmSynthetic internal fun prepare(builder: Sign1Proto.CoseSign1PrepareExternalRequest.Builder, algorithm: CoseSign1Algorithm, publicKey: ByteArray,): CosePreparedSign1 {", 1) &&
     jvm.has("val enrolled = publicKey.copyOf() var transferred = false try { CoseSign1.deriveKeyId(algorithm, enrolled).fill(0)", 3) &&
-    jvm.has("val request = CoseOperationRequest.newBuilder().setSign1PrepareExternal(input).build() val result = externalSign1(request)", 4) &&
+    jvm.has("val input = builder.setAlgorithmValue(algorithm.selector).build() val request = CoseOperationRequest.newBuilder().setSign1PrepareExternal(input).build() val result = externalSign1(request)", 4) &&
     jvm.has("val snapshot = CosePreparedSign1(input.toByteArray(), enrolled, result.sign1PrepareExternal.signatureStructure.toByteArray(),) transferred = true return snapshot", 4) &&
     jvm.has("finally { if (!transferred) enrolled.fill(0) }", 3) &&
-    jvm.has("return CosePreparedSign1.prepare(input, algorithm, publicKey)", 1);
+    jvm.has("return CosePreparedSign1.prepare(builder, algorithm, publicKey)", 1);
 }
 
 function enclave(apple) {
