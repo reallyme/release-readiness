@@ -48,6 +48,7 @@ function destinations(source) {
     outputs.set(prefix + "Sign1Contract" + ext, license + "// Generated from reallyme/cose/v1/cose.proto. Do not edit.\n");
   }
   if (source.includes("// WASM factory: createCose => CoseOperationRequest CoseOperationResponseV2\n")) {
+    if (!sdkBranches(source)) return undefined;
     outputs.set("packages/ts/src/wasm-contract.ts", license + "// Generated from reallyme/cose/v1/cose.proto. Do not edit.\n");
   }
   const adapters = /^  (?:selectors|payloads|borrowed) \{\n    file: "([a-z0-9_]+\.rs)"\n    name: "\w+"$/gmu;
@@ -231,6 +232,35 @@ export function coseRustBindings(files, generated, readText, lex, reject) {
 function envelope(source, message, field) {
   const body = new RegExp("^message " + message + " \\{([\\s\\S]*?)^\\}", "mu").exec(source)?.[1] ?? "";
   return new RegExp("^  oneof " + field + " \\{\\n([\\s\\S]*?)^  \\}", "mu").exec(body)?.[1] ?? "";
+}
+
+// A generator digest cannot prove that an input and its output use the same
+// oneof tag. Resolve each mobile and WASM route inside its own envelope.
+function sdkBranches(source) {
+  if (source.includes("/*")) return false;
+  const operation = envelope(source, "CoseOperationRequest", "operation");
+  const result = envelope(source, "CoseOperationResult", "result");
+  const call = envelope(source, "CoseProviderCallRequest", "call");
+  const reply = envelope(source, "CoseProviderCallResult", "result");
+  const outcome = envelope(source, "CoseOperationResponseV2", "outcome");
+  function number(body, type, field) {
+    const rows = body.split("\n").filter(line => line.startsWith("    " + type + " " + field + " = "));
+    return rows.length === 1 ? / = ([1-9]\d*);$/u.exec(rows[0])?.[1] : undefined;
+  }
+  const tags = new Set();
+  for (const [branch, input, output] of [
+    ["sign1_prepare_external", "CoseSign1PrepareExternalRequest", "CoseSign1SignatureStructureResult"],
+    ["sign1_finish_external", "CoseSign1FinishExternalRequest", "CoseSign1CreateResult"],
+    ["sign1_verify_external", "CoseSign1VerifyProfileRequest", "CoseSign1X5ChainResult"],
+  ]) {
+    const tag = number(operation, input, branch);
+    if (!tag || tags.has(tag) || tag !== number(result, output, branch)) return false;
+    tags.add(tag);
+  }
+  const sign = number(call, "CoseSigningInput", "sign");
+  return sign && sign === number(reply, "CoseOpaqueBytes", "sign") &&
+    number(envelope(source, "CoseSigningInput", "input"), "CoseOpaqueBytes", "message") &&
+    number(outcome, "CoseOperationResult", "result") === "1" && number(outcome, "CoseError", "error") === "2";
 }
 
 // All byte arguments have the same Rust type. A successful compilation cannot

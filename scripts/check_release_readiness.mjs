@@ -87,6 +87,7 @@ if (
     "scripts/core-protobuf.mjs",
     "scripts/protobuf-source.mjs",
     "scripts/protobuf-cose.mjs",
+    "scripts/protobuf-cose-sdk.mjs",
     "scripts/protobuf-rust.mjs",
     "scripts/protobuf-bindings.mjs",
     "scripts/protobuf-json.mjs",

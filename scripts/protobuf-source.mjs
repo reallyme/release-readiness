@@ -4,6 +4,7 @@
 
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
+import { coseSdkBindings } from "./protobuf-cose-sdk.mjs";
 import { coseInventory, coseProjections, coseRustBindings } from "./protobuf-cose.mjs";
 import { generatedBindings, verifiedProjections } from "./protobuf-bindings.mjs";
 import {
@@ -708,7 +709,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
   let parens = 0;
   const projected = kotlin && path === "packages/kotlin/src/main/kotlin/me/really/jose/Errors.kt"
     ? kotlinJoseExceptions(tokens, contract.joseSdkCodes, rejectAt)
-    : rust ? contract.rustProjections.get(path) : undefined;
+    : rust ? contract.rustProjections.get(path) : contract.coseSdk.get(path);
   const testLiterals = rust ? rustTestLiteralIndices(tokens) : undefined;
   const fuzzUse = rust ? fuzzJsonUse(path, tokens, contract.fuzzManifest) : undefined;
   const primitives = rust ? codecPrimitives(path, tokens, contract, (code) => tokenize(code, "rs", rejectAt), rejectAt) : undefined;
@@ -781,7 +782,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
         rejectAt(line, "handwritten public API");
       }
     }
-    if (javascript && value === "export" && before !== "." &&
+    if (javascript && value === "export" && before !== "." && !projected?.has(i) &&
         !(nextFile && scopes.length === 0 && nextFrameworkExport(nextFile, staticRoute, tokens, i)) &&
         !(path === writerPath && contract.writerExport === i) &&
         !(scopes.length === 0 && privateHelperExport(tokens, i, contract.helpers.get(path), operations)) &&
@@ -804,7 +805,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
         (value === "public" && before !== "." && after !== ":"))) {
       rejectAt(line, "handwritten public API");
     }
-    if (swift && !linkage.has(i) && (["public", "_cdecl", "_silgen_name"].includes(value) ||
+    if (swift && !linkage.has(i) && !projected?.has(i) && (["public", "_cdecl", "_silgen_name"].includes(value) ||
         (["package", "open"].includes(value) && before !== "." && /^[a-zA-Z_]/u.test(after ?? "")))) {
       rejectAt(line, "handwritten public API");
     }
@@ -879,6 +880,8 @@ export function assertProtobufSources({ trackedFiles, readText, fail: report }) 
   }
   const abiInventory = trackedFiles.has(coseInventory) ? coseInventory : "gen/projections/jose.json";
   const abiError = reason => reject(fail, abiInventory, 1, reason);
+  contract.coseSdk = coseSdkBindings(trackedFiles, generated, readText,
+    (code, language) => tokenize(code, language, (_line, reason) => abiError(reason)), abiError);
   contract.schemaNative = schemaNativeChecks(trackedFiles, generated, readText,
     code => tokenize(code, "rs", (_line, reason) => abiError(reason)), abiError);
   contract.rustProjections = joseRustBindings(trackedFiles, generated, contract.schemaNative, readText,
