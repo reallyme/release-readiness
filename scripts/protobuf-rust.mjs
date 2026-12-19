@@ -475,10 +475,12 @@ export function bindFunctions(tokens, types, bindings) {
       i = cursor - 1;
       continue;
     }
-    if (depth === 0 && value === "pub" && tokens[i + 1]?.value === "fn") {
+    if (depth === 0 && value === "pub" &&
+        (tokens[i + 1]?.value === "fn" || (tokens[i + 1]?.value === "const" && tokens[i + 2]?.value === "fn"))) {
+      const fnPos = tokens[i + 1].value === "fn" ? i + 1 : i + 2;
       const parsed = parseFeatureGuard(tokens, attrStart ?? i, { allowOtherAttributes: true });
       attrStart = undefined;
-      const name = tokens[i + 2]?.value;
+      const name = tokens[fnPos + 1]?.value;
       const expected = types.get(name);
       if (!expected) continue;
       if (candidates.has(name)) {
@@ -489,11 +491,11 @@ export function bindFunctions(tokens, types, bindings) {
         candidates.set(name, undefined);
         continue;
       }
-      let end = i + 3;
+      let end = fnPos + 2;
       while (end < tokens.length && end - i < 256 && tokens[end].value !== "{") end++;
-      const lifetime = tokens.slice(i + 3, i + 7).map(({ value }) => value).join("") === "<'a>";
-      const type = functionType(tokens, i + (lifetime ? 7 : 3), end, true);
-      candidates.set(name, tokens[end]?.value === "{" && expected.type === (lifetime ? "for " : "") + type ? i : undefined);
+      const lifetime = tokens.slice(fnPos + 2, fnPos + 6).map(({ value }) => value).join("") === "<'a>";
+      const type = functionType(tokens, fnPos + (lifetime ? 6 : 2), end, true);
+      candidates.set(name, tokens[end]?.value === "{" && expected.type === (lifetime ? "for " : "") + type ? [i, fnPos] : undefined);
       continue;
     }
     if (depth === 0) attrStart = undefined;
@@ -501,10 +503,10 @@ export function bindFunctions(tokens, types, bindings) {
     if (["}", ")", "]"].includes(value)) depth--;
     if (depth < 0) return;
   }
-  for (const i of candidates.values()) {
-    if (i !== undefined) {
-      bindings.add(i);
-      bindings.add(i + 1);
+  for (const match of candidates.values()) {
+    if (match !== undefined) {
+      bindings.add(match[0]);
+      bindings.add(match[1]);
     }
   }
 }
@@ -550,7 +552,7 @@ export function privateRustUnitStructs({ trackedFiles, readText, lex }) {
     if (!trackedFiles.has(libPath)) continue;
     const crateFileSet = new Set(crateFiles);
     const candidateFiles = crateFiles.filter(
-      (path) => path !== libPath && /\bpub\s+struct\s+[A-Za-z_]\w*\s*;/u.test(readText(path)),
+      (path) => path !== libPath && /\bpub\s+struct\s+(?:[A-Za-z_]\w*|\$[A-Za-z_]\w*)\s*;/u.test(readText(path)),
     );
     if (candidateFiles.length === 0) continue;
 
@@ -566,6 +568,9 @@ export function privateRustUnitStructs({ trackedFiles, readText, lex }) {
       let depth = 0;
       let pathAttr;
       let hasCfgAttr = false;
+      let hasMacroExport = false;
+      let inPrivateMacro = false;
+      let macroDepth = -1;
 
       for (let i = 0; i < tokens.length; i++) {
         const value = tokens[i].value;
@@ -594,9 +599,16 @@ export function privateRustUnitStructs({ trackedFiles, readText, lex }) {
             pathAttr = attr[2].literal;
           } else if (attr[0]?.value === "cfg_attr") {
             hasCfgAttr = true;
+          } else if (attr[0]?.value === "macro_export") {
+            hasMacroExport = true;
           }
           i = cursor - 1;
           continue;
+        }
+        if (depth === 0 && value === "macro_rules" && tokens[i + 1]?.value === "!" &&
+            /^[A-Za-z_]\w*$/u.test(tokens[i + 2]?.value ?? "")) {
+          inPrivateMacro = !hasMacroExport && !hasCfgAttr;
+          macroDepth = 0;
         }
         if (depth === 0 && value === "mod" && tokens[i + 2]?.value === ";" &&
             /^[A-Za-z_]\w*$/u.test(tokens[i + 1]?.value ?? "")) {
@@ -609,6 +621,7 @@ export function privateRustUnitStructs({ trackedFiles, readText, lex }) {
           }
           pathAttr = undefined;
           hasCfgAttr = false;
+          hasMacroExport = false;
         }
         if (depth === 0 && value === "pub" && tokens[i + 1]?.value === "struct" &&
             /^[A-Za-z_]\w*$/u.test(tokens[i + 2]?.value ?? "") && tokens[i + 3]?.value === ";") {
@@ -616,13 +629,26 @@ export function privateRustUnitStructs({ trackedFiles, readText, lex }) {
           unitStructs.get(filePath).push({ index: i, name: tokens[i + 2].value });
           pathAttr = undefined;
           hasCfgAttr = false;
+          hasMacroExport = false;
+        }
+        if (inPrivateMacro && depth > 0 && value === "pub" && tokens[i + 1]?.value === "struct" &&
+            /^\$[A-Za-z_]\w*$/u.test(tokens[i + 2]?.value ?? "") && tokens[i + 3]?.value === ";") {
+          if (!unitStructs.has(filePath)) unitStructs.set(filePath, []);
+          unitStructs.get(filePath).push({ index: i, name: undefined });
         }
         if (depth === 0 && (value === ";" || value === "}")) {
           pathAttr = undefined;
           hasCfgAttr = false;
+          hasMacroExport = false;
         }
         if (["{", "(", "["].includes(value)) depth++;
-        else if (["}", ")", "]"].includes(value)) depth--;
+        else if (["}", ")", "]"].includes(value)) {
+          depth--;
+          if (inPrivateMacro && depth === macroDepth) {
+            inPrivateMacro = false;
+            macroDepth = -1;
+          }
+        }
         if (depth < 0) break;
       }
     }

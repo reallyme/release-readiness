@@ -686,7 +686,9 @@ export function assertProtobufSources({ trackedFiles, readText, fail: report }) 
     const fingerprint = posix.extname(path) + ":" + createHash("sha256").update(source).digest("hex");
     if ([...outputs].some((out) => path.startsWith(out + "/"))) {
       if (hasSchemaOrigin(source, schemas)) {
-        if (path === contract.codec?.output) contract.codec.index(source);
+        if (path === contract.codec?.output || (contract.codec?.outputDir && path.startsWith(contract.codec.outputDir))) {
+          contract.codec.index(source, path);
+        }
         contract.references.index(path, source);
         if (path.endsWith(".rs") && hasNativeChecks(source)) {
           const rejectAt = (line, reason) => reject(fail, path, line, reason);
