@@ -103,7 +103,7 @@ function nativeDiagnostics(files) {
   index.inputs = index.inputs.map(([path]) => [path, hash(files.get(path))]);
   index.outputs = [...files.keys()].filter(path =>
     path.includes("/generated_contract/") || path.endsWith(".CompactJweEncryptRequest.rs") || path.endsWith(".adapters.rs") ||
-    path.endsWith(".JwtTemporalValidationPolicy.rs") || path === "crates/proto/src/generated/contract_values.rs").sort()
+    path.endsWith(".CompactJweProtectedHeader.rs") || path.endsWith(".JwtTemporalValidationPolicy.rs") || path === "crates/proto/src/generated/contract_values.rs").sort()
     .map(path => [path, hash(files.get(path))]);
   files.set(inventory, JSON.stringify(index, null, 2) + "\n");
   return diagnostics(files);
@@ -559,5 +559,47 @@ message JoseJweEncryptWithProviderRequest {
     const changed = new Map(files);
     changed.set(path, files.get(path).replace(before, after));
     assert.ok(nativeDiagnostics(changed).length, after);
+  }
+});
+
+test("documented header projections bind exact getters and passive ephemeral key references", () => {
+  const files = nativeFixture();
+  const path = "crates/jose/src/jwe/validate_header.rs";
+  const keys = "crates/jose/src/jwe/encrypt/ec_keys.rs";
+  const view = "crates/jose/src/jwe/validate_header.CompactJweProtectedHeader.rs";
+  const banner = source.slice(0, source.indexOf("pub enum"));
+  files.set(schema, files.get(schema) + `// Rust view: jwe/validate_header.rs#CompactJweProtectedHeader
+message JoseJweProtectedHeader {
+  // Rust field: jwe/validate_header.rs#CompactJweProtectedHeader.epk = epk_json
+  optional bytes epk_json = 7;
+}
+`);
+  files.set("crates/proto/src/generated/contract_values.rs", banner + "pub const NATIVE_ABI_VERSION: u32 = 1;\n");
+  files.set(view, banner + `pub struct CompactJweProtectedHeader {
+    /// Optional key.
+    pub epk: Option<JsonValue>,
+    pub typ: Option<String>,
+}
+`);
+  files.set(path, `use crate::JsonValue;
+    include!("validate_header.CompactJweProtectedHeader.rs");
+    impl CompactJweProtectedHeader {
+      #[must_use] pub fn typ(&self) -> Option<&str> { self.typ.as_deref() }
+    }`);
+  files.set(keys, "use crate::JsonValue; fn read(jwk: &JsonValue) -> bool { jwk.is_object() }");
+  assert.deepEqual(nativeDiagnostics(files), []);
+  for (const [target, from, to] of [
+    [schema, "optional bytes", "optional string"],
+    [schema, "message JoseJweProtectedHeader", "message Other"],
+    [view, "epk: Option<JsonValue>", "epk: Option<String>"],
+    [path, "self.typ", "self.kid"],
+    [keys, "&JsonValue", "&mut JsonValue"],
+    [keys, "use crate", "pub use crate"],
+    [keys, "jwk.is_object()", "JsonValue::Array(vec![]).is_object()"],
+    [keys, "jwk.is_object()", "serde_json::from_slice(bytes)"],
+  ]) {
+    const changed = new Map(files);
+    changed.set(target, files.get(target).replace(from, to));
+    assert.ok(nativeDiagnostics(changed).length > 0, to);
   }
 });

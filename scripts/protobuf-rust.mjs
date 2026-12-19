@@ -1199,6 +1199,7 @@ function bindAdapterProofs(source, generated, readText, unique, allow, lex, reje
 // default policy, mutation of a second field, or new public name stays visible.
 function bindViewAccessors(source, generated, readText, unique, allow, lex) {
   if (source.includes("/*")) return;
+  const protectedHeader = /^\/\/ Rust view: jwe\/validate_header\.rs#CompactJweProtectedHeader\nmessage JoseJweProtectedHeader \{([^{}]*)\}/mu.exec(source)?.[1] ?? "";
   const views = source.matchAll(/^\/\/ Rust view: (jw[ekst](?:\/\w+)+)\.rs#(\w+)$/gmu);
   let count = 0;
   const sources = new Map();
@@ -1212,7 +1213,7 @@ function bindViewAccessors(source, generated, readText, unique, allow, lex) {
     bindViewImports(path, text, unique, allow, lex);
     // Restrict the grammar to a single named-field struct. Do not infer
     // layout from conditional fields, macro expansion or type aliases.
-    const layout = text.split("\n").filter(line => line && !line.startsWith("//") &&
+    const layout = text.split("\n").filter(line => line && !line.startsWith("//") && !line.startsWith("    /// ") &&
       !/^#\[derive\([A-Za-z, ]+\)\]$/u.test(line)).join("\n");
     const declaration = /^pub struct (\w+)(<'a>)? \{\n([^{}]+)\}((?:\n(?:type [A-Z]\w* =\s+fn\(|const _: (?:fn\(|[A-Z]\w* = ))[^;{}]*;)*)$/u.exec(layout);
     if (declaration?.[1] !== name) continue;
@@ -1226,6 +1227,12 @@ function bindViewAccessors(source, generated, readText, unique, allow, lex) {
       fields.set(field[1], field[2]);
     }
     if (fields.size === 0) continue;
+    if (file === "jwe/validate_header" && name === "CompactJweProtectedHeader" &&
+        fields.get("epk") === "Option<JsonValue>" &&
+        protectedHeader.includes("\n  // Rust field: jwe/validate_header.rs#CompactJweProtectedHeader.epk = epk_json\n") &&
+        /^  optional bytes epk_json = 7;$/mu.test(protectedHeader)) {
+      bindEphemeralKeyTypes(readText, unique, allow, lex);
+    }
     const lifetime = declaration[2] ?? "";
     if (!sources.has(path)) sources.set(path, lex(readText(path)));
     const tokens = sources.get(path);
@@ -1239,7 +1246,9 @@ function bindViewAccessors(source, generated, readText, unique, allow, lex) {
     const comma = fields.size === 1 ? "" : ",";
     add("new", "new(" + params + comma + ") -> Self { Self { " + [...fields.keys()].join(", ") + comma + " } }");
     for (const [key, type] of fields) {
-      if (type === "Zeroizing<Vec<u8>>") {
+      if (type === "Option<String>") {
+        expected.set(key, lex("#[must_use] pub fn " + key + "(&self) -> Option<&str> { self." + key + ".as_deref() }"));
+      } else if (type === "Zeroizing<Vec<u8>>") {
         expected.set(key, lex("#[must_use] pub fn " + key + "(&self) -> &[u8] { self." + key + ".as_slice() }"));
       } else {
         add(key, key + "(&self) -> " + type + " { self." + key + " }");
@@ -1311,6 +1320,33 @@ function bindClaimBorrows(path, tokens, unique, allow, lex) {
   const patterns = [": &JsonValue,", ": &JsonValue)"];
   if (registered) patterns.push(": &JsonMap<String, JsonValue>,", "Result<&JsonMap<String, JsonValue>, JwtError>",
     "match value { JsonValue::Array(entries) => entries.as_slice(), _ => core::slice::from_ref(value), }");
+  bindJsonReferences(path, tokens, patterns, allow, lex);
+}
+
+// The protected header carries an optional JSON key. Passing that value
+// between key providers and the header does not authorize a JSON codec.
+function bindEphemeralKeyTypes(readText, unique, allow, lex) {
+  for (const [file, imports, patterns] of [
+    ["validate_header", "use crate::JsonValue;", []],
+    ["encrypt", "use crate::{JsonValue, SecureRandom, Zeroizing};", []],
+    ["encrypt/ec_keys", "use crate::JsonValue;", [": &JsonValue,", ": &JsonValue)", "-> Result<JsonValue, JweError>"]],
+    ["encrypt/key_management", "use crate::{JsonValue, Zeroizing};", [
+      "FnOnce(&[u8]) -> Result<JsonValue, JweError>", "FnOnce(&JsonValue) -> Result<Vec<u8>, JweError>",
+      "epk: Option<JsonValue>,", ".and_then(JsonValue::as_str)",
+    ]],
+    ["validate_ephemeral_key", "use crate::JsonValue;", [
+      "TryFrom<&'a JsonValue> for PublicEphemeralJwk<'a>", "jwk: &'a JsonValue)", ".and_then(JsonValue::as_str)",
+    ]],
+  ]) {
+    const path = "crates/jose/src/jwe/" + file + ".rs";
+    const index = unique(path, imports);
+    if (index === undefined) continue;
+    allow(path, index + lex(imports).findIndex(token => token.value === "JsonValue"));
+    if (patterns.length) bindJsonReferences(path, lex(readText(path)), patterns, allow, lex);
+  }
+}
+
+function bindJsonReferences(path, tokens, patterns, allow, lex) {
   for (const pattern of patterns) {
     const parts = lex(pattern);
     const offset = parts.findIndex(token => token.value === "JsonValue");
