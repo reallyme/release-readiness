@@ -32,6 +32,7 @@ const args = process.argv.slice(2);
 const commandArguments = new Map([
   ["--check-workflows", [0]],
   ["--check-dependencies", [0, 1]],
+  ["--review-holds", [0]],
   ["--check-dependency-updates", [0]],
   ["--check-package-dependencies", [2]],
   ["--check-jni-glibc", [2]],
@@ -132,7 +133,7 @@ if (workflowCommand !== undefined &&
   if (workflowCommand === "--render-preflight-summary") failure("use --render-preflight-summary [ECOSYSTEM]");
   failure(`${workflowCommand} must be used on its own`);
 }
-if ([undefined, "--check-dependencies", "--check-release", "--check-workflows", "--check-package-dependencies"].includes(workflowCommand)) {
+if ([undefined, "--review-holds", "--check-dependencies", "--check-release", "--check-workflows", "--check-package-dependencies"].includes(workflowCommand)) {
   // Check the tracked tree before executing consumer code. A checker that
   // omits its optional protobuf configuration must not disable this gate.
   assertProtobufSources({ trackedFiles, readText: repositoryContext.readText, fail: failure });
@@ -145,6 +146,13 @@ if (["--check-dependency-updates", "--render-dependency-updates"].includes(workf
     else assertDependencyUpdates(repositoryContext, trackedFiles);
   } catch (error) {
     failure(`dependency automation failed: ${error instanceof DependencyMaintenanceError ? error.code : "CHECK_FAILED"}`);
+  }
+} else if (workflowCommand === "--review-holds") {
+  const { reviewHolds, reviewFailure } = await import("./check-before-push.mjs");
+  try {
+    await reviewHolds({ context: repositoryContext, trackedFiles, root: repositoryRoot });
+  } catch (error) {
+    failure(error instanceof DependencyMaintenanceError ? error.code : reviewFailure(error));
   }
 } else if (workflowCommand === "--check-dependencies") {
   if (args.length === 2 && args[1] !== "--validate") failure("use --check-dependencies [--validate]");
@@ -313,7 +321,7 @@ async function reviewDependencies(validate, releaseEcosystem) {
     console.log(`${label}: ${JSON.stringify(entry)}`);
   }
   for (const entry of result.updates) console.error(`Dependency update required: ${JSON.stringify(entry)}`);
-  if (result.updates.length !== 0) failure("update dependencies or declare scoped holds in .github/dependency-maintenance.json before preflight");
+  if (result.updates.length !== 0) failure("update dependencies or declare scoped holds in .github/dependency-maintenance.json before preflight (check-before-push.mjs --review-holds)");
   console.log(`Dependency maintenance passed: ${result.workspaces.length} Cargo workspace(s), ${result.npmAudits} npm, ${result.gradleAudits} Gradle, ${result.swiftAudits} Swift and ${result.scannerAudits} additional OSV audits, ${result.checked} distinct registry/tool/action checks.`);
 }
 

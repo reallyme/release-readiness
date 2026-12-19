@@ -10,7 +10,9 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { createReleaseReadinessContext } from "../core.mjs";
-import { checkDependencyMaintenance, readDependencyExceptions, reviewDependencyVersions } from "../scripts/dependency-maintenance.mjs";
+import {
+  approveVersionHolds, checkDependencyMaintenance, collectHoldCandidates, readDependencyExceptions, reviewDependencyVersions,
+} from "../scripts/dependency-maintenance.mjs";
 import { compareVersions, crateVersion, createVersionLookup, DependencyMaintenanceError, selectStableAction, selectStableCrate,
   workflowDependencies } from "../scripts/dependency-versions.mjs";
 
@@ -661,4 +663,65 @@ test("prerelease holds reach security audits and cannot waive findings or hide n
   assert.equal((await check()).updates.length, 1);
   metadata.get("Cargo.toml").packages.at(-1).version = "1.1.0-rc.01";
   await assert.rejects(() => check(), errorCode("INVALID_CARGO_METADATA"));
+});
+
+test("review renews expired findings from live evidence without admitting them to ordinary checks", async (t) => {
+  const fixtureData = fixture(t);
+  const { write, check, trackedFiles, run } = fixtureData;
+  const expired = hold({ expires: "2026-11-01" });
+  write(policyPath, JSON.stringify({ schema: 1, exceptions: [expired], rangeExceptions: [] }));
+  const today = "2026-12-19";
+  const lookup = async () => ({ version: "1.0.1" });
+  await assert.rejects(() => check({ today, lookup }), errorCode("EXPIRED_DEPENDENCY_EXCEPTION"));
+  const { policy, candidates } = await collectHoldCandidates({ ...fixtureData, lookup });
+  assert.deepEqual(policy.exceptions, [expired]);
+  const candidate = { kind: "crate", path: "Cargo.lock", name: "example", current: "1.0.0", latest: "1.0.1" };
+  assert.deepEqual(candidates, [candidate]);
+  const reason = "The adapter rejects the updated response format.";
+  const next = approveVersionHolds(policy, candidates, reason, trackedFiles, today);
+  assert.deepEqual(next, { schema: 1, exceptions: [{ ...candidate, reason, expires: "2027-01-18" }], rangeExceptions: [] });
+  assert.deepEqual(policy.exceptions, [expired]);
+  write(policyPath, JSON.stringify(next));
+  assert.equal((await check({ today: "2027-01-18", lookup })).held.length, 1);
+  await assert.rejects(() => check({ today: "2027-01-19", lookup }), errorCode("EXPIRED_DEPENDENCY_EXCEPTION"));
+  await assert.rejects(() => check({ today, lookup: async () => ({ version: "1.0.2" }) }),
+    errorCode("UNUSED_DEPENDENCY_EXCEPTION"));
+  await assert.rejects(() => collectHoldCandidates({ ...fixtureData,
+    lookup: async () => ({ version: "1.0.1", yanked: ["1.0.0"] }) }), errorCode("YANKED_CARGO_DEPENDENCY"));
+  await assert.rejects(() => collectHoldCandidates({ ...fixtureData, lookup,
+    run: (command, args, options) => args[0] === "audit"
+      ? { stdout: JSON.stringify({ settings: auditSettings, vulnerabilities: { found: true, list: [{}] }, warnings: {} }) }
+      : run(command, args, options) }), errorCode("SECURITY_AUDIT_FAILED"));
+});
+
+test("hold approval uses UTC calendar days and preserves unrelated policy entries", () => {
+  const policy = { schema: 1, exceptions: [hold()], cargoCaretExceptions: [], rangeExceptions: [] };
+  const entry = { kind: "maven", name: "org.example:lib", path: "gradle.lockfile", current: "1.0.0", latest: "1.1.0" };
+  const files = new Set(["Cargo.lock", entry.path]);
+  const reason = "The new API requires a compiler migration.";
+  const approve = (entries, text = reason, today = "2028-02-01") => approveVersionHolds(policy, entries, text, files, today);
+  assert.deepEqual(approve([entry]), { ...policy, exceptions: [...policy.exceptions, { ...entry, reason, expires: "2028-03-02" }] });
+  assert.throws(() => approve([entry, entry]), errorCode("DUPLICATE_DEPENDENCY_EXCEPTION"));
+  assert.throws(() => approve([]), errorCode("INVALID_HOLD_APPROVAL"));
+  assert.throws(() => approve([entry], reason, "2027-02-29"), errorCode("INVALID_HOLD_APPROVAL"));
+  for (const text of [" ", "short", "x".repeat(1001), "An invalid\napproval"]) {
+    assert.throws(() => approve([entry], text), errorCode("INVALID_HOLD_APPROVAL"));
+  }
+  for (const invalid of [{ path: "untracked" }, { name: "*" }, { latest: "*" }, { skip: true }, { kind: "security" }]) {
+    assert.throws(() => approve([{ ...entry, ...invalid }]), errorCode("INVALID_DEPENDENCY_EXCEPTION"));
+  }
+});
+
+test("Cargo observations are renewable only when an existing hold matches the exact target", async (t) => {
+  const data = fixture(t);
+  const review = () => collectHoldCandidates({ ...data, lookup: async () => ({ version: "2.0.0" }) });
+  assert.deepEqual((await review()).candidates, []);
+  data.write(policyPath, JSON.stringify({ schema: 1, exceptions: [hold({ expires: "2026-01-01" })] }));
+  const result = await review();
+  assert.equal(result.renewals.length, 1);
+  assert.deepEqual(result.candidates, [
+    { kind: "crate", path: "Cargo.lock", name: "example", current: "1.0.0", latest: "2.0.0" },
+  ]);
+  data.write(policyPath, JSON.stringify({ schema: 1, exceptions: [hold({ latest: "1.9.0" })] }));
+  assert.deepEqual((await review()).candidates, []);
 });

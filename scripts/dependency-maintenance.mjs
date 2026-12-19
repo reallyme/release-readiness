@@ -19,6 +19,7 @@ import { secondaryDependencyInput, secondaryInventory } from "./secondary-depend
 
 export { DependencyMaintenanceError } from "./dependency-versions.mjs";
 export const DEPENDENCY_POLICY = ".github/dependency-maintenance.json";
+const approvalDays = 30;
 const policyKeys = ["kind", "path", "name", "current", "latest", "reason", "expires"];
 const commitSha = /^[a-f0-9]{40}$/u;
 const versionLookupKind = (kind) => {
@@ -50,8 +51,13 @@ export function readDependencyPolicy(context, trackedFiles) {
 
 export function readDependencyExceptions(context, trackedFiles, today = new Date().toISOString().slice(0, 10)) {
   const policy = readDependencyPolicy(context, trackedFiles);
+  validateVersionHolds(policy.exceptions, trackedFiles, today);
+  return policy.exceptions;
+}
+
+function validateVersionHolds(exceptions, trackedFiles, today) {
   const keys = new Set();
-  for (const entry of policy.exceptions) {
+  for (const entry of exceptions) {
     if (!onlyKeys(entry, policyKeys) || policyKeys.some((key) => !Object.hasOwn(entry, key)) || !validDependency(entry) ||
         !safePath(entry.path) || !trackedFiles.has(entry.path) ||
         typeof entry.latest !== "string" || !(stableVersion.test(entry.latest) ||
@@ -60,12 +66,11 @@ export function readDependencyExceptions(context, trackedFiles, today = new Date
         !validReason(entry.reason) || !validExpiry(entry.expires)) {
       reject("INVALID_DEPENDENCY_EXCEPTION");
     }
-    if (entry.expires < today) reject("EXPIRED_DEPENDENCY_EXCEPTION");
-    const key = JSON.stringify([entry.kind, entry.path, entry.name, entry.current]);
+    if (today !== undefined && entry.expires < today) reject("EXPIRED_DEPENDENCY_EXCEPTION");
+    const key = holdKey(entry);
     if (keys.has(key)) reject("DUPLICATE_DEPENDENCY_EXCEPTION");
     keys.add(key);
   }
-  return policy.exceptions;
 }
 
 const caretExceptionKeys = ["path", "table", "dependency", "package", "requirement", "reason", "expires"];
@@ -494,9 +499,61 @@ function validateSecondaryProjects(context, trackedFiles, root, run) {
   }
 }
 
-export async function checkDependencyMaintenance({ context, trackedFiles, root, validate = false, releaseEcosystem,
-  run = dependencyCommand(root), lookup, fetchAdvisories, today } = {}) {
-  const exceptions = readDependencyExceptions(context, trackedFiles, today);
+export async function checkDependencyMaintenance(options = {}) {
+  const exceptions = readDependencyExceptions(options.context, options.trackedFiles, options.today);
+  return scanDependencies(options, exceptions);
+}
+
+// The editor needs a fresh inventory even when a hold has expired. Never
+// treat these results as a gate decision or apply an expired exception.
+export async function collectHoldCandidates({ context, trackedFiles, root, run, lookup, fetchAdvisories }) {
+  const policy = readDependencyPolicy(context, trackedFiles);
+  validateVersionHolds(policy.exceptions, trackedFiles);
+  const { updates, observations, notices } = await scanDependencies({
+    context, trackedFiles, root, run, lookup, fetchAdvisories,
+  }, []);
+  // Cargo constraints can turn an existing hold into an observation. Its
+  // expiry still matters, but a new observation never needs an exception.
+  const prior = new Map(policy.exceptions.map((entry) => [holdKey(entry), entry.latest]));
+  const renewals = observations.filter((entry) => !secondaryKinds.includes(entry.kind) &&
+    prior.has(holdKey(entry)) && prior.get(holdKey(entry)) === entry.latest);
+  const candidates = new Map();
+  for (const update of [...updates, ...renewals]) {
+    const key = holdKey(update);
+    if (candidates.has(key) && candidates.get(key).latest !== update.latest) reject("AMBIGUOUS_DEPENDENCY_HOLD");
+    candidates.set(key, Object.fromEntries(policyKeys.slice(0, 5).map((field) => [field, update[field]])));
+  }
+  return { policy, candidates: [...candidates.values()], notices, renewals };
+}
+
+const holdKey = ({ kind, path, name, current }) => JSON.stringify([kind, path, name, current]);
+
+export function approveVersionHolds(policy, selected, reason, trackedFiles, today) {
+  if (!validExpiry(today) || !validReason(reason) || selected.length === 0) reject("INVALID_HOLD_APPROVAL");
+  const expiry = new Date(today);
+  expiry.setUTCDate(expiry.getUTCDate() + approvalDays);
+  const expires = expiry.toISOString().slice(0, 10);
+  const replacements = new Map();
+  for (const candidate of selected) {
+    const key = holdKey(candidate);
+    if (replacements.has(key)) reject("DUPLICATE_DEPENDENCY_EXCEPTION");
+    replacements.set(key, { ...candidate, reason, expires });
+  }
+  validateVersionHolds([...replacements.values()], trackedFiles, today);
+  const exceptions = policy.exceptions.map((entry) => {
+    const key = holdKey(entry);
+    const replacement = replacements.get(key);
+    if (!replacement) return entry;
+    replacements.delete(key);
+    return replacement;
+  });
+  exceptions.push(...replacements.values());
+  validateVersionHolds(exceptions, trackedFiles);
+  return { ...policy, exceptions };
+}
+
+async function scanDependencies({ context, trackedFiles, root, validate = false, releaseEcosystem,
+  run = dependencyCommand(root), lookup, fetchAdvisories }, exceptions) {
   const inputs = [...trackedFiles].filter((path) => secondaryDependencyInput(path) || /(?:^|\/)(?:Cargo\.(?:toml|lock)|rust-toolchain(?:\.toml)?|\.cargo\/config(?:\.toml)?|package-lock\.json|npm-shrinkwrap\.json|\.npmrc|go\.sum|pyproject\.toml|Directory\.Packages\.props|[^/]+\.(?:csproj|fsproj|vbproj))$/u.test(path) ||
     path === DEPENDENCY_POLICY || path === DEPENDABOT_PATH || path === ".github/release-readiness.json" ||
     /(?:^|\/)(?:package\.json|Package\.swift|(?:build|settings)\.gradle(?:\.kts)?|pnpm-workspace\.yaml)$/u.test(path) ||
