@@ -34,6 +34,7 @@ function destinations(source) {
     outputs.set(path, projection);
   }
   if (/^\/\/ Rust alias:/mu.test(source)) outputs.set(native + "alias_checks.rs", projection);
+  if (source.includes("// Rust adapter: generated_contract/sign1_verify.rs#")) outputs.set(native + "sign1_verify.rs", projection);
   if (source.includes("// Rust adapter: generated_contract/sign1_create.rs#")) outputs.set(native + "sign1_create.rs", projection);
   for (const [, module] of source.matchAll(/^\/\/ Rust transport adapter: (api|wire)\.rs#/gmu)) {
     outputs.set(native + module + "_transport.rs", projection);
@@ -183,6 +184,16 @@ export function coseRustBindings(files, generated, readText, lex, reject) {
     reject("invalid COSE Rust signatures or compiler checks");
     return new Map();
   }
+  if (generated.has(native + "sign1_verify.rs")) {
+    const code = sign1Verification(source);
+    if (!code || unique(root + "lib.rs", "pub mod sign1;") === undefined ||
+        unique(root + "sign1/mod.rs", '#[cfg(feature = "cose-crypto")] pub(crate) mod verify;') === undefined ||
+        unique(root + "sign1/verify.rs", 'include!("../generated_contract/sign1_verify.rs");') === undefined ||
+        !matches(native + "sign1_verify.rs", code)) {
+      reject("invalid COSE Sign1 verification projection or module binding");
+      return new Map();
+    }
+  }
   if (generated.has(native + "sign1_create.rs")) {
     const code = sign1Creation(source);
     if (!code || unique(root + "lib.rs", "pub mod sign1;") === undefined ||
@@ -214,16 +225,17 @@ export function coseRustBindings(files, generated, readText, lex, reject) {
   return bindings;
 }
 
+function envelope(source, message, field) {
+  const body = new RegExp("^message " + message + " \\{([\\s\\S]*?)^\\}", "mu").exec(source)?.[1] ?? "";
+  return new RegExp("^  oneof " + field + " \\{\\n([\\s\\S]*?)^  \\}", "mu").exec(body)?.[1] ?? "";
+}
+
 // All byte arguments have the same Rust type. A successful compilation cannot
 // detect a swapped payload, private key or external AAD, or a detached-mode mixup.
 function sign1Creation(source) {
   if (source.includes("/*")) return undefined;
-  const envelope = (message, field) => {
-    const body = new RegExp("^message " + message + " \\{([\\s\\S]*?)^\\}", "mu").exec(source)?.[1] ?? "";
-    return new RegExp("^  oneof " + field + " \\{\\n([\\s\\S]*?)^  \\}", "mu").exec(body)?.[1] ?? "";
-  };
-  const requests = envelope("CoseOperationRequest", "operation");
-  const results = new Set(envelope("CoseOperationResult", "result").split("\n"));
+  const requests = envelope(source, "CoseOperationRequest", "operation");
+  const results = new Set(envelope(source, "CoseOperationResult", "result").split("\n"));
   const key = "payload: &[u8], private_key: &[u8], kid: Option<&[u8]>";
   const primitive = "alg: Algorithm, " + key;
   const exact = "algorithm: CoseSignatureAlgorithm, " + key;
@@ -615,4 +627,49 @@ function bindCallbacks(source, unique, matches, bindings, lex, readText) {
     bindings.get(path).add(index);
   }
   return !ports.size && !methods.size;
+}
+
+// Exact registration and kid are one authorization decision. The certificate
+// callback has a different trust boundary and must receive the full path.
+function sign1Verification(source) {
+  if (source.includes("/*")) return undefined;
+  const requests = envelope(source, "CoseOperationRequest", "operation");
+  const results = new Set(envelope(source, "CoseOperationResult", "result").split("\n"));
+  let code = "";
+  for (const [branch, output] of [["profile", "CoseSign1VerifyResult"], ["x5chain", "CoseSign1X5ChainResult"]]) {
+    const field = "sign1_verify_" + branch;
+    const row = new RegExp("^((?:    // [^\\n]*\\n)+)    CoseSign1VerifyProfileRequest " + field + " = (\\d+);$", "mu").exec(requests);
+    if (!row || !results.has("    " + output + " " + field + " = " + row[2] + ";")) return undefined;
+    const names = new Set([...row[1].matchAll(/^    \/\/ Rust adapter: generated_contract\/sign1_verify\.rs#(\w+)$/gmu)].map(m => m[1]));
+    const chain = branch === "x5chain";
+    const resolver = "public_key_resolver: impl FnOnce(CoseSignatureAlgorithm, " + (chain ? "&[Vec<u8>]" : "&[u8]") + ") -> Option<Vec<u8>>";
+    function add(name, args, result, expression) {
+      if (!names.delete(name)) return;
+      code += "pub fn " + name + "(cose_bytes: &[u8], " + args + resolver + ") -> Result<" + result + ", CoseError> { " + expression + " }\n";
+    }
+    if (names.size !== (chain ? 2 : 10)) return undefined;
+    if (chain) {
+      for (const exact of [false, true]) {
+        add("cose_verify1_with_x5chain" + (exact ? "_and_exact_algorithm" : ""), "policy: &CosePolicy, ", "VerifiedCoseSign1WithX5Chain",
+          (exact ? "verify_cose_sign1_x5chain" : "cose_verify1_with_x5chain_and_exact_algorithm") + "(cose_bytes, policy, public_key_resolver)");
+      }
+    } else for (const detached of [false, true]) {
+      const base = detached ? "cose_verify1_detached" : "cose_verify1";
+      const metadata = detached ? "VerifiedDetachedCoseSign1" : "VerifiedCoseSign1";
+      const params = detached ? "payload: &[u8], " : "";
+      const args = detached ? "cose_bytes, payload, " : "cose_bytes, ";
+      const exact = base + "_with_exact_algorithm";
+      const delegate = (aad, policy) => exact + "(" + args + aad + ", " + policy + ", public_key_resolver)";
+      const defaults = delegate("&[]", "&CosePolicy::default()");
+      add(base, params, detached ? "()" : "Zeroizing<Vec<u8>>", defaults + (detached ? ".map(|_| ())" : ".map(|verified| verified.payload)"));
+      add(base + "_with_metadata", params, metadata, defaults);
+      add(base + "_with_policy", params + "policy: &CosePolicy, ", metadata, delegate("&[]", "policy"));
+      const explicit = params + "external_aad: &[u8], policy: &CosePolicy, ";
+      add(base + "_with_policy_and_external_aad", explicit, metadata, delegate("external_aad", "policy"));
+      add(exact, explicit, metadata, (detached ? "verify_detached_cose_sign1(CoseSign1DetachedVerifyInput" : "verify_cose_sign1(CoseSign1VerifyInput") +
+        "::new(" + args + "external_aad, policy), |algorithm, kid| resolved_key(public_key_resolver(algorithm, kid))).map_err(CoseFailure::into_native_error)");
+    }
+    if (names.size) return undefined;
+  }
+  return source.split("// Rust adapter: generated_contract/sign1_verify.rs#").length === 13 ? code : undefined;
 }

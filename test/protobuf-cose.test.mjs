@@ -406,3 +406,52 @@ test("capability ports bind calls to fields, matching results and fail-closed de
     assert.throws(() => check(files), /invalid COSE provider/u);
   }
 });
+
+test("Sign1 verification keeps payload, AAD, trust and resolver registration distinct", () => {
+  const data = fixture();
+  const bindings = [];
+  let rust = header;
+  function adapter(suffix, parameters, result, expression, certificate = false) {
+    bindings.push("    // Rust adapter: generated_contract/sign1_verify.rs#cose_verify1" + suffix);
+    rust += "pub fn cose_verify1" + suffix + "(cose_bytes: &[u8], " + parameters +
+      "public_key_resolver: impl FnOnce(CoseSignatureAlgorithm, " + (certificate ? "&[Vec<u8>]" : "&[u8]") +
+      ") -> Option<Vec<u8>>,) -> Result<" + result + ", CoseError> { " + expression + " }\n";
+  }
+  for (const mode of ["", "_detached"]) {
+    const result = mode ? "VerifiedDetachedCoseSign1" : "VerifiedCoseSign1";
+    const bytes = mode ? "cose_bytes, payload" : "cose_bytes";
+    const params = mode ? "payload: &[u8], " : "";
+    const target = "cose_verify1" + mode + "_with_exact_algorithm(" + bytes;
+    const defaultCall = target + ", &[], &CosePolicy::default(), public_key_resolver)";
+    adapter(mode, params, mode ? "()" : "Zeroizing<Vec<u8>>", defaultCall + (mode ? ".map(|_| ())" : ".map(|verified| verified.payload)"));
+    adapter(mode + "_with_metadata", params, result, defaultCall);
+    adapter(mode + "_with_policy", params + "policy: &CosePolicy, ", result, target + ", &[], policy, public_key_resolver)");
+    const explicit = params + "external_aad: &[u8], policy: &CosePolicy, ";
+    adapter(mode + "_with_policy_and_external_aad", explicit, result, target + ", external_aad, policy, public_key_resolver)");
+    adapter(mode + "_with_exact_algorithm", explicit, result, "verify" + mode + "_cose_sign1(CoseSign1" +
+      (mode ? "Detached" : "") + "VerifyInput::new(" + bytes + ", external_aad, policy), " +
+      "|algorithm, kid| resolved_key(public_key_resolver(algorithm, kid)),).map_err(CoseFailure::into_native_error)");
+  }
+  bindings.push("    CoseSign1VerifyProfileRequest sign1_verify_profile = 1016;");
+  adapter("_with_x5chain", "policy: &CosePolicy, ", "VerifiedCoseSign1WithX5Chain",
+    "cose_verify1_with_x5chain_and_exact_algorithm(cose_bytes, policy, public_key_resolver)", true);
+  adapter("_with_x5chain_and_exact_algorithm", "policy: &CosePolicy, ", "VerifiedCoseSign1WithX5Chain",
+    "verify_cose_sign1_x5chain(cose_bytes, policy, public_key_resolver)", true);
+  bindings.push("    CoseSign1VerifyProfileRequest sign1_verify_x5chain = 1017;");
+  data.inputs.set(schema, data.inputs.get(schema) + "\nmessage CoseOperationRequest {\n  oneof operation {\n" +
+    bindings.join("\n") + "\n  }\n}\nmessage CoseOperationResult {\n  oneof result {\n" +
+    "    CoseSign1VerifyResult sign1_verify_profile = 1016;\n    CoseSign1X5ChainResult sign1_verify_x5chain = 1017;\n  }\n}\n");
+  function verify(source) {
+    data.outputs.set(root + "sign1_verify.rs", source);
+    const files = candidate(data);
+    files.set("crates/cose/src/lib.rs", "pub mod sign1;");
+    files.set("crates/cose/src/sign1/mod.rs", '#[cfg(feature = "cose-crypto")] pub(crate) mod verify;');
+    files.set("crates/cose/src/sign1/verify.rs", 'include!("../generated_contract/sign1_verify.rs");');
+    check(files);
+  }
+  verify(rust);
+  for (const [from, to] of [["payload, external_aad", "external_aad, payload"], ["CoseSignatureAlgorithm", "Algorithm"],
+    ["&[Vec<u8>]", "&[u8]"], ["algorithm, kid)", "other, kid)"], ["policy, public_key_resolver)", "&CosePolicy::default(), public_key_resolver)"]]) {
+    assert.throws(() => verify(rust.replace(from, to)), /invalid COSE Sign1 verification/u);
+  }
+});
