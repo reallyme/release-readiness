@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { caretIncludes } from "../scripts/core-scrub.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
@@ -5290,4 +5291,21 @@ process.stdout.write(process.env.FAKE_CARGO_METADATA ?? "{}");
     mismatch.stderr,
     /alpha publishable path dependency beta \^0\.5\.0 does not match 0\.6\.0/u,
   );
+});
+
+test("caret requirements preserve the first nonzero version component", () => {
+  for (const [requirement, version, expected] of [
+    ["^0.0.0", "0.0.0", true],
+    ["^0.0.0", "0.0.1", false],
+    ["^0.0.2", "0.0.1", false],
+    ["^0.0.2", "0.0.2", true],
+    ["^0.0.2", "0.0.3", false],
+    ["^0.0.2", "0.1.2", false],
+    ["^0.6.0", "0.6.1", true],
+    ["^0.6.0", "0.7.0", false],
+    ["^15.0.1", "15.1.0", true],
+    ["^15.0.1", "16.0.0", false],
+  ]) {
+    assert.equal(caretIncludes(requirement, version), expected, requirement + " with " + version);
+  }
 });

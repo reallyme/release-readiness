@@ -486,6 +486,10 @@ export const caretIncludes = (requirement, version) => {
   if (minimum[0] === 0 && actual[1] !== minimum[1]) {
     return false;
   }
+  // Cargo's ^0.0.x range ends before the next patch release.
+  if (minimum[0] === 0 && minimum[1] === 0) {
+    return actual[2] === minimum[2];
+  }
   return (
     actual[1] > minimum[1] ||
     (actual[1] === minimum[1] && actual[2] >= minimum[2])
