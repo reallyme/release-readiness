@@ -988,6 +988,54 @@ export function joseRustBindings(files, generated, native, readText, lex, reject
   return bindings;
 }
 
+// A caller-selected JSON payload is application data. Accept only a thin
+// adapter that uses the admitted byte route, including its policy and provider.
+function bindJwePayload(path, encrypt, unique, allow, lex) {
+  if (!encrypt) {
+    const module = "crates/jose/src/reject_duplicate_json_members.rs";
+    const decode = `
+      pub(crate) fn decode_unique_json<T: serde::de::DeserializeOwned>(bytes: &[u8],)
+        -> Result<T, DuplicateJsonMemberError> {
+        reject_duplicate_json_members(bytes)?;
+        serde_json::from_slice(bytes).map_err(|_| DuplicateJsonMemberError)
+      }`;
+    const decoder = unique(module, decode);
+    const reader = unique(path, "use crate::reject_duplicate_json_members::decode_unique_json;");
+    const adapter = unique(path, `pub fn decrypt_compact_jwe_json<T: DeserializeOwned>(
+      compact_jwe: &str, policy: &CompactJwePolicy<'_>, key_resolver: &dyn JweContentEncryptionKeyResolver,
+    ) -> Result<T, JweError> {
+      let plaintext = crate::operation_contract::jwe::decrypt_jwe(compact_jwe, policy, key_resolver)?;
+      decode_unique_json(&plaintext).map_err(|_| JweError::InvalidPayloadJson)
+    }`);
+    if (decoder !== undefined && reader !== undefined && adapter !== undefined) {
+      allow(path, adapter);
+      allow(module, decoder + lex(decode).findIndex(token => token.value === "serde_json"));
+    }
+    return;
+  }
+  const serializer = "use serde::Serialize;";
+  const adapter = `pub fn encrypt_compact_jwe_json<T: Serialize, R: SecureRandom + ?Sized>(
+    payload: &T, enc: JweContentEncryptionAlgorithm, key_encryptor: &mut dyn JweContentEncryptionKeyEncryptor,
+    rng: &mut R,
+  ) -> Result<String, JweError> {
+    let plaintext = crate::serialize_bounded::encode(
+      payload, MAX_DECOMPRESSED_JWE_BYTES, JweError::InputTooLarge, JweError::InvalidPayloadJson,
+    )?;
+    crate::reject_duplicate_json_members::reject_duplicate_json_members(&plaintext)
+      .map_err(|_| JweError::InvalidPayloadJson)?;
+    crate::operation_contract::jwe::encrypt_jwe(
+      &CompactJweEncryptRequest::new(&plaintext, enc), key_encryptor, rng,
+    )
+  }`;
+  if (unique(path, serializer) === undefined || unique(path, adapter) === undefined) return;
+  for (const pattern of [serializer, adapter]) {
+    const start = unique(path, pattern);
+    for (const [offset, { value }] of lex(pattern).entries()) {
+      if (value === "pub" || value === "Serialize") allow(path, start + offset);
+    }
+  }
+}
+
 function bindJweCapabilities(source, unique, allow, lex) {
   // Capabilities remain process-local. Match annotations only on the
   // corresponding provider request, with its typed handle and operation.
@@ -1052,7 +1100,12 @@ function bindJweCapabilities(source, unique, allow, lex) {
     const route = "    " + request + " jwe_" + verb + "_with_provider = " + (encrypt ? "3011" : "3012") + ";";
     const adapters = annotationsBefore(route, "    // Rust adapter: ");
     if (index !== undefined && adapters.has(adapterFile + "#" + name) &&
-        unique("crates/jose/src/operation_contract/jwe/execute.rs", entry) !== undefined) allow(path, index);
+        unique("crates/jose/src/operation_contract/jwe/execute.rs", entry) !== undefined) {
+      allow(path, index);
+      if (adapters.has(adapterFile + "#" + verb + "_compact_jwe_json")) {
+        bindJwePayload(path, encrypt, unique, allow, lex);
+      }
+    }
 
     for (const curve of ["Direct", "P256", "P384", "P521"]) {
       const direct = curve === "Direct";

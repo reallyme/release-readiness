@@ -261,6 +261,7 @@ test("borrowed ECDH capabilities require private storage, exact construction and
   const path = "crates/jose/src/" + file;
   files.set(schema, files.get(schema) + `
     // Rust adapter: jwe/decrypt.rs#decrypt_compact_jwe_bytes
+    // Rust adapter: jwe/decrypt.rs#decrypt_compact_jwe_json
     JoseJweDecryptWithProviderRequest jwe_decrypt_with_provider = 3012;
 // Rust capability: jwe/decrypt.rs#JweContentEncryptionKeyResolver
 // Rust capability: ${file}#P256EcdhEsJweKeyResolver
@@ -277,6 +278,20 @@ message JoseJweDecryptWithProviderRequest {
   files.set(adapter, "pub trait JweContentEncryptionKeyResolver { fn resolve_content_encryption_key(" +
     "&self, header: &CompactJweProtectedHeader, encrypted_key: &[u8],) -> Result<Zeroizing<Vec<u8>>, JweError>; } " +
     "pub fn decrypt_compact_jwe_bytes" + params + " { crate::operation_contract::jwe::decrypt_jwe(compact_jwe, policy, key_resolver) }");
+  const decoder = "crates/jose/src/reject_duplicate_json_members.rs";
+  files.set(decoder, `pub(crate) fn decode_unique_json<T: serde::de::DeserializeOwned>(bytes: &[u8],)
+      -> Result<T, DuplicateJsonMemberError> {
+      reject_duplicate_json_members(bytes)?;
+      serde_json::from_slice(bytes).map_err(|_| DuplicateJsonMemberError)
+    }`);
+  files.set(adapter, files.get(adapter) + `
+    use crate::reject_duplicate_json_members::decode_unique_json;
+    pub fn decrypt_compact_jwe_json<T: DeserializeOwned>(compact_jwe: &str,
+      policy: &CompactJwePolicy<'_>, key_resolver: &dyn JweContentEncryptionKeyResolver,
+    ) -> Result<T, JweError> {
+      let plaintext = crate::operation_contract::jwe::decrypt_jwe(compact_jwe, policy, key_resolver)?;
+      decode_unique_json(&plaintext).map_err(|_| JweError::InvalidPayloadJson)
+    }`);
   files.set(execute, "pub(crate) fn decrypt_jwe" + params + " { decrypt_compact_jwe_bytes_core(compact_jwe, policy, key_resolver) }");
   files.set(path, `pub struct P256EcdhEsJweKeyResolver<'a> { recipient_private_key: &'a [u8], }
     impl<'a> P256EcdhEsJweKeyResolver<'a> {
@@ -291,6 +306,10 @@ message JoseJweDecryptWithProviderRequest {
     }`);
   assert.deepEqual(nativeDiagnostics(files), []);
   for (const [target, from, to] of [
+    [schema, "#decrypt_compact_jwe_json", "#other"],
+    [adapter, "decode_unique_json(&plaintext)", "decode_unique_json(&other)"],
+    [adapter, "policy, key_resolver)?", "default_policy, key_resolver)?"],
+    [decoder, "reject_duplicate_json_members(bytes)?;", ""],
     [schema, "#P256", "#P384"],
     [schema, "optional uint64", "bytes"],
     [schema, "3012", "3011"],
@@ -483,6 +502,62 @@ test("native operation proofs require a unique schema binding and exact compiled
   ]) {
     const changed = new Map(files);
     changed.set(target, files.get(target).replace(before, after));
+    assert.ok(nativeDiagnostics(changed).length, after);
+  }
+});
+
+test("application JSON encryption retains duplicate checks, byte budgets and provider dispatch", () => {
+  const files = nativeFixture();
+  const path = "crates/jose/src/jwe/encrypt.rs";
+  const key = "crates/jose/src/jwe/encrypt/key_management.rs";
+  const execute = "crates/jose/src/operation_contract/jwe/execute.rs";
+  files.set("crates/proto/src/generated/contract_values.rs", source.slice(0, source.indexOf("pub enum")) +
+    "pub const NATIVE_ABI_VERSION: u32 = 1;\n");
+  files.set(schema, files.get(schema) + `
+    // Rust adapter: jwe/encrypt.rs#encrypt_compact_jwe_bytes
+    // Rust adapter: jwe/encrypt.rs#encrypt_compact_jwe_json
+    JoseJweEncryptWithProviderRequest jwe_encrypt_with_provider = 3011;
+// Rust capability: jwe/encrypt/key_management.rs#JweContentEncryptionKeyEncryptor
+message JoseJweEncryptWithProviderRequest {
+  JoseJweEncryptRequest parameters = 1;
+  optional uint64 provider_handle = 2;
+}
+`);
+  files.set(key, `pub trait JweContentEncryptionKeyEncryptor {
+    fn prepare_content_encryption_key(&mut self, request: &CompactJweEncryptRequest<'_>,)
+      -> Result<PreparedJweEncryptionKey, JweError>;
+  }`);
+  const signature = `<R: SecureRandom + ?Sized>(request: &CompactJweEncryptRequest<'_>,
+    key_encryptor: &mut dyn JweContentEncryptionKeyEncryptor, rng: &mut R,) -> Result<String, JweError>`;
+  files.set(execute, `pub(crate) fn encrypt_jwe${signature} { encrypt_compact_jwe_bytes_core(request, key_encryptor, rng) }`);
+  files.set(path, `use serde::Serialize;
+    pub fn encrypt_compact_jwe_bytes${signature} {
+      crate::operation_contract::jwe::encrypt_jwe(request, key_encryptor, rng)
+    }
+    pub fn encrypt_compact_jwe_json<T: Serialize, R: SecureRandom + ?Sized>(
+      payload: &T, enc: JweContentEncryptionAlgorithm, key_encryptor: &mut dyn JweContentEncryptionKeyEncryptor,
+      rng: &mut R,
+    ) -> Result<String, JweError> {
+      let plaintext = crate::serialize_bounded::encode(
+        payload, MAX_DECOMPRESSED_JWE_BYTES, JweError::InputTooLarge, JweError::InvalidPayloadJson,
+      )?;
+      crate::reject_duplicate_json_members::reject_duplicate_json_members(&plaintext)
+        .map_err(|_| JweError::InvalidPayloadJson)?;
+      crate::operation_contract::jwe::encrypt_jwe(
+        &CompactJweEncryptRequest::new(&plaintext, enc), key_encryptor, rng,
+      )
+    }`);
+  assert.deepEqual(nativeDiagnostics(files), []);
+  for (const [before, after] of [
+    ["MAX_DECOMPRESSED_JWE_BYTES", "usize::MAX"],
+    ["&plaintext)", "&other)"],
+    ["new(&plaintext, enc)", "new(&other, enc)"],
+    ["key_encryptor, rng,", "key_encryptor, other,"],
+    ["serialize_bounded", "unchecked"],
+    ["use serde::Serialize;", "use serde::Serialize; use serde_json;"],
+  ]) {
+    const changed = new Map(files);
+    changed.set(path, files.get(path).replace(before, after));
     assert.ok(nativeDiagnostics(changed).length, after);
   }
 });
