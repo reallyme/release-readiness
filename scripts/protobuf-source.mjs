@@ -628,6 +628,40 @@ function internalPolicyObject(tokens, start) {
   return false;
 }
 
+// A sealed JVM exception hierarchy is a local projection of SDK error
+// discriminators. Require a closed constructor, fixed messages and no
+// independent branch parameter that could disagree with the reason.
+function kotlinJoseExceptions(tokens, codes, rejectAt) {
+  const variants = [
+    ["JoseFailure", "JOSE_FAILURE", "JOSE operation failed"],
+    ["InvalidInput", "INVALID_INPUT", "invalid input"],
+    ["NativeProviderFailure", "PROVIDER_FAILURE", "native provider failure"],
+    ["MalformedProviderResponse", "MALFORMED_PROVIDER_RESPONSE", "malformed provider response"],
+  ];
+  const declarations = [];
+  for (const [name, suffix, message] of variants) {
+    const code = "JOSE_SDK_ERROR_CODE_" + suffix;
+    if (!codes.has(code)) return undefined;
+    const operation = suffix === "JOSE_FAILURE";
+    declarations.push("public class " + name + (operation ? "(public val reason: ReallyMeJoseErrorReason)" : "") +
+      " : ReallyMeJoseException(" + JSON.stringify(message) + ", JoseSdkErrorCode." + code + ")" +
+      (operation ? " { public val branch: ReallyMeJoseErrorBranch get() = reason.branch }" : ""));
+  }
+  const expected = tokenize("package me.really.jose import me.really.jose.v1.JoseSdkErrorCode " +
+    "internal typealias ReallyMeJoseExceptionBase = RuntimeException " +
+    "public sealed class ReallyMeJoseException private constructor(message: String, public val code: JoseSdkErrorCode) " +
+    ": ReallyMeJoseExceptionBase(message) { " + declarations.join(" ") + " }", "kt", rejectAt);
+  const allowed = new Set();
+  let j = 0;
+  for (const [i, token] of tokens.entries()) {
+    if (token.value === "," && tokens[i + 1]?.value === ")") continue;
+    const next = expected[j++];
+    if (next?.value !== token.value || next.literal !== token.literal || next.quote !== token.quote) return undefined;
+    if (token.value === "class" || token.value === "constructor") allowed.add(i);
+  }
+  return j === expected.length ? allowed : undefined;
+}
+
 function checkSource(path, tokens, language, contract, rejectAt, generatedModule) {
   const { names, operations, shapes } = contract;
   checkRecordShapes(tokens, shapes, rejectAt);
@@ -644,7 +678,9 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
   let override = false;
   let pendingScope;
   let parens = 0;
-  const projected = rust ? contract.joseRust.get(path) : undefined;
+  const projected = kotlin && path === "packages/kotlin/src/main/kotlin/me/really/jose/Errors.kt"
+    ? kotlinJoseExceptions(tokens, contract.joseSdkCodes, rejectAt)
+    : rust ? contract.joseRust.get(path) : undefined;
   const fuzzUse = rust ? fuzzJsonUse(path, tokens, contract.fuzzManifest) : undefined;
   const primitives = rust ? codecPrimitives(path, tokens, contract, (code) => tokenize(code, "rs", rejectAt), rejectAt) : undefined;
   // An extern ABI determines calling convention, not visibility. A private
@@ -761,7 +797,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
     if (kotlinDeclaration) {
       const local = scopes.includes("block") || scopes.includes("private");
       if (!local && !restricted && !override && parens === 0 && !(value === "object" && after === ":") &&
-          !kotlinAllowed?.has(i)) {
+          !projected?.has(i) && !kotlinAllowed?.has(i)) {
         rejectAt(line, "handwritten public API");
       }
       if (value === "fun") pendingScope = "block";
@@ -793,7 +829,7 @@ export function assertProtobufSources({ trackedFiles, readText, fail: report }) 
   };
   const schemas = [...trackedFiles].filter((path) => path.endsWith(".proto"));
   if (schemas.length === 0) return;
-  const contract = { names: new Set(), operations: new Set(), shapes: new Set(), fieldsByName: new Set(), native: new Map() };
+  const contract = { joseSdkCodes: new Set(), names: new Set(), operations: new Set(), shapes: new Set(), fieldsByName: new Set(), native: new Map() };
   if (trackedFiles.has("fuzz/Cargo.toml")) contract.fuzzManifest = readText("fuzz/Cargo.toml");
   contract.nextApplications = nextApplications(trackedFiles, readText);
   contract.checks = { generated: new Map(), sources: new Map() };
@@ -893,7 +929,19 @@ export function assertProtobufSources({ trackedFiles, readText, fail: report }) 
       rejectAt(1, "invalid or oversized source");
     }
     if (path.endsWith(".proto")) {
-      addSchema(tokenize(source, "proto", rejectAt), contract);
+      const schemaTokens = tokenize(source, "proto", rejectAt);
+      addSchema(schemaTokens, contract);
+      if (path === "crates/proto/proto/reallyme/jose/v1/jose.proto") {
+        const start = schemaTokens.findIndex(({ value }, i) => value === "enum" &&
+          schemaTokens[i + 1]?.value === "JoseSdkErrorCode" && schemaTokens[i + 2]?.value === "{");
+        if (start >= 0) {
+          for (let i = start + 3; i < schemaTokens.length && schemaTokens[i].value !== "}"; i++) {
+            if (schemaTokens[i + 1]?.value === "=" && /^[1-9]$/u.test(schemaTokens[i + 2]?.value)) {
+              contract.joseSdkCodes.add(schemaTokens[i].value);
+            }
+          }
+        }
+      }
       continue;
     }
     const language = posix.extname(path).slice(1).toLowerCase();

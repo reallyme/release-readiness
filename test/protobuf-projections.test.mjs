@@ -285,3 +285,45 @@ test("borrowed ECDH capabilities require private storage, exact construction and
     assert.ok(nativeDiagnostics(changed).length, from);
   }
 });
+
+test("sealed Kotlin exceptions require schema codes, fixed messages and a reason-derived branch", () => {
+  const files = fixture();
+  const path = "packages/kotlin/src/main/kotlin/me/really/jose/Errors.kt";
+  files.set(schema, `enum JoseSdkErrorCode {
+    JOSE_SDK_ERROR_CODE_INVALID_INPUT = 100;
+    JOSE_SDK_ERROR_CODE_PROVIDER_FAILURE = 210;
+    JOSE_SDK_ERROR_CODE_MALFORMED_PROVIDER_RESPONSE = 220;
+    JOSE_SDK_ERROR_CODE_JOSE_FAILURE = 400;
+  }`);
+  files.set(path, `package me.really.jose
+    import me.really.jose.v1.JoseSdkErrorCode
+    internal typealias ReallyMeJoseExceptionBase = RuntimeException
+    public sealed class ReallyMeJoseException private constructor(message: String, public val code: JoseSdkErrorCode,) :
+      ReallyMeJoseExceptionBase(message) {
+        public class JoseFailure(public val reason: ReallyMeJoseErrorReason) :
+          ReallyMeJoseException("JOSE operation failed", JoseSdkErrorCode.JOSE_SDK_ERROR_CODE_JOSE_FAILURE) {
+            public val branch: ReallyMeJoseErrorBranch get() = reason.branch
+        }
+        public class InvalidInput : ReallyMeJoseException("invalid input", JoseSdkErrorCode.JOSE_SDK_ERROR_CODE_INVALID_INPUT)
+        public class NativeProviderFailure :
+          ReallyMeJoseException("native provider failure", JoseSdkErrorCode.JOSE_SDK_ERROR_CODE_PROVIDER_FAILURE)
+        public class MalformedProviderResponse :
+          ReallyMeJoseException("malformed provider response", JoseSdkErrorCode.JOSE_SDK_ERROR_CODE_MALFORMED_PROVIDER_RESPONSE,)
+    }`);
+  files.delete(inventory);
+  files.delete(output);
+  assert.deepEqual(diagnostics(files), []);
+  for (const [target, from, to] of [
+    [schema, " = 220;", " = 0;"],
+    [schema, "JOSE_SDK_ERROR_CODE_JOSE_FAILURE", "// JOSE_SDK_ERROR_CODE_JOSE_FAILURE"],
+    [path, "private constructor", "protected constructor"],
+    [path, "reason.branch", "ReallyMeJoseErrorBranch.PRIMITIVE"],
+    [path, "MalformedProviderResponse", "MalformedProviderResponse(val raw: String)"],
+    [path, "invalid input", "invalid input $payload"],
+    [path, "CODE_INVALID_INPUT", "CODE_PROVIDER_FAILURE"],
+  ]) {
+    const changed = new Map(files);
+    changed.set(target, files.get(target).replace(from, to));
+    assert.ok(diagnostics(changed).length, from);
+  }
+});
