@@ -1037,6 +1037,21 @@ export function privateCryptoHelpers({ trackedFiles, generated, readText, isVeri
   return allowed;
 }
 
+function sameModuleCallArities(tokens, declIndex, name) {
+  const arities = new Set();
+  for (let i = 0; i < tokens.length; i++) {
+    if (i === declIndex || tokens[i].value !== name) continue;
+    if (tokens[i - 1]?.value === "." || tokens[i - 1]?.value === "function" ||
+        tokens[i - 1]?.value === "const" || tokens[i - 1]?.value === "let" ||
+        tokens[i - 1]?.value === "var") continue;
+    if (tokens[i + 1]?.value === "(") {
+      const args = countCallArgs(tokens, i + 1);
+      if (args !== undefined) arities.add(args);
+    }
+  }
+  return arities;
+}
+
 export function privateCryptoHelperExport(tokens, i, entry, operations) {
   if (!entry) return false;
   if (entry.kind === "packagePrivate") {
@@ -1046,7 +1061,8 @@ export function privateCryptoHelperExport(tokens, i, entry, operations) {
       const nameIndex = next === "function" ? i + 2 : i + 3;
       const name = tokens[nameIndex]?.value;
       if (!/^[A-Za-z_$][\w$]*$/u.test(name ?? "") || operations.has(name.replaceAll("_", "").toLowerCase())) return false;
-      if (!usage?.imported.has(name)) return false;
+      const selfCalls = sameModuleCallArities(tokens, nameIndex, name);
+      if (!usage?.imported.has(name) && selfCalls.size === 0) return false;
       let cursor = nameIndex + 1;
       if (tokens[cursor]?.value === "<") {
         let angle = 1;
@@ -1060,8 +1076,8 @@ export function privateCryptoHelperExport(tokens, i, entry, operations) {
       }
       const parsed = parseTsParamList(tokens, cursor, { requireTypes: true });
       if (!parsed) return false;
-      const called = usage.arities.get(name);
-      if (called && [...called].some((n) => n < parsed.minArgs || n > parsed.maxArgs)) return false;
+      const called = new Set([...(usage?.arities.get(name) ?? []), ...selfCalls]);
+      if (called.size > 0 && [...called].some((n) => n < parsed.minArgs || n > parsed.maxArgs)) return false;
       // Require explicit return type (`: ...`) before `{` and reject `any`.
       cursor = parsed.closeParen + 1;
       if (tokens[cursor]?.value !== ":") return false;
@@ -1080,7 +1096,8 @@ export function privateCryptoHelperExport(tokens, i, entry, operations) {
     if (next === "const") {
       const name = tokens[i + 2]?.value;
       if (!/^[A-Za-z_$][\w$]*$/u.test(name ?? "") || operations.has(name.replaceAll("_", "").toLowerCase())) return false;
-      if (!usage?.imported.has(name)) return false;
+      const selfCalls = sameModuleCallArities(tokens, i + 2, name);
+      if (!usage?.imported.has(name) && selfCalls.size === 0) return false;
       let depth = 0;
       let angleDepth = 0;
       let assignIndex = -1;
@@ -1117,8 +1134,8 @@ export function privateCryptoHelperExport(tokens, i, entry, operations) {
             const openParen = tokens[rhsStart]?.value === "async" ? rhsStart + 1 : rhsStart;
             const parsed = parseTsParamList(tokens, openParen, { requireTypes: !hasTypeofContract });
             if (!parsed) return false;
-            const called = usage.arities.get(name);
-            if (called && [...called].some((n) => n < parsed.minArgs || n > parsed.maxArgs)) return false;
+            const called = new Set([...(usage?.arities.get(name) ?? []), ...selfCalls]);
+            if (called.size > 0 && [...called].some((n) => n < parsed.minArgs || n > parsed.maxArgs)) return false;
             if (!hasTypeofContract) {
               // Require explicit return type (`: ...`) between `)` and `=>`, and no `any`.
               if (tokens[parsed.closeParen + 1]?.value !== ":") return false;
