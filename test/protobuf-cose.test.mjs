@@ -368,3 +368,41 @@ test("policy owners may expose exactly the generated policy and checked iterator
     assert.throws(() => check(files), /handwritten public API/u);
   }
 });
+
+test("capability ports bind calls to fields, matching results and fail-closed defaults", () => {
+  function providerFixture(change = () => {}) {
+    const data = fixture();
+    data.inputs.set(schema, data.inputs.get(schema) +
+      "\nmessage CoseProviderCallRequest {\n    Request verify = 102;\n}\n" +
+      "message CoseProviderCallResult {\n    Result verify = 102;\n}\n" +
+      "// Rust port: operation_contract/providers.rs#OperationProviders\n" +
+      "// Rust port method: operation_contract/providers.rs#OperationProviders.verification_key => CoseProviderCallRequest.verify\n" +
+      "// Rust callbacks: operation_contract/providers.rs#OperationProviders\n" +
+      "//   verification_key(_handle: u64) -> Result<&dyn VerificationKey, ContainerError>\n");
+    data.outputs.set(root + "callback_operation_providers.rs", header +
+      "type CheckOperationProvidersVerificationKey = for<'a> fn(&'a dyn OperationProviders, u64) -> Result<&'a dyn VerificationKey, ContainerError>; " +
+      "const _: CheckOperationProvidersVerificationKey = |provider, handle| { provider.verification_key(handle) };");
+    change(data);
+    const files = candidate(data);
+    files.set(path, 'include!("../generated_contract/callback_operation_providers.rs"); pub trait OperationProviders { ' +
+      "fn verification_key(&self, _handle: u64) -> Result<&dyn VerificationKey, ContainerError> { Err(ContainerErrorReason::Provider.into()) } }");
+    return files;
+  }
+  const path = "crates/cose/src/operation_contract/providers.rs";
+  check(providerFixture());
+  for (const [from, to] of [["u64", "u32"], ["fn verification_key", "fn hidden(); fn verification_key"],
+    ["Err(ContainerErrorReason::Provider.into())", "Ok(&fallback)"], ["include!", "#[cfg(test)] include!"]]) {
+    const files = providerFixture();
+    files.set(path, files.get(path).replace(from, to));
+    assert.throws(() => check(files), /invalid COSE provider/u);
+  }
+  for (const [key, from, to] of [[schema, "Result verify = 102", "Result verify = 103"],
+    [schema, "CoseProviderCallRequest.verify", "CoseProviderCallRequest.sign"],
+    [root + "callback_operation_providers.rs", "verification_key(handle)", "verification_key(other)"]]) {
+    const files = providerFixture(({ inputs, outputs }) => {
+      const map = key === schema ? inputs : outputs;
+      map.set(key, map.get(key).replace(from, to));
+    });
+    assert.throws(() => check(files), /invalid COSE provider/u);
+  }
+});
