@@ -426,23 +426,43 @@ function launcher(tokens, index) {
       "public final class ConsumerR8RuntimeActivity extends Activity {";
 }
 
+const RUST_EXPORT_ATTRS = new Set(["no_mangle", "export_name", "wasm_bindgen", "link_name"]);
+
 function hasRestrictedRustVisibility(tokens, fnIndex) {
   let k = fnIndex - 1;
   while (k >= 0 && ["const", "async", "unsafe"].includes(tokens[k].value)) k--;
-  if (tokens[k]?.value !== ")") return false;
-  let open = k - 1;
-  while (open >= 0 && tokens[open].value !== "(") {
-    if ([";", "{", "}", ")"].includes(tokens[open].value)) return false;
-    open--;
+  if (tokens[k]?.value === "pub") return false;
+  if (tokens[k]?.value === ")") {
+    let open = k - 1;
+    while (open >= 0 && tokens[open].value !== "(") {
+      if ([";", "{", "}", ")"].includes(tokens[open].value)) return false;
+      open--;
+    }
+    if (open < 1 || tokens[open]?.value !== "(" || tokens[open - 1]?.value !== "pub") return false;
+    const inner = tokens.slice(open + 1, k).map((token) => token.value);
+    if (inner.length === 1) {
+      if (!["crate", "super", "self"].includes(inner[0])) return false;
+    } else {
+      if (inner.length < 2 || inner[0] !== "in" || !["crate", "super", "self"].includes(inner[1])) return false;
+      for (let idx = 2; idx < inner.length; idx += 3) {
+        if (inner[idx] !== ":" || inner[idx + 1] !== ":" || !/^[A-Za-z_]\w*$/u.test(inner[idx + 2] ?? "")) return false;
+      }
+    }
+    k = open - 2;
   }
-  if (open < 1 || tokens[open]?.value !== "(" || tokens[open - 1]?.value !== "pub") return false;
-  const inner = tokens.slice(open + 1, k).map((token) => token.value);
-  if (inner.length === 1) return ["crate", "super", "self"].includes(inner[0]);
-  if (inner.length < 2 || inner[0] !== "in" || !["crate", "super", "self"].includes(inner[1])) return false;
-  for (let idx = 2; idx < inner.length; idx += 3) {
-    if (inner[idx] !== ":" || inner[idx + 1] !== ":" || !/^[A-Za-z_]\w*$/u.test(inner[idx + 2] ?? "")) return false;
+  while (k >= 0 && tokens[k].value === "]") {
+    let depth = 1;
+    let open = k - 1;
+    while (open >= 0 && depth > 0) {
+      if (tokens[open].value === "]") depth++;
+      else if (tokens[open].value === "[") depth--;
+      else if (RUST_EXPORT_ATTRS.has(tokens[open].value)) return false;
+      open--;
+    }
+    if (depth !== 0 || open < 0 || tokens[open].value !== "#") return false;
+    k = open - 1;
   }
-  return true;
+  return k < 0 || tokens[k].value === ";" || tokens[k].value === "}";
 }
 
 function checkSource(path, tokens, language, contract, rejectAt, generatedModule) {

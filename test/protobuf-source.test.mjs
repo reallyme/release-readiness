@@ -1108,6 +1108,9 @@ export const ReallyMeP521Ecdsa: PrimeSignature = {
 
 test("restricted Rust visibility with qualifiers is recognized for RPC-named helpers while public and extern remain rejected", () => {
   for (const allowed of [
+    "fn send_funds() {}",
+    "unsafe fn send_funds() {}",
+    "#[inline] fn send_funds() {}",
     "pub(crate) fn send_funds() {}",
     "pub(crate) unsafe fn send_funds() {}",
     "pub(super) unsafe fn send_funds() {}",
@@ -1120,9 +1123,12 @@ test("restricted Rust visibility with qualifiers is recognized for RPC-named hel
   for (const rejected of [
     "pub fn send_funds() {}",
     "pub unsafe fn send_funds() {}",
+    'extern "C" fn send_funds() {}',
     'pub(super) extern "C" fn send_funds() {}',
+    "#[no_mangle] fn send_funds() {}",
+    '#[unsafe(export_name = "send_funds")] unsafe fn send_funds() {}',
     '#[no_mangle] pub(super) extern "C" fn send_funds() {}',
-    "fn send_funds() {}",
+    "pub trait Api { fn send_funds(&self); }",
   ]) {
     assert.throws(
       () => check([["crates/ffi/src/signature_buffers.rs", rejected]]),
