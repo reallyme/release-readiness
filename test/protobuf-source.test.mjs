@@ -1105,3 +1105,29 @@ export const ReallyMeP521Ecdsa: PrimeSignature = {
     assert.throws(() => check(files), /handwritten JSON/u);
   }
 });
+
+test("restricted Rust visibility with qualifiers is recognized for RPC-named helpers while public and extern remain rejected", () => {
+  for (const allowed of [
+    "pub(crate) fn send_funds() {}",
+    "pub(crate) unsafe fn send_funds() {}",
+    "pub(super) unsafe fn send_funds() {}",
+    "pub(self) const unsafe fn send_funds() {}",
+    "pub(in crate::internal) async fn send_funds() {}",
+    "pub(in super::buffers) unsafe fn send_funds() {}",
+  ]) {
+    check([["crates/ffi/src/signature_buffers.rs", allowed]]);
+  }
+  for (const rejected of [
+    "pub fn send_funds() {}",
+    "pub unsafe fn send_funds() {}",
+    'pub(super) extern "C" fn send_funds() {}',
+    '#[no_mangle] pub(super) extern "C" fn send_funds() {}',
+    "fn send_funds() {}",
+  ]) {
+    assert.throws(
+      () => check([["crates/ffi/src/signature_buffers.rs", rejected]]),
+      /handwritten public API|parallel protobuf operation/u,
+      rejected,
+    );
+  }
+});

@@ -426,6 +426,25 @@ function launcher(tokens, index) {
       "public final class ConsumerR8RuntimeActivity extends Activity {";
 }
 
+function hasRestrictedRustVisibility(tokens, fnIndex) {
+  let k = fnIndex - 1;
+  while (k >= 0 && ["const", "async", "unsafe"].includes(tokens[k].value)) k--;
+  if (tokens[k]?.value !== ")") return false;
+  let open = k - 1;
+  while (open >= 0 && tokens[open].value !== "(") {
+    if ([";", "{", "}", ")"].includes(tokens[open].value)) return false;
+    open--;
+  }
+  if (open < 1 || tokens[open]?.value !== "(" || tokens[open - 1]?.value !== "pub") return false;
+  const inner = tokens.slice(open + 1, k).map((token) => token.value);
+  if (inner.length === 1) return ["crate", "super", "self"].includes(inner[0]);
+  if (inner.length < 2 || inner[0] !== "in" || !["crate", "super", "self"].includes(inner[1])) return false;
+  for (let idx = 2; idx < inner.length; idx += 3) {
+    if (inner[idx] !== ":" || inner[idx + 1] !== ":" || !/^[A-Za-z_]\w*$/u.test(inner[idx + 2] ?? "")) return false;
+  }
+  return true;
+}
+
 function checkSource(path, tokens, language, contract, rejectAt, generatedModule) {
   const { names, operations, shapes } = contract;
   checkRecordShapes(tokens, shapes, rejectAt);
@@ -555,7 +574,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
     }
     if (["fn", "func", "fun", "function"].includes(value) && after &&
         !bindings?.has(i) && operations.has(nameKey(after)) && !override && !scopes.length && !restricted &&
-        !(rust && tokens[i - 3]?.value === "crate")) {
+        !(rust && hasRestrictedRustVisibility(tokens, i))) {
       rejectAt(line, "parallel protobuf operation");
     }
   }
