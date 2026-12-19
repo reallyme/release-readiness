@@ -868,43 +868,7 @@ export function joseRustBindings(files, generated, native, readText, lex, reject
       allow(owner, index + 1);
     }
   }
-  // These process-local capabilities borrow one key. Only the private
-  // single-field wrapper and its constructor qualify, and only when the
-  // implementation delegates every operation to the matching curve.
-  const keyFile = "jwe/encrypt/key_management.rs";
-  const keyPath = "crates/jose/src/" + keyFile;
-  for (const curve of ["P256", "P384", "P521"]) {
-    const prefix = curve.toLowerCase();
-    const guard = curve === "P256" ? "" : '#[cfg(feature = "native")] ';
-    const backend = "reallyme_crypto::" + prefix + "::";
-    const agree = backend + "derive_" + prefix + "_shared_secret";
-    for (const role of ["Encryptor", "Resolver"]) {
-      const name = curve + "EcdhEsJweKey" + role;
-      const annotation = "\n// Rust capability: " + keyFile + "#" + name + "\n";
-      if (!source.includes(annotation)) continue;
-      const encrypt = role === "Encryptor";
-      const field = encrypt ? "recipient_public_key_sec1" : "recipient_private_key";
-      const wrapper = guard + "pub struct " + name + "<'a> { " + field + ": &'a [u8], }";
-      const constructor = guard + "impl<'a> " + name + "<'a> { #[must_use] pub const fn new(" +
-        field + ": &'a [u8]) -> Self { Self { " + field + ", } } }";
-      const method = encrypt
-        ? "fn prepare_content_encryption_key(&mut self, request: &CompactJweEncryptRequest<'_>,) " +
-          "-> Result<PreparedJweEncryptionKey, JweError> { prepare_ecdh_es_cek(request, self." + field +
-          ", " + backend + "generate_" + prefix + "_keypair(), " + agree + ", " + prefix + "_epk_from_sec1_public_key,) }"
-        : "fn resolve_content_encryption_key(&self, header: &CompactJweProtectedHeader, encrypted_key: &[u8],) " +
-          "-> Result<Zeroizing<Vec<u8>>, JweError> { resolve_ecdh_es_cek(header, encrypted_key, self." +
-          field + ", " + prefix + "_public_key_from_jwk, " + agree + ",) }";
-      const implementation = guard + "impl JweContentEncryptionKey" + role + " for " + name + "<'_> { " + method + " }";
-      const declarations = [wrapper, constructor, implementation];
-      const indices = declarations.map(declaration => unique(keyPath, declaration));
-      if (indices.some(index => index === undefined)) continue;
-      for (const i of [0, 1]) {
-        for (const [offset, token] of lex(declarations[i]).entries()) {
-          if (["pub", "struct"].includes(token.value)) allow(keyPath, indices[i] + offset);
-        }
-      }
-    }
-  }
+  bindJweCapabilities(source, unique, allow, lex);
   // Generic wire adapters are only valid for the sealed set of generated
   // messages. In particular, Serialize + Message alone is insufficient.
   const wire = "crates/jose/src/wire.rs";
@@ -962,4 +926,111 @@ export function joseRustBindings(files, generated, native, readText, lex, reject
     }`);
   }
   return bindings;
+}
+
+function bindJweCapabilities(source, unique, allow, lex) {
+  // Capabilities remain process-local. Match annotations only on the
+  // corresponding provider request, with its typed handle and operation.
+  // Block comments can contain decoy annotation lines. This schema
+  // uses line comments exclusively for all binding declarations.
+  if (source.includes("/*")) return;
+  const lines = source.split("\n");
+  function annotationsBefore(item, prefix) {
+    const found = new Set();
+    const index = lines.indexOf(item);
+    if (index < 0 || index !== lines.lastIndexOf(item)) return found;
+    for (let i = index - 1; i >= 0 && lines[i].startsWith(prefix); i--) {
+      found.add(lines[i].slice(prefix.length));
+    }
+    return found;
+  }
+  const keyFile = "jwe/encrypt/key_management.rs";
+  const methods = {
+    Encryptor: "fn prepare_content_encryption_key(&mut self, request: &CompactJweEncryptRequest<'_>,) " +
+      "-> Result<PreparedJweEncryptionKey, JweError>",
+    Resolver: "fn resolve_content_encryption_key(&self, header: &CompactJweProtectedHeader, encrypted_key: &[u8],) " +
+      "-> Result<Zeroizing<Vec<u8>>, JweError>",
+  };
+  for (const role of ["Encryptor", "Resolver"]) {
+    const encrypt = role === "Encryptor";
+    const verb = encrypt ? "encrypt" : "decrypt";
+    const request = "JoseJwe" + (encrypt ? "Encrypt" : "Decrypt") + "WithProviderRequest";
+    const start = source.indexOf("\nmessage " + request + " {\n");
+    const end = source.indexOf("\n}", start);
+    if (start < 0 || end < 0) continue;
+    const fields = source.slice(start, end).split("\n").slice(2)
+      .filter(line => line.trim() && !line.trim().startsWith("//")).map(line => line.trim());
+    const expected = encrypt
+      ? ["JoseJweEncryptRequest parameters = 1;", "optional uint64 provider_handle = 2;"]
+      : ["string compact = 1;", "JoseJwePolicy policy = 2;", "optional uint64 provider_handle = 3;"];
+    if (fields.length !== expected.length || fields.some((field, i) => field !== expected[i])) continue;
+    const capabilities = annotationsBefore("message " + request + " {", "// Rust capability: ");
+    const adapterFile = "jwe/" + verb + ".rs";
+    const file = encrypt ? keyFile : adapterFile;
+    const trait = "JweContentEncryptionKey" + role;
+    const traitPath = "crates/jose/src/" + file;
+    const signature = methods[role];
+    const definition = unique(traitPath, "pub trait " + trait + " { " + signature + "; }");
+    if (definition === undefined || !capabilities.has(file + "#" + trait)) continue;
+    allow(traitPath, definition);
+    allow(traitPath, definition + 1);
+
+    // The public byte adapter must forward every argument, in order,
+    // to the same execution signature as the protobuf implementation.
+    const name = verb + "_compact_jwe_bytes";
+    const operation = verb + "_jwe";
+    const params = encrypt
+      ? "<R: SecureRandom + ?Sized>(request: &CompactJweEncryptRequest<'_>, key_encryptor: &mut dyn " +
+        trait + ", rng: &mut R,) -> Result<String, JweError>"
+      : "(compact_jwe: &str, policy: &CompactJwePolicy<'_>, key_resolver: &dyn " + trait +
+        ",) -> Result<Zeroizing<Vec<u8>>, JweError>";
+    const args = encrypt ? "(request, key_encryptor, rng)" : "(compact_jwe, policy, key_resolver)";
+    const entry = "pub(crate) fn " + operation + params + " { " + name + "_core" + args + " }";
+    const adapter = "pub fn " + name + params + " { crate::operation_contract::jwe::" + operation + args + " }";
+    const path = "crates/jose/src/" + adapterFile;
+    const index = unique(path, adapter);
+    const route = "    " + request + " jwe_" + verb + "_with_provider = " + (encrypt ? "3011" : "3012") + ";";
+    const adapters = annotationsBefore(route, "    // Rust adapter: ");
+    if (index !== undefined && adapters.has(adapterFile + "#" + name) &&
+        unique("crates/jose/src/operation_contract/jwe/execute.rs", entry) !== undefined) allow(path, index);
+
+    for (const curve of ["Direct", "P256", "P384", "P521"]) {
+      const direct = curve === "Direct";
+      const module = direct ? file : keyFile;
+      const keyPath = "crates/jose/src/" + module;
+      const provider = curve + (direct ? "" : "EcdhEs") + "JweKey" + role;
+      if (!capabilities.has(module + "#" + provider)) continue;
+      const guard = direct || curve === "P256" ? "" : '#[cfg(feature = "native")] ';
+      const field = direct ? "key" : encrypt ? "recipient_public_key_sec1" : "recipient_private_key";
+      const wrapper = guard + "pub struct " + provider + "<'a> { " + field + ": &'a [u8], }";
+      const constructor = guard + "impl<'a> " + provider + "<'a> { #[must_use] pub const fn new(" +
+        field + ": &'a [u8]) -> Self { Self { " + field + (direct ? "" : ",") + " } } }";
+      const prefix = curve.toLowerCase();
+      const backend = "reallyme_crypto::" + prefix + "::";
+      const agree = backend + "derive_" + prefix + "_shared_secret";
+      let body;
+      if (direct) {
+        body = encrypt
+          ? "validate_content_encryption_key_length(request.enc(), self.key.len())?; " +
+            "Ok(PreparedJweEncryptionKey { alg: JweKeyManagementAlgorithm::Direct, cek: Zeroizing::new(self.key.to_vec()), " +
+            "encrypted_key: Vec::new(), epk: None, })"
+          : "validate_resolver_key_management(JweKeyManagementAlgorithm::Direct, header.alg, encrypted_key.len(),)?; " +
+            "validate_content_encryption_key_length(header.enc, self.key.len())?; Ok(Zeroizing::new(self.key.to_vec()))";
+      } else {
+        body = encrypt
+          ? "prepare_ecdh_es_cek(request, self." + field + ", " + backend + "generate_" + prefix + "_keypair(), " +
+            agree + ", " + prefix + "_epk_from_sec1_public_key,)"
+          : "resolve_ecdh_es_cek(header, encrypted_key, self." + field + ", " + prefix + "_public_key_from_jwk, " + agree + ",)";
+      }
+      const implementation = guard + "impl " + trait + " for " + provider + "<'_> { " + signature + " { " + body + " } }";
+      const declarations = [wrapper, constructor, implementation];
+      const indices = declarations.map(declaration => unique(keyPath, declaration));
+      if (indices.some(index => index === undefined)) continue;
+      for (const i of [0, 1]) {
+        for (const [offset, token] of lex(declarations[i]).entries()) {
+          if (["pub", "struct"].includes(token.value)) allow(keyPath, indices[i] + offset);
+        }
+      }
+    }
+  }
 }

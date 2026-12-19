@@ -257,7 +257,25 @@ test("borrowed ECDH capabilities require private storage, exact construction and
   files.set(values, source.slice(0, source.indexOf("pub enum")) + "pub const NATIVE_ABI_VERSION: u32 = 1;\n");
   const file = "jwe/encrypt/key_management.rs";
   const path = "crates/jose/src/" + file;
-  files.set(schema, files.get(schema) + "// Rust capability: " + file + "#P256EcdhEsJweKeyResolver\n");
+  files.set(schema, files.get(schema) + `
+    // Rust adapter: jwe/decrypt.rs#decrypt_compact_jwe_bytes
+    JoseJweDecryptWithProviderRequest jwe_decrypt_with_provider = 3012;
+// Rust capability: jwe/decrypt.rs#JweContentEncryptionKeyResolver
+// Rust capability: ${file}#P256EcdhEsJweKeyResolver
+message JoseJweDecryptWithProviderRequest {
+  string compact = 1;
+  JoseJwePolicy policy = 2;
+  optional uint64 provider_handle = 3;
+}
+`);
+  const adapter = "crates/jose/src/jwe/decrypt.rs";
+  const execute = "crates/jose/src/operation_contract/jwe/execute.rs";
+  const params = "(compact_jwe: &str, policy: &CompactJwePolicy<'_>, key_resolver: &dyn JweContentEncryptionKeyResolver,) " +
+    "-> Result<Zeroizing<Vec<u8>>, JweError>";
+  files.set(adapter, "pub trait JweContentEncryptionKeyResolver { fn resolve_content_encryption_key(" +
+    "&self, header: &CompactJweProtectedHeader, encrypted_key: &[u8],) -> Result<Zeroizing<Vec<u8>>, JweError>; } " +
+    "pub fn decrypt_compact_jwe_bytes" + params + " { crate::operation_contract::jwe::decrypt_jwe(compact_jwe, policy, key_resolver) }");
+  files.set(execute, "pub(crate) fn decrypt_jwe" + params + " { decrypt_compact_jwe_bytes_core(compact_jwe, policy, key_resolver) }");
   files.set(path, `pub struct P256EcdhEsJweKeyResolver<'a> { recipient_private_key: &'a [u8], }
     impl<'a> P256EcdhEsJweKeyResolver<'a> {
       #[must_use] pub const fn new(recipient_private_key: &'a [u8]) -> Self { Self { recipient_private_key, } }
@@ -272,6 +290,13 @@ test("borrowed ECDH capabilities require private storage, exact construction and
   assert.deepEqual(nativeDiagnostics(files), []);
   for (const [target, from, to] of [
     [schema, "#P256", "#P384"],
+    [schema, "optional uint64", "bytes"],
+    [schema, "3012", "3011"],
+    [schema, "// Rust capability: jwe/decrypt", "/*\n// Rust capability: jwe/decrypt"],
+    [schema, "message JoseJweDecrypt", "message Other {}\nmessage JoseJweDecrypt"],
+    [adapter, "Zeroizing<Vec<u8>>", "Vec<u8>"],
+    [adapter, "compact_jwe, policy", "compact_jwe, &default_policy"],
+    [execute, "decrypt_compact_jwe_bytes_core", "other_core"],
     [path, "recipient_private_key:", "pub recipient_private_key:"],
     [path, "&'a [u8]", "Vec<u8>"],
     [path, "Self { recipient_private_key,", "Self { recipient_private_key: &[],"],
