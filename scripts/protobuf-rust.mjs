@@ -428,7 +428,7 @@ export function checkedFunctions(path, tokens, checks, resolve) {
   });
   if (!valid) return;
   for (const relative of includes) {
-    if (!/^(?:\.\.\/)*(?:gen|generated)\/[a-z_0-9]+\.rs$/u.test(relative)) continue;
+    if (!/^(?:\.\.\/)*(?:gen|generated)(?:\/[a-z_][a-z_0-9]*)*\/[a-z_0-9]+\.rs$/u.test(relative)) continue;
     for (const { module, name, type, guard } of checks.generated.get(resolve(relative)) ?? []) {
       const local = module === "self";
       if (!local && (!children.has(module) || !/(?:^|\/)(lib|mod)\.rs$/u.test(path))) continue;
