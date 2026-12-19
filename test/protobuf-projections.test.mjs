@@ -101,7 +101,9 @@ function nativeFixture() {
 function nativeDiagnostics(files) {
   const index = JSON.parse(files.get(inventory));
   index.inputs = index.inputs.map(([path]) => [path, hash(files.get(path))]);
-  index.outputs = [...files.keys()].filter(path => path.includes("/generated_contract/") || path.endsWith(".CompactJweEncryptRequest.rs") || path === "crates/proto/src/generated/contract_values.rs").sort()
+  index.outputs = [...files.keys()].filter(path =>
+    path.includes("/generated_contract/") || path.endsWith(".CompactJweEncryptRequest.rs") ||
+    path.endsWith(".JwtTemporalValidationPolicy.rs") || path === "crates/proto/src/generated/contract_values.rs").sort()
     .map(path => [path, hash(files.get(path))]);
   files.set(inventory, JSON.stringify(index, null, 2) + "\n");
   return diagnostics(files);
@@ -380,6 +382,34 @@ test("native view accessors preserve the included field type and identity", () =
     [output, "pub struct", "#[cfg(test)] pub struct"],
     [output, "pub struct", "mod hidden { pub struct"],
     [schema, "jwe/encrypt.rs#", "jwe/decrypt.rs#"],
+  ]) {
+    const changed = new Map(files);
+    changed.set(target, files.get(target).replace(from, to));
+    assert.ok(nativeDiagnostics(changed).length, from);
+  }
+});
+
+test("claim validators may borrow parsed JSON without obtaining a codec exemption", () => {
+  const files = nativeFixture();
+  const path = "crates/jose/src/jwt/validate_temporal_claims.rs";
+  const view = "crates/jose/src/jwt/validate_temporal_claims.JwtTemporalValidationPolicy.rs";
+  const banner = source.slice(0, source.indexOf("pub enum"));
+  files.set(schema, files.get(schema) + "// Rust view: jwt/validate_temporal_claims.rs#JwtTemporalValidationPolicy\n");
+  files.set("crates/proto/src/generated/contract_values.rs", banner + "pub const NATIVE_ABI_VERSION: u32 = 1;\n");
+  files.set(view, banner + "#[derive(Serialize, Deserialize)]\npub struct JwtTemporalValidationPolicy {\n    exp: bool,\n}\n");
+  files.set(path, `use serde::{Deserialize, Serialize};
+    use serde_json::Value as JsonValue;
+    include!("validate_temporal_claims.JwtTemporalValidationPolicy.rs");
+    fn validate(payload: &JsonValue) -> bool { payload.is_object() }`);
+  assert.deepEqual(nativeDiagnostics(files), []);
+  for (const [target, from, to] of [
+    [path, "&JsonValue", "JsonValue"],
+    [path, "&JsonValue", "&mut JsonValue"],
+    [path, "payload.is_object()", "serde_json::to_vec(payload).is_ok()"],
+    [path, "payload.is_object()", "JsonValue::Array(entries).is_array()"],
+    [path, "fn validate", "#[derive(Serialize)] struct Extra; fn validate"],
+    [path, "include!", "#[cfg(test)] include!"],
+    [view, "#[derive(Serialize, Deserialize)]", ""],
   ]) {
     const changed = new Map(files);
     changed.set(target, files.get(target).replace(from, to));

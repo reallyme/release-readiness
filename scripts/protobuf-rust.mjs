@@ -1058,6 +1058,7 @@ function bindViewAccessors(source, generated, readText, unique, allow, lex) {
     const path = base + ".rs";
     if (!generated.has(output) || unique(path, 'include!("' + posix.basename(output) + '");') === undefined) continue;
     const text = readText(output);
+    bindViewImports(path, text, unique, allow, lex);
     // Restrict the grammar to a single named-field struct. Do not infer
     // layout from conditional fields, macro expansion or type aliases.
     const layout = text.split("\n").filter(line => line && !line.startsWith("//") &&
@@ -1075,6 +1076,9 @@ function bindViewAccessors(source, generated, readText, unique, allow, lex) {
     }
     if (fields.size === 0) continue;
     const lifetime = declaration[2] ?? "";
+    if (!sources.has(path)) sources.set(path, lex(readText(path)));
+    const tokens = sources.get(path);
+    bindClaimBorrows(path, tokens, unique, allow, lex);
     const header = "impl" + lifetime + " " + name + lifetime + " {";
     const start = unique(path, header);
     if (start === undefined) continue;
@@ -1092,8 +1096,6 @@ function bindViewAccessors(source, generated, readText, unique, allow, lex) {
         add(key + "!", key + "(mut self) -> Self { self." + key + " = true; self }");
       }
     }
-    if (!sources.has(path)) sources.set(path, lex(readText(path)));
-    const tokens = sources.get(path);
     const first = start + lex(header).length;
     let depth = 1;
     for (let i = first; i < tokens.length && depth > 0; i++) {
@@ -1108,6 +1110,44 @@ function bindViewAccessors(source, generated, readText, unique, allow, lex) {
       }
       if (["(", "[", "{"].includes(value)) depth++;
       if ([")", "]", "}"].includes(value)) depth--;
+    }
+  }
+}
+
+// Generated native views may need Serde derives in the including module.
+// Approve only the import tokens. Handwritten derives, codecs and aliases
+// remain subject to the normal source checks.
+function bindViewImports(path, output, unique, allow, lex) {
+  if (!/^#\[derive\([^\n)]*\bSerialize, Deserialize\)\]$/mu.test(output)) return;
+  const declaration = "use serde::{Deserialize, Serialize};";
+  const index = unique(path, declaration);
+  if (index === undefined) return;
+  for (const [offset, token] of lex(declaration).entries()) {
+    if (["Deserialize", "Serialize"].includes(token.value)) allow(path, index + offset);
+  }
+}
+
+// Claim validation borrows parsed values. A type reference or an array
+// match arm constructs no JSON. Owned returns, mutable references and
+// constructors still require independent evidence.
+function bindClaimBorrows(path, tokens, unique, allow, lex) {
+  const registered = path === "crates/jose/src/jwt/validate_registered_claims.rs";
+  if (!registered && path !== "crates/jose/src/jwt/validate_temporal_claims.rs") return;
+  const imports = registered ? "use serde_json::{Map as JsonMap, Value as JsonValue};" : "use serde_json::Value as JsonValue;";
+  const index = unique(path, imports);
+  if (index === undefined) return;
+  for (const [offset, token] of lex(imports).entries()) {
+    if (["serde_json", "JsonValue"].includes(token.value)) allow(path, index + offset);
+  }
+  const patterns = [": &JsonValue,", ": &JsonValue)"];
+  if (registered) patterns.push(": &JsonMap<String, JsonValue>,", "Result<&JsonMap<String, JsonValue>, JwtError>",
+    "match value { JsonValue::Array(entries) => entries.as_slice(), _ => core::slice::from_ref(value), }");
+  for (const pattern of patterns) {
+    const parts = lex(pattern);
+    const offset = parts.findIndex(token => token.value === "JsonValue");
+    for (let i = 0; i < tokens.length; i++) {
+      if (tokens[i].value === "JsonValue" &&
+          parts.every((part, j) => tokens[i - offset + j]?.value === part.value)) allow(path, i);
     }
   }
 }
