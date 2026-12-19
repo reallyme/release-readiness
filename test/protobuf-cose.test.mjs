@@ -455,3 +455,53 @@ test("Sign1 verification keeps payload, AAD, trust and resolver registration dis
     assert.throws(() => verify(rust.replace(from, to)), /invalid COSE Sign1 verification/u);
   }
 });
+
+test("generated signer binds the default registration, callback and unconditional include", () => {
+  const path = "crates/cose/src/sign1/provider.rs";
+  const output = root + "callback_cose_signer.rs";
+  const data = fixture();
+  data.inputs.set(schema, data.inputs.get(schema) + `
+message CoseProviderSignerDescription {
+  CoseWorkingKey key = 1;
+}
+message CoseProviderCallRequest {
+    CoseSigningInput sign = 2;
+}
+message CoseProviderCallResult {
+    CoseOpaqueBytes sign = 2;
+}
+// Rust port: sign1/provider.rs#CoseSigner
+// Rust port method: sign1/provider.rs#CoseSigner.algorithm => CoseProviderSignerDescription.key
+// Rust port method: sign1/provider.rs#CoseSigner.cose_algorithm => CoseProviderSignerDescription.key
+// Rust port method: sign1/provider.rs#CoseSigner.sign => CoseProviderCallRequest.sign
+// Rust callbacks: sign1/provider.rs#CoseSigner
+//   algorithm() -> Algorithm
+//   cose_algorithm() -> Result<CoseSignatureAlgorithm, CoseSignerError>
+//   sign(sig_structure: &[u8]) -> Result<Zeroizing<Vec<u8>>, CoseSignerError>
+`);
+  const code = header + `
+pub trait CoseSigner {
+  fn algorithm(&self) -> Algorithm;
+  fn cose_algorithm(&self) -> Result<CoseSignatureAlgorithm, CoseSignerError> {
+    CoseSignatureAlgorithm::from_crypto_algorithm(self.algorithm()).map_err(|_| CoseSignerError::UnsupportedAlgorithm)
+  }
+  fn sign(&self, sig_structure: &[u8]) -> Result<Zeroizing<Vec<u8>>, CoseSignerError>;
+}
+type CheckCoseSignerAlgorithm = for<'a> fn(&'a dyn CoseSigner) -> Algorithm;
+const _: CheckCoseSignerAlgorithm = |provider| provider.algorithm();
+type CheckCoseSignerCoseAlgorithm = for<'a> fn(&'a dyn CoseSigner) -> Result<CoseSignatureAlgorithm, CoseSignerError>;
+const _: CheckCoseSignerCoseAlgorithm = |provider| provider.cose_algorithm();
+type CheckCoseSignerSign = for<'a> fn(&'a dyn CoseSigner, &[u8]) -> Result<Zeroizing<Vec<u8>>, CoseSignerError>;
+const _: CheckCoseSignerSign = |provider, sig_structure| provider.sign(sig_structure);`;
+  const include = 'include!("../generated_contract/callback_cose_signer.rs");';
+  function signer(source, declaration) {
+    data.outputs.set(output, source);
+    return candidate(data).set(path, declaration);
+  }
+  check(signer(code, include));
+  for (const source of [code.replace("self.algorithm()", "other()"), code.replace("fn sign", "fn extra(); fn sign"),
+    code.replace("provider.sign(sig_structure)", "provider.sign(&[])")]) {
+    assert.throws(() => check(signer(source, include)), /invalid COSE provider/u);
+  }
+  assert.throws(() => check(signer(code, "#[cfg(test)] " + include)), /invalid COSE provider/u);
+});

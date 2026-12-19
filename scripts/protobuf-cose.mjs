@@ -47,6 +47,9 @@ function destinations(source) {
     outputs.set(prefix + "CoseErrorReason" + ext, license + "// Generated from CoseErrorReason in cose.proto.\n");
     outputs.set(prefix + "Sign1Contract" + ext, license + "// Generated from reallyme/cose/v1/cose.proto. Do not edit.\n");
   }
+  if (source.includes("// WASM factory: createCose => CoseOperationRequest CoseOperationResponseV2\n")) {
+    outputs.set("packages/ts/src/wasm-contract.ts", license + "// Generated from reallyme/cose/v1/cose.proto. Do not edit.\n");
+  }
   const adapters = /^  (?:selectors|payloads|borrowed) \{\n    file: "([a-z0-9_]+\.rs)"\n    name: "\w+"$/gmu;
   const records = /^\/\/ Rust (?:closed value: |byte limits: |projection: \{"binding":"[a-z0-9_/]+\.rs#)(\w+)(?:"|$)/gmu;
   for (const [, file] of source.matchAll(adapters)) {
@@ -594,7 +597,7 @@ function bindCallbacks(source, unique, matches, bindings, lex, readText) {
     const relative = "../".repeat(file.split("/").length - 1) + "generated_contract/" + proof;
     const declaration = "pub trait " + owner + " {";
     const index = unique(path, declaration);
-    if (index === undefined || unique(path, 'include!("' + relative + '");') === undefined) return false;
+    if (unique(path, 'include!("' + relative + '");') === undefined) return false;
     let trait = declaration;
     let code = "";
     while (lines[i + 1]?.startsWith("//   ")) {
@@ -616,7 +619,12 @@ function bindCallbacks(source, unique, matches, bindings, lex, readText) {
         result.replaceAll("&", "&'a ").replaceAll("'_", "'a") + "; const _: " + alias + " = |" +
         ["provider", ...names].join(", ") + "| provider." + name + "(" + names.join(", ") + ");\n";
     }
-    if (!code || !matches(native + proof, code)) return false;
+    if (owner === "CoseSigner") {
+      if (file !== "sign1/provider.rs" || index !== undefined || !code ||
+          !matches(native + proof, trait + "}" + code)) return false;
+      continue;
+    }
+    if (index === undefined || !code || !matches(native + proof, code)) return false;
     const tokens = lex(readText(path));
     let cursor = index;
     for (const token of lex(trait + "}")) {
