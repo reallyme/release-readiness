@@ -80,7 +80,7 @@ function nativeFixture() {
   const files = fixture();
   const ffi = "crates/ffi/src/";
   const wasm = "crates/wasm/src/";
-  const c = 'pub const extern "C" fn rm_jose_version() -> u32';
+  const c = 'pub const extern "C" fn rm_jose_abi_version() -> u32';
   const js = "#[wasm_bindgen(js_name = execute)] pub fn execute(request: &Uint8Array) -> Uint8Array";
   files.set(schema, files.get(schema) + "// ABI operation: " + c + "\n// ABI wasm: " + js +
     "\n\nenum JoseNativeAbiVersion { JOSE_NATIVE_ABI_VERSION_V1 = 1; }\n");
@@ -92,7 +92,7 @@ function nativeFixture() {
   const banner = source.slice(0, source.indexOf("pub enum"));
   files.set(ffi + "generated_contract/abi.rs", banner +
     "use crate::JoseOwnedResponse; use jni::{objects::{JByteArray, JObject},sys::{jbyteArray, jint, jlong},EnvUnowned,};\n" +
-    'const _: extern "C" fn() -> u32 = crate::operation::rm_jose_version;\n');
+    'const _: extern "C" fn() -> u32 = crate::operation::rm_jose_abi_version;\n');
   files.set(wasm + "generated_contract/abi.rs", banner +
     "use js_sys::Uint8Array;\nconst _: fn(request: &Uint8Array) -> Uint8Array = crate::operation::execute;\n");
   return files;
@@ -101,7 +101,7 @@ function nativeFixture() {
 function nativeDiagnostics(files) {
   const index = JSON.parse(files.get(inventory));
   index.inputs = index.inputs.map(([path]) => [path, hash(files.get(path))]);
-  index.outputs = [...files.keys()].filter(path => path.includes("/generated_contract/")).sort()
+  index.outputs = [...files.keys()].filter(path => path.includes("/generated_contract/") || path === "crates/proto/src/generated/contract_values.rs").sort()
     .map(path => [path, hash(files.get(path))]);
   files.set(inventory, JSON.stringify(index, null, 2) + "\n");
   return diagnostics(files);
@@ -124,5 +124,67 @@ test("JOSE native signatures bind the exported symbol and compiled assignments",
     const target = "crates/" + path;
     files.set(target, files.get(target).replace(from, to));
     assert.ok(nativeDiagnostics(files).some(message => message.includes("native ABI assignment")), path);
+  }
+});
+
+test("JOSE limit aliases require the declared path, generated value and exact reference", () => {
+  const values = "crates/proto/src/generated/contract_values.rs";
+  const path = "crates/jose/src/wire.rs";
+  const files = nativeFixture();
+  files.set(schema, files.get(schema) + "enum JoseContractLimit {\n" +
+    "  // Rust constant: wire.rs#MAX_MESSAGE = COMPACT_BYTES\n  JOSE_CONTRACT_LIMIT_COMPACT_BYTES = 100;\n}\n");
+  files.set(values, source.slice(0, source.indexOf("pub enum")) +
+    "pub const COMPACT_BYTES: usize = 100;\npub const NATIVE_ABI_VERSION: u32 = 1;\n");
+  files.set(path, "pub const MAX_MESSAGE: usize = reallyme_jose_proto::generated::contract_values::COMPACT_BYTES;");
+  const operation = "crates/ffi/src/operation.rs";
+  files.set(operation, files.get(operation) +
+    "\npub use reallyme_jose_proto::generated::contract_values::NATIVE_ABI_VERSION as JOSE_ABI_VERSION;");
+  assert.deepEqual(nativeDiagnostics(files), []);
+  for (const [file, from, to] of [
+    [path, "COMPACT_BYTES;", "COMPACT_BYTES + 1;"],
+    [path, "pub const", "#[cfg(test)] pub const"],
+    [path, "MAX_MESSAGE", "OTHER"],
+    [operation, "as JOSE_ABI_VERSION", "as OTHER"],
+    [values, "= 100;", "= 101;"],
+    [values, "pub const", "#[cfg(test)] pub const"],
+    [schema, "wire.rs#", "elsewhere.rs#"],
+  ]) {
+    const changed = new Map(files);
+    changed.set(file, files.get(file).replace(from, to));
+    assert.ok(nativeDiagnostics(changed).length, file);
+  }
+});
+
+test("only an opaque wipe-owned allocation may back the JOSE view and release exports", () => {
+  const values = "crates/proto/src/generated/contract_values.rs";
+  const header = "crates/ffi/include/reallyme_jose.h";
+  const owner = "crates/ffi/src/owned_response.rs";
+  const proof = "crates/ffi/src/generated_contract/abi.rs";
+  const files = nativeFixture();
+  files.set(values, source.slice(0, source.indexOf("pub enum")) + "pub const NATIVE_ABI_VERSION: u32 = 1;\n");
+  files.set(header, "typedef struct rm_jose_owned_response rm_jose_owned_response_t;");
+  files.set(owner, "use zeroize::{ZeroizeOnDrop, Zeroizing};\npub struct JoseOwnedResponse { bytes: Zeroizing<Vec<u8>>, }\n" +
+    "impl ZeroizeOnDrop for JoseOwnedResponse {}\n");
+  for (const [action, args] of [
+    ["view", "abi_version: u32, owner: *const JoseOwnedResponse, data_out: *mut *const u8, len_out: *mut usize"],
+    ["release", "abi_version: u32, owner_slot: *mut *mut JoseOwnedResponse"],
+  ]) {
+    const name = "rm_jose_owned_response_" + action + "_v1";
+    const declaration = 'pub unsafe extern "C" fn ' + name + "(" + args + ") -> i32";
+    files.set(schema, files.get(schema).replace("// ABI wasm:", "// ABI owned_response: " + declaration + "\n// ABI wasm:"));
+    files.set(owner, files.get(owner) + "#[unsafe(no_mangle)] " + declaration + " { 0 }\n");
+    files.set(proof, files.get(proof) + 'const _: unsafe extern "C" fn(' + args + ") -> i32 = crate::owned_response::" + name + ";\n");
+  }
+  assert.deepEqual(nativeDiagnostics(files), []);
+  for (const [path, from, to] of [
+    [owner, "bytes:", "pub bytes:"],
+    [owner, "Zeroizing<Vec<u8>>", "Vec<u8>"],
+    [owner, "pub struct", "#[derive(Clone)] pub struct"],
+    [owner, "impl ZeroizeOnDrop", "impl Other"],
+    [header, "typedef", "// typedef"],
+  ]) {
+    const changed = new Map(files);
+    changed.set(path, files.get(path).replace(from, to));
+    assert.ok(nativeDiagnostics(changed).some(message => message.includes("handwritten")), path);
   }
 });

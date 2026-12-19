@@ -793,3 +793,80 @@ export function schemaNativeChecks(files, generated, readText, lex, reject) {
   }
   return byModule;
 }
+
+// Only the declared source module may forward a named contract limit. Check
+// the generated numeric value too, so updating the inventory alone cannot
+// silently change the meaning of an otherwise correct symbolic reference.
+export function joseRustBindings(files, generated, native, readText, lex, reject) {
+  const bindings = new Map();
+  const schema = "crates/proto/proto/reallyme/jose/v1/jose.proto";
+  const values = "crates/proto/src/generated/contract_values.rs";
+  if (!generated.has(values) || !files.has(schema)) return bindings;
+  const cache = new Map();
+  function unique(path, pattern) {
+    if (!files.has(path)) return undefined;
+    if (!cache.has(path)) {
+      const source = readText(path);
+      if (Buffer.byteLength(source) > 8 * 1024 * 1024) return undefined;
+      const tokens = lex(source);
+      const starts = [];
+      if (!topLevel(tokens, i => starts.push(i))) return undefined;
+      cache.set(path, { tokens, starts });
+    }
+    const { tokens, starts } = cache.get(path);
+    const parts = lex(pattern);
+    const hits = starts.filter(i => parts.every(({ value, literal }, j) =>
+      tokens[i + j]?.value === value && tokens[i + j]?.literal === literal));
+    return hits.length === 1 ? hits[0] : undefined;
+  }
+  const allow = (path, index) => {
+    if (!bindings.has(path)) bindings.set(path, new Set());
+    bindings.get(path).add(index);
+  };
+  const source = readText(schema);
+  const limits = /^enum JoseContractLimit \{([^}]*)\}/mu.exec(source)?.[1] ?? "";
+  const numbers = new Map([...limits.matchAll(/^  JOSE_CONTRACT_LIMIT_([A-Z_0-9]+) = ([1-9]\d*);$/gmu)]
+    .map(([, name, value]) => [name, value]));
+  const declarations = [...limits.matchAll(/^  \/\/ Rust constant: ([a-z_0-9/]+\.rs)#([A-Z_0-9]+) = ([A-Z_0-9]+)$/gmu)];
+  if (declarations.length > 128) {
+    reject("too many JOSE limit declarations");
+    return bindings;
+  }
+  for (const [, file, name, target] of declarations) {
+    const path = "crates/jose/src/" + file;
+    const value = numbers.get(target);
+    const index = unique(path, "pub const " + name + ": usize = reallyme_jose_proto::generated::contract_values::" + target + ";");
+    if (!value || unique(values, "pub const " + target + ": usize = " + value + ";") === undefined ||
+        index === undefined || bindings.get(path)?.has(index)) {
+      reject("missing or inconsistent JOSE limit declaration");
+      continue;
+    }
+    allow(path, index);
+  }
+  const operation = "crates/ffi/src/operation.rs";
+  const version = unique(operation, "pub use reallyme_jose_proto::generated::contract_values::NATIVE_ABI_VERSION as JOSE_ABI_VERSION;");
+  if (version !== undefined && native.get(operation)?.has(JSON.stringify(["C", "rm_jose_abi_version"])) &&
+      source.includes('\n// ABI operation: pub const extern "C" fn rm_jose_abi_version() -> u32\n') &&
+      unique(values, "pub const NATIVE_ABI_VERSION: u32 = 1;") !== undefined) allow(operation, version);
+
+  // Opaque C ownership is process-local. A payload field, public storage,
+  // conditional definition or unguarded allocation must never qualify.
+  const owner = "crates/ffi/src/owned_response.rs";
+  const header = "crates/ffi/include/reallyme_jose.h";
+  const symbols = native.get(owner);
+  if (symbols && files.has(header) &&
+      ["view", "release"].every(action => symbols.has(JSON.stringify(["C", "rm_jose_owned_response_" + action + "_v1"]))) &&
+      source.includes('\n// ABI owned_response: pub unsafe extern "C" fn rm_jose_owned_response_view_v1(abi_version: u32, owner: *const JoseOwnedResponse, data_out: *mut *const u8, len_out: *mut usize) -> i32\n') &&
+      source.includes('\n// ABI owned_response: pub unsafe extern "C" fn rm_jose_owned_response_release_v1(abi_version: u32, owner_slot: *mut *mut JoseOwnedResponse) -> i32\n') &&
+      /^typedef struct rm_jose_owned_response rm_jose_owned_response_t;$/mu.test(
+        readText(header).replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/gu, "")) &&
+      unique(owner, "use zeroize::{ZeroizeOnDrop, Zeroizing};") !== undefined &&
+      unique(owner, "impl ZeroizeOnDrop for JoseOwnedResponse {}") !== undefined) {
+    const index = unique(owner, "pub struct JoseOwnedResponse { bytes: Zeroizing<Vec<u8>>, }");
+    if (index !== undefined) {
+      allow(owner, index);
+      allow(owner, index + 1);
+    }
+  }
+  return bindings;
+}

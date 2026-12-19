@@ -12,7 +12,7 @@ import {
 } from "./protobuf-typescript.mjs";
 import { codecEvidence, codecPrimitives, storageBindings } from "./protobuf-json.mjs";
 import {
-  bindFunctions, checkedFunctions, indexFunctionChecks, indexGeneratedRust, schemaNativeChecks, nativeDeclarations, privateRustUnitStructs,
+  bindFunctions, checkedFunctions, indexFunctionChecks, indexGeneratedRust, joseRustBindings, schemaNativeChecks, nativeDeclarations, privateRustUnitStructs,
 } from "./protobuf-rust.mjs";
 
 const SOURCE = /\.(?:rs|[cm]?[jt]sx?|swift|kt|java|cs|go|py)$/iu;
@@ -618,6 +618,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
   let override = false;
   let pendingScope;
   let parens = 0;
+  const projected = rust ? contract.joseRust.get(path) : undefined;
   const fuzzUse = rust ? fuzzJsonUse(path, tokens, contract.fuzzManifest) : undefined;
   const primitives = rust ? codecPrimitives(path, tokens, contract, (code) => tokenize(code, "rs", rejectAt), rejectAt) : undefined;
   // An extern ABI determines calling convention, not visibility. A private
@@ -665,7 +666,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
         hasRestrictedRustVisibility(tokens, i, { allowQualifiers: false, allowOpenBrace: scopes.length > 0 })) {
       pendingScope = "privateStruct";
     }
-    if (TYPE_KEYWORDS.has(value) && after && before !== "." && before !== "import" &&
+    if (!projected?.has(i) && TYPE_KEYWORDS.has(value) && after && before !== "." && before !== "import" &&
         !(value === "type" && javascript && tokens[i + 2]?.value !== "=" && tokens[i + 2]?.value !== "<")) {
       const key = nameKey(after);
       if (names.has(key) || names.has(key.replace(/(?:dto|model|wire|record|data)$/u, "")) ||
@@ -675,7 +676,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
       if (kotlin || swift) pendingScope = restricted ? "private" : "type";
     }
 
-    if (rust && value === "pub" && after === "use") {
+    if (rust && !projected?.has(i) && value === "pub" && after === "use") {
       // An unchanged re-export preserves the original declaration. Check the
       // declaration at its source and forbid aliases that mint a new API name.
       for (let j = i + 2; j < tokens.length && tokens[j].value !== ";"; j++) {
@@ -684,7 +685,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
       }
     }
     if (rust && value === "pub" && !["(", "mod", "use"].includes(after)) {
-      if (!bindings.has(i) && !isPrivateRustStructField(tokens, i, scopes, parens) &&
+      if (!bindings.has(i) && !projected?.has(i) && !isPrivateRustStructField(tokens, i, scopes, parens) &&
           !contract.privateRustUnitStructs?.get(path)?.has(i)) {
         rejectAt(line, "handwritten public API");
       }
@@ -787,6 +788,8 @@ export function assertProtobufSources({ trackedFiles, readText, fail: report }) 
   const abiInventory = trackedFiles.has(coseInventory) ? coseInventory : "gen/projections/jose.json";
   const abiError = reason => reject(fail, abiInventory, 1, reason);
   contract.schemaNative = schemaNativeChecks(trackedFiles, generated, readText,
+    code => tokenize(code, "rs", (_line, reason) => abiError(reason)), abiError);
+  contract.joseRust = joseRustBindings(trackedFiles, generated, contract.schemaNative, readText,
     code => tokenize(code, "rs", (_line, reason) => abiError(reason)), abiError);
   const fingerprints = new Set();
   const copies = new Map();
