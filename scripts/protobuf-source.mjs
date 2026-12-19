@@ -638,7 +638,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
     const before = tokens[i - 1]?.value;
     const next = tokens[i + 1];
     const after = next?.value;
-    if (!primitives?.has(i) && !(value === "serde_json" && fuzzUse?.(i)) &&
+    if (!primitives?.has(i) && !projected?.has(i) && !(value === "serde_json" && fuzzUse?.(i)) &&
         !(contract.joseFixture && fixtureJson(path, tokens, i))) {
       checkJson(token, before, after, language, rejectAt, { tokens, index: i, unreboundTomllib });
     }
@@ -741,7 +741,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
       if (value === "fun") pendingScope = "block";
     }
     if (["fn", "func", "fun", "function"].includes(value) && after &&
-        !primitives?.has(i) && /^(?:to|from|parse|decode|encode|serialize|deserialize|build)_?json$/iu.test(after)) {
+        !primitives?.has(i) && !projected?.has(i) && /^(?:to|from|parse|decode|encode|serialize|deserialize|build)_?json$/iu.test(after)) {
       rejectAt(line, "handwritten JSON codec");
     }
     if (["fn", "func", "fun", "function"].includes(value) && after &&

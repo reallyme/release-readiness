@@ -188,3 +188,65 @@ test("only an opaque wipe-owned allocation may back the JOSE view and release ex
     assert.ok(nativeDiagnostics(changed).some(message => message.includes("handwritten")), path);
   }
 });
+
+test("JOSE wire helpers require sealed generated messages and both byte budgets", () => {
+  const values = "crates/proto/src/generated/contract_values.rs";
+  const wire = "crates/jose/src/wire.rs";
+  const api = "crates/jose/src/api.rs";
+  const files = nativeFixture();
+  files.set(schema, files.get(schema) + `
+// Rust adapter: wire.rs#decode_json
+// Rust adapter: wire.rs#encode_json
+// Rust adapter: api.rs#execute
+message JoseOperationRequest {}
+message JoseOperationResponse {}
+`);
+  files.set(values, source.slice(0, source.indexOf("pub enum")) + `
+    mod sealed {
+      use super::super::proto::reallyme::jose::v1;
+      pub trait Sealed: buffa::Message + serde::Serialize + serde::de::DeserializeOwned + zeroize::ZeroizeOnDrop {}
+      impl Sealed for v1::JoseOperationRequest {}
+      impl Sealed for v1::JoseOperationResponse {}
+    }
+    pub trait JoseMessage: sealed::Sealed {}
+    impl<T> JoseMessage for T where T: sealed::Sealed {}
+  `);
+  files.set(api, `pub use reallyme_jose_proto::generated::proto::reallyme::jose::v1 as contract;
+    #[must_use] pub fn execute(request: contract::JoseOperationRequest) -> contract::JoseOperationResponse {
+      execute_with_providers(request, &mut BuiltinProviders)
+    }`);
+  const malformed = "JoseWireError::primitive_internal(JoseErrorReason::JOSE_ERROR_REASON_COMMON_MALFORMED_JSON)";
+  const limit = "return Err(JoseWireError::primitive_internal(JoseErrorReason::JOSE_ERROR_REASON_COMMON_RESOURCE_LIMIT_EXCEEDED,));";
+  files.set(wire, `pub use reallyme_jose_proto::generated::contract_values::JoseMessage;
+    pub fn decode_json<M: JoseMessage>(bytes: &[u8]) -> JoseWireResult<M> {
+      if bytes.len() > MAX_JOSE_PROTO_JSON_BYTES { ${limit} }
+      reject_duplicate_json_members(bytes).map_err(|_| { ${malformed} })?;
+      let message: M = serde_json::from_slice(bytes).map_err(|_| { ${malformed} })?;
+      let encoded_len = message.try_encoded_len().ok().and_then(|length| usize::try_from(length).ok());
+      if encoded_len.is_none_or(|length| length > MAX_JOSE_PROTO_MESSAGE_BYTES) { ${limit} }
+      Ok(message)
+    }
+    pub fn encode_json<M: JoseMessage>(message: &M) -> JoseWireResult<Zeroizing<Vec<u8>>> {
+      let mut output = reallyme_jose_proto::SecretBytes::default();
+      serde_json::to_writer(&mut output, message).map(|()| output.into_zeroizing())
+        .map_err(|_| { JoseWireError::backend_internal(JoseErrorReason::JOSE_ERROR_REASON_BACKEND_JSON_SERIALIZATION,) })
+    }`);
+  assert.deepEqual(nativeDiagnostics(files), []);
+  for (const [path, from, to] of [
+    [schema, "wire.rs#decode_json", "other.rs#decode_json"],
+    [values, "mod sealed", "pub mod sealed"],
+    [values, " + zeroize::ZeroizeOnDrop", ""],
+    [values, "impl Sealed for v1::JoseOperationResponse {}", ""],
+    [wire, "M: JoseMessage", "M: Message"],
+    [wire, "reject_duplicate_json_members", "ignore_duplicates"],
+    [wire, "MAX_JOSE_PROTO_JSON_BYTES", "usize::MAX"],
+    [wire, "MAX_JOSE_PROTO_MESSAGE_BYTES", "usize::MAX"],
+    [wire, "reallyme_jose_proto::SecretBytes", "Vec"],
+    [api, "as contract", "as unrelated"],
+    [api, "BuiltinProviders", "UnverifiedProvider"],
+  ]) {
+    const changed = new Map(files);
+    changed.set(path, files.get(path).replace(from, to));
+    assert.ok(nativeDiagnostics(changed).length, from);
+  }
+});

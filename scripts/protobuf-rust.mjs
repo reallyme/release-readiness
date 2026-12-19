@@ -868,5 +868,61 @@ export function joseRustBindings(files, generated, native, readText, lex, reject
       allow(owner, index + 1);
     }
   }
+  // Generic wire adapters are only valid for the sealed set of generated
+  // messages. In particular, Serialize + Message alone is insufficient.
+  const wire = "crates/jose/src/wire.rs";
+  const names = [...source.matchAll(/^message (Jose[A-Z]\w*) \{/gmu)].map(match => match[1]);
+  if (names.length > 512 || !names.includes("JoseOperationRequest") || !names.includes("JoseOperationResponse")) return bindings;
+  const sealed = "mod sealed { use super::super::proto::reallyme::jose::v1; " +
+    "pub trait Sealed: buffa::Message + serde::Serialize + serde::de::DeserializeOwned + zeroize::ZeroizeOnDrop {} " +
+    names.map(name => "impl Sealed for v1::" + name + " {}").join(" ") + " }";
+  if (unique(values, sealed) === undefined ||
+      unique(values, "pub trait JoseMessage: sealed::Sealed {}") === undefined ||
+      unique(values, "impl<T> JoseMessage for T where T: sealed::Sealed {}") === undefined ||
+      unique(wire, "pub use reallyme_jose_proto::generated::contract_values::JoseMessage;") === undefined) return bindings;
+
+  const bind = (file, name, declaration) => {
+    const path = "crates/jose/src/" + file;
+    if (!source.includes("\n// Rust adapter: " + file + "#" + name + "\n")) return;
+    const index = unique(path, declaration);
+    if (index === undefined) return;
+    for (const [offset, token] of lex(declaration).entries()) {
+      if (["pub", "fn", "serde_json"].includes(token.value)) allow(path, index + offset);
+    }
+  };
+  const bytes = "Zeroizing<Vec<u8>>";
+  bind("wire.rs", "encode_protobuf", "#[must_use] pub fn encode_protobuf<M: JoseMessage>(message: &M) -> " +
+    bytes + " { Zeroizing::new(message.encode_to_vec()) }");
+  bind("wire.rs", "decode_protobuf", "pub fn decode_protobuf<M: JoseMessage>(bytes: &[u8]) -> JoseWireResult<M> " +
+    "{ decode_protobuf_with_limit(bytes, MAX_JOSE_PROTO_MESSAGE_BYTES) }");
+  bind("wire.rs", "encode_json", "pub fn encode_json<M: JoseMessage>(message: &M) -> JoseWireResult<" + bytes + `> {
+    let mut output = reallyme_jose_proto::SecretBytes::default();
+    serde_json::to_writer(&mut output, message)
+      .map(|()| output.into_zeroizing())
+      .map_err(|_| { JoseWireError::backend_internal(JoseErrorReason::JOSE_ERROR_REASON_BACKEND_JSON_SERIALIZATION,) })
+  }`);
+  const oversized = "return Err(JoseWireError::primitive_internal(JoseErrorReason::JOSE_ERROR_REASON_COMMON_RESOURCE_LIMIT_EXCEEDED,));";
+  const malformed = ".map_err(|_| { JoseWireError::primitive_internal(JoseErrorReason::JOSE_ERROR_REASON_COMMON_MALFORMED_JSON) })?;";
+  bind("wire.rs", "decode_json", `pub fn decode_json<M: JoseMessage>(bytes: &[u8]) -> JoseWireResult<M> {
+    if bytes.len() > MAX_JOSE_PROTO_JSON_BYTES { ${oversized} }
+    reject_duplicate_json_members(bytes)${malformed}
+    let message: M = serde_json::from_slice(bytes)${malformed}
+    let encoded_len = message.try_encoded_len().ok().and_then(|length| usize::try_from(length).ok());
+    if encoded_len.is_none_or(|length| length > MAX_JOSE_PROTO_MESSAGE_BYTES) { ${oversized} }
+    Ok(message)
+  }`);
+  const api = "crates/jose/src/api.rs";
+  const module = unique(api, "pub use reallyme_jose_proto::generated::proto::reallyme::jose::v1 as contract;");
+  if (module !== undefined) {
+    allow(api, module);
+    bind("api.rs", "execute", `#[must_use] pub fn execute(request: contract::JoseOperationRequest) -> contract::JoseOperationResponse {
+      execute_with_providers(request, &mut BuiltinProviders)
+    }`);
+    bind("api.rs", "execute_with_providers", `#[must_use] pub fn execute_with_providers(
+      request: contract::JoseOperationRequest, providers: &mut dyn OperationProviders,
+    ) -> contract::JoseOperationResponse {
+      crate::wire::execute_operation_request_with_providers(request, &mut crate::OsSecureRandom, providers,)
+    }`);
+  }
   return bindings;
 }
