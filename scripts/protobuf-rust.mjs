@@ -794,14 +794,9 @@ export function schemaNativeChecks(files, generated, readText, lex, reject) {
   return byModule;
 }
 
-// Only the declared source module may forward a named contract limit. Check
-// the generated numeric value too, so updating the inventory alone cannot
-// silently change the meaning of an otherwise correct symbolic reference.
-export function joseRustBindings(files, generated, native, readText, lex, reject) {
-  const bindings = new Map();
-  const schema = "crates/proto/proto/reallyme/jose/v1/jose.proto";
-  const values = "crates/proto/src/generated/contract_values.rs";
-  if (!generated.has(values) || !files.has(schema)) return bindings;
+// Match the start of a unique top-level item, including its attributes.
+// An inactive item or a matching fragment inside a macro is not evidence.
+export function rustItemMatcher(files, readText, lex) {
   const cache = new Map();
   function unique(path, pattern) {
     if (!files.has(path)) return undefined;
@@ -819,6 +814,18 @@ export function joseRustBindings(files, generated, native, readText, lex, reject
       tokens[i + j]?.value === value && tokens[i + j]?.literal === literal));
     return hits.length === 1 ? hits[0] : undefined;
   }
+  return unique;
+}
+
+// Only the declared source module may forward a named contract limit. Check
+// the generated numeric value too, so updating the inventory alone cannot
+// silently change the meaning of an otherwise correct symbolic reference.
+export function joseRustBindings(files, generated, native, readText, lex, reject) {
+  const bindings = new Map();
+  const schema = "crates/proto/proto/reallyme/jose/v1/jose.proto";
+  const values = "crates/proto/src/generated/contract_values.rs";
+  if (!generated.has(values) || !files.has(schema)) return bindings;
+  const unique = rustItemMatcher(files, readText, lex);
   const allow = (path, index) => {
     if (!bindings.has(path)) bindings.set(path, new Set());
     bindings.get(path).add(index);

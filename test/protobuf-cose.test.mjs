@@ -117,3 +117,60 @@ test("COSE ABI declarations bind argument order, feature gates, version and JS e
     assert.throws(() => check(files), /ABI assignment|projection inventory/u, path);
   }
 });
+
+function transportFixture(mutate = () => {}) {
+  const data = fixture();
+  data.inputs.set(schema, data.inputs.get(schema) + "\nmessage CoseOperationRequest {}\nmessage CoseOperationResponseV2 {}\n" +
+    "// Rust transport adapter: api.rs#execute_with_providers => CoseOperationRequest typed providers\n" +
+    "// Rust transport adapter: wire.rs#decode_operation_response_for_request => CoseOperationResponseV2 paired\n");
+  data.outputs.set(root + "api_transport.rs", header +
+    "#[must_use] pub fn execute_with_providers(request: contract::CoseOperationRequest, providers: &dyn OperationProviders,) " +
+    "-> contract::CoseOperationResponseV2 { crate::operation_contract::execute::execute_typed(request, providers) }");
+  data.outputs.set(root + "wire_transport.rs", header +
+    "pub fn decode_operation_response_for_request(request: &CoseOperationRequest, bytes: &[u8]) " +
+    "-> Result<CoseOperationResponseV2, CoseOperationResponseV2> { crate::operation_contract::response_v2::decode_for_request(request, bytes,) }");
+  mutate(data);
+  const files = candidate(data);
+  files.set("crates/cose/src/lib.rs", '#[cfg(feature = "wire")] pub mod api; #[cfg(feature = "wire")] pub mod wire;');
+  files.set("crates/cose/src/api.rs", 'pub use reallyme_cose_proto::generated::proto::reallyme::cose::v1 as contract; include!("generated_contract/api_transport.rs");');
+  files.set("crates/cose/src/wire.rs", 'include!("generated_contract/wire_transport.rs");');
+  return files;
+}
+
+test("COSE transport projections bind schema roles, provider forwarding and request pairing even after rehashing", () => {
+  check(transportFixture());
+  for (const [path, from, to] of [
+    [schema, "typed providers", "typed builtin"],
+    [schema, "message CoseOperationRequest", "// message CoseOperationRequest"],
+    [schema, "// Rust transport", "/*\n// Rust transport"],
+    [root + "api_transport.rs", "request, providers", "request, &BuiltinProviders"],
+    [root + "api_transport.rs", "&dyn OperationProviders", "&dyn Other"],
+    [root + "wire_transport.rs", "decode_for_request(request, bytes,)", "decode(bytes)"],
+    [root + "wire_transport.rs", "request, bytes,", "bytes, request"],
+    [root + "wire_transport.rs", "pub fn", "pub fn extra() {} pub fn"],
+  ]) {
+    const files = transportFixture(({ inputs, outputs }) => {
+      const map = path === schema ? inputs : outputs;
+      map.set(path, map.get(path).replace(from, to));
+    });
+    assert.throws(() => check(files), /invalid COSE transport/u);
+  }
+});
+
+test("COSE transports require the active module, include and exact schema alias", () => {
+  for (const [file, from, to] of [
+    ["lib", 'feature = "wire"', "test"],
+    ["api", "as contract", "as other"],
+    ["wire", "include!", "#[cfg(test)] include!"],
+    ["api", "include!", "fn decoy() {} // include!"],
+  ]) {
+    const files = transportFixture();
+    const path = "crates/cose/src/" + file + ".rs";
+    files.set(path, files.get(path).replace(from, to));
+    assert.throws(() => check(files), /invalid COSE transport/u);
+  }
+  const files = transportFixture();
+  const path = "crates/cose/src/api.rs";
+  files.set(path, files.get(path) + " pub fn hidden() {}");
+  assert.throws(() => check(files), /handwritten public API/u);
+});

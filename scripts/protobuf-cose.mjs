@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { rustItemMatcher } from "./protobuf-rust.mjs";
 import { createHash } from "node:crypto";
 
 export const coseInventory = "gen/projections/cose.json";
@@ -21,6 +22,9 @@ function destinations(source) {
   if (/^\/\/ (?:Mobile ABI version:|ABI )/mu.test(source)) {
     outputs.set("packages/ts/src/wasm-loader.d.ts", projection);
     for (const lane of ["ffi", "wasm"]) outputs.set("crates/" + lane + "/src/generated_contract/abi.rs", projection);
+  }
+  for (const [, module] of source.matchAll(/^\/\/ Rust transport adapter: (api|wire)\.rs#/gmu)) {
+    outputs.set(native + module + "_transport.rs", projection);
   }
   for (const file of ["mod.rs", "constants.rs", "error_aliases.rs"]) outputs.set(native + file, projection);
   for (const [prefix, ext] of [
@@ -85,4 +89,76 @@ export function coseProjections(files, readText, fail) {
   const expected = { version: 1, inputs: entries(inputs), outputs: entries(outputs.keys()) };
   if (readText(coseInventory) !== JSON.stringify(expected, null, 2) + "\n") return invalid();
   return [...outputs.keys()];
+}
+
+// A fresh digest does not prove which dispatcher receives a request. Compare
+// complete Rust items, including argument order and the error return type.
+const response = "CoseOperationResponseV2";
+const routes = new Map([
+  ["typed builtin", ["api", "CoseOperationRequest", "(request: contract::CoseOperationRequest) -> contract::CoseOperationResponseV2",
+    "execute::execute_typed(request, &crate::api::BuiltinProviders)"]],
+  ["typed providers", ["api", "CoseOperationRequest", "(request: contract::CoseOperationRequest, providers: &dyn OperationProviders) -> contract::CoseOperationResponseV2",
+    "execute::execute_typed(request, providers)"]],
+  ["typed transport", ["api", "CoseOperationRequest", "(request: contract::CoseOperationRequest, transport: &dyn ProviderTransport) -> contract::CoseOperationResponseV2",
+    "execute_callback(request, transport)"]],
+  ["protobuf providers", ["api", "CoseOperationRequest", "(bytes: &[u8], providers: &dyn OperationProviders) -> zeroize::Zeroizing<Vec<u8>>",
+    "execute::execute_proto_with_providers(bytes, providers)"]],
+  ["json providers", ["api", "CoseOperationRequest", "(json: &str, providers: &dyn OperationProviders) -> zeroize::Zeroizing<Vec<u8>>",
+    "execute::execute_json_with_providers(json, providers)"]],
+  ["protobuf builtin", ["wire", "CoseOperationRequest", "(bytes: &[u8]) -> Zeroizing<Vec<u8>>",
+    "execute::execute_proto_with_providers(bytes, &crate::api::BuiltinProviders)"]],
+  ["json builtin", ["wire", "CoseOperationRequest", "(json: &str) -> Zeroizing<Vec<u8>>",
+    "execute::execute_json_with_providers(json, &crate::api::BuiltinProviders)"]],
+  ["response", ["wire", response, "(bytes: &[u8]) -> Result<CoseOperationResponseV2, CoseOperationResponseV2>",
+    "response_v2::decode(bytes)"]],
+  ["paired", ["wire", response, "(request: &CoseOperationRequest, bytes: &[u8]) -> Result<CoseOperationResponseV2, CoseOperationResponseV2>",
+    "response_v2::decode_for_request(request, bytes)"]],
+  ["error", ["wire", "CoseError", "(bytes: &[u8]) -> Result<CoseErrorProto, CoseOperationResponseV2>", "decode_validated_error(bytes)"]],
+]);
+
+export function coseRustBindings(files, generated, readText, lex, reject) {
+  const bindings = new Map();
+  if (!generated.has(companion)) return bindings;
+  const source = readText(schema);
+  const unique = rustItemMatcher(files, readText, lex);
+  const root = "crates/cose/src/";
+  const invalid = () => {
+    reject("invalid COSE transport projection or module binding");
+    return new Map();
+  };
+  const expected = new Map();
+  const seen = new Set();
+  const messages = new Set([...source.matchAll(/^message (\w+) \{/gmu)].map(match => match[1]));
+  for (const line of source.split("\n")) {
+    if (!line.startsWith("// Rust transport adapter:")) continue;
+    const declaration = /^\/\/ Rust transport adapter: (api|wire)\.rs#([a-z][a-z0-9_]*) => (\w+) ([a-z ]+)$/u.exec(line);
+    if (!declaration || source.includes("/*")) return invalid();
+    const [, module, name, message, role] = declaration;
+    const route = routes.get(role);
+    if (!route || route[0] !== module || route[1] !== message || !messages.has(message) ||
+        seen.has(role) || seen.has(module + "::" + name)) return invalid();
+    seen.add(role);
+    seen.add(module + "::" + name);
+    const prefix = module === "api" ? "#[must_use] " : "";
+    const target = role === "typed transport" || role === "error" ? route[3] : "crate::operation_contract::" + route[3];
+    expected.set(module, (expected.get(module) ?? "") + prefix + "pub fn " + name + route[2] + " { " + target + " }\n");
+  }
+  // Rustfmt can wrap a call or parameter list and insert a trailing comma.
+  const tokens = code => lex(code).filter((token, i, all) => token.value !== "," || all[i + 1]?.value !== ")");
+  for (const [module, code] of expected) {
+    const file = module + "_transport.rs";
+    const path = root + module + ".rs";
+    if (!generated.has(native + file) ||
+        unique(root + "lib.rs", '#[cfg(feature = "wire")] pub mod ' + module + ';') === undefined ||
+        unique(path, 'include!("generated_contract/' + file + '");') === undefined) return invalid();
+    const actual = tokens(readText(native + file));
+    const wanted = tokens(code);
+    if (actual.length !== wanted.length || wanted.some((token, i) => token.value !== actual[i].value)) return invalid();
+    if (module === "api") {
+      const index = unique(path, "pub use reallyme_cose_proto::generated::proto::reallyme::cose::v1 as contract;");
+      if (index === undefined) return invalid();
+      bindings.set(path, new Set([index]));
+    }
+  }
+  return bindings;
 }

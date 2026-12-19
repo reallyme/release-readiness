@@ -4,7 +4,7 @@
 
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
-import { coseInventory, coseProjections } from "./protobuf-cose.mjs";
+import { coseInventory, coseProjections, coseRustBindings } from "./protobuf-cose.mjs";
 import { generatedBindings, verifiedProjections } from "./protobuf-bindings.mjs";
 import {
   privateCryptoHelperExport, privateCryptoHelpers, privateHelperExport, privateHelpers,
@@ -708,7 +708,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
   let parens = 0;
   const projected = kotlin && path === "packages/kotlin/src/main/kotlin/me/really/jose/Errors.kt"
     ? kotlinJoseExceptions(tokens, contract.joseSdkCodes, rejectAt)
-    : rust ? contract.joseRust.get(path) : undefined;
+    : rust ? contract.rustProjections.get(path) : undefined;
   const testLiterals = rust ? rustTestLiteralIndices(tokens) : undefined;
   const fuzzUse = rust ? fuzzJsonUse(path, tokens, contract.fuzzManifest) : undefined;
   const primitives = rust ? codecPrimitives(path, tokens, contract, (code) => tokenize(code, "rs", rejectAt), rejectAt) : undefined;
@@ -880,8 +880,12 @@ export function assertProtobufSources({ trackedFiles, readText, fail: report }) 
   const abiError = reason => reject(fail, abiInventory, 1, reason);
   contract.schemaNative = schemaNativeChecks(trackedFiles, generated, readText,
     code => tokenize(code, "rs", (_line, reason) => abiError(reason)), abiError);
-  contract.joseRust = joseRustBindings(trackedFiles, generated, contract.schemaNative, readText,
+  contract.rustProjections = joseRustBindings(trackedFiles, generated, contract.schemaNative, readText,
     code => tokenize(code, "rs", (_line, reason) => abiError(reason)), abiError);
+  for (const [path, indices] of coseRustBindings(trackedFiles, generated, readText,
+    code => tokenize(code, "rs", (_line, reason) => abiError(reason)), abiError)) {
+    contract.rustProjections.set(path, indices);
+  }
   const fingerprints = new Set();
   const copies = new Map();
   const outputs = new Set();
