@@ -2097,3 +2097,20 @@ test("JOSE R8 fixture JSON requires a minified application, manifest and package
     assert.throws(() => check(changed), /protobuf-first/u, path);
   }
 });
+
+test("internal Kotlin policy singletons may group checks without exposing a contract", () => {
+  const body = "internal object FilePolicy { private const val MASK = 2; internal fun check(n: Int): Boolean = n == MASK }";
+  const verify = source => check([["src/Policy.kt", source]]);
+  verify(body);
+  for (const change of [
+    body.replace("internal object", "object"),
+    body.replace("internal object", "internal class"),
+    body.replace("FilePolicy", "FilePolicy : Serializable"),
+    body.replace("private const val", "internal val"),
+    body.replace("private const val", "private var"),
+    body.replace("internal fun", "fun"),
+    body.replace("internal fun", "public fun"),
+    body.replace("FilePolicy", "FileRequest"),
+    body.replace("n == MASK", "Json.decodeFromString(input)"),
+  ]) assert.throws(() => verify(change), /protobuf-first/u);
+});

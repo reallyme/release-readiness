@@ -602,6 +602,32 @@ function fuzzJsonUse(path, tokens, manifest) {
   };
 }
 
+// An internal Kotlin object can group filesystem or runtime checks without
+// representing a policy value. Reject state exposed to callers, inheritance,
+// nested types and serialization. Keep scanning all method bodies as usual.
+function internalPolicyObject(tokens, start) {
+  if (tokens[start].value !== "object" || !["internal", "private"].includes(tokens[start - 1]?.value) ||
+      !tokens[start + 1]?.value.endsWith("Policy") || tokens[start + 2]?.value !== "{") return false;
+  let depth = 1;
+  let methods = 0;
+  for (let j = start + 3; j < tokens.length; j++) {
+    const word = tokens[j].value;
+    if (word === "{") depth++;
+    if (word === "}" && --depth === 0) return methods > 0;
+    if (depth !== 1) continue;
+    if (["var", "public", "protected", "class", "object", "interface", "@", "override", "by"].includes(word)) return false;
+    if (word === "val") {
+      const modifier = tokens[j - 1]?.value === "const" ? j - 2 : j - 1;
+      if (tokens[modifier]?.value !== "private") return false;
+    }
+    if (word === "fun") {
+      if (!["private", "internal"].includes(tokens[j - 1]?.value)) return false;
+      methods++;
+    }
+  }
+  return false;
+}
+
 function checkSource(path, tokens, language, contract, rejectAt, generatedModule) {
   const { names, operations, shapes } = contract;
   checkRecordShapes(tokens, shapes, rejectAt);
@@ -670,7 +696,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
         !(value === "type" && javascript && tokens[i + 2]?.value !== "=" && tokens[i + 2]?.value !== "<")) {
       const key = nameKey(after);
       if (names.has(key) || names.has(key.replace(/(?:dto|model|wire|record|data)$/u, "")) ||
-          CONTRACT_SUFFIX.test(after)) {
+          (CONTRACT_SUFFIX.test(after) && !(kotlin && scopes.length === 0 && internalPolicyObject(tokens, i)))) {
         rejectAt(line, "duplicate or handwritten contract type");
       }
       if (kotlin || swift) pendingScope = restricted ? "private" : "type";
