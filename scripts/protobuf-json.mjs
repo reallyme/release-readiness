@@ -364,6 +364,78 @@ function cryptoTextJsonPolicy(tokens, lex) {
   return [write, readHeader, dispatch];
 }
 
+function cryptoDeserializeSensitive(tokens, lex) {
+  const { find, body, ordered } = matcher(tokens, lex);
+  if (!find("use buffa::json_helpers::bytes;") ||
+      !find("use zeroize::{Zeroize, Zeroizing};") ||
+      !find("use crate::error_types::CryptoError;")) return [];
+  const deserializeFn = find("pub(crate) fn deserialize_bytes<'de, D: Deserializer<'de>>(deserializer: D,) -> Result<Zeroizing<Vec<u8>>, D::Error> { deserializer.deserialize_any(BytesVisitor) }");
+  if (!deserializeFn) return [];
+  for (let i = 0; i < deserializeFn.end; i++) {
+    if (tokens[i].value === "#" && tokens[i + 1]?.value === "[" &&
+        ["cfg", "cfg_attr"].includes(tokens[i + 2]?.value)) return [];
+  }
+  const decodeInto = body(find("fn decode_into(value: &str, output: &mut [u8]) -> Result<usize, CryptoError> {"));
+  const decodeBytes = body(find("fn decode_bytes(value: &str) -> Result<Zeroizing<Vec<u8>>, CryptoError> {"));
+  const visitor = body(find("impl<'de> Visitor<'de> for BytesVisitor {"));
+  if (!ordered(decodeInto, "bytes::decode_into::<InvalidEncoding>(value, output)", "output.zeroize()", "CryptoError::PRIMITIVE_INVALID_ENCODING") ||
+      !ordered(decodeBytes, "let mut output = Zeroizing::new(Vec::new());", "try_reserve_exact(capacity)",
+        "decode_into(value, output.as_mut_slice())?", "output.get_mut(length..)", ".zeroize()", "output.truncate(length);") ||
+      !find("type Value = Zeroizing<Vec<u8>>;", visitor) ||
+      !ordered(visitor, "let value = Zeroizing::new(value);", "decode_bytes(value.as_str())") ||
+      !ordered(visitor, "fn visit_byte_buf<E: SerdeError>(self, value: Vec<u8>) -> Result<Self::Value, E> {", "let _value = Zeroizing::new(value);")) return [];
+  const ranges = [
+    find("use serde::Deserializer;"),
+    find("fn visit_some<D: Deserializer<'de>>(self, _value: D) -> Result<Self::Value, D::Error> {", visitor),
+    find("fn visit_newtype_struct<D: Deserializer<'de>>(self, _value: D,) -> Result<Self::Value, D::Error> {", visitor),
+    deserializeFn,
+  ];
+  return ranges.every(Boolean) ? ranges : [];
+}
+
+function cryptoJwkDeserialize(tokens, lex) {
+  const { find, body, ordered } = matcher(tokens, lex);
+  if (!find("use buffa::json_helpers::ProtoStringJson;") ||
+      !find("use crate::CryptoError;")) return [];
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].value === "#" && tokens[i + 1]?.value === "[" &&
+        ["cfg", "cfg_attr"].includes(tokens[i + 2]?.value)) return [];
+  }
+  const textImpl = find("impl<'de> Deserialize<'de> for Text { fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> { SecretString::deserialize_json(deserializer).map(Self) } }");
+  const jwkVisitor = body(find("impl<'de> Visitor<'de> for JwkVisitor {"));
+  const visitMap = body(find("fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<PublicJwkJsonFields, M::Error> {", jwkVisitor));
+  const nextKeyImpl = body(find("impl<'de> serde::de::DeserializeSeed<'de> for NextKey {"));
+  const nextKeyFn = find("fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {", nextKeyImpl);
+  const nextKeyBody = body(nextKeyFn);
+  const keysImplHeader = find("impl<'de> Deserialize<'de> for Keys {");
+  const keysImplBody = body(keysImplHeader);
+  const keysFn = find("fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {", keysImplBody);
+  const keysBody = body(keysFn);
+  if (!textImpl ||
+      !find("type Value = PublicJwkJsonFields;", jwkVisitor) ||
+      !ordered(visitMap,
+        "while let Some(Text(name)) = map.next_key::<Text>()? {",
+        "if super::is_private_member(&name) { return Err(M::Error::custom(CryptoError::PRIMITIVE_INVALID_PARAMETER)); }",
+        "record_member::<M::Error>(&mut seen, name)?;",
+        "map.next_value::<Option<Text>>()") ||
+      !find("type Value = PublicJwkJsonFields;", nextKeyImpl) ||
+      !ordered(nextKeyBody,
+        "checked_add(1)",
+        "super::Jwks::check_count(next)",
+        "deserializer.deserialize_map(JwkVisitor { expected: None })") ||
+      !ordered(keysBody,
+        "type Value = PublicJwksJsonFields;",
+        "sequence.next_element_seed(NextKey { count: fields.keys.len(), })?")) return [];
+  const ranges = [
+    find("Deserialize, Deserializer,", undefined, false),
+    textImpl,
+    { start: nextKeyFn.start, end: nextKeyBody.end + 1 },
+    keysImplHeader,
+    { start: keysFn.start, end: keysBody.end + 1 },
+  ];
+  return ranges.every(Boolean) ? ranges : [];
+}
+
 export function codecPrimitives(path, tokens, contract, lex, rejectAt) {
   if (path === "crates/proto/src/guarded_view.rs") return guardedViewRefusal(tokens, lex);
   if (path === "crates/proto/src/wire.rs") checkWireGuard(tokens, contract.fieldsByName, rejectAt);
@@ -379,6 +451,15 @@ export function codecPrimitives(path, tokens, contract, lex, rejectAt) {
   } else if (path === "crates/proto/src/guarded/text.rs") {
     if (!contract.codec?.customPolicies?.has("SecretString")) return undefined;
     ranges = cryptoTextJsonPolicy(tokens, lex);
+  } else if (path === "crates/proto/src/deserialize_sensitive.rs") {
+    if (!contract.codec?.customPolicies?.has("PrivateBytes") ||
+        !contract.codec?.customPolicies?.has("SecretBytes")) return undefined;
+    ranges = cryptoDeserializeSensitive(tokens, lex);
+  } else if (path === "crates/jwk/src/jwk/deserialize.rs") {
+    if (!contract.codec?.customPolicies?.has("SecretString") ||
+        !contract.names.has("publicjwkjsonfields") ||
+        !contract.names.has("publicjwksjsonfields")) return undefined;
+    ranges = cryptoJwkDeserialize(tokens, lex);
   } else {
     if (path !== decodePath || !contract.codec?.framing ||
         !messages.every((name) => contract.names.has(name.toLowerCase()))) return undefined;
@@ -488,10 +569,53 @@ function cryptoStorageBindings(path, tokens, contract, lex, bindings) {
   }
 }
 
+function guardedViewBindings(tokens, lex, bindings) {
+  if (!guardedViewRefusal(tokens, lex)) return;
+  const { find, body, ordered } = matcher(tokens, lex);
+  if (!find("use buffa::sensitive::{GuardedOwnedView as BuffaOwnedView, GuardedViewError};") ||
+      !find("impl<V: zeroize::ZeroizeOnDrop> zeroize::ZeroizeOnDrop for GuardedOwnedView<V> {}")) return;
+  const structure = find("pub struct GuardedOwnedView<V> { inner: BuffaOwnedView<V>, }");
+  const decodeImpl = body(find("impl<V: ViewLifetimeParametric> GuardedOwnedView<V> {"));
+  const reborrowImpl = body(find("impl<V: ViewReborrow> GuardedOwnedView<V> {"));
+  const decodeWithOptionsHeader = find("pub fn decode_with_options(bytes: Bytes, options: &DecodeOptions) -> Result<Self, DecodeError> {", decodeImpl);
+  const decodeWithOptionsBody = body(decodeWithOptionsHeader);
+  const admissionBody = body(find("fn admission_options() -> DecodeOptions {"));
+  if (!structure || !decodeImpl || !reborrowImpl || !decodeWithOptionsBody || !admissionBody ||
+      !ordered(decodeWithOptionsBody,
+        "options.max_message_size().min(MAX_CRYPTO_PROTO_MESSAGE_BYTES)",
+        ".with_max_message_size(limit)",
+        ".with_recursion_limit(options.recursion_limit().min(CRYPTO_PROTO_RECURSION_LIMIT))",
+        ".reject_unknown_fields()",
+        "BuffaOwnedView::decode(&bytes, &options)") ||
+      !ordered(admissionBody,
+        ".with_recursion_limit(CRYPTO_PROTO_RECURSION_LIMIT)",
+        ".with_max_message_size(MAX_CRYPTO_PROTO_MESSAGE_BYTES)",
+        ".reject_unknown_fields()")) return;
+  bindings.add(structure.start);
+  const decodeFn = find("pub fn decode(bytes: Bytes) -> Result<Self, DecodeError> { Self::decode_with_options(bytes, &admission_options()) }", decodeImpl);
+  const fromOwnedFn = find("pub fn from_owned(message: &V::Owned) -> Result<Self, DecodeError> {", decodeImpl);
+  const fromOwnedBody = body(fromOwnedFn);
+  const viewFn = find("pub fn view(&self) -> &V::Reborrowed<'_> { self.inner.view() }", reborrowImpl);
+  const toOwnedFn = find("pub fn to_owned_message(&self) -> Result<V::Owned, DecodeError> { self.inner.to_owned_message() }", reborrowImpl);
+  const bytesFn = find("pub fn bytes(&self) -> &[u8] { self.inner.bytes() }", reborrowImpl);
+  if (decodeFn) bindings.add(decodeFn.start);
+  bindings.add(decodeWithOptionsHeader.start);
+  if (fromOwnedFn && fromOwnedBody && find("BuffaOwnedView::from_owned(message, &admission_options())", fromOwnedBody, false)) {
+    bindings.add(fromOwnedFn.start);
+  }
+  if (viewFn) bindings.add(viewFn.start);
+  if (toOwnedFn) bindings.add(toOwnedFn.start);
+  if (bytesFn) bindings.add(bytesFn.start);
+}
+
 // These are the storage owners configured for Buffa, not message types.
 // Check each inherent method including its body. This must never grant
 // permission to a public field, allocation-growing accessor or JSON method.
 export function storageBindings(path, tokens, contract, lex, bindings) {
+  if (path === "crates/proto/src/guarded_view.rs") {
+    guardedViewBindings(tokens, lex, bindings);
+    return;
+  }
   cryptoStorageBindings(path, tokens, contract, lex, bindings);
   const kind = path === "crates/proto/src/guarded/bytes.rs" ? "Bytes" :
     path === "crates/proto/src/guarded/string.rs" ? "String" : undefined;

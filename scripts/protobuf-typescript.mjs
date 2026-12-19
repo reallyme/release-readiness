@@ -539,7 +539,8 @@ function referencesCryptoHelper(otherPath, otherTokens, { name, noExt, stem }) {
       const resolved = posix.join(otherDir, normalized);
       if (resolved === noExt) return true;
     } else if (!normalized.endsWith("/gen/" + stem) &&
-        (normalized === noExt || normalized.endsWith("/" + noExt) || normalized.endsWith("/" + stem))) {
+        (normalized === noExt || normalized.endsWith("/" + noExt) ||
+          (normalized.startsWith("@reallyme/crypto/") && normalized.endsWith("/" + stem)))) {
       return true;
     }
   }
@@ -598,7 +599,12 @@ const cryptoHelperSpecs = [
     path: root + "src/primeKeys.ts",
     name: "bindPrimeKeys",
     kind: "function",
-    consumers: new Set([root + "src/primeAgreement.ts", root + "src/primeSignature.ts"]),
+    consumers: new Set([
+      root + "src/primeAgreement.ts",
+      root + "src/primeSignature.ts",
+      root + "src/gen/identityProviders.ts",
+      root + "src/gen/bip340Schnorr.ts",
+    ]),
   },
   {
     path: root + "src/primeAgreement.ts",
@@ -632,6 +638,33 @@ const cryptoHelperSpecs = [
   },
 ];
 
+function reExportsCryptoModule(otherPath, otherTokens, { noExt, stem }) {
+  const otherDir = posix.dirname(otherPath);
+  for (let i = 0; i < otherTokens.length; i++) {
+    if (otherTokens[i].value !== "export") continue;
+    let j = i + 1;
+    let depth = 0;
+    while (j < otherTokens.length) {
+      const value = otherTokens[j].value;
+      if (["(", "[", "{"].includes(value)) depth++;
+      else if ([")", "]", "}"].includes(value)) depth--;
+      else if (depth === 0 && value === ";") break;
+      if (depth === 0 && value === "from" && otherTokens[j + 1]?.literal) {
+        const decoded = decodeReference(otherTokens[j + 1].literal);
+        const normalized = decoded.replace(/[?#].*$/u, "").replace(/\.[cm]?[jt]s$/iu, "");
+        if (normalized.startsWith(".")) {
+          if (posix.join(otherDir, normalized) === noExt) return true;
+        } else if (!normalized.endsWith("/gen/" + stem) &&
+            (normalized === noExt || normalized.endsWith("/" + noExt) || normalized.endsWith("/" + stem))) {
+          return true;
+        }
+      }
+      j++;
+    }
+  }
+  return false;
+}
+
 // Recognize package-private @reallyme/crypto implementation helpers behind
 // verified generated bindings. Requires a closed package.json export map,
 // verified generated signatures, exact consumer boundaries, and no escaping
@@ -656,6 +689,7 @@ export function privateCryptoHelpers({ trackedFiles, generated, readText, isVeri
     hasTrackedSchemaOrigin(readText(genLatticeApi), schemas) &&
     verifyCryptoGeneratedLatticeApi(lex(readText(genLatticeApi)), lex);
 
+  const strictPaths = new Set(cryptoHelperSpecs.map((spec) => spec.path));
   const candidates = new Map();
   for (const spec of cryptoHelperSpecs) {
     if (!trackedFiles.has(spec.path)) continue;
@@ -674,8 +708,24 @@ export function privateCryptoHelpers({ trackedFiles, generated, readText, isVeri
     const noExt = spec.path.slice(0, -3).toLowerCase();
     candidates.set(spec.path, { ...spec, stem, noExt });
   }
-  if (candidates.size === 0) return allowed;
 
+  // Package-private internal modules under packages/ts/src/<name>.ts (excluding
+  // package entrypoints and generated directories) behind verified generated bindings.
+  const hasGeneratedBindings = [...generated].some((path) => path.startsWith(root + "src/gen/"));
+  const packagePrivate = new Map();
+  if (hasGeneratedBindings) {
+    for (const path of trackedFiles) {
+      if (!/^packages\/ts\/src\/[^/]+\.ts$/u.test(path)) continue;
+      if (path === root + "src/index.ts" || path === root + "src/proto.ts" ||
+          strictPaths.has(path) || generated.has(path) || isVerificationSource(path)) continue;
+      const stem = posix.basename(path, ".ts").toLowerCase();
+      const noExt = path.slice(0, -3).toLowerCase();
+      packagePrivate.set(path, { stem, noExt });
+    }
+  }
+  if (candidates.size === 0 && packagePrivate.size === 0) return allowed;
+
+  const entrypoints = new Set([root + "src/index.ts", root + "src/proto.ts"]);
   for (const other of trackedFiles) {
     if (!/\.[cm]?[jt]sx?$/iu.test(other) || isVerificationSource(other)) continue;
     const source = readText(other);
@@ -683,22 +733,86 @@ export function privateCryptoHelpers({ trackedFiles, generated, readText, isVeri
     const decoded = decodeReference(source);
     let otherTokens;
     for (const [candidatePath, spec] of [...candidates]) {
-      if (other === candidatePath || spec.consumers.has(other)) continue;
+      if (other === candidatePath) continue;
+      if (spec.consumers.has(other)) {
+        if (generated.has(other) && decoded.includes(spec.stem)) {
+          otherTokens ??= lex(source);
+          if (reExportsCryptoModule(other, otherTokens, spec)) candidates.delete(candidatePath);
+        }
+        continue;
+      }
       if (!decoded.includes(spec.stem) && !decoded.includes(spec.name.toLowerCase())) continue;
       otherTokens ??= lex(source);
       if (referencesCryptoHelper(other, otherTokens, spec)) {
         candidates.delete(candidatePath);
       }
     }
+    const isEntrypoint = entrypoints.has(other);
+    const isExternal = !other.startsWith(root);
+    const isGen = generated.has(other);
+    if (isEntrypoint || isExternal || isGen) {
+      for (const [candidatePath, info] of [...packagePrivate]) {
+        if (!decoded.includes(info.stem)) continue;
+        otherTokens ??= lex(source);
+        if (isEntrypoint || isExternal) {
+          if (referencesCryptoHelper(other, otherTokens, { name: "\0", ...info })) {
+            packagePrivate.delete(candidatePath);
+          }
+        } else if (reExportsCryptoModule(other, otherTokens, info)) {
+          packagePrivate.delete(candidatePath);
+        }
+      }
+    }
   }
   for (const [path, { name, kind }] of candidates) {
     allowed.set(path, { name, kind });
+  }
+  for (const path of packagePrivate.keys()) {
+    allowed.set(path, { kind: "packagePrivate" });
   }
   return allowed;
 }
 
 export function privateCryptoHelperExport(tokens, i, entry, operations) {
-  if (!entry || operations.has(entry.name.replaceAll("_", "").toLowerCase())) return false;
+  if (!entry) return false;
+  if (entry.kind === "packagePrivate") {
+    const next = tokens[i + 1]?.value;
+    if (next === "function" || (next === "async" && tokens[i + 2]?.value === "function")) {
+      const nameIndex = next === "function" ? i + 2 : i + 3;
+      const name = tokens[nameIndex]?.value;
+      if (!/^[A-Za-z_$][\w$]*$/u.test(name ?? "") || operations.has(name.replaceAll("_", "").toLowerCase())) return false;
+      const afterName = tokens[nameIndex + 1]?.value;
+      return afterName === "(" || afterName === "<";
+    }
+    if (next === "const") {
+      const name = tokens[i + 2]?.value;
+      if (!/^[A-Za-z_$][\w$]*$/u.test(name ?? "") || operations.has(name.replaceAll("_", "").toLowerCase())) return false;
+      let depth = 0;
+      let angleDepth = 0;
+      let sawAssign = false;
+      for (let j = i + 3; j < tokens.length; j++) {
+        const value = tokens[j].value;
+        if (["(", "[", "{"].includes(value)) depth++;
+        else if ([")", "]", "}"].includes(value)) depth--;
+        else if (depth === 0 && value === "<" && tokens[j + 1]?.value !== "=") angleDepth++;
+        else if (depth === 0 && value === ">" && tokens[j - 1]?.value !== "=" && tokens[j + 1]?.value !== "=" && angleDepth > 0) angleDepth--;
+        if (depth < 0) return false;
+        if (depth !== 0 || angleDepth !== 0) continue;
+        if (value === "," || value === "export") return false;
+        if (value === "=") sawAssign = true;
+        if (value === ";") return sawAssign;
+      }
+      return false;
+    }
+    if (next === "type") {
+      const name = tokens[i + 2]?.value;
+      return /^[A-Za-z_$][\w$]*$/u.test(name ?? "") &&
+        !operations.has(name.replaceAll("_", "").toLowerCase()) &&
+        (tokens[i + 3]?.value === "=" || tokens[i + 3]?.value === "<");
+    }
+    return false;
+  }
+  if (operations.has(entry.name.replaceAll("_", "").toLowerCase())) return false;
   if (tokens.filter(({ value }) => value === "export").length !== 1) return false;
   if (entry.kind === "function") {
     return tokens[i + 1]?.value === "function" &&
