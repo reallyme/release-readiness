@@ -612,15 +612,15 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
     }
     // Kotlin declarations are public by default. Local variables and members
     // confined to an internal implementation class have no external surface.
-    if (kotlin && ["fun", "val", "var", "class", "interface", "typealias", "object", "constructor"].includes(value)) {
+    const kotlinDeclaration = kotlin &&
+      ["fun", "val", "var", "class", "interface", "typealias", "object", "constructor"].includes(value);
+    if (kotlinDeclaration) {
       const local = scopes.includes("block") || scopes.includes("private");
       if (!local && !restricted && !override && parens === 0 && !(value === "object" && after === ":") &&
           !kotlinAllowed?.has(i)) {
         rejectAt(line, "handwritten public API");
       }
       if (value === "fun") pendingScope = "block";
-      restricted = false;
-      override = false;
     }
     if (["fn", "func", "fun", "function"].includes(value) && after &&
         !primitives?.has(i) && /^(?:to|from|parse|decode|encode|serialize|deserialize|build)_?json$/iu.test(after)) {
@@ -630,6 +630,10 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
         !bindings?.has(i) && operations.has(nameKey(after)) && !override && !scopes.length && !restricted &&
         !(rust && hasRestrictedRustVisibility(tokens, i))) {
       rejectAt(line, "parallel protobuf operation");
+    }
+    if (kotlinDeclaration) {
+      restricted = false;
+      override = false;
     }
   }
 }

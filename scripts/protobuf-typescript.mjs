@@ -546,6 +546,53 @@ function referencesCryptoHelper(otherPath, otherTokens, { name, noExt, stem }) {
   return false;
 }
 
+function verifyCryptoGeneratedLatticeApi(tokens, lex) {
+  const sigImport = 'import { signatureOperations } from "../signatureOperations.js";';
+  const kemImport = 'import { kemOperations } from "../kemOperations.js";';
+  const required = [
+    [sigImport, 1],
+    [kemImport, 1],
+    ["export const ReallyMeMlDsa = Object.freeze({", 1],
+    ["export const ReallyMeSlhDsa = Object.freeze({", 1],
+    ["export const ReallyMeMlKem = Object.freeze({", 1],
+    ["export const ReallyMeXWing = Object.freeze({", 1],
+    ["generateKeyPair(algorithm: ReallyMeSignatureAlgorithm,): ReallyMeSignatureKeyPair {", 2],
+    ["deriveKeyPair(algorithm: ReallyMeSignatureAlgorithm, secretKey: Uint8Array,): ReallyMeSignatureKeyPair {", 1],
+    ["deriveKeyPair(algorithm: ReallyMeSignatureAlgorithm, skSeed: Uint8Array, skPrf: Uint8Array, pkSeed: Uint8Array,): ReallyMeSignatureKeyPair {", 1],
+    ["sign(algorithm: ReallyMeSignatureAlgorithm, message: Uint8Array, secretKey: Uint8Array,): Uint8Array {", 2],
+    ["verify(algorithm: ReallyMeSignatureAlgorithm, signature: Uint8Array, message: Uint8Array, publicKey: Uint8Array,): void {", 2],
+    ["generateKeyPair(algorithm: ReallyMeKemAlgorithm,): ReallyMeKemKeyPair {", 2],
+    ["deriveKeyPair(algorithm: ReallyMeKemAlgorithm, secretKey: Uint8Array,): ReallyMeKemKeyPair {", 2],
+    ["encapsulate(algorithm: ReallyMeKemAlgorithm, publicKey: Uint8Array,): ReallyMeKemEncapsulation {", 2],
+    ["decapsulate(algorithm: ReallyMeKemAlgorithm, ciphertext: Uint8Array, secretKey: Uint8Array,): Uint8Array {", 2],
+  ];
+  if (!required.every(([snippet, count]) => occurrences(tokens, lex(snippet)).length === count)) return false;
+  if (tokens.filter(({ literal }) => literal && decodeReference(literal).includes("signatureoperations")).length !== 1) return false;
+  if (tokens.filter(({ literal }) => literal && decodeReference(literal).includes("kemoperations")).length !== 1) return false;
+
+  const sigMethods = new Set(["generateKeyPair", "deriveKeyPair", "deriveSlhKeyPair", "sign", "verify"]);
+  const kemMethods = new Set(["generateKeyPair", "deriveKeyPair", "encapsulate", "decapsulate"]);
+  const checkDirectCalls = (name, methods, expectedCalls) => {
+    let calls = 0;
+    let imports = 0;
+    for (let i = 0; i < tokens.length; i++) {
+      if (tokens[i].value !== name) continue;
+      if (tokens[i - 2]?.value === "import" && tokens[i - 1]?.value === "{" && tokens[i + 1]?.value === "}") {
+        imports++;
+        continue;
+      }
+      if (tokens[i - 1]?.value !== "return" || tokens[i + 1]?.value !== "." ||
+          !methods.has(tokens[i + 2]?.value) || tokens[i + 3]?.value !== "(") {
+        return false;
+      }
+      calls++;
+    }
+    return imports === 1 && calls === expectedCalls;
+  };
+  return checkDirectCalls("signatureOperations", sigMethods, 16) &&
+    checkDirectCalls("kemOperations", kemMethods, 16);
+}
+
 const cryptoHelperSpecs = [
   {
     path: root + "src/primeKeys.ts",
@@ -571,6 +618,18 @@ const cryptoHelperSpecs = [
     kind: "constObject",
     consumers: new Set([root + "src/gen/primeSignature.ts"]),
   },
+  {
+    path: root + "src/kemOperations.ts",
+    name: "kemOperations",
+    kind: "frozenObject",
+    consumers: new Set([root + "src/gen/latticeApi.ts"]),
+  },
+  {
+    path: root + "src/signatureOperations.ts",
+    name: "signatureOperations",
+    kind: "frozenObject",
+    consumers: new Set([root + "src/gen/latticeApi.ts"]),
+  },
 ];
 
 // Recognize package-private @reallyme/crypto implementation helpers behind
@@ -581,6 +640,7 @@ export function privateCryptoHelpers({ trackedFiles, generated, readText, isVeri
   const allowed = new Map();
   const genAgreement = root + "src/gen/primeAgreement.ts";
   const genSignature = root + "src/gen/primeSignature.ts";
+  const genLatticeApi = root + "src/gen/latticeApi.ts";
   if (!trackedFiles.has(manifest) || !trackedFiles.has(root + "src/index.ts") ||
       !closedCryptoPackage(readText(manifest))) {
     return allowed;
@@ -592,12 +652,16 @@ export function privateCryptoHelpers({ trackedFiles, generated, readText, isVeri
   const signatureOk = generated.has(genSignature) &&
     hasTrackedSchemaOrigin(readText(genSignature), schemas) &&
     verifyCryptoGeneratedSignature(lex(readText(genSignature)), lex);
+  const latticeApiOk = generated.has(genLatticeApi) &&
+    hasTrackedSchemaOrigin(readText(genLatticeApi), schemas) &&
+    verifyCryptoGeneratedLatticeApi(lex(readText(genLatticeApi)), lex);
 
   const candidates = new Map();
   for (const spec of cryptoHelperSpecs) {
     if (!trackedFiles.has(spec.path)) continue;
     if (spec.path === root + "src/primeAgreement.ts" && !agreementOk) continue;
     if ((spec.path === root + "src/primeSignature.ts" || spec.path === root + "src/p256Normalization.ts") && !signatureOk) continue;
+    if ((spec.path === root + "src/kemOperations.ts" || spec.path === root + "src/signatureOperations.ts") && !latticeApiOk) continue;
     if (spec.path === root + "src/primeKeys.ts") {
       if (!agreementOk || !signatureOk) continue;
       const agreementPath = root + "src/primeAgreement.ts";
@@ -652,6 +716,22 @@ export function privateCryptoHelperExport(tokens, i, entry, operations) {
       if (depth < 0) return false;
       if (depth === 0) {
         return tokens[j + 1]?.value === "as" && tokens[j + 2]?.value === "const" && tokens[j + 3]?.value === ";";
+      }
+    }
+  }
+  if (entry.kind === "frozenObject") {
+    if (tokens[i + 1]?.value !== "const" || tokens[i + 2]?.value !== entry.name ||
+        tokens[i + 3]?.value !== "=" || tokens[i + 4]?.value !== "Object" ||
+        tokens[i + 5]?.value !== "." || tokens[i + 6]?.value !== "freeze" ||
+        tokens[i + 7]?.value !== "(" || tokens[i + 8]?.value !== "{") return false;
+    let depth = 0;
+    for (let j = i + 8; j < tokens.length; j++) {
+      const value = tokens[j].value;
+      if (["(", "[", "{"].includes(value)) depth++;
+      if ([")", "]", "}"].includes(value)) depth--;
+      if (depth < 0) return false;
+      if (depth === 0) {
+        return tokens[j + 1]?.value === ")" && tokens[j + 2]?.value === ";";
       }
     }
   }
