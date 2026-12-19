@@ -633,23 +633,44 @@ export const createCose: CoseFactory = async (source) => {
 };`);
   files.set(packageRoot + "sign-with-crypto.ts", `
 import { CoseBoundaryError, type Cose, type Sign1WithCrypto } from "./wasm-contract.js";
-import { CoseOperationRequestSchema, CoseSign1FinishExternalRequestSchema, CoseSign1PrepareExternalRequestSchema, CoseSignatureAlgorithm, } from "./generated/reallyme/cose/v1/cose_pb.js";
+import { CoseAlgorithmIdentifierSchema, CoseErrorReason, CoseKeyFromPublicBytesRequestSchema, CoseOperationRequestSchema, CoseSign1FinishExternalRequestSchema, CoseSign1PrepareExternalRequestSchema, CoseSignatureAlgorithm, } from "./generated/reallyme/cose/v1/cose_pb.js";
 function operationResult(cose, operation) {
   const { outcome } = cose.executeOperation(create(CoseOperationRequestSchema, { operation }));
   return outcome.value.result;
 }
 export const sign1WithCrypto: Sign1WithCrypto = (cose, request, publicKey, secretKey) => {
-  if (!isMessage(request, CoseSign1PrepareExternalRequestSchema)) throw invalid;
+  if (!isCose(cose) || !isMessage(request, CoseSign1PrepareExternalRequestSchema) || !isFixedBytes(publicKey) || !isFixedBytes(secretKey) || secretKey.byteLength !== signingSecretBytes) { throw invalid; }
   const sign = cryptoSigner(request.algorithm);
-  const prepared = operationResult(cose, { case: "sign1PrepareExternal", value: request });
-  const message = prepared.value.signatureStructure;
-  let key, signature;
-  try { key = new Uint8Array(secretKey); signature = sign(message, key); }
-  finally { key?.fill(0); message.fill(0); }
+  if (!isValidPublicKeyLength(request.algorithm, publicKey.byteLength)) { throw invalidKey; }
+  const enrolledPublicKey = new Uint8Array(publicKey);
   try {
-    const result = operationResult(cose, { case: "sign1FinishExternal", value: create(CoseSign1FinishExternalRequestSchema, { prepared: request, publicKey, signature }), });
-    return result.value.coseSign1;
-  } finally { signature.fill(0); }
+    const checkedKey = operationResult(cose, {
+      case: "keyFromPublicBytes",
+      value: create(CoseKeyFromPublicBytesRequestSchema, {
+        algorithm: create(CoseAlgorithmIdentifierSchema, {
+          algorithm: { case: "signature", value: request.algorithm },
+        }),
+        publicKey: enrolledPublicKey,
+      }),
+    });
+    checkedKey.value.keyBytes.fill(0);
+    const prepared = operationResult(cose, { case: "sign1PrepareExternal", value: request });
+    const message = prepared.value.signatureStructure;
+    let key, signature;
+    try { key = new Uint8Array(secretKey); signature = sign(message, key); }
+    finally { key?.fill(0); message.fill(0); }
+    try {
+      const result = operationResult(cose, {
+        case: "sign1FinishExternal",
+        value: create(CoseSign1FinishExternalRequestSchema, {
+          prepared: request,
+          publicKey: enrolledPublicKey,
+          signature,
+        }),
+      });
+      return result.value.coseSign1;
+    } finally { signature.fill(0); }
+  } finally { enrolledPublicKey.fill(0); }
 };`);
   extend(outputs, apple + "Sign1Contract.swift", `
 public protocol CoseES256Signer: Sendable {
@@ -694,31 +715,49 @@ public class CosePublicKey private constructor(public val algorithm: CoseKeySign
   }
 }`);
   files.set(apple + "CoseSign1Options.swift", `
-public final class CosePreparedSign1 {
-  public private(set) var bytesToSign: Data
+public final class CosePreparedSign1: Sendable {
+  public var bytesToSign: Data {
+    state.withLock { current in current.closed ? Data() : Data(current.message) }
+  }
   fileprivate init(request: MobileCoseSign1PrepareExternalRequest, publicKey: Data) throws(CoseErrorReason) {
     operation.sign1PrepareExternal = request
-    let result = try externalSign1(operation)
+    defer { wipePrepareRequest(&operation.sign1PrepareExternal) }
+    var result = try externalSign1(operation)
+    defer { wipeOperationResult(&result) }
     guard case .sign1PrepareExternal(let value) = result.result else { throw .backendInternal }
-    self.prepared = try encodeMessage(request)
-    self.publicKey = publicKey
-    self.bytesToSign = value.signatureStructure
+    var encodedRequest = try encodeMessage(request)
+    defer { encodedRequest.resetBytes(in: encodedRequest.startIndex..<encodedRequest.endIndex) }
+    self.state = OSAllocatedUnfairLock(initialState: State(prepared: Array(encodedRequest), publicKey: Array(publicKey), message: Array(value.signatureStructure)))
   }
-  deinit {
-    prepared.resetBytes(in: prepared.startIndex..<prepared.endIndex)
-    bytesToSign.resetBytes(in: bytesToSign.startIndex..<bytesToSign.endIndex)
-    publicKey.resetBytes(in: publicKey.startIndex..<publicKey.endIndex)
+  public func close() {
+    state.withLock { current in
+      if current.closed { return }
+      current.prepared.withUnsafeMutableBufferPointer { $0.update(repeating: 0) }
+      current.message.withUnsafeMutableBufferPointer { $0.update(repeating: 0) }
+      current.publicKey.withUnsafeMutableBufferPointer { $0.update(repeating: 0) }
+      current.closed = true
+    }
   }
+  deinit { close() }
   public func finish(_ signature: Data) throws(CoseErrorReason) -> Data {
+    let snapshot = state.withLock { current in
+      guard !current.closed else { return nil }
+      return (Data(current.prepared), Data(current.publicKey))
+    }
+    defer {
+      preparedCopy.resetBytes(in: preparedCopy.startIndex..<preparedCopy.endIndex)
+      publicKeyCopy.resetBytes(in: publicKeyCopy.startIndex..<publicKeyCopy.endIndex)
+    }
     var input = MobileCoseSign1FinishExternalRequest()
-    do { input.prepared = try MobileCoseSign1PrepareExternalRequest(serializedBytes: prepared) }
+    do { input.prepared = try MobileCoseSign1PrepareExternalRequest(serializedBytes: preparedCopy) }
     catch { throw .backendInternal }
-    input.publicKey = publicKey
+    input.publicKey = publicKeyCopy
     input.signature = signature
     operation.sign1FinishExternal = input
-    let result = try externalSign1(operation)
+    var result = try externalSign1(operation)
+    defer { wipeOperationResult(&result) }
     guard case .sign1FinishExternal(let value) = result.result, !value.coseSign1.isEmpty else { throw .backendInternal }
-    return value.coseSign1
+    return Data(value.coseSign1)
   }
 }`);
   files.set(java + "CoseSign1Options.kt", `
@@ -835,11 +874,15 @@ public class AndroidKeystoreSigner private constructor(private val privateKey: P
       }
       if (info.securityLevel != expectedLevel || info.origin != KeyProperties.ORIGIN_GENERATED ||
           info.keySize != P256_BITS || (info.purposes and KeyProperties.PURPOSE_SIGN) == 0 ||
-          KeyProperties.DIGEST_SHA256 !in info.digests || key.format != null) { unavailable() }
-      AndroidKeystoreSigner(key, x963(publicKey))
+          KeyProperties.DIGEST_SHA256 !in info.digests || key.format != null ||
+          !isNistP256(publicKey.params)) { unavailable() }
+      val point = x963(publicKey)
+      try { CoseSign1.deriveKeyId(point).fill(0) } catch (_: CoseException) { point.fill(0); unavailable() }
+      AndroidKeystoreSigner(key, point)
     }
   }
-}`);
+}
+private fun isNistP256(params: ECParameterSpec?): Boolean { return true }`);
   change(inputs, outputs, files);
   return new Map([...files, ...candidate({ inputs, outputs })]);
 }
@@ -858,6 +901,8 @@ test("COSE accepts only closed, schema-bound WASM entry points", () => {
     [packageRoot + "create-cose.ts", "encoded.fill(0);", "/*encoded.fill(0);*/"],
     [packageRoot + "sign-with-crypto.ts", "sign(message, key)", "sign(key, message)"],
     [packageRoot + "sign-with-crypto.ts", "prepared: request", "prepared: other"],
+    [packageRoot + "sign-with-crypto.ts", "isValidPublicKeyLength(request.algorithm, publicKey.byteLength)", "true"],
+    [packageRoot + "sign-with-crypto.ts", "checkedKey.value.keyBytes.fill(0);", ""],
   ]) {
     assert.throws(() => check(modifiedSdk(path, before, after)), /invalid .*COSE/u);
   }
@@ -881,12 +926,15 @@ test("mobile bindings reject mismatched keys, exported constructors, weak protec
     [java + "CoseSign1Options.kt", "private constructor", "internal constructor"],
     [java + "CoseSign1Options.kt", "setAlgorithmValue(algorithm.selector)", "setAlgorithmValue(201)"],
     [java + "CoseSign1Options.kt", "message.copyOf()", "message"],
-    [apple + "CoseSign1Options.swift", "input.publicKey = publicKey", "input.publicKey = signature"],
+    [apple + "CoseSign1Options.swift", "input.publicKey = publicKeyCopy", "input.publicKey = signature"],
+    [apple + "CoseSign1Options.swift", "current.prepared.withUnsafeMutableBufferPointer", "current.message.withUnsafeMutableBufferPointer"],
     [apple + "SecureEnclaveSigner.swift", "public struct", "#if DEBUG\npublic struct"],
     [apple + "SecureEnclaveSigner.swift", "handle.sign(message)", "handle.sign(digest)"],
     [hardware + "AndroidCryptoSigner.kt", "sign(message, handle)", "sign(handle, message)"],
     [hardware + "AndroidKeystoreSigner.kt", "SECURITY_LEVEL_STRONGBOX", "SECURITY_LEVEL_TRUSTED_ENVIRONMENT"],
     [hardware + "AndroidKeystoreSigner.kt", "STRONGBOX,", "STRONGBOX, SOFTWARE,"],
+    [hardware + "AndroidKeystoreSigner.kt", "!isNistP256(publicKey.params)", "false"],
+    [hardware + "AndroidKeystoreSigner.kt", "CoseSign1.deriveKeyId(point).fill(0)", ""],
   ]) {
     assert.throws(() => check(modifiedSdk(path, before, after)), /invalid COSE mobile/u);
   }
