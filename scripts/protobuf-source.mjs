@@ -873,6 +873,7 @@ export function assertProtobufSources({ trackedFiles, readText, fail: report }) 
   });
   const authored = new Set();
   const generated = verifiedProjections(trackedFiles, readText, message => reject(fail, "gen/projections/jose.json", 1, message));
+  contract.projections = new Set(generated);
   for (const path of coseProjections(trackedFiles, readText, message => reject(fail, coseInventory, 1, message))) {
     generated.add(path);
   }

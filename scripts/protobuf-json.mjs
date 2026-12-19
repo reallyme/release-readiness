@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { posix } from "node:path";
+
 const decodePath = "crates/codec/src/json/decode.rs";
 const owners = new Map([
   ["crates/proto/src/guarded/json_bytes.rs", "Bytes"],
@@ -553,6 +555,91 @@ function coseAdmission({ find }) {
   return budget && read ? [read] : [];
 }
 
+function jsonValueCleanup(tokens, lex) {
+  const { find, body, ordered } = matcher(tokens, lex);
+  const importZeroize = find("use zeroize::Zeroize;");
+  const importJsonValue = find("use crate::JsonValue;");
+  const childrenEnum = find("enum Children { Array(std::vec::IntoIter<JsonValue>), Object(serde_json::map::IntoIter), }");
+  const childrenImpl = body(find("impl Children {"));
+  const wiperHeader = find("pub(crate) fn zeroize_json_value(mut value: JsonValue) {");
+  const wiperBody = body(wiperHeader);
+  if (!importZeroize || !importJsonValue || !childrenEnum || !childrenImpl || !wiperBody) return [];
+  if (!ordered(childrenImpl, "fn next_value(&mut self) -> Option<JsonValue> {", "key.zeroize();") ||
+      !ordered(wiperBody,
+        "JsonValue::String(mut text) => text.zeroize(),",
+        "JsonValue::Array(items) => parents.push(Children::Array(items.into_iter())),",
+        "JsonValue::Object(fields) => parents.push(Children::Object(fields.into_iter())),")) return [];
+  // Reject conditional compilation or any JSON parsing/serialization in the non-test portion.
+  const forbidden = new Set([
+    "from_str", "from_slice", "from_reader", "to_string", "to_vec", "to_writer",
+    "Serialize", "Deserialize", "Serializer", "Deserializer",
+  ]);
+  for (let i = 0; i <= wiperBody.end; i++) {
+    const value = tokens[i].value;
+    if (value === "#" && tokens[i + 1]?.value === "[" && ["cfg", "cfg_attr"].includes(tokens[i + 2]?.value)) return [];
+    if (forbidden.has(value) || (value === "json" && tokens[i + 1]?.value === "!")) return [];
+  }
+  const ranges = [
+    importJsonValue,
+    childrenEnum,
+    find("fn next_value(&mut self) -> Option<JsonValue> {", childrenImpl),
+    wiperHeader,
+    { start: wiperBody.start, end: wiperBody.end + 1 },
+  ];
+  // Allow an optional trailing #[cfg(test)] mod tests { ... } block testing the destructor.
+  const testMod = find("#[cfg(test)] mod tests {");
+  const testBody = body(testMod);
+  if (testBody && testBody.start > wiperBody.end) {
+    ranges.push({ start: testBody.start, end: testBody.end + 1 });
+  }
+  return ranges.every(Boolean) ? ranges : [];
+}
+
+function verifiedProjectionSerdeImports(path, tokens, projections, lex) {
+  if (!projections?.size) return [];
+  const dir = posix.dirname(path);
+  let hasVerifiedInclude = false;
+  let depth = 0;
+  let hasCfg = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const value = tokens[i].value;
+    if (depth === 0 && value === "#" && tokens[i + 1]?.value === "[") {
+      let cursor = i + 2;
+      let bDepth = 1;
+      while (cursor < tokens.length && bDepth > 0) {
+        if (tokens[cursor].value === "[") bDepth++;
+        else if (tokens[cursor].value === "]") bDepth--;
+        cursor++;
+      }
+      if (["cfg", "cfg_attr"].includes(tokens[i + 2]?.value)) hasCfg = true;
+      i = cursor - 1;
+      continue;
+    }
+    if (depth === 0 && value === "include" && tokens[i + 1]?.value === "!" &&
+        tokens[i + 2]?.value === "(" && tokens[i + 3]?.quote === '"' &&
+        tokens[i + 4]?.value === ")" && tokens[i + 5]?.value === ";") {
+      const relative = tokens[i + 3].literal;
+      if (!hasCfg && relative.endsWith(".reader.rs") && projections.has(posix.join(dir, relative))) {
+        hasVerifiedInclude = true;
+      }
+      hasCfg = false;
+    }
+    if (depth === 0 && (value === ";" || value === "}")) hasCfg = false;
+    if (["{", "(", "["].includes(value)) depth++;
+    else if (["}", ")", "]"].includes(value)) depth--;
+    if (depth < 0) return [];
+  }
+  if (!hasVerifiedInclude) return [];
+  const { find } = matcher(tokens, lex);
+  const ranges = [
+    find("use serde::Deserialize;"),
+    find("use serde::Serialize;"),
+    find("use serde::{Deserialize, Serialize};"),
+    find("use serde::{Serialize, Deserialize};"),
+  ].filter(Boolean);
+  return ranges;
+}
+
 export function codecPrimitives(path, tokens, contract, lex, rejectAt) {
   if (path === "crates/proto/src/guarded_view.rs") return guardedViewRefusal(tokens, lex);
   if (path === "crates/proto/src/wire.rs") checkWireGuard(tokens, contract.fieldsByName, rejectAt);
@@ -561,6 +648,8 @@ export function codecPrimitives(path, tokens, contract, lex, rejectAt) {
   const secretBox = secretBoxOwner(path, tokens, contract, lex);
   if (secretBox) {
     ranges = secretBox.primitives;
+  } else if (path === "crates/jose/src/zeroize_json.rs") {
+    ranges = jsonValueCleanup(tokens, lex);
   } else if (path === "crates/proto/src/secret_json_bytes.rs" || path === "crates/proto/src/secret_json_string.rs") {
     ranges = secretVisitor(path, tokens, contract, lex);
   } else if (path === "crates/cose/src/wire.rs" && contract.codec?.coseRequest &&
@@ -586,10 +675,13 @@ export function codecPrimitives(path, tokens, contract, lex, rejectAt) {
         !contract.names.has("publicjwkjsonfields") ||
         !contract.names.has("publicjwksjsonfields")) return undefined;
     ranges = cryptoJwkDeserialize(tokens, lex);
-  } else {
-    if (path !== decodePath || !contract.codec?.framing ||
-        !messages.every((name) => contract.names.has(name.toLowerCase()))) return undefined;
+  } else if (path === decodePath && contract.codec?.framing &&
+      messages.every((name) => contract.names.has(name.toLowerCase()))) {
     ranges = framing(matcher(tokens, lex));
+  } else {
+    const projectionImports = verifiedProjectionSerdeImports(path, tokens, contract.projections, lex);
+    if (projectionImports.length === 0) return undefined;
+    ranges = projectionImports;
   }
   const allowed = new Set();
   for (const range of ranges) {

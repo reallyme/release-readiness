@@ -2023,6 +2023,51 @@ impl Envelope {
   }
 });
 
+test("JsonValue destructor cleanup and verified-projection serde imports are allowed while handwritten JSON parsing fails", () => {
+  const zeroizeJson = `use zeroize::Zeroize;
+use crate::JsonValue;
+enum Children {
+    Array(std::vec::IntoIter<JsonValue>),
+    Object(serde_json::map::IntoIter),
+}
+impl Children {
+    fn next_value(&mut self) -> Option<JsonValue> {
+        match self {
+            Self::Array(values) => values.next(),
+            Self::Object(fields) => { let (mut key, value) = fields.next()?; key.zeroize(); Some(value) }
+        }
+    }
+}
+pub(crate) fn zeroize_json_value(mut value: JsonValue) {
+    let mut parents = Vec::new();
+    loop {
+        match value {
+            JsonValue::String(mut text) => text.zeroize(),
+            JsonValue::Array(items) => parents.push(Children::Array(items.into_iter())),
+            JsonValue::Object(fields) => parents.push(Children::Object(fields.into_iter())),
+            JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => {}
+        }
+        break;
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::{zeroize_json_value, JsonValue};
+    #[test]
+    fn wipes() { zeroize_json_value(JsonValue::Null); }
+}
+`;
+  check([["crates/jose/src/zeroize_json.rs", zeroizeJson]]);
+  assert.throws(
+    () => check([["crates/jose/src/zeroize_json.rs", zeroizeJson.replace("break;", "let _ = serde_json::from_str::<()>(s); break;")]]),
+    /handwritten JSON/u,
+  );
+  assert.throws(
+    () => check([["crates/jose/src/zeroize_json.rs", zeroizeJson.replace("pub(crate) fn zeroize_json_value", '#[cfg(feature = "wipe")]\npub(crate) fn zeroize_json_value')]]),
+    /handwritten JSON/u,
+  );
+});
+
 test("generated banners can follow retained schema notices but never code or an unbounded prefix", () => {
   const verify = (prefix) => check([
     ["buf.gen.yaml", "plugins:\n  - local: protoc-gen-es\n    out: src/generated"],
