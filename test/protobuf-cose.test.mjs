@@ -174,3 +174,69 @@ test("COSE transports require the active module, include and exact schema alias"
   files.set(path, files.get(path) + " pub fn hidden() {}");
   assert.throws(() => check(files), /handwritten public API/u);
 });
+
+function signingFixture(mutate = () => {}) {
+  const data = fixture();
+  let requests = "";
+  let results = "";
+  let rust = header;
+  let number = 1000;
+  for (const mode of ["", "_detached"]) {
+    for (const profile of ["", "_profile"]) {
+      const suffixes = profile ? ["_tagged", "_with_options", "_with_options_and_external_aad", "_with_signer",
+        "_with_signature_algorithm", "_with_signature_algorithm_and_external_aad"] : [""];
+      for (const suffix of suffixes) {
+        const name = "cose_sign1" + mode + suffix;
+        requests += "    // Rust adapter: generated_contract/sign1_create.rs#" + name + "\n";
+        const signer = suffix === "_with_signer";
+        const exact = suffix.startsWith("_with_signature");
+        const aad = signer || suffix.endsWith("_aad");
+        const options = aad || suffix === "_with_options";
+        const signature = [signer ? "signer: &dyn CoseSigner" : exact ? "algorithm: CoseSignatureAlgorithm" : "alg: Algorithm",
+          "payload: &[u8]", ...(signer ? [] : ["private_key: &[u8]"]), "kid: Option<&[u8]>"];
+        const args = signature.map(item => item.split(":")[0]);
+        if (aad) signature.push("external_aad: &[u8]");
+        if (options) signature.push("options: CoseSign1EncodeOptions");
+        args.push(aad ? "external_aad" : "&[]", options ? "options" : suffix === "_tagged" ? "CoseSign1EncodeOptions::tagged()" : "CoseSign1EncodeOptions::default()");
+        const constructor = signer ? "with_signer" : exact ? "with_signature_algorithm" : "new";
+        rust += "pub fn " + name + "(" + signature.join(", ") + ") -> Result<Zeroizing<Vec<u8>>, CoseError> { " +
+          "create" + mode + "_cose_sign1(CoseSign1CreateInput::" + constructor + "(" + args.join(", ") + ")?)" +
+          ".map(CoseSign1CreateOutput::into_zeroizing).map_err(CoseFailure::into_native_error) }\n";
+      }
+      const field = " sign1_create" + mode + profile + " = " + number++ + ";\n";
+      requests += "    CoseSign1Create" + (profile ? "Profile" : mode ? "Detached" : "") + "Request" + field;
+      results += "    CoseSign1CreateResult" + field;
+    }
+  }
+  data.inputs.set(schema, data.inputs.get(schema) + "\nmessage CoseOperationRequest {\n  oneof operation {\n" +
+    requests + "  }\n}\nmessage CoseOperationResult {\n  oneof result {\n" + results + "  }\n}\n");
+  data.outputs.set(root + "sign1_create.rs", rust);
+  mutate(data);
+  const files = candidate(data);
+  files.set("crates/cose/src/lib.rs", "pub mod sign1;");
+  files.set("crates/cose/src/sign1/mod.rs", '#[cfg(feature = "cose-crypto")] pub(crate) mod sign;');
+  files.set("crates/cose/src/sign1/sign.rs", 'include!("../generated_contract/sign1_create.rs");');
+  return files;
+}
+
+test("Sign1 binds mode, registration, AAD and key arguments even for identical Rust types", () => {
+  check(signingFixture());
+  for (const [from, to] of [
+    ["payload, private_key", "private_key, payload"],
+    ["kid, external_aad", "kid, &[]"],
+    ["create_detached_cose_sign1(", "create_cose_sign1("],
+    ["with_signature_algorithm(algorithm,", "new(algorithm,"],
+    ["with_signer(signer,", "with_signer(other,"],
+    ["CoseSign1EncodeOptions::tagged()", "CoseSign1EncodeOptions::default()"],
+    ["pub fn cose_sign1(", "#[cfg(test)] pub fn cose_sign1("],
+  ]) {
+    const files = signingFixture(({ outputs }) => {
+      const path = root + "sign1_create.rs";
+      outputs.set(path, outputs.get(path).replace(from, to));
+    });
+    assert.throws(() => check(files), /invalid COSE Sign1/u);
+  }
+  const files = signingFixture(({ inputs }) => inputs.set(schema, inputs.get(schema).replace(
+    "CoseSign1CreateResult sign1_create = 1000;", "CoseSign1CreateResult sign1_create = 1009;")));
+  assert.throws(() => check(files), /invalid COSE Sign1/u);
+});
