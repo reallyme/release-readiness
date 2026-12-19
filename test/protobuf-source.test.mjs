@@ -1391,3 +1391,51 @@ test("Kotlin private and internal RPC-named functions are allowed while public f
     );
   }
 });
+
+test("unexported Rust unit marker structs in private modules are allowed while any public path or re-export fails", () => {
+  const base = () => new Map([
+    ["crates/crypto/src/lib.rs", "mod brainpool_parameters;\n"],
+    ["crates/crypto/src/brainpool_parameters.rs", '#[path = "ecdsa_explicit/portable_brainpool/bp320.rs"]\npub(crate) mod bp320;\n'],
+    ["crates/crypto/src/ecdsa_explicit/portable_brainpool/bp320.rs", "pub struct BrainpoolP320r1;\n"],
+  ]);
+
+  // Positive: strictly private module chain with zero public re-exports.
+  check(base());
+
+  // Negative: pub use re-export of the type or glob of its module.
+  for (const leak of [
+    "mod brainpool_parameters;\npub use brainpool_parameters::bp320::BrainpoolP320r1;\n",
+    "mod brainpool_parameters;\npub use brainpool_parameters::bp320::*;\n",
+    "mod brainpool_parameters;\npub use brainpool_parameters::*;\n",
+    'include!("ecdsa_explicit/portable_brainpool/bp320.rs");\n',
+  ]) {
+    const files = base();
+    files.set("crates/crypto/src/lib.rs", leak);
+    assert.throws(() => check(files), /handwritten public API/u, leak);
+  }
+
+  // Negative: all-public module path from lib.rs to bp320.rs.
+  {
+    const files = base();
+    files.set("crates/crypto/src/lib.rs", "pub mod brainpool_parameters;\n");
+    files.set("crates/crypto/src/brainpool_parameters.rs", '#[path = "ecdsa_explicit/portable_brainpool/bp320.rs"]\npub mod bp320;\n');
+    assert.throws(() => check(files), /handwritten public API/u);
+  }
+
+  // Negative: non-unit struct, crate-root unit struct, or contract-name collision.
+  {
+    const files = base();
+    files.set("crates/crypto/src/ecdsa_explicit/portable_brainpool/bp320.rs", "pub struct BrainpoolP320r1 { x: u8 }\n");
+    assert.throws(() => check(files), /handwritten public API/u);
+  }
+  {
+    const files = base();
+    files.set("crates/crypto/src/lib.rs", "pub struct BrainpoolP320r1;\n");
+    assert.throws(() => check(files), /handwritten public API/u);
+  }
+  {
+    const files = base();
+    files.set("crates/crypto/src/ecdsa_explicit/portable_brainpool/bp320.rs", "pub struct Transfer;\n");
+    assert.throws(() => check(files), /duplicate or handwritten contract type/u);
+  }
+});

@@ -10,7 +10,9 @@ import {
   privateScriptHelperExport, privateScriptHelpers, privateWriterExport, writerPath,
 } from "./protobuf-typescript.mjs";
 import { codecEvidence, codecPrimitives, storageBindings } from "./protobuf-json.mjs";
-import { bindFunctions, checkedFunctions, indexFunctionChecks, indexGeneratedRust, nativeDeclarations } from "./protobuf-rust.mjs";
+import {
+  bindFunctions, checkedFunctions, indexFunctionChecks, indexGeneratedRust, nativeDeclarations, privateRustUnitStructs,
+} from "./protobuf-rust.mjs";
 
 const SOURCE = /\.(?:rs|[cm]?[jt]sx?|swift|kt|java|cs|go|py)$/iu;
 const GENERATED_DIRECTORY = /(?:^|\/)(?:gen|generated)(?:[._-][\w.-]+)?\//iu;
@@ -569,7 +571,8 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
       }
     }
     if (rust && value === "pub" && !["(", "mod", "use"].includes(after)) {
-      if (!bindings.has(i) && !isPrivateRustStructField(tokens, i, scopes, parens)) {
+      if (!bindings.has(i) && !isPrivateRustStructField(tokens, i, scopes, parens) &&
+          !contract.privateRustUnitStructs?.get(path)?.has(i)) {
         rejectAt(line, "handwritten public API");
       }
     }
@@ -726,6 +729,9 @@ export function assertProtobufSources({ trackedFiles, readText, fail: report }) 
     lex: (text) => tokenize(text, "ts", () => {}),
   });
   contract.scriptHelpers = privateScriptHelpers({ trackedFiles, generated, readText, isVerificationSource });
+  contract.privateRustUnitStructs = privateRustUnitStructs({
+    trackedFiles, readText, lex: (text) => tokenize(text, "rs", () => {}),
+  });
   for (const path of [...schemas, ...authored]) {
     const source = readText(path);
     const rejectAt = (line, reason) => reject(fail, path, line, reason);
