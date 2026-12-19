@@ -102,7 +102,7 @@ function nativeDiagnostics(files) {
   const index = JSON.parse(files.get(inventory));
   index.inputs = index.inputs.map(([path]) => [path, hash(files.get(path))]);
   index.outputs = [...files.keys()].filter(path =>
-    path.includes("/generated_contract/") || path.endsWith(".CompactJweEncryptRequest.rs") ||
+    path.includes("/generated_contract/") || path.endsWith(".CompactJweEncryptRequest.rs") || path.endsWith(".adapters.rs") ||
     path.endsWith(".JwtTemporalValidationPolicy.rs") || path === "crates/proto/src/generated/contract_values.rs").sort()
     .map(path => [path, hash(files.get(path))]);
   files.set(inventory, JSON.stringify(index, null, 2) + "\n");
@@ -457,4 +457,32 @@ test("included JOSE view proofs bind only the declared owner and exact receiver"
   }
   files.set(output, files.get(output).replace("Vec<u8>", "Vec<u16>"));
   assert.ok(diagnostics(files).some(message => message.includes("stale")));
+});
+
+test("native operation proofs require a unique schema binding and exact compiled signature", () => {
+  const files = nativeFixture();
+  const path = "crates/jose/src/jws/provider.rs";
+  const output = "crates/jose/src/jws/provider.adapters.rs";
+  const banner = source.slice(0, source.indexOf("pub enum"));
+  files.set(schema, files.get(schema) + "// Rust adapter: jws/provider.rs#inspect\n");
+  files.set("crates/proto/src/generated/contract_values.rs", banner + "pub const NATIVE_ABI_VERSION: u32 = 1;\n");
+  files.set(output, banner + "type Inspect = fn(&[u8]) -> bool;\nconst _: Inspect = self::inspect;\n");
+  files.set(path, 'include!("provider.adapters.rs"); pub fn inspect(bytes: &[u8]) -> bool { !bytes.is_empty() }');
+  assert.deepEqual(nativeDiagnostics(files), []);
+  for (const [target, before, after] of [
+    [schema, "#inspect", "#other"],
+    [schema, "provider.rs", "other.rs"],
+    [path, "include!", "#[cfg(test)] include!"],
+    [path, "pub fn", "#[cfg(test)] pub fn"],
+    [path, "&[u8]", "&mut [u8]"],
+    [output, "self::", "other::"],
+    [output, "bool;", "bool; pub fn extra() {}"],
+    [output, "bool;", "bool; type Other = bool;"],
+    [output, "type Inspect", "pub type Inspect"],
+    [output, "const _", "#[cfg(test)] const _"],
+  ]) {
+    const changed = new Map(files);
+    changed.set(target, files.get(target).replace(before, after));
+    assert.ok(nativeDiagnostics(changed).length, after);
+  }
 });

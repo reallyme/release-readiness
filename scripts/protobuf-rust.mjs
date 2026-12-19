@@ -926,6 +926,7 @@ export function joseRustBindings(files, generated, native, readText, lex, reject
       allow(owner, index + 1);
     }
   }
+  bindAdapterProofs(source, generated, readText, unique, allow, lex, reject);
   bindViewAccessors(source, generated, readText, unique, allow, lex);
   bindJweCapabilities(source, unique, allow, lex);
   // Generic wire adapters are only valid for the sealed set of generated
@@ -1091,6 +1092,52 @@ function bindJweCapabilities(source, unique, allow, lex) {
         }
       }
     }
+  }
+}
+
+// The schema declares each adapter beside its operation. A regenerated
+// signature proof is valid only in that module, for that one free function.
+function bindAdapterProofs(source, generated, readText, unique, allow, lex, reject) {
+  const adapters = new Set();
+  for (const [, file, name] of source.matchAll(/^ *\/\/ Rust adapter: ((?:jw[ekst]|wire)(?:\/[a-z][a-z_0-9]*)*)\.rs#([a-z]\w*)$/gmu)) {
+    const key = "crates/jose/src/" + file + ".rs#" + name;
+    if (adapters.has(key)) return reject("duplicate JOSE adapter binding");
+    adapters.add(key);
+  }
+  for (const output of generated) {
+    if (!output.endsWith(".adapters.rs")) continue;
+    const path = output.slice(0, -".adapters.rs".length) + ".rs";
+    const text = readText(output);
+    const tokens = lex(text);
+    const checks = indexFunctionChecks(tokens);
+    const types = new Map();
+    const malformed = () => reject("invalid JOSE adapter signature proof");
+    if (source.includes("/*") || checks.length === 0 || checks.length > 64 ||
+        unique(path, 'include!("' + posix.basename(output) + '");') === undefined) return malformed();
+    // Permit only private function pointer declarations and assignments.
+    // Reusing a projection as an implementation file must fail closed.
+    let cursor = 0;
+    for (const { module, name, type, guard } of checks) {
+      if (module !== "self" || guard !== null || types.has(name) || !adapters.has(path + "#" + name)) return malformed();
+      const alias = tokens[cursor + 1]?.value;
+      if (tokens[cursor]?.value !== "type" || !/^[A-Z]\w*$/u.test(alias ?? "")) return malformed();
+      const proof = lex("const _: " + alias + " = self::" + name + ";");
+      let arrays = 0;
+      while (cursor < tokens.length) {
+        const token = tokens[cursor++].value;
+        if (token === "[") arrays++;
+        if (token === "]") arrays--;
+        if (token === ";" && arrays === 0) break;
+      }
+      if (!proof.every(({ value }, offset) => tokens[cursor + offset]?.value === value)) return malformed();
+      cursor += proof.length;
+      types.set(name, { type, guard });
+    }
+    if (cursor !== tokens.length) return malformed();
+    const matches = new Set();
+    bindFunctions(lex(readText(path)), types, matches);
+    if (matches.size !== types.size * 2) return malformed();
+    for (const index of matches) allow(path, index);
   }
 }
 

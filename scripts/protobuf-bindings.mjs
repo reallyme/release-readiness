@@ -478,6 +478,9 @@ function schemaDestinations(schema) {
   for (const [, file, name] of schema.matchAll(/^\/\/ Rust view: (jw[ekst](?:\/\w+)+)\.rs#(\w+)$/gmu)) {
     paths.add("crates/jose/src/" + file + "." + name + ".rs");
   }
+  for (const [, file] of schema.matchAll(/^ *\/\/ Rust adapter: ((?:jw[ekst]|wire)(?:\/[a-z][a-z_0-9]*)*)\.rs#[a-z]\w*$/gmu)) {
+    paths.add("crates/jose/src/" + file + ".adapters.rs");
+  }
   return paths;
 }
 
