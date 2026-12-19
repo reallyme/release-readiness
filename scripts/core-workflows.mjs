@@ -1242,10 +1242,26 @@ export function createWorkflowPolicies({
     const { workflow, job, installStep = "Install cargo-deny" } = dependencyReview ?? {};
     const denyConfig = "deny.toml";
     requireInput(denyConfig);
+    const denyPrefix = `cargo +${RUST_RELEASE_TOOLCHAIN} deny --locked --workspace --all-features --config ${denyConfig} check `;
+    const requiredDenyChecks = ["advisories", "licenses", "sources"];
+    const allowedDenyChecks = new Set([...requiredDenyChecks, "bans"]);
     const audit = assertRequiredVerificationStep({
       ...dependencyReview,
-      run: `cargo +${RUST_RELEASE_TOOLCHAIN} deny --locked --workspace --all-features --config ${denyConfig} check advisories licenses sources`,
-    }, "Rust dependency review", [...workspaceInputs, denyConfig]);
+    }, "Rust dependency review", [...workspaceInputs, denyConfig], (step) => {
+      const command = typeof step.run === "string" ? normalizeWorkflowRunCommand(step.run) : "";
+      if (!command.startsWith(denyPrefix)) {
+        fail(`${workflow} step ${step.name} run command changed`);
+      }
+      const categories = command.slice(denyPrefix.length).split(" ").filter(Boolean);
+      if (
+        categories.length < requiredDenyChecks.length ||
+        new Set(categories).size !== categories.length ||
+        categories.some((category) => !allowedDenyChecks.has(category)) ||
+        requiredDenyChecks.some((category) => !categories.includes(category))
+      ) {
+        fail(`${workflow} step ${step.name} run command changed`);
+      }
+    });
     const install = assertRequiredVerificationStep({
       workflow,
       job,

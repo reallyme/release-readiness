@@ -110,7 +110,7 @@ function matcher(tokens, lex) {
   return { find, body, ordered, atRoot: (index) => depths[index] === 0 };
 }
 
-function framing({ find, body, ordered }) {
+function rawValueFraming({ find, body, ordered }) {
   const decode = body(find("fn decode(input: &[u8], limits: Option<&Limits>) -> Result<DecodeResult, JsonError> {"));
   const parse = body(find("fn parse(raw: &RawValue, budget: &mut Budget, depth: usize) -> Result<Value, JsonError> {"));
   const visitor = body(find("impl<'de> Visitor<'de> for ObjectVisitor<'_> {"));
@@ -131,6 +131,47 @@ function framing({ find, body, ordered }) {
     find(borrow, decode), find(parser, parse, false),
     find("parser.deserialize_seq(ArrayVisitor {", parse, false),
     find("parser.deserialize_map(ObjectVisitor {", parse, false)];
+}
+
+// Single-pass streaming O(N) guarded JSON decoding using DeserializeSeed and
+// serde_json::Deserializer::from_slice without O(D*N) RawValue re-lexing.
+function streamingFraming({ find, body, ordered }) {
+  const decode = body(find("fn decode(input: &[u8], limits: Option<&Limits>) -> Result<DecodeResult, JsonError> {"));
+  const seed = body(find("impl<'de> DeserializeSeed<'de> for ValueSeed<'_> {"));
+  const deserialize = body(find("fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {", seed));
+  const visitor = body(find("impl<'de> Visitor<'de> for ValueVisitor<'_> {"));
+  const seq = body(find("fn visit_seq<A: SeqAccess<'de>>(self, mut input: A) -> Result<Value, A::Error> {", visitor));
+  const map = body(find("fn visit_map<A: MapAccess<'de>>(self, mut input: A) -> Result<Value, A::Error> {", visitor));
+  const parser = "let mut parser = serde_json::Deserializer::from_slice(input);";
+  if (!ordered(decode, "let mut budget = Budget::new(limits)?;", "if input.len() > budget.input { return Err(",
+      "budget.scan(input.len())?;", parser, "ValueSeed",
+      "parser.end().map_err(|_| invalid_json())?;",
+      "Ok(DecodeResult { value: MessageField::some(value), })") ||
+      !ordered(deserialize, "self.budget.node()", "deserializer.deserialize_any(ValueVisitor {") ||
+      !ordered(seq, "checked_add(1)", "self.budget.depth", "input.next_element_seed(ValueSeed {") ||
+      !ordered(map, "checked_add(1)", "self.budget.depth",
+        "R::CODEC_ERROR_REASON_CANONICAL_JSON_DUPLICATE_PROPERTY", "input.next_value_seed(ValueSeed {")) {
+    return [];
+  }
+  const ranges = [
+    find("use serde::de::DeserializeSeed;"),
+    find("use serde::Deserializer;"),
+    find("fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {", seed),
+    find(parser, decode, false),
+    find("DeserializeSeed::deserialize(", decode, false),
+    find("deserializer.deserialize_any(ValueVisitor {", deserialize, false),
+    find("input.next_element_seed(ValueSeed {", seq, false),
+    find("input.next_value_seed(ValueSeed {", map, false),
+  ];
+  const nextKeySeed = find("input.next_key_seed(", map, false);
+  if (nextKeySeed) ranges.push(nextKeySeed);
+  return ranges;
+}
+
+function framing(match) {
+  const legacy = rawValueFraming(match);
+  if (legacy.length > 0) return legacy;
+  return streamingFraming(match);
 }
 
 function storage({ find, body }, kind) {
@@ -224,7 +265,7 @@ export function codecPrimitives(path, tokens, contract, lex, rejectAt) {
     }
   }
   // Importing Serde also makes trait calls available elsewhere in the file.
-  // Only the scalar dispatch and the two bounded visitors may use them.
+  // Only the scalar dispatch and the bounded visitors/seed may use them.
   for (let i = 0; i < tokens.length; i++) {
     if (!allowed.has(i) && tokens[i - 1]?.value === "." && /^(?:de)?serialize(?:_|$)/u.test(tokens[i].value)) {
       rejectAt(tokens[i].line, "handwritten JSON codec");

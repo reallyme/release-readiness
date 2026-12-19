@@ -3,8 +3,9 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { lstatSync, realpathSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -13,7 +14,7 @@ import { assertProtobufSources } from "./protobuf-source.mjs";
 import { readPublicCiConfig, renderPublicCi } from "./public-ci.mjs";
 import {
   assertOnMain, assertPublicCiRun, assertPublicPreflightDispatch, assertPublicPreflightRun, assertPublicToolingRuns,
-  assertPublicReleaseInvocation, assertPublicReleaseVersion, renderPreflightSummaryStep,
+  assertPublicReleaseInvocation, assertPublicReleaseVersion, checkGlibcFloor, renderPreflightSummaryStep,
   writePublicPreflightReceipt, writePublicReleaseOutputs,
 } from "./public-release.mjs";
 import { assertPublicRepoPolicy } from "./public-repo-policy.mjs";
@@ -33,6 +34,7 @@ const commandArguments = new Map([
   ["--check-dependencies", [0, 1]],
   ["--check-dependency-updates", [0]],
   ["--check-package-dependencies", [2]],
+  ["--check-jni-glibc", [2]],
   ["--render-dependency-updates", [0]],
   ["--render-ci", [0]],
   ["--render-preflight-summary", [0, 1]],
@@ -157,6 +159,12 @@ if (["--check-dependency-updates", "--render-dependency-updates"].includes(workf
   }));
   if (result.native) console.log("This package contains compiled code. Rebuild and test it after changes to embedded dependencies.");
   console.log(`Published ${ecosystem} dependency metadata passed.`);
+} else if (workflowCommand === "--check-jni-glibc") {
+  const [, input, maxGlibcVersion] = args;
+  if (!input || !/^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?$/u.test(maxGlibcVersion ?? "")) {
+    failure("use --check-jni-glibc PATH MAX_GLIBC_VERSION");
+  }
+  verifyLinuxJniGlibc(resolve(repositoryRoot, input), maxGlibcVersion);
 } else if (workflowCommand === "--render-preflight-summary") {
   const [, ecosystem] = args;
   let publishWorkflow;
@@ -206,6 +214,51 @@ if (["--check-dependency-updates", "--render-dependency-updates"].includes(workf
 } else {
   const policy = assertPublicRepoPolicy(repositoryContext, trackedFiles, process.env, { selfCheck });
   runConsumerChecker(policy?.coverage);
+}
+
+function verifyLinuxJniGlibc(targetPath, maxGlibcVersion) {
+  const scratch = mkdtempSync(join(tmpdir(), "reallyme-glibc-check-"));
+  const sharedLibraries = [];
+  const collect = (entryPath) => {
+    const stat = lstatSync(entryPath);
+    if (stat.isDirectory()) {
+      for (const child of readdirSync(entryPath)) collect(join(entryPath, child));
+      return;
+    }
+    if (!stat.isFile()) return;
+    if (entryPath.endsWith(".so")) {
+      sharedLibraries.push(entryPath);
+    } else if (/\.(?:jar|aar|zip)$/iu.test(entryPath)) {
+      const dest = mkdtempSync(join(scratch, "archive-"));
+      const extracted = spawnSync("python3", ["-c", "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])", entryPath, dest], {
+        encoding: "utf8",
+      });
+      if (extracted.status !== 0) failure(`could not inspect archive ${entryPath} for Linux JNI glibc symbols`);
+      collect(dest);
+    }
+  };
+  try {
+    collect(targetPath);
+    if (sharedLibraries.length === 0) {
+      failure("no Linux JNI .so libraries found to verify glibc floor");
+    }
+    for (const library of sharedLibraries) {
+      let inspection = spawnSync("readelf", ["-V", library], { encoding: "utf8", maxBuffer: 16_777_216 });
+      if (inspection.error?.code === "ENOENT") {
+        inspection = spawnSync("objdump", ["-T", library], { encoding: "utf8", maxBuffer: 16_777_216 });
+      }
+      if (inspection.error !== undefined || inspection.status !== 0) {
+        failure(`could not inspect ELF symbols for ${library} with readelf or objdump`);
+      }
+      const result = checkGlibcFloor(inspection.stdout, maxGlibcVersion);
+      if (!result.ok) {
+        failure(`${library} requires GLIBC_${result.violations.join(", GLIBC_")} above allowed floor GLIBC_${maxGlibcVersion}`);
+      }
+    }
+    console.log(`Verified ${sharedLibraries.length} Linux JNI library/libraries within GLIBC_${maxGlibcVersion}.`);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 }
 
 function enforceCargoCarets() {

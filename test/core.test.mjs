@@ -1702,6 +1702,8 @@ test("Rust dependency review requires the locked graph and a blocking advisory c
     assert.equal(failed.status, 1);
     assert.match(failed.stderr, diagnostic);
   }
+  writeFileSync(path, workflow.replace("advisories licenses sources", "advisories bans licenses sources"));
+  assert.equal(check().status, 0);
   writeFileSync(path, workflow);
   const lockPath = join(root, "Cargo.lock");
   const original = readFileSync(lockPath, "utf8");

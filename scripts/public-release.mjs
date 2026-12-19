@@ -90,11 +90,16 @@ export function readPublicRelease(context, trackedFiles, config, ciWorkflows) {
     const allowedKeys = ["preflight", "publish", "artifacts", "provenance"];
     if (name === tagOwner) allowedKeys.push("tagJob", "finalizeJob");
     if (requiredManifest !== null) allowedKeys.push("manifests");
+    if (name === "maven") allowedKeys.push("maxGlibcVersion");
     if (!onlyKeys(channel, allowedKeys)) {
       fail(`public release configuration for ${name} has unsupported fields`);
     }
     if (Object.hasOwn(channel, "provenance") && typeof channel.provenance !== "boolean") {
       fail(`public release configuration for ${name} provenance must be a boolean`);
+    }
+    if (Object.hasOwn(channel, "maxGlibcVersion") &&
+        (typeof channel.maxGlibcVersion !== "string" || !/^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?$/u.test(channel.maxGlibcVersion))) {
+      fail(`public release configuration for ${name} maxGlibcVersion must be a numeric version such as 2.31`);
     }
     if (name === tagOwner && (typeof channel.tagJob !== "string" || !/^[A-Za-z_][A-Za-z0-9_-]*$/u.test(channel.tagJob))) {
       fail(`public ${name} release must name the ${name} publish workflow's canonical tag job`);
@@ -142,6 +147,9 @@ export function readPublicRelease(context, trackedFiles, config, ciWorkflows) {
         if (!blockingStep(swift) || swift.workingDirectory !== ".") {
           fail(`${path} must verify the final Swift manifest unconditionally from the repository root`);
         }
+      }
+      if (purpose === "preflight" && name === "maven" && channel.maxGlibcVersion !== undefined) {
+        assertLinuxJniGlibcFloorWorkflow(context, path, channel.maxGlibcVersion);
       }
       if (purpose === "publish" && channel.provenance === true) {
         assertPublishProvenanceWorkflow(context, path, name);
@@ -194,6 +202,56 @@ const publicationDirectory = (directory, publication) => directory === "." ||
     // Upload resolves relative paths from the workspace. Both checks must see
     // the same absolute paths if they run from a nested repository checkout.
     publication.split("\n").every((line) => /^\$\{\{ (?:runner\.temp|github\.workspace) \}\}\/[^\r\n]+$/u.test(line)));
+
+const glibcVersionPattern = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?$/u;
+
+function compareGlibcVersion(left, right) {
+  const a = left.split(".").map(Number);
+  const b = right.split(".").map(Number);
+  const length = Math.max(a.length, b.length);
+  for (let i = 0; i < length; i += 1) {
+    const diff = (a[i] ?? 0) - (b[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+export function checkGlibcFloor(symbolOutput, maxGlibcVersion) {
+  if (typeof maxGlibcVersion !== "string" || !glibcVersionPattern.test(maxGlibcVersion)) {
+    throw new Error("maxGlibcVersion must be a numeric glibc version such as 2.31");
+  }
+  if (typeof symbolOutput !== "string") {
+    throw new Error("symbolOutput must be a string");
+  }
+  const found = new Set();
+  for (const match of symbolOutput.matchAll(/\bGLIBC_((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?)\b/gu)) {
+    found.add(match[1]);
+  }
+  const sorted = [...found].sort(compareGlibcVersion);
+  const violations = sorted.filter((version) => compareGlibcVersion(version, maxGlibcVersion) > 0);
+  return {
+    ok: violations.length === 0,
+    maxFound: sorted.at(-1) ?? null,
+    violations,
+  };
+}
+
+export function assertLinuxJniGlibcFloorWorkflow(context, path, maxGlibcVersion) {
+  const steps = context.extractWorkflowSteps(path);
+  const runnerPattern = new RegExp(
+    `node\\s+\\.release-readiness/scripts/run-consumer-check\\.mjs\\s+--check-jni-glibc\\s+\\S+\\s+${maxGlibcVersion.replaceAll(".", "\\.")}(?:\\s|$)`,
+    "u",
+  );
+  const hasCheck = steps.some((step) =>
+    blockingStep(step) &&
+    typeof step.run === "string" &&
+    (runnerPattern.test(step.run) ||
+      (/\b(?:readelf|objdump)\b/u.test(step.run) && step.run.includes("GLIBC_") && step.run.includes(maxGlibcVersion))),
+  );
+  if (!hasCheck) {
+    context.fail(`${path} must unconditionally verify Linux JNI GLIBC symbols do not exceed GLIBC_${maxGlibcVersion}`);
+  }
+}
 
 export function assertPublishProvenanceWorkflow(context, path, ecosystem) {
   const steps = context.extractWorkflowSteps(path);

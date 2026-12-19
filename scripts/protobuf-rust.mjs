@@ -232,22 +232,72 @@ function topLevel(tokens, visit) {
   return depth === 0;
 }
 
+const FEATURE_NAME = /^[A-Za-z0-9_][A-Za-z0-9_-]*$/u;
+
+// Parse contiguous outer attributes (#[...]) attached to a top-level item.
+// Recognize at most one exact `#[cfg(feature = "<name>")]` guard; reject
+// cfg_attr, multiple cfg attributes, cfg(test), compound cfg predicates, and
+// malformed or deeply nested attributes.
+function parseFeatureGuard(tokens, start, { allowOtherAttributes = false } = {}) {
+  let cursor = start;
+  let guard = null;
+  let supported = true;
+  while (tokens[cursor]?.value === "#" && tokens[cursor + 1]?.value === "[") {
+    cursor += 2;
+    const begin = cursor;
+    let depth = 1;
+    while (cursor < tokens.length && depth > 0) {
+      if (tokens[cursor].value === "[") depth++;
+      if (tokens[cursor].value === "]") depth--;
+      if (depth > 256) return { supported: false, guard: null, item: cursor };
+      cursor++;
+    }
+    if (depth !== 0) return { supported: false, guard: null, item: cursor };
+    const attr = tokens.slice(begin, cursor - 1);
+    const head = attr[0]?.value;
+    if (head === "cfg_attr") {
+      supported = false;
+    } else if (head === "cfg") {
+      if (
+        guard !== null ||
+        attr.length !== 6 ||
+        attr[1]?.value !== "(" ||
+        attr[2]?.value !== "feature" ||
+        attr[3]?.value !== "=" ||
+        attr[4]?.quote !== '"' ||
+        !FEATURE_NAME.test(attr[4]?.literal ?? "") ||
+        attr[5]?.value !== ")"
+      ) {
+        supported = false;
+      } else {
+        guard = attr[4].literal;
+      }
+    } else if (!allowOtherAttributes || attr.some((token) => token.value === "cfg" || token.value === "cfg_attr")) {
+      supported = false;
+    }
+  }
+  return { supported, guard, item: cursor };
+}
+
 export function indexFunctionChecks(tokens) {
   const checks = [];
   const valid = topLevel(tokens, (i) => {
-    if (tokens[i].value !== "const" || tokens[i + 1]?.value !== "_" ||
-        tokens[i + 2]?.value !== ":" || tokens[i + 3]?.value !== "fn" && tokens[i + 3]?.value !== "for") return;
-    let end = i + 4;
-    while (end < tokens.length && end - i < 256 && tokens[end].value !== "=") end++;
-    const lifetime = tokens.slice(i + 3, i + 9).map(({ value }) => value).join("") === "for<'a>fn";
-    if (!lifetime && tokens[i + 3]?.value !== "fn") return;
-    const type = functionType(tokens, i + (lifetime ? 9 : 4), end, false);
+    const parsed = parseFeatureGuard(tokens, i, { allowOtherAttributes: false });
+    if (!parsed.supported) return;
+    const cursor = parsed.item;
+    if (tokens[cursor]?.value !== "const" || tokens[cursor + 1]?.value !== "_" ||
+        tokens[cursor + 2]?.value !== ":" || (tokens[cursor + 3]?.value !== "fn" && tokens[cursor + 3]?.value !== "for")) return;
+    let end = cursor + 4;
+    while (end < tokens.length && end - cursor < 256 && tokens[end].value !== "=") end++;
+    const lifetime = tokens.slice(cursor + 3, cursor + 9).map(({ value }) => value).join("") === "for<'a>fn";
+    if (!lifetime && tokens[cursor + 3]?.value !== "fn") return;
+    const type = functionType(tokens, cursor + (lifetime ? 9 : 4), end, false);
     const module = tokens[end + 1]?.value;
     const name = tokens[end + 4]?.value;
     if (type && tokens[end]?.value === "=" && tokens[end + 2]?.value === ":" &&
         tokens[end + 3]?.value === ":" && tokens[end + 5]?.value === ";" &&
         /^[a-z]\w*$/u.test(module ?? "") && /^[a-z]\w*$/u.test(name ?? "")) {
-      checks.push({ module, name, type: (lifetime ? "for " : "") + type });
+      checks.push({ module, name, type: (lifetime ? "for " : "") + type, guard: parsed.guard });
     }
   });
   return valid ? checks : [];
@@ -266,13 +316,13 @@ export function checkedFunctions(path, tokens, checks, resolve) {
   if (!valid) return;
   for (const relative of includes) {
     if (!/^(?:\.\.\/)*(?:gen|generated)\/[a-z_0-9]+\.rs$/u.test(relative)) continue;
-    for (const { module, name, type } of checks.generated.get(resolve(relative)) ?? []) {
+    for (const { module, name, type, guard } of checks.generated.get(resolve(relative)) ?? []) {
       const local = module === "self";
       if (!local && (!children.has(module) || !/(?:^|\/)(lib|mod)\.rs$/u.test(path))) continue;
       const target = local ? path : resolve(module + ".rs");
       if (!checks.sources.has(target)) checks.sources.set(target, new Map());
       const entries = checks.sources.get(target);
-      entries.set(name, entries.has(name) ? undefined : type);
+      entries.set(name, entries.has(name) ? undefined : { type, guard });
     }
   }
 }
@@ -281,22 +331,62 @@ export function bindFunctions(tokens, types, bindings) {
   if (!types?.size) return;
   const candidates = new Map();
   let depth = 0;
+  let attrStart;
   for (let i = 0; i < tokens.length; i++) {
     const value = tokens[i].value;
-    if (["{", "(", "["].includes(value)) depth++;
-    if (["}", ")", "]"].includes(value)) depth--;
-    if (depth || value !== "pub" || tokens[i + 1]?.value !== "fn") continue;
-    const name = tokens[i + 2]?.value;
-    if (!types.get(name)) continue;
-    if (candidates.has(name)) {
-      candidates.set(name, undefined);
+    if (depth === 0 && value === "#" && tokens[i + 1]?.value === "!" && tokens[i + 2]?.value === "[") {
+      let cursor = i + 3;
+      let bracketDepth = 1;
+      while (cursor < tokens.length && bracketDepth > 0) {
+        if (tokens[cursor].value === "[") bracketDepth++;
+        if (tokens[cursor].value === "]") bracketDepth--;
+        cursor++;
+      }
+      if (bracketDepth !== 0) return;
+      const inner = tokens.slice(i + 3, cursor - 1);
+      if (inner.some((token) => token.value === "cfg" || token.value === "cfg_attr")) return;
+      attrStart = undefined;
+      i = cursor - 1;
       continue;
     }
-    let end = i + 3;
-    while (end < tokens.length && end - i < 256 && tokens[end].value !== "{") end++;
-    const lifetime = tokens.slice(i + 3, i + 7).map(({ value }) => value).join("") === "<'a>";
-    const type = functionType(tokens, i + (lifetime ? 7 : 3), end, true);
-    candidates.set(name, tokens[end]?.value === "{" && types.get(name) === (lifetime ? "for " : "") + type ? i : undefined);
+    if (depth === 0 && value === "#" && tokens[i + 1]?.value === "[") {
+      if (attrStart === undefined) attrStart = i;
+      let cursor = i + 2;
+      let bracketDepth = 1;
+      while (cursor < tokens.length && bracketDepth > 0) {
+        if (tokens[cursor].value === "[") bracketDepth++;
+        if (tokens[cursor].value === "]") bracketDepth--;
+        cursor++;
+      }
+      if (bracketDepth !== 0) return;
+      i = cursor - 1;
+      continue;
+    }
+    if (depth === 0 && value === "pub" && tokens[i + 1]?.value === "fn") {
+      const parsed = parseFeatureGuard(tokens, attrStart ?? i, { allowOtherAttributes: true });
+      attrStart = undefined;
+      const name = tokens[i + 2]?.value;
+      const expected = types.get(name);
+      if (!expected) continue;
+      if (candidates.has(name)) {
+        candidates.set(name, undefined);
+        continue;
+      }
+      if (!parsed.supported || parsed.item !== i || parsed.guard !== expected.guard) {
+        candidates.set(name, undefined);
+        continue;
+      }
+      let end = i + 3;
+      while (end < tokens.length && end - i < 256 && tokens[end].value !== "{") end++;
+      const lifetime = tokens.slice(i + 3, i + 7).map(({ value }) => value).join("") === "<'a>";
+      const type = functionType(tokens, i + (lifetime ? 7 : 3), end, true);
+      candidates.set(name, tokens[end]?.value === "{" && expected.type === (lifetime ? "for " : "") + type ? i : undefined);
+      continue;
+    }
+    if (depth === 0) attrStart = undefined;
+    if (["{", "(", "["].includes(value)) depth++;
+    if (["}", ")", "]"].includes(value)) depth--;
+    if (depth < 0) return;
   }
   for (const i of candidates.values()) {
     if (i !== undefined) {
