@@ -237,6 +237,13 @@ const embeddedBuildscriptKotlin = new Set([
   "org.jetbrains.kotlin:kotlin-stdlib-jdk8",
 ]);
 
+// Reviewed mapping from active Kotlin compiler major.minor series to the exact
+// compatibility compiler version pinned by Kotlin's ABI Validation plugin.
+// Unknown compiler series fail closed rather than accepting arbitrary downgrades.
+const verifiedKotlinAbiCompat = new Map([
+  ["2.5", "2.4.0"],
+]);
+
 const verifiedGradleDistributions = new Map([
   ["https://services.gradle.org/distributions/gradle-9.9.3-bin.zip", {
     sha256: "4f2135b741f272acc88c168a52202a0a63fceee0cd61ee753da79694cd2b1e4b",
@@ -337,7 +344,11 @@ function inventoryGradle(text, path, dependencies, queries, publications, parent
     const [compatCompiler] = compatCompilerVersions;
     if (validStableVersion(activeCompiler) && validStableVersion(compatCompiler) &&
         compatImpl === compatCompiler && compareVersions(compatCompiler, activeCompiler) < 0) {
-      verifiedAbiCompatVersion = compatCompiler;
+      const [activeMajor, activeMinor] = activeCompiler.split(".");
+      const expectedCompat = verifiedKotlinAbiCompat.get(`${activeMajor}.${activeMinor}`);
+      if (expectedCompat !== undefined && compatCompiler === expectedCompat) {
+        verifiedAbiCompatVersion = compatCompiler;
+      }
     }
   }
 

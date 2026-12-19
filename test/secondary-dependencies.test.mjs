@@ -563,6 +563,13 @@ test("Kotlin ABI compatibility recognition enforces exact anchors, component set
     "org.jetbrains.kotlin:kotlin-build-tools-impl:2.4.0=kotlinAbiValidationCompatClasspath",
   ]);
   assert.ok(notNewer.result.updates.length > 0);
+
+  // 13. All nine compatibility components consistently downgraded to 2.3.0 -> Blocking.
+  const allDowngradedCompat = await runAbi([
+    "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.5.0=kotlinCompilerClasspath",
+    ...abiModules.map((m) => `${m}:2.3.0=kotlinAbiValidationCompatClasspath`),
+  ]);
+  assert.equal(allDowngradedCompat.result.updates.length, 9);
 });
 
 test("Gradle embedded buildscript Kotlin requires authenticated wrapper distribution, unique newer plugin, and exact embedded version", async () => {
