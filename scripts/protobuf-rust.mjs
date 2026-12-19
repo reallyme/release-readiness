@@ -1108,7 +1108,7 @@ function bindViewAccessors(source, generated, readText, unique, allow, lex) {
     // layout from conditional fields, macro expansion or type aliases.
     const layout = text.split("\n").filter(line => line && !line.startsWith("//") &&
       !/^#\[derive\([A-Za-z, ]+\)\]$/u.test(line)).join("\n");
-    const declaration = /^pub struct (\w+)(<'a>)? \{\n([^{}]+)\}((?:\nconst _: fn\([^;{}]*;)*)$/u.exec(layout);
+    const declaration = /^pub struct (\w+)(<'a>)? \{\n([^{}]+)\}((?:\n(?:type [A-Z]\w* =\s+fn\(|const _: (?:fn\(|[A-Z]\w* = ))[^;{}]*;)*)$/u.exec(layout);
     if (declaration?.[1] !== name) continue;
     const fields = new Map();
     for (const line of declaration[3].trimEnd().split("\n")) {

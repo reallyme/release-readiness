@@ -447,6 +447,14 @@ test("included JOSE view proofs bind only the declared owner and exact receiver"
     changed.set(target, files.get(target).replace(from, to));
     assert.ok(nativeDiagnostics(changed).length, from);
   }
+  const alias = "type Transfer = fn(CompactJweEncryptRequest) -> Vec<u8>;";
+  const assignment = "const _: Transfer = CompactJweEncryptRequest::into_bytes;";
+  for (const declaration of [alias, "pub " + alias, "#[cfg(test)] " + alias, alias + "\n" + alias,
+    alias.replace("Vec<u8>", "Vec<u16>")]) {
+    const changed = new Map(files);
+    changed.set(output, files.get(output).replace(proof, declaration + "\n" + assignment));
+    assert.equal(nativeDiagnostics(changed).length === 0, declaration === alias, declaration);
+  }
   files.set(output, files.get(output).replace("Vec<u8>", "Vec<u16>"));
   assert.ok(diagnostics(files).some(message => message.includes("stale")));
 });
