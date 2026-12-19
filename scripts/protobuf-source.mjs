@@ -415,7 +415,7 @@ function checkJson(token, before, after, language, rejectAt, { tokens, index, un
     (value === "loads" || value === "load") &&
     tokens?.[index - 2]?.value === "tomllib" && tokens?.[index - 3]?.value !== ".";
   if (isStdlibTomllib) return;
-  if (CODECS.has(value) || value === "JSON" || (value === "json" && after === "!") ||
+  if (CODECS.has(value) || value === "JSON" || (value === "json" && after === "!" && tokens?.[index + 2]?.value !== "=") ||
       (language === "kt" && ["Json", "encodeToString", "decodeFromString", "encodeToJsonElement"].includes(value)) ||
       (language === "rs" && ["Serialize", "Deserialize", "Serializer", "Deserializer"].includes(value)) ||
       (language === "swift" && ["Codable", "Encodable", "Decodable"].includes(value)) ||
@@ -433,9 +433,58 @@ function checkJson(token, before, after, language, rejectAt, { tokens, index, un
 const smokeRoot = "packages/kotlin-android/consumer-r8-runtime/src/main/";
 const smokePath = smokeRoot + "java/me/really/codec/consumer/r8/ConsumerR8RuntimeActivity.java";
 
-function launcher(tokens, index) {
+const joseSmoke = smokeRoot + "java/me/really/jose/consumer/r8/";
+const joseActivity = joseSmoke + "ConsumerR8RuntimeActivity.java";
+const joseVectors = joseSmoke + "AndroidConformanceVectorRunner.java";
+
+function joseFixture(files, readText) {
+  const build = "packages/kotlin-android/consumer-r8-runtime/build.gradle.kts";
+  if (![build, joseActivity, joseVectors, "vectors/schema-operations.json"].every(path => files.has(path))) return false;
+  const gradle = readText(build).replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/gu, "");
+  if (!/^plugins\s*\{\s*id\("com\.android\.application"\)\s*\}/mu.test(gradle) ||
+      !/^\s*applicationId = "me\.really\.jose\.consumer\.r8"\s*$/mu.test(gradle) ||
+      !/release\s*\{\s*isMinifyEnabled = true\b/u.test(gradle) ||
+      !/sourceSets\.getByName\("main"\)\.assets\.directories\.add\(\s*file\("\.\.\/\.\.\/\.\.\/vectors"\)\.path,?\s*\)/u.test(gradle) ||
+      /maven-publish|com\.android\.library|publishing\s*\{/u.test(gradle)) return false;
+  const fixture = readText(joseVectors);
+  const activity = readText(joseActivity);
+  if (Math.max(fixture.length, activity.length) > MAX_SOURCE_BYTES) return false;
+  let valid = true;
+  const words = source => tokenize(source, "java", () => { valid = false; }).map(token => token.value).join(" ");
+  const runner = words(fixture);
+  const entry = words(activity);
+  return valid && entry.startsWith("package me . really . jose . consumer . r8 ; ") &&
+    entry.includes("public final class ConsumerR8RuntimeActivity extends Activity {") &&
+    entry.includes("AndroidConformanceVectorRunner . run ( getAssets ( ) ) ;") &&
+    runner.startsWith("package me . really . jose . consumer . r8 ; ") &&
+    runner.includes("; final class AndroidConformanceVectorRunner {") &&
+    runner.includes("static void run ( AssetManager assets ) {") &&
+    runner.includes("import org . json . JSONObject ;") &&
+    runner.includes("ReallyMeJose . executeWireJsonRequest (") &&
+    runner.includes("ReallyMeJose . executeWireRequest (");
+}
+
+// Only the minified application reads the cross-language fixture corpus.
+// Keep checking public members, other codecs and dynamic JSON fragments.
+function fixtureJson(path, tokens, i) {
+  if (path !== joseActivity && path !== joseVectors) return false;
+  const token = tokens[i];
+  const after = tokens[i + 1]?.value;
+  if (path === joseVectors && ["JSONObject", "JSONArray"].includes(token.value)) {
+    if (tokens[i - 1]?.value !== "new") return true;
+    const call = tokens.slice(i, i + 12).map(part => part.value).join(" ");
+    return /^JSONObject \( new String \( (?:encoded|actualBytes) , StandardCharsets \. UTF_8 \) \)$/u.test(call) ||
+      (call.startsWith("JSONObject ( ) . put ( <literal> , ") && ["jwtDecodeUnsigned", "compact"].includes(tokens[i + 6]?.literal));
+  }
+  if (after !== "." || token.literal === undefined) return false;
+  const literal = token.literal.replace(/\\"/gu, '"');
+  if (path === joseActivity) return /^\{"sub":"[a-z0-9-]+"\}$/u.test(literal);
+  return path === joseVectors && literal === '{"jwtDecodeUnsigned":';
+}
+
+function launcher(tokens, index, product) {
   const values = tokens.slice(0, index).map((token) => token.value).join(" ");
-  return values.startsWith("package me . really . codec . consumer . r8 ; ") &&
+  return values.startsWith("package me . really . " + product + " . consumer . r8 ; ") &&
     values.includes(" import android . app . Activity ;") &&
     tokens.slice(index, index + 7).map((token) => token.value).join(" ") ===
       "public final class ConsumerR8RuntimeActivity extends Activity {";
@@ -588,7 +637,8 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
     const before = tokens[i - 1]?.value;
     const next = tokens[i + 1];
     const after = next?.value;
-    if (!primitives?.has(i) && !(value === "serde_json" && fuzzUse?.(i))) {
+    if (!primitives?.has(i) && !(value === "serde_json" && fuzzUse?.(i)) &&
+        !(contract.joseFixture && fixtureJson(path, tokens, i))) {
       checkJson(token, before, after, language, rejectAt, { tokens, index: i, unreboundTomllib });
     }
     if (value === "(") parens++;
@@ -667,7 +717,8 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
       rejectAt(line, "handwritten public API");
     }
     if ((language === "java" || language === "cs") && ["public", "protected"].includes(value) && !override &&
-        !(path === smokePath && contract.launcher && scopes.length === 0 && launcher(tokens, i))) {
+        !(path === smokePath && contract.launcher && scopes.length === 0 && launcher(tokens, i, "codec")) &&
+        !(path === joseActivity && contract.joseFixture && scopes.length === 0 && launcher(tokens, i, "jose"))) {
       rejectAt(line, "handwritten public API");
     }
     if (language === "go" && value === "func" && after && /^[A-Z]/u.test(after) && scopes.length === 0) {
@@ -792,9 +843,10 @@ export function assertProtobufSources({ trackedFiles, readText, fail: report }) 
     checkedFunctions(path, tokens, contract.checks, (relative) => posix.join(posix.dirname(path), relative));
   }
   const manifest = smokeRoot + "AndroidManifest.xml";
-  contract.launcher = trackedFiles.has(smokePath) && trackedFiles.has(manifest) &&
+  contract.launcher = trackedFiles.has(manifest) &&
     /<activity\s+android:name="\.ConsumerR8RuntimeActivity"\s+android:exported="true">/u.test(
       readText(manifest).replace(/<!--[\s\S]*?-->/gu, ""));
+  contract.joseFixture = contract.launcher && joseFixture(trackedFiles, readText);
   contract.helpers = privateHelpers({ trackedFiles, generated, readText });
   contract.cryptoHelpers = privateCryptoHelpers({
     trackedFiles, generated, readText, isVerificationSource,

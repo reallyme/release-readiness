@@ -2062,3 +2062,38 @@ test("JOSE internal helpers require generated bindings, typed calls and closed p
     assert.throws(() => check(changed), /public API/u, path);
   }
 });
+
+test("JOSE R8 fixture JSON requires a minified application, manifest and packaged vectors", () => {
+  const root = "packages/kotlin-android/consumer-r8-runtime/";
+  const pkg = root + "src/main/java/me/really/jose/consumer/r8/";
+  const activity = pkg + "ConsumerR8RuntimeActivity.java";
+  const vectors = pkg + "AndroidConformanceVectorRunner.java";
+  const build = root + "build.gradle.kts";
+  const manifest = root + "src/main/AndroidManifest.xml";
+  const files = new Map([
+    [build, 'plugins { id("com.android.application") }\napplicationId = "me.really.jose.consumer.r8"\n' +
+      'sourceSets.getByName("main").assets.directories.add(file("../../../vectors").path,)\nrelease { isMinifyEnabled = true }'],
+    [manifest, '<activity android:name=".ConsumerR8RuntimeActivity" android:exported="true">'],
+    ["vectors/schema-operations.json", "{}"],
+    [activity, "package me.really.jose.consumer.r8; import android.app.Activity; " +
+      "public final class ConsumerR8RuntimeActivity extends Activity { private void run() { AndroidConformanceVectorRunner.run(getAssets()); } }"],
+    [vectors, "package me.really.jose.consumer.r8; import org.json.JSONObject; final class AndroidConformanceVectorRunner { " +
+      "static void run(AssetManager assets) { JSONObject entry = new JSONObject(new String(encoded, StandardCharsets.UTF_8)); " +
+      "ReallyMeJose.executeWireRequest(binary); ReallyMeJose.executeWireJsonRequest(json); if (json != null) clear(json); } }"],
+  ]);
+  check(files);
+  for (const [path, value] of [
+    [build, files.get(build).replace("application", "library")],
+    [build, files.get(build).replace("true", "false")],
+    [build, files.get(build) + "\npublishing {}"],
+    [manifest, ""],
+    [activity, files.get(activity).replace("private", "public")],
+    [vectors, files.get(vectors).replace("final class", "public final class")],
+    [vectors, files.get(vectors).replace("new String(encoded, StandardCharsets.UTF_8)", "other")],
+    [pkg + "Other.java", "class Other { JSONObject input; }"],
+  ]) {
+    const changed = new Map(files);
+    changed.set(path, value);
+    assert.throws(() => check(changed), /protobuf-first/u, path);
+  }
+});
