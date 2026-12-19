@@ -75,3 +75,54 @@ test("malformed or ambiguous inventories fail closed", () => {
     assert.ok(diagnostics(files).some(message => message.includes("stale schema projection")));
   }
 });
+
+function nativeFixture() {
+  const files = fixture();
+  const ffi = "crates/ffi/src/";
+  const wasm = "crates/wasm/src/";
+  const c = 'pub const extern "C" fn rm_jose_version() -> u32';
+  const js = "#[wasm_bindgen(js_name = execute)] pub fn execute(request: &Uint8Array) -> Uint8Array";
+  files.set(schema, files.get(schema) + "// ABI operation: " + c + "\n// ABI wasm: " + js +
+    "\n\nenum JoseNativeAbiVersion { JOSE_NATIVE_ABI_VERSION_V1 = 1; }\n");
+  const binding = '#[path = "generated_contract/abi.rs"] mod abi;\nmod operation;\n';
+  files.set(ffi + "lib.rs", '#![cfg(not(target_arch = "wasm32"))]\n' + binding);
+  files.set(wasm + "lib.rs", "#![forbid(unsafe_code)]\n" + binding);
+  files.set(ffi + "operation.rs", "#[unsafe(no_mangle)] " + c + " { 1 }");
+  files.set(wasm + "operation.rs", js + " { request.clone() }");
+  const banner = source.slice(0, source.indexOf("pub enum"));
+  files.set(ffi + "generated_contract/abi.rs", banner +
+    "use crate::JoseOwnedResponse; use jni::{objects::{JByteArray, JObject},sys::{jbyteArray, jint, jlong},EnvUnowned,};\n" +
+    'const _: extern "C" fn() -> u32 = crate::operation::rm_jose_version;\n');
+  files.set(wasm + "generated_contract/abi.rs", banner +
+    "use js_sys::Uint8Array;\nconst _: fn(request: &Uint8Array) -> Uint8Array = crate::operation::execute;\n");
+  return files;
+}
+
+function nativeDiagnostics(files) {
+  const index = JSON.parse(files.get(inventory));
+  index.inputs = index.inputs.map(([path]) => [path, hash(files.get(path))]);
+  index.outputs = [...files.keys()].filter(path => path.includes("/generated_contract/")).sort()
+    .map(path => [path, hash(files.get(path))]);
+  files.set(inventory, JSON.stringify(index, null, 2) + "\n");
+  return diagnostics(files);
+}
+
+test("JOSE native signatures bind the exported symbol and compiled assignments", () => {
+  assert.deepEqual(nativeDiagnostics(nativeFixture()), []);
+  for (const [path, from, to] of [
+    ["ffi/src/lib.rs", "mod abi;", "#[cfg(test)] mod abi;"],
+    ["ffi/src/lib.rs", 'not(target_arch = "wasm32")', "test"],
+    ["ffi/src/operation.rs", "pub const", "pub"],
+    ["ffi/src/operation.rs", "#[unsafe(no_mangle)]", ""],
+    ["wasm/src/operation.rs", "js_name = execute", "js_name = other"],
+    ["wasm/src/operation.rs", "&Uint8Array", "&mut Uint8Array"],
+    ["wasm/src/generated_contract/abi.rs", "operation::execute", "other::execute"],
+    ["ffi/src/generated_contract/abi.rs", "const _:", "#[cfg(test)] const _:"],
+    ["ffi/src/generated_contract/abi.rs", "u32", "i32"],
+  ]) {
+    const files = nativeFixture();
+    const target = "crates/" + path;
+    files.set(target, files.get(target).replace(from, to));
+    assert.ok(nativeDiagnostics(files).some(message => message.includes("native ABI assignment")), path);
+  }
+});

@@ -12,7 +12,7 @@ import {
 } from "./protobuf-typescript.mjs";
 import { codecEvidence, codecPrimitives, storageBindings } from "./protobuf-json.mjs";
 import {
-  bindFunctions, checkedFunctions, indexFunctionChecks, indexGeneratedRust, nativeDeclarations, privateRustUnitStructs,
+  bindFunctions, checkedFunctions, indexFunctionChecks, indexGeneratedRust, joseNativeChecks, nativeDeclarations, privateRustUnitStructs,
 } from "./protobuf-rust.mjs";
 
 const SOURCE = /\.(?:rs|[cm]?[jt]sx?|swift|kt|java|cs|go|py)$/iu;
@@ -547,7 +547,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
   // An extern ABI determines calling convention, not visibility. A private
   // function can still export a symbol through linkage attributes, so check
   // those independently of the ordinary Rust pub check below.
-  const bindings = rust ? nativeDeclarations(tokens, rejectAt, MAX_DEPTH, contract.native) : undefined;
+  const bindings = rust ? nativeDeclarations(tokens, rejectAt, MAX_DEPTH, contract.joseNative.get(path) ?? contract.native) : undefined;
   if (rust) {
     contract.references.constants(path, tokens, bindings);
     bindFunctions(tokens, contract.checks.sources.get(path), bindings);
@@ -706,6 +706,9 @@ export function assertProtobufSources({ trackedFiles, readText, fail: report }) 
   for (const path of coseProjections(trackedFiles, readText, message => reject(fail, coseInventory, 1, message))) {
     generated.add(path);
   }
+  const abiError = reason => reject(fail, "gen/projections/jose.json", 1, reason);
+  contract.joseNative = joseNativeChecks(trackedFiles, generated, readText,
+    code => tokenize(code, "rs", (_line, reason) => abiError(reason)), abiError);
   const fingerprints = new Set();
   const copies = new Map();
   const outputs = new Set();

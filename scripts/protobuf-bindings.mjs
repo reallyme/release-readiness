@@ -456,6 +456,7 @@ const projectionHeader = "// SPDX-FileCopyrightText: 2026 ReallyMe Technologies 
 // Closed generator outputs that do not correspond one-to-one to a view.
 // In particular, never admit a new Rust module by directory prefix.
 const projectionRoots = [
+  /^crates\/(?:ffi|wasm)\/src\/generated_contract\/abi\.rs$/u,
   /^crates\/jose\/src\/generated_contract\/(?:mod|policy_defaults(?:_tests)?)\.rs$/u,
   /^crates\/jose\/src\/(?:jwt\/(?:validate_header|unsigned)|jws\/parse_header|jwe\/validate_header)\.reader\.rs$/u,
   /^crates\/jose\/src\/(?:jwe\/(?:validate_ephemeral_key\.PublicEphemeralJwk|validate_header\.(?:PublicEpkJwk|RawCompactJweProtectedHeader)|encrypt\.SerializableCompactJweProtectedHeader)|jws\/encode_x509_protected_header\.X509ProtectedHeader|jwt\/(?:claims\/deserialize_audience\.AudienceWire|validate_header\.JwtHeader|unsigned\.UnsignedJwtHeader))\.rs$/u,
@@ -499,6 +500,10 @@ export function verifiedProjections(files, readText, fail) {
   const inputs = [
     "buf.yaml", "buf.gen.yaml", "scripts/read-proto-schema.mjs",
     "packages/ts/src/proto/generated/reallyme/jose/v1/jose_pb.ts",
+    ...(files.has("scripts/generate-native-abi.mjs") ? [
+      "crates/ffi/include/reallyme_jose.h",
+      "packages/kotlin/src/main/kotlin/me/really/jose/ReallyMeJoseNative.kt",
+    ] : []),
     ...[...files].filter(path => /^(?:crates\/proto\/proto|contracts)\/.+\.proto$/u.test(path) ||
       /^scripts\/generate-[\w-]+\.mjs$/u.test(path)),
   ].sort();

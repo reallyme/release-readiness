@@ -102,6 +102,8 @@ function linkage(attributes) {
 function exportedFunction(tokens, item, link) {
   if (tokens[item]?.value !== "pub" || link?.kind === "unsupported") return undefined;
   let cursor = item + 1;
+  const constant = tokens[cursor]?.value === "const";
+  if (constant) cursor++;
   const unsafe = tokens[cursor]?.value === "unsafe";
   if (unsafe) cursor++;
   let abi = "wasm";
@@ -111,7 +113,7 @@ function exportedFunction(tokens, item, link) {
     cursor += 2;
   }
   const entry = signature(tokens, cursor, abi, unsafe, link?.symbol);
-  return entry && { ...entry, fn: cursor };
+  return entry && { ...entry, fn: cursor, signature: constant ? "const " + entry.signature : entry.signature };
 }
 
 function recordDeclaration(index, entry, rejectAt, line) {
@@ -694,4 +696,83 @@ export function privateRustUnitStructs({ trackedFiles, readText, lex }) {
     }
   }
   return allowed;
+}
+
+// A native proof binds the schema declaration, Rust function pointer and
+// implementation in the same module. Type assignments alone cannot verify a
+// JS export name or tell two adjacent equal-width parameters apart.
+export function joseNativeChecks(files, generated, readText, lex, reject) {
+  const byModule = new Map();
+  const schema = "crates/proto/proto/reallyme/jose/v1/jose.proto";
+  const proofs = ["ffi", "wasm"].map(lane => "crates/" + lane + "/src/generated_contract/abi.rs");
+  if (!proofs.some(path => generated.has(path))) return byModule;
+  const source = readText(schema);
+  const definitions = /^((?:\/\/ ABI [^\n]+\n)+)\n(?:\/\/[^\n]*\n)*enum JoseNativeAbiVersion \{[^}]*JOSE_NATIVE_ABI_VERSION_V1 = 1;/mu.exec(source);
+
+  const expected = new Map([
+    ["ffi", "use crate::JoseOwnedResponse; use jni::{objects::{JByteArray, JObject},sys::{jbyteArray, jint, jlong},EnvUnowned,};"],
+    ["wasm", "use js_sys::Uint8Array;"],
+  ]);
+  const seen = new Set();
+  const invalid = () => {
+    reject("missing or inconsistent native ABI assignment");
+    return new Map();
+  };
+  if (!definitions || source.match(/^\/\/ ABI /gmu)?.length !== definitions[1].trim().split("\n").length) return invalid();
+  for (const line of definitions[1].trim().split("\n")) {
+    const match = /^\/\/ ABI (operation|owned_response|kotlin|wasm): ((?:#\[wasm_bindgen\(js_name = \w+\)\] )?pub (?:const )?((?:unsafe )?extern "(?:C|system)" )?fn (\w+)(<'local>)?\(([\w :*<>'&,]*)\) -> (\w+))$/u.exec(line);
+    if (!match) return invalid();
+    const [, module, declaration, abi, name, lifetime, parameters, result] = match;
+    const lane = module === "wasm" ? "wasm" : "ffi";
+    if (seen.has(name) || Boolean(abi) !== (lane === "ffi") ||
+        declaration.startsWith("#") !== (lane === "wasm")) return invalid();
+    seen.add(name);
+    const path = "crates/" + lane + "/src/" + (lane === "wasm" ? "operation" : module) + ".rs";
+    if (!files.has(path)) return invalid();
+    const signature = lex(declaration + ";");
+    const { item, attributes } = rustAttributes(signature, 0, reject, 256);
+    const entry = exportedFunction(signature, item, linkage(attributes));
+    if (!entry || entry.end !== signature.length - 1) return invalid();
+    if (!byModule.has(path)) byModule.set(path, new Map());
+    byModule.get(path).set(entry.key, entry.signature);
+    const target = lane === "wasm" ? "operation" : module;
+    expected.set(lane, expected.get(lane) + " const _: " + (lifetime ? "for<'local> " : "") +
+      (abi ?? "") + "fn(" + parameters + ") -> " + result + " = crate::" + target + "::" + name + ";");
+  }
+  for (const [path, required] of byModule) {
+    const tokens = lex(readText(path));
+    const remaining = new Set(required.keys());
+    if (!topLevel(tokens, i => {
+      if (tokens[i].value !== "#") return;
+      const { item, attributes } = rustAttributes(tokens, i, reject, 256);
+      const link = linkage(attributes);
+      if (!link || attributes.some(attr => ["cfg", "cfg_attr"].includes(attr[0]?.value))) return;
+      const entry = exportedFunction(tokens, item, link);
+      if (entry && tokens[entry.end].value === "{" && required.get(entry.key) === entry.signature) {
+        remaining.delete(entry.key);
+      }
+    }) || remaining.size) return invalid();
+  }
+  // rustfmt may add a trailing parameter comma in a multiline pointer type.
+  const canonical = tokens => JSON.stringify(tokens.filter((token, i) =>
+    token.value !== "," || tokens[i + 1]?.value !== ")").map(({ value, literal }) => [value, literal]));
+  for (const [lane, declarations] of expected) {
+    const root = "crates/" + lane + "/src/";
+    const proof = root + "generated_contract/abi.rs";
+    if (!generated.has(proof) || !files.has(root + "lib.rs") ||
+        canonical(lex(readText(proof))) !== canonical(lex(declarations))) return invalid();
+    let tokens = lex(readText(root + "lib.rs"));
+    // The FFI crate is absent on wasm32. No other condition may disable a proof.
+    const nativeOnly = lex('#![cfg(not(target_arch = "wasm32"))]');
+    if (lane === "ffi" && canonical(tokens.slice(0, nativeOnly.length)) === canonical(nativeOnly)) {
+      tokens = tokens.slice(nativeOnly.length);
+    }
+    const binding = lex('#[path = "generated_contract/abi.rs"] mod abi;');
+    let count = 0;
+    if (!topLevel(tokens, i => {
+      if (tokens[i].value === "#" &&
+          canonical(tokens.slice(i, i + binding.length)) === canonical(binding)) count++;
+    }) || count !== 1) return invalid();
+  }
+  return byModule;
 }
