@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { rustItemMatcher } from "./protobuf-rust.mjs";
+import { bindFunctions, indexFunctionChecks, rustItemMatcher } from "./protobuf-rust.mjs";
 import { createHash } from "node:crypto";
 
 export const coseInventory = "gen/projections/cose.json";
@@ -22,6 +22,11 @@ function destinations(source) {
   if (/^\/\/ (?:Mobile ABI version:|ABI )/mu.test(source)) {
     outputs.set("packages/ts/src/wasm-loader.d.ts", projection);
     for (const lane of ["ffi", "wasm"]) outputs.set("crates/" + lane + "/src/generated_contract/abi.rs", projection);
+  }
+  for (const [, file] of source.matchAll(/^\/\/ Rust signatures: ([a-z0-9_]+\/[a-z0-9_]+\.rs)$/gmu)) {
+    const path = native + "check_" + file.replace("/", "_");
+    if (outputs.has(path)) return undefined;
+    outputs.set(path, projection);
   }
   if (/^\/\/ Rust alias:/mu.test(source)) outputs.set(native + "alias_checks.rs", projection);
   if (source.includes("// Rust adapter: generated_contract/sign1_create.rs#")) outputs.set(native + "sign1_create.rs", projection);
@@ -155,6 +160,10 @@ export function coseRustBindings(files, generated, readText, lex, reject) {
   if (generated.has(native + "alias_checks.rs") &&
       !bindAliases(source, unique, matches, bindings, lex)) {
     reject("invalid COSE alias or compiler identity check");
+    return new Map();
+  }
+  if (!bindSignatures(source, files, readText, unique, matches, bindings, lex)) {
+    reject("invalid COSE Rust signatures or compiler checks");
     return new Map();
   }
   if (generated.has(native + "sign1_create.rs")) {
@@ -313,6 +322,99 @@ function bindReasonOwner(source, unique, allow, lex) {
     for (const [offset, token] of lex(pattern).entries()) {
       if (["pub", "struct"].includes(token.value)) allow(path, start + offset);
     }
+  }
+  return true;
+}
+
+// COSE companion files have an authenticated inventory separate from Buf's
+// output roots. Only the exact set of schema assignments may enter the shared
+// Rust signature checker. In particular an include cannot authorize siblings.
+function bindSignatures(source, files, readText, unique, matches, bindings, lex) {
+  if (!source.includes("// Rust signatures:")) return true;
+  if (source.includes("/*")) return false;
+  const values = new Set();
+  for (const [, path, owner, message, names] of source.matchAll(/^\/\/ Rust value methods: ([\w/]+\.rs)#(\w+) => (\w+): ([\w, ]+)$/gmu)) {
+    if (!new RegExp("^(?:message|enum) " + message + " \\{", "mu").test(source)) return false;
+    for (const name of names.split(", ")) values.add(path + "#" + owner + "::" + name);
+  }
+  const requests = /^message CoseOperationRequest \{([\s\S]*?)^\}/mu.exec(source)?.[1] ?? "";
+  const results = /^message CoseOperationResult \{([\s\S]*?)^\}/mu.exec(source)?.[1] ?? "";
+  const paired = new Set([...results.matchAll(/^    \w+ (\w+ = \d+;)$/gmu)].map(match => match[1]));
+  const operations = new Set();
+  for (const [, comments, field] of requests.matchAll(/^((?:    \/\/[^\n]*\n)+)    \w+ (\w+ = \d+;)$/gmu)) {
+    if (!paired.has(field)) continue;
+    for (const [, entry] of comments.matchAll(/^    \/\/ Rust adapter: ([\w/]+\.rs#\w+)$/gmu)) operations.add(entry);
+  }
+  let count = 0;
+  const lines = source.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].startsWith("// Rust signatures:")) continue;
+    const file = /^\/\/ Rust signatures: ([a-z0-9_]+\/[a-z0-9_]+\.rs)$/u.exec(lines[i])?.[1];
+    if (!file) return false;
+    const path = crateRoot + file;
+    const proof = "check_" + file.replace("/", "_");
+    if (!files.has(path) || unique(path, 'include!("../generated_contract/' + proof + '");') === undefined) return false;
+    const signatures = new Map();
+    const aliases = new Map();
+    let code = "";
+    while (lines[i + 1]?.startsWith("//   ")) {
+      const row = /^\/\/   (?:\[(wire|cose-crypto)\] )?(?:([A-Z]\w*)::)?([a-z]\w*)\(([^()]*)\) -> (.+)$/u.exec(lines[++i]);
+      if (!row || ++count > 512 || row[0].length > 1024) return false;
+      const [, feature, owner, name, inputs, result] = row;
+      const target = (owner ?? "self") + "::" + name;
+      if (signatures.has(target) || (!operations.has(file + "#" + name) && !values.has(file + "#" + target))) return false;
+      const parameters = inputs ? inputs.split(", ") : [];
+      const types = [];
+      for (const parameter of parameters) {
+        if (owner && !types.length && /^(?:mut |&)?self$/u.test(parameter)) {
+          types.push((parameter.startsWith("&") ? "&" : "") + owner);
+        } else {
+          const type = /^(?:mut )?[a-z]\w*: (.+)$/u.exec(parameter)?.[1];
+          if (!type) return false;
+          types.push(type);
+        }
+      }
+      if ([...types, result].some(type => !/^[\w&' :,<>[\]()]+$/u.test(type.replaceAll("[u8; 32]", "[u8]")))) return false;
+      if (feature) code += '#[cfg(feature = "' + feature + '")] ';
+      const signature = "fn(" + types.join(", ") + ") -> " + (owner ? result.replace(/\bSelf\b/gu, owner) : result);
+      if (!feature && types.length >= 2 && result.startsWith("Result<") && !aliases.has(signature)) {
+        const alias = "Check" + (owner ?? "") + name.split("_").map(part => part.charAt(0).toUpperCase() + part.slice(1)).join("");
+        aliases.set(signature, alias);
+        code += "type " + alias + " = " + signature + ";\n";
+      }
+      code += "const _: " + (aliases.get(signature) ?? signature) + " = " + target + ";\n";
+      signatures.set(target, lex(name + "(" + inputs + ") -> " + result + " {"));
+    }
+    if (!code || !matches(native + proof, code)) return false;
+    const types = new Map();
+    const methods = new Map();
+    const entries = indexFunctionChecks(lex(readText(native + proof)));
+    if (entries.length !== signatures.size) return false;
+    for (const entry of entries) {
+      if (entry.owner) methods.set(entry.owner + "::" + entry.name, entry);
+      else types.set(entry.name, entry);
+    }
+    const tokens = lex(readText(path));
+    const verified = new Set();
+    bindFunctions(tokens, types, verified, methods);
+    const indices = bindings.get(path) ?? new Set();
+    for (const index of verified) {
+      if (tokens[index].value !== "fn") continue;
+      const name = tokens[index + 1].value;
+      // Type equality alone cannot detect permutations of same-typed arguments.
+      const candidates = [...signatures].filter(([key]) => key.endsWith("::" + name));
+      if (candidates.length !== 1) return false;
+      const [key, expected] = candidates[0];
+      let cursor = index + 1;
+      for (const part of expected) {
+        if (part.value === ")" && tokens[cursor]?.value === ",") cursor++;
+        if (part.value !== tokens[cursor++]?.value) return false;
+      }
+      signatures.delete(key);
+      indices.add(tokens[index - 1].value === "const" ? index - 2 : index - 1);
+    }
+    if (signatures.size) return false;
+    bindings.set(path, indices);
   }
   return true;
 }

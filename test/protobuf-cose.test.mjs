@@ -285,3 +285,47 @@ test("COSE alias checks require the exported identity, feature and closed reason
     assert.throws(() => check(files), /invalid COSE alias/u);
   }
 });
+
+function signatureFixture(mutate = () => {}) {
+  const data = fixture();
+  data.inputs.set(schema, data.inputs.get(schema) +
+    "\n// Rust value methods: keys/read.rs#KeyInfo => KeyInfo: size, update\n" +
+    "message CoseOperationRequest {\n  oneof operation {\n    // Rust adapter: keys/read.rs#read\n    KeyInfo read = 1;\n  }\n}\n" +
+    "message CoseOperationResult {\n  oneof result {\n    KeyInfo read = 1;\n  }\n}\n" +
+    "// Rust signatures: keys/read.rs\n//   KeyInfo::size(&self) -> usize\n" +
+    "//   [wire] KeyInfo::update(mut self, value: bool) -> Self\n" +
+    "//   read(key: &[u8], data: &[u8]) -> KeyInfo\n");
+  data.outputs.set(root + "check_keys_read.rs", header +
+    "const _: fn(&KeyInfo) -> usize = KeyInfo::size;\n" +
+    '#[cfg(feature = "wire")] const _: fn(KeyInfo, bool) -> KeyInfo = KeyInfo::update;\n' +
+    "const _: fn(&[u8], &[u8]) -> KeyInfo = self::read;");
+  mutate(data);
+  const files = candidate(data);
+  files.set("crates/cose/src/keys/read.rs", 'include!("../generated_contract/check_keys_read.rs");\n' +
+    'impl KeyInfo { pub const fn size(&self) -> usize { 0 } #[cfg(feature = "wire")] ' +
+    "pub fn update(mut self, value: bool) -> Self { self } }\n" +
+    "pub fn read(key: &[u8], data: &[u8],) -> KeyInfo { KeyInfo {} }");
+  return files;
+}
+
+test("COSE function and method assignments must reach the exact source and ordered signature", () => {
+  check(signatureFixture());
+  for (const [from, to] of [["include!", "#[cfg(test)] include!"], ["impl KeyInfo", "impl Other"],
+    ["&self", "&mut self"], ["usize", "u32"], ["wire", "other"], ["mut self", "self"],
+    ["key: &[u8], data:", "data: &[u8], key:"], ["pub fn read", "pub fn rogue() {} pub fn read"]]) {
+    const files = signatureFixture();
+    const path = "crates/cose/src/keys/read.rs";
+    files.set(path, files.get(path).replace(from, to));
+    assert.throws(() => check(files), /invalid COSE Rust signatures|handwritten public API/u);
+  }
+  for (const [path, from, to] of [[schema, "KeyInfo read = 1;", "KeyInfo read = 2;"],
+    [schema, "KeyInfo: size, update", "KeyInfo: size"], [schema, "=> KeyInfo:", "=> Absent:"],
+    [root + "check_keys_read.rs", "KeyInfo::size", "Other::size"],
+    [root + "check_keys_read.rs", "self::read;", "self::read; pub fn rogue() {}"]]) {
+    const files = signatureFixture(({ inputs, outputs }) => {
+      const map = path === schema ? inputs : outputs;
+      map.set(path, map.get(path).replace(from, to));
+    });
+    assert.throws(() => check(files), /invalid COSE Rust signatures/u);
+  }
+});

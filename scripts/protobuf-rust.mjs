@@ -254,6 +254,12 @@ function functionType(tokens, start, end, named, owner = null) {
       if (brackets.pop() !== expected) return undefined;
     }
     const depth = brackets.length;
+    if (parameters && named && depth === 1 && value === "mut" &&
+        ["(", ","].includes(tokens[i - 1]?.value) && /^[a-z_]\w*$/u.test(tokens[i + 1]?.value ?? "") &&
+        tokens[i + 2]?.value === ":" && tokens[i + 3]?.value !== ":") {
+      i += 2;
+      continue;
+    }
     if (parameters && named && depth === 1 && ["(", ","].includes(tokens[i - 1]?.value) &&
         tokens[i + 1]?.value === ":" && tokens[i + 2]?.value !== ":") {
       i++;
