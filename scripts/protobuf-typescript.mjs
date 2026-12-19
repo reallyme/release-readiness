@@ -384,22 +384,29 @@ const cryptoForbiddenPackageFields = [
   "module", "browser", "typesVersions", "typings", "imports", "react-native",
 ];
 
-function closedCryptoPackage(text) {
+const joseTargets = new Map([
+  [".", { types: "./dist/index.d.ts", default: "./dist/index.js" }],
+  ["./proto", { types: "./dist/proto.d.ts", default: "./dist/proto.js" }],
+  ["./wasm/reallyme_jose_wasm.js", { types: "./dist/wasmModuleTypes.d.ts", default: "./dist/wasm/reallyme_jose_wasm.js" }],
+  ["./wasm/reallyme_jose_wasm_bg.wasm", { default: "./dist/wasm/reallyme_jose_wasm_bg.wasm" }],
+]);
+
+function closedSdkPackage(text, name, expectedTargets) {
   let pkg;
   try {
     pkg = JSON.parse(text);
   } catch {
     return false;
   }
-  if (pkg?.name !== "@reallyme/crypto" || pkg.type !== "module" ||
+  if (pkg?.name !== name || pkg.type !== "module" ||
       pkg.main !== "./dist/index.js" || pkg.types !== "./dist/index.d.ts" ||
       cryptoForbiddenPackageFields.some((key) => Object.hasOwn(pkg, key)) ||
       !pkg.exports || typeof pkg.exports !== "object" || Array.isArray(pkg.exports) ||
       !Object.hasOwn(pkg.exports, ".")) return false;
   const entries = Object.entries(pkg.exports);
-  if (entries.length !== cryptoTargets.size) return false;
+  if (entries.length !== expectedTargets.size) return false;
   return entries.every(([key, entry]) => {
-    const expected = cryptoTargets.get(key);
+    const expected = expectedTargets.get(key);
     if (!expected || !entry || typeof entry !== "object" || Array.isArray(entry)) return false;
     const expectedKeys = Object.keys(expected);
     return Object.keys(entry).length === expectedKeys.length &&
@@ -937,10 +944,15 @@ export function privateCryptoHelpers({ trackedFiles, generated, readText, isVeri
   const genAgreement = root + "src/gen/primeAgreement.ts";
   const genSignature = root + "src/gen/primeSignature.ts";
   const genLatticeApi = root + "src/gen/latticeApi.ts";
-  if (!trackedFiles.has(manifest) || !trackedFiles.has(root + "src/index.ts") ||
-      !closedCryptoPackage(readText(manifest))) {
-    return allowed;
-  }
+  if (!trackedFiles.has(manifest) || !trackedFiles.has(root + "src/index.ts")) return allowed;
+  const pkg = readText(manifest);
+  const joseDescriptor = root + "src/proto/generated/reallyme/jose/v1/jose_pb.ts";
+  const joseSchema = "crates/proto/proto/reallyme/jose/v1/jose.proto";
+  const jose = closedSdkPackage(pkg, "@reallyme/jose", joseTargets) &&
+    trackedFiles.has(joseSchema) && /^message JoseOperationRequest \{/mu.test(readText(joseSchema)) &&
+    generated.has(joseDescriptor) &&
+    /^export const JoseOperationRequestSchema: GenMessage<JoseOperationRequest> =/mu.test(readText(joseDescriptor));
+  if (!jose && !closedSdkPackage(pkg, "@reallyme/crypto", cryptoTargets)) return allowed;
   const schemas = [...trackedFiles].filter((path) => path.endsWith(".proto"));
   const agreementOk = generated.has(genAgreement) &&
     hasTrackedSchemaOrigin(readText(genAgreement), schemas) &&
@@ -954,7 +966,7 @@ export function privateCryptoHelpers({ trackedFiles, generated, readText, isVeri
 
   const strictPaths = new Set(cryptoHelperSpecs.map((spec) => spec.path));
   const candidates = new Map();
-  for (const spec of cryptoHelperSpecs) {
+  for (const spec of jose ? [] : cryptoHelperSpecs) {
     if (!trackedFiles.has(spec.path)) continue;
     if (spec.path === root + "src/primeAgreement.ts" && !agreementOk) continue;
     if ((spec.path === root + "src/primeSignature.ts" || spec.path === root + "src/p256Normalization.ts") && !signatureOk) continue;
@@ -976,9 +988,10 @@ export function privateCryptoHelpers({ trackedFiles, generated, readText, isVeri
   // package entrypoints and generated directories) behind verified generated bindings.
   const hasGeneratedBindings = [...generated].some((path) => path.startsWith(root + "src/gen/"));
   const packagePrivate = new Map();
-  if (hasGeneratedBindings) {
+  if (jose || hasGeneratedBindings) {
     for (const path of trackedFiles) {
       if (!/^packages\/ts\/src\/[^/]+\.ts$/u.test(path)) continue;
+      if (jose && ![root + "src/validate.ts", root + "src/facade-support.ts"].includes(path)) continue;
       if (path === root + "src/index.ts" || path === root + "src/proto.ts" ||
           strictPaths.has(path) || generated.has(path) || isVerificationSource(path)) continue;
       const stem = posix.basename(path, ".ts").toLowerCase();
@@ -1010,14 +1023,14 @@ export function privateCryptoHelpers({ trackedFiles, generated, readText, isVeri
         candidates.delete(candidatePath);
       }
     }
-    const isEntrypoint = entrypoints.has(other);
+    const isEntrypoint = entrypoints.has(other) || (jose && other === root + "src/wasmModuleTypes.ts");
     const isExternal = !other.startsWith(root);
     const isGen = generated.has(other);
-    if (isEntrypoint || isExternal || isGen) {
+    if (isEntrypoint || isExternal || isGen || jose) {
       for (const [candidatePath, info] of [...packagePrivate]) {
         if (!decoded.includes(info.stem)) continue;
         otherTokens ??= lex(source);
-        if (isEntrypoint || isExternal) {
+        if (isEntrypoint || isExternal || (jose && isGen)) {
           if (referencesCryptoHelper(other, otherTokens, { name: "\0", ...info })) {
             packagePrivate.delete(candidatePath);
           }
@@ -1131,7 +1144,10 @@ export function privateCryptoHelperExport(tokens, i, entry, operations) {
             const hasTypeofContract = tokens[i + 3]?.value === ":" && tokens[i + 4]?.value === "typeof" &&
               /^[A-Za-z_$][\w$]*$/u.test(tokens[i + 5]?.value ?? "") &&
               hasImportedGeneratedType(tokens, tokens[i + 5].value);
-            const openParen = tokens[rhsStart]?.value === "async" ? rhsStart + 1 : rhsStart;
+            let openParen = tokens[rhsStart]?.value === "async" ? rhsStart + 1 : rhsStart;
+            // A single unconstrained type parameter does not change call arity.
+            if (tokens[openParen]?.value === "<" && /^[A-Z]$/u.test(tokens[openParen + 1]?.value ?? "") &&
+                tokens[openParen + 2]?.value === ">") openParen += 3;
             const parsed = parseTsParamList(tokens, openParen, { requireTypes: !hasTypeofContract });
             if (!parsed) return false;
             const called = new Set([...(usage?.arities.get(name) ?? []), ...selfCalls]);

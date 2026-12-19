@@ -2022,3 +2022,43 @@ test("cargo-fuzz permits direct decoder probes and JSON fixture types only", () 
   assert.throws(() => verify(source.replace("from_slice", "from_str")), /JSON/u);
   assert.throws(() => verify(source + "fn helper(data: &[u8]) { let _ = serde_json::from_slice::<Header>(data); }"), /JSON/u);
 });
+
+test("JOSE internal helpers require generated bindings, typed calls and closed package exports", () => {
+  const pkg = {
+    name: "@reallyme/jose", type: "module", main: "./dist/index.js", types: "./dist/index.d.ts",
+    exports: {
+      ".": { types: "./dist/index.d.ts", default: "./dist/index.js" },
+      "./proto": { types: "./dist/proto.d.ts", default: "./dist/proto.js" },
+      "./wasm/reallyme_jose_wasm.js": { types: "./dist/wasmModuleTypes.d.ts", default: "./dist/wasm/reallyme_jose_wasm.js" },
+      "./wasm/reallyme_jose_wasm_bg.wasm": { default: "./dist/wasm/reallyme_jose_wasm_bg.wasm" },
+    },
+  };
+  const descriptor = "packages/ts/src/proto/generated/reallyme/jose/v1/jose_pb.ts";
+  const helper = "packages/ts/src/validate.ts";
+  const caller = "packages/ts/src/boundary.ts";
+  const files = new Map([
+    ["buf.gen.yaml", "version: v2\nplugins:\n  - local: protoc-gen-es\n    out: packages/ts/src/proto/generated\n"],
+    ["crates/proto/proto/reallyme/jose/v1/jose.proto", 'syntax = "proto3";\npackage reallyme.jose.v1;\nmessage JoseOperationRequest {}'],
+    ["packages/ts/package.json", JSON.stringify(pkg)],
+    ["packages/ts/src/index.ts", ""],
+    [descriptor, banner + "export const JoseOperationRequestSchema: GenMessage<JoseOperationRequest> = messageDesc(file, 0);"],
+    [helper, "export const checked = <T>(value: T): T => value;"],
+    [caller, 'import { checked } from "./validate.js"; checked(1);'],
+  ]);
+  check(files);
+  for (const [path, replacement] of [
+    ["packages/ts/src/index.ts", 'export * from "./validate.js";'],
+    ["packages/ts/src/proto.ts", 'export { checked } from "./validate.js";'],
+    [caller, files.get(caller) + " const alias = checked; export { alias };"],
+    [caller, files.get(caller).replace("checked(1)", "checked(1, 2)")],
+    [helper, files.get(helper).replace("value: T", "value: any")],
+    [helper, files.get(helper).replace(": T =>", " =>")],
+    [helper, files.get(helper) + " export const unused = (): void => {};"],
+    [descriptor, banner],
+    ["packages/ts/package.json", JSON.stringify({ ...pkg, exports: { ...pkg.exports, "./*": "./dist/*" } })],
+  ]) {
+    const changed = new Map(files);
+    changed.set(path, replacement);
+    assert.throws(() => check(changed), /public API/u, path);
+  }
+});
