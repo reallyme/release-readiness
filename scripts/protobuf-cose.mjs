@@ -23,6 +23,7 @@ function destinations(source) {
     outputs.set("packages/ts/src/wasm-loader.d.ts", projection);
     for (const lane of ["ffi", "wasm"]) outputs.set("crates/" + lane + "/src/generated_contract/abi.rs", projection);
   }
+  if (source.includes("// Rust adapter: generated_contract/sign1_create.rs#")) outputs.set(native + "sign1_create.rs", projection);
   for (const [, module] of source.matchAll(/^\/\/ Rust transport adapter: (api|wire)\.rs#/gmu)) {
     outputs.set(native + module + "_transport.rs", projection);
   }
@@ -144,16 +145,29 @@ export function coseRustBindings(files, generated, readText, lex, reject) {
     expected.set(module, (expected.get(module) ?? "") + prefix + "pub fn " + name + route[2] + " { " + target + " }\n");
   }
   // Rustfmt can wrap a call or parameter list and insert a trailing comma.
-  const tokens = code => lex(code).filter((token, i, all) => token.value !== "," || all[i + 1]?.value !== ")");
+  const matches = (path, code) => {
+    const tokens = text => lex(text).filter((token, i, all) => token.value !== "," || all[i + 1]?.value !== ")");
+    const actual = tokens(readText(path));
+    const wanted = tokens(code);
+    return actual.length === wanted.length && wanted.every((token, i) => token.value === actual[i].value);
+  };
+  if (generated.has(native + "sign1_create.rs")) {
+    const code = sign1Creation(source);
+    if (!code || unique(root + "lib.rs", "pub mod sign1;") === undefined ||
+        unique(root + "sign1/mod.rs", '#[cfg(feature = "cose-crypto")] pub(crate) mod sign;') === undefined ||
+        unique(root + "sign1/sign.rs", 'include!("../generated_contract/sign1_create.rs");') === undefined ||
+        !matches(native + "sign1_create.rs", code)) {
+      reject("invalid COSE Sign1 creation projection or module binding");
+      return new Map();
+    }
+  }
   for (const [module, code] of expected) {
     const file = module + "_transport.rs";
     const path = root + module + ".rs";
     if (!generated.has(native + file) ||
         unique(root + "lib.rs", '#[cfg(feature = "wire")] pub mod ' + module + ';') === undefined ||
         unique(path, 'include!("generated_contract/' + file + '");') === undefined) return invalid();
-    const actual = tokens(readText(native + file));
-    const wanted = tokens(code);
-    if (actual.length !== wanted.length || wanted.some((token, i) => token.value !== actual[i].value)) return invalid();
+    if (!matches(native + file, code)) return invalid();
     if (module === "api") {
       const index = unique(path, "pub use reallyme_cose_proto::generated::proto::reallyme::cose::v1 as contract;");
       if (index === undefined) return invalid();
@@ -161,4 +175,59 @@ export function coseRustBindings(files, generated, readText, lex, reject) {
     }
   }
   return bindings;
+}
+
+// All byte arguments have the same Rust type. A successful compilation cannot
+// detect a swapped payload, private key or external AAD, or a detached-mode mixup.
+function sign1Creation(source) {
+  if (source.includes("/*")) return undefined;
+  const envelope = (message, field) => {
+    const body = new RegExp("^message " + message + " \\{([\\s\\S]*?)^\\}", "mu").exec(source)?.[1] ?? "";
+    return new RegExp("^  oneof " + field + " \\{\\n([\\s\\S]*?)^  \\}", "mu").exec(body)?.[1] ?? "";
+  };
+  const requests = envelope("CoseOperationRequest", "operation");
+  const results = new Set(envelope("CoseOperationResult", "result").split("\n"));
+  const key = "payload: &[u8], private_key: &[u8], kid: Option<&[u8]>";
+  const primitive = "alg: Algorithm, " + key;
+  const exact = "algorithm: CoseSignatureAlgorithm, " + key;
+  const options = ", options: CoseSign1EncodeOptions";
+  const aad = ", external_aad: &[u8]" + options;
+  const raw = "new(alg, payload, private_key, kid, ";
+  const registered = "with_signature_algorithm(algorithm, payload, private_key, kid, ";
+  const defaults = "&[], CoseSign1EncodeOptions::default()";
+  const variants = new Map([
+    ["", [primitive, raw + defaults]],
+    ["_tagged", [primitive, raw + "&[], CoseSign1EncodeOptions::tagged()"]],
+    ["_with_options", [primitive + options, raw + "&[], options"]],
+    ["_with_options_and_external_aad", [primitive + aad, raw + "external_aad, options"]],
+    ["_with_signature_algorithm", [exact, registered + defaults]],
+    ["_with_signature_algorithm_and_external_aad", [exact + aad, registered + "external_aad, options"]],
+    ["_with_signer", ["signer: &dyn CoseSigner, payload: &[u8], kid: Option<&[u8]>" + aad,
+      "with_signer(signer, payload, kid, external_aad, options"]],
+  ]);
+  const seen = new Set();
+  let code = "";
+  for (const mode of ["", "_detached"]) {
+    const prefix = "cose_sign1" + mode;
+    const target = "create" + mode + "_cose_sign1";
+    for (const profile of ["", "_profile"]) {
+      const field = "sign1_create" + mode + profile;
+      const type = profile ? "Profile" : mode ? "Detached" : "";
+      const pattern = new RegExp("^((?:    // Rust adapter: generated_contract/sign1_create\\.rs#\\w+\\n)+)" +
+        "    CoseSign1Create" + type + "Request " + field + " = (\\d+);$", "mu");
+      const match = pattern.exec(requests);
+      if (!match || !results.has("    CoseSign1CreateResult " + field + " = " + match[2] + ";")) return undefined;
+      for (const [, name] of match[1].matchAll(/#(\w+)/gu)) {
+        const suffix = name.slice(prefix.length);
+        const variant = variants.get(suffix);
+        if (!name.startsWith(prefix) || !variant || seen.has(name) || Boolean(profile) !== Boolean(suffix)) return undefined;
+        seen.add(name);
+        code += "pub fn " + name + "(" + variant[0] + ") -> Result<Zeroizing<Vec<u8>>, CoseError> { " +
+          target + "(CoseSign1CreateInput::" + variant[1] + ")?)" +
+          ".map(CoseSign1CreateOutput::into_zeroizing).map_err(CoseFailure::into_native_error) }\n";
+      }
+    }
+  }
+  return seen.size === variants.size * 2 && source.split("// Rust adapter: generated_contract/sign1_create.rs#").length === seen.size + 1
+    ? code : undefined;
 }

@@ -218,6 +218,18 @@ function collectGradleParentConstraints(context, trackedFiles, lockPath) {
   return constraints;
 }
 
+const kotlinAbiCompatibilityModules = new Set([
+  "org.jetbrains.kotlin:kotlin-build-tools-api",
+  "org.jetbrains.kotlin:kotlin-build-tools-cri-impl",
+  "org.jetbrains.kotlin:kotlin-build-tools-impl",
+  "org.jetbrains.kotlin:kotlin-compiler-embeddable",
+  "org.jetbrains.kotlin:kotlin-compiler-runner",
+  "org.jetbrains.kotlin:kotlin-daemon-client",
+  "org.jetbrains.kotlin:kotlin-daemon-embeddable",
+  "org.jetbrains.kotlin:kotlin-script-runtime",
+  "org.jetbrains.kotlin:kotlin-stdlib",
+]);
+
 const embeddedBuildscriptKotlin = new Set([
   "org.jetbrains.kotlin:kotlin-reflect",
   "org.jetbrains.kotlin:kotlin-stdlib",
@@ -225,13 +237,59 @@ const embeddedBuildscriptKotlin = new Set([
   "org.jetbrains.kotlin:kotlin-stdlib-jdk8",
 ]);
 
-function inventoryGradle(text, path, dependencies, queries, publications, parentConstraints = new Map()) {
+const verifiedGradleDistributions = new Map([
+  ["https://services.gradle.org/distributions/gradle-9.9.3-bin.zip", {
+    sha256: "4f2135b741f272acc88c168a52202a0a63fceee0cd61ee753da79694cd2b1e4b",
+    embeddedKotlin: "2.4.21",
+  }],
+]);
+
+function resolveVerifiedEmbeddedKotlin(context, trackedFiles, lockPath) {
+  let dir = posix.dirname(lockPath);
+  let wrapperPath;
+  while (true) {
+    const candidate = dir === "." ? "gradle/wrapper/gradle-wrapper.properties" : `${dir}/gradle/wrapper/gradle-wrapper.properties`;
+    if (trackedFiles.has(candidate)) {
+      wrapperPath = candidate;
+      break;
+    }
+    if (dir === ".") break;
+    dir = posix.dirname(dir);
+  }
+  if (!wrapperPath) return null;
+  let distributionUrl;
+  let distributionSha256Sum;
+  for (const rawLine of context.readText(wrapperPath).split(/\r?\n/u)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith("!")) continue;
+    const eq = line.indexOf("=");
+    if (eq < 0) continue;
+    const key = line.slice(0, eq).trim();
+    const value = line.slice(eq + 1).trim().replace(/\\:/gu, ":");
+    if (key === "distributionUrl") {
+      if (distributionUrl !== undefined) return null;
+      distributionUrl = value;
+    } else if (key === "distributionSha256Sum") {
+      if (distributionSha256Sum !== undefined) return null;
+      distributionSha256Sum = value.toLowerCase();
+    }
+  }
+  if (!distributionUrl || !distributionSha256Sum) return null;
+  const known = verifiedGradleDistributions.get(distributionUrl);
+  if (!known || known.sha256 !== distributionSha256Sum) return null;
+  return known.embeddedKotlin;
+}
+
+function inventoryGradle(text, path, dependencies, queries, publications, parentConstraints = new Map(), expectedEmbeddedKotlin = null) {
   const seen = new Set();
   const legacy = path.includes("/dependency-locks/");
   const isBuildscript = /(?:^|\/)buildscript-gradle\.lockfile$/u.test(path);
   const parsed = [];
-  let maxCompilerVersion = null;
-  let maxBuildscriptPluginVersion = null;
+  const activeCompilerVersions = new Set();
+  const compatBuildToolsImplVersions = new Set();
+  const compatCompilerVersions = new Set();
+  const buildscriptPluginVersions = new Set();
+  const observedEmbeddedVersions = new Set();
 
   for (const line of text.split(/\r?\n/u)) {
     if (line === "" || line.startsWith("#")) continue;
@@ -249,36 +307,62 @@ function inventoryGradle(text, path, dependencies, queries, publications, parent
         (!legacy && marker === line.length - 1)) reject("INVALID_GRADLE_LOCKFILE", path);
     seen.add(coordinate);
     const configSet = new Set(configs.split(",").filter(Boolean));
-    if (name === "org.jetbrains.kotlin:kotlin-compiler-embeddable" && configSet.has("kotlinCompilerClasspath") &&
-        validStableVersion(current) && (maxCompilerVersion === null || compareVersions(current, maxCompilerVersion) > 0)) {
-      maxCompilerVersion = current;
-    }
-    if (isBuildscript && configSet.has("classpath") &&
-        ["org.jetbrains.kotlin:kotlin-gradle-plugin-api", "org.jetbrains.kotlin:kotlin-compiler-runner"].includes(name) &&
-        validStableVersion(current) &&
-        (maxBuildscriptPluginVersion === null || compareVersions(current, maxBuildscriptPluginVersion) > 0)) {
-      maxBuildscriptPluginVersion = current;
+    if (!isBuildscript) {
+      if (name === "org.jetbrains.kotlin:kotlin-compiler-embeddable" && configSet.has("kotlinCompilerClasspath")) {
+        activeCompilerVersions.add(current);
+      }
+      if (name === "org.jetbrains.kotlin:kotlin-build-tools-impl" && configs === "kotlinAbiValidationCompatClasspath") {
+        compatBuildToolsImplVersions.add(current);
+      }
+      if (name === "org.jetbrains.kotlin:kotlin-compiler-embeddable" && configs === "kotlinAbiValidationCompatClasspath") {
+        compatCompilerVersions.add(current);
+      }
+    } else if (configs === "classpath") {
+      if (name === "org.jetbrains.kotlin:kotlin-gradle-plugin-api" ||
+          name === "org.jetbrains.kotlin:kotlin-compiler-runner") {
+        buildscriptPluginVersions.add(current);
+      }
+      if (embeddedBuildscriptKotlin.has(name)) {
+        observedEmbeddedVersions.add(current);
+      }
     }
     parsed.push({ coordinate, name, current, configs });
+  }
+
+  let verifiedAbiCompatVersion = null;
+  if (!isBuildscript && activeCompilerVersions.size === 1 &&
+      compatBuildToolsImplVersions.size === 1 && compatCompilerVersions.size === 1) {
+    const [activeCompiler] = activeCompilerVersions;
+    const [compatImpl] = compatBuildToolsImplVersions;
+    const [compatCompiler] = compatCompilerVersions;
+    if (validStableVersion(activeCompiler) && validStableVersion(compatCompiler) &&
+        compatImpl === compatCompiler && compareVersions(compatCompiler, activeCompiler) < 0) {
+      verifiedAbiCompatVersion = compatCompiler;
+    }
+  }
+
+  let verifiedEmbeddedKotlin = null;
+  if (isBuildscript && expectedEmbeddedKotlin !== null &&
+      buildscriptPluginVersions.size === 1 &&
+      observedEmbeddedVersions.size === 1 && observedEmbeddedVersions.has(expectedEmbeddedKotlin)) {
+    const [pluginVersion] = buildscriptPluginVersions;
+    if (validStableVersion(pluginVersion) && compareVersions(expectedEmbeddedKotlin, pluginVersion) < 0) {
+      verifiedEmbeddedKotlin = expectedEmbeddedKotlin;
+    }
   }
 
   for (const { coordinate, name, current, configs } of parsed) {
     // The consumer smoke test can lock an artifact built from this candidate
     // before publication. Its upstream dependencies still use Central's graph.
     const ranges = new Set(parentConstraints.get(name) ?? []);
-    // Kotlin ABI compatibility validation intentionally resolves an older
-    // compiler series onto its isolated compat classpath while the project's
-    // active compiler classpath uses the newer Kotlin version.
-    if (!isBuildscript && configs === "kotlinAbiValidationCompatClasspath" &&
-        name.startsWith("org.jetbrains.kotlin:") && maxCompilerVersion !== null &&
-        validStableVersion(current) && compareVersions(current, maxCompilerVersion) < 0) {
+    if (!isBuildscript && verifiedAbiCompatVersion !== null &&
+        configs === "kotlinAbiValidationCompatClasspath" &&
+        kotlinAbiCompatibilityModules.has(name) && current === verifiedAbiCompatVersion) {
       ranges.add(`${current}!!`);
     }
-    // Gradle's embedded Kotlin runtime pins kotlin-stdlib/kotlin-reflect on
-    // buildscript-gradle.lockfile even when the Kotlin Gradle plugin is newer.
-    if (isBuildscript && configs === "classpath" &&
-        embeddedBuildscriptKotlin.has(name) && maxBuildscriptPluginVersion !== null &&
-        validStableVersion(current) && compareVersions(current, maxBuildscriptPluginVersion) < 0) {
+    if (isBuildscript && verifiedEmbeddedKotlin !== null &&
+        configs === "classpath" &&
+        embeddedBuildscriptKotlin.has(name) && current === verifiedEmbeddedKotlin) {
       ranges.add(`${current}!!`);
     }
     const sortedRanges = [...ranges].sort();
@@ -493,7 +577,13 @@ export async function secondaryInventory(context, trackedFiles, root, run, fetch
   auditNpmLocks(context, trackedFiles, npm, root, run, dependencies);
   const publications = gradle.length === 0 ? new Set() : localMavenPublications(context, trackedFiles);
   for (const path of gradle) {
-    inventoryGradle(context.readText(path), path, dependencies, queries, publications, collectGradleParentConstraints(context, trackedFiles, path));
+    const expectedEmbeddedKotlin = /(?:^|\/)buildscript-gradle\.lockfile$/u.test(path)
+      ? resolveVerifiedEmbeddedKotlin(context, trackedFiles, path)
+      : null;
+    inventoryGradle(
+      context.readText(path), path, dependencies, queries, publications,
+      collectGradleParentConstraints(context, trackedFiles, path), expectedEmbeddedKotlin,
+    );
   }
   for (const path of swift) inventorySwift(context.readJson(path), path, dependencies, queries);
   for (const path of go) inventoryGo(context.readText(path), path, dependencies, queries);

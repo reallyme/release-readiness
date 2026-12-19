@@ -435,74 +435,238 @@ test("npm and Gradle parent requirements bound compatible updates instead of blo
   );
 });
 
-test("Kotlin ABI compat classpath and Gradle embedded buildscript Kotlin are constrained only when active toolchain is newer and runtime classpaths remain blocking", async () => {
-  const buildscriptPath = "packages/kotlin-android/buildscript-gradle.lockfile";
-  const files = new Map([
-    [jvmPath, [
-      "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.4.0=kotlinAbiValidationCompatClasspath",
-      "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.5.0=kotlinCompilerClasspath",
-      "org.jetbrains.kotlin:kotlin-stdlib:2.4.0=kotlinAbiValidationCompatClasspath",
-      "org.jetbrains.kotlin:kotlin-stdlib:2.5.0=runtimeClasspath",
-      "org.jetbrains.kotlin:kotlin-script-runtime:2.4.0=kotlinAbiValidationCompatClasspath,runtimeClasspath",
-      "org.example:compat-tool:1.0.0=kotlinAbiValidationCompatClasspath",
-      "empty=",
-    ].join("\n")],
-    [buildscriptPath, [
-      "org.jetbrains.kotlin:kotlin-gradle-plugin-api:2.5.0=classpath",
-      "org.jetbrains.kotlin:kotlin-stdlib:2.4.21=classpath",
-      "org.jetbrains.kotlin:kotlin-reflect:2.4.21=classpath",
-      "empty=",
-    ].join("\n")],
-  ]);
-  const context = { readText: (p) => files.get(p), readJson: (p) => JSON.parse(files.get(p)) };
-  const queries = [];
-  const fetchAdvisories = async (_url, opts) => {
-    queries.push(...JSON.parse(opts.body).queries);
-    return Response.json({ results: JSON.parse(opts.body).queries.map(() => ({})) });
+test("Kotlin ABI compatibility recognition enforces exact anchors, component set, and fails closed on ambiguity or drift", async () => {
+  const abiModules = [
+    "org.jetbrains.kotlin:kotlin-build-tools-api",
+    "org.jetbrains.kotlin:kotlin-build-tools-cri-impl",
+    "org.jetbrains.kotlin:kotlin-build-tools-impl",
+    "org.jetbrains.kotlin:kotlin-compiler-embeddable",
+    "org.jetbrains.kotlin:kotlin-compiler-runner",
+    "org.jetbrains.kotlin:kotlin-daemon-client",
+    "org.jetbrains.kotlin:kotlin-daemon-embeddable",
+    "org.jetbrains.kotlin:kotlin-script-runtime",
+    "org.jetbrains.kotlin:kotlin-stdlib",
+  ];
+  const runAbi = async (lines, extraVersions = []) => {
+    const files = new Map([[jvmPath, [...lines, "empty="].join("\n")]]);
+    const queries = [];
+    const fetchAdvisories = async (_url, opts) => {
+      queries.push(...JSON.parse(opts.body).queries);
+      return Response.json({ results: JSON.parse(opts.body).queries.map(() => ({})) });
+    };
+    const lookup = async (_kind, name) => {
+      const stable = name.startsWith("org.jetbrains.kotlin:")
+        ? ["2.0.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", ...extraVersions]
+        : ["1.0.0", "1.1.0"];
+      return { stable, published: stable };
+    };
+    const result = await checkDependencyMaintenance({
+      context: { readText: (p) => files.get(p), readJson: (p) => JSON.parse(files.get(p)) },
+      trackedFiles: new Set(files.keys()),
+      root: process.cwd(),
+      run: () => ({ stdout: "{}" }),
+      fetchAdvisories,
+      lookup,
+    });
+    return { result, queries };
   };
-  const lookup = async (_kind, name) => {
-    const stable = name === "org.example:compat-tool"
-      ? ["1.0.0", "1.1.0"]
-      : ["2.4.0", "2.4.21", "2.5.0"];
-    return { stable, published: stable };
-  };
-  const result = await checkDependencyMaintenance({
-    context, trackedFiles: new Set(files.keys()), root: process.cwd(), run: () => ({ stdout: "{}" }), fetchAdvisories, lookup,
-  });
-  // Only the runtime-mixed Kotlin artifact and the non-Kotlin artifact remain blocking.
-  assert.deepEqual(result.updates.map(({ name, current, latest }) => [name, current, latest]), [
-    ["org.jetbrains.kotlin:kotlin-script-runtime", "2.4.0", "2.5.0"],
-    ["org.example:compat-tool", "1.0.0", "1.1.0"],
-  ]);
-  // Constrained compat-only and embedded-buildscript Kotlin entries are non-blocking observations.
-  assert.deepEqual(
-    result.observations.map(({ classification, path, name, current, latest }) => [classification, path, name, current, latest]),
-    [
-      ["parent-constrained-update", buildscriptPath, "org.jetbrains.kotlin:kotlin-stdlib", "2.4.21", "2.5.0"],
-      ["parent-constrained-update", buildscriptPath, "org.jetbrains.kotlin:kotlin-reflect", "2.4.21", "2.5.0"],
-      ["parent-constrained-update", jvmPath, "org.jetbrains.kotlin:kotlin-compiler-embeddable", "2.4.0", "2.5.0"],
-      ["parent-constrained-update", jvmPath, "org.jetbrains.kotlin:kotlin-stdlib", "2.4.0", "2.5.0"],
-    ],
-  );
-  // All constrained entries still receive OSV advisory queries.
-  assert.ok(queries.some((q) => q.package?.name === "org.jetbrains.kotlin:kotlin-stdlib" && q.version === "2.4.21"));
-  assert.ok(queries.some((q) => q.package?.name === "org.jetbrains.kotlin:kotlin-compiler-embeddable" && q.version === "2.4.0"));
 
-  // Negative: when the buildscript Kotlin plugin itself is NOT newer, embedded Kotlin remains blocking.
-  const outdatedBuildscript = new Map([
-    [buildscriptPath, [
-      "org.jetbrains.kotlin:kotlin-gradle-plugin-api:2.4.21=classpath",
-      "org.jetbrains.kotlin:kotlin-stdlib:2.4.21=classpath",
-      "empty=",
-    ].join("\n")],
+  // 1. Active 2.5.0, compatibility anchors 2.4.0, all nine components 2.4.0 -> Constrained.
+  const validLines = [
+    "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.5.0=kotlinCompilerClasspath",
+    ...abiModules.map((m) => `${m}:2.4.0=kotlinAbiValidationCompatClasspath`),
+  ];
+  const positive = await runAbi(validLines);
+  assert.deepEqual(positive.result.updates, []);
+  assert.equal(positive.result.observations.filter((o) => o.classification === "parent-constrained-update").length, 9);
+  assert.ok(positive.queries.some((q) => q.package?.name === "org.jetbrains.kotlin:kotlin-stdlib" && q.version === "2.4.0"));
+
+  // 2. Compatibility anchors 2.4.0, stdlib 2.3.0 -> Blocking.
+  const staleStdlib = await runAbi([
+    "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.5.0=kotlinCompilerClasspath",
+    ...abiModules.filter((m) => m !== "org.jetbrains.kotlin:kotlin-stdlib").map((m) => `${m}:2.4.0=kotlinAbiValidationCompatClasspath`),
+    "org.jetbrains.kotlin:kotlin-stdlib:2.3.0=kotlinAbiValidationCompatClasspath",
   ]);
-  const outdatedResult = await checkDependencyMaintenance({
-    context: { readText: (p) => outdatedBuildscript.get(p), readJson: (p) => JSON.parse(outdatedBuildscript.get(p)) },
-    trackedFiles: new Set(outdatedBuildscript.keys()),
-    root: process.cwd(),
-    run: () => ({ stdout: "{}" }),
-    fetchAdvisories,
-    lookup,
-  });
-  assert.equal(outdatedResult.updates.length, 2);
+  assert.deepEqual(staleStdlib.result.updates.map((u) => [u.name, u.current]), [["org.jetbrains.kotlin:kotlin-stdlib", "2.3.0"]]);
+
+  // 3. Compatibility anchors 2.4.0, daemon client 2.2.0 -> Blocking.
+  const staleDaemon = await runAbi([
+    "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.5.0=kotlinCompilerClasspath",
+    ...abiModules.filter((m) => m !== "org.jetbrains.kotlin:kotlin-daemon-client").map((m) => `${m}:2.4.0=kotlinAbiValidationCompatClasspath`),
+    "org.jetbrains.kotlin:kotlin-daemon-client:2.2.0=kotlinAbiValidationCompatClasspath",
+  ]);
+  assert.deepEqual(staleDaemon.result.updates.map((u) => [u.name, u.current]), [["org.jetbrains.kotlin:kotlin-daemon-client", "2.2.0"]]);
+
+  // 4. Missing compatibility build-tools implementation -> Blocking.
+  const missingImpl = await runAbi(validLines.filter((l) => !l.startsWith("org.jetbrains.kotlin:kotlin-build-tools-impl:")));
+  assert.equal(missingImpl.result.updates.length, 8);
+
+  // 5. Missing compatibility compiler -> Blocking.
+  const missingCompatCompiler = await runAbi(validLines.filter((l) => l !== "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.4.0=kotlinAbiValidationCompatClasspath"));
+  assert.equal(missingCompatCompiler.result.updates.length, 8);
+
+  // 6. Compatibility compiler and build-tools versions disagree -> Blocking.
+  const disagreeingAnchors = await runAbi([
+    "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.5.0=kotlinCompilerClasspath",
+    "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.4.0=kotlinAbiValidationCompatClasspath",
+    "org.jetbrains.kotlin:kotlin-build-tools-impl:2.3.0=kotlinAbiValidationCompatClasspath",
+  ]);
+  assert.equal(disagreeingAnchors.result.updates.length, 2);
+
+  // 7. Multiple active compiler versions -> Blocking.
+  const multipleActive = await runAbi([
+    "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.5.0=kotlinCompilerClasspath",
+    "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.6.0=kotlinCompilerClasspath",
+    "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.4.0=kotlinAbiValidationCompatClasspath",
+    "org.jetbrains.kotlin:kotlin-build-tools-impl:2.4.0=kotlinAbiValidationCompatClasspath",
+  ], ["2.6.0"]);
+  assert.ok(multipleActive.result.updates.some((u) => u.name === "org.jetbrains.kotlin:kotlin-compiler-embeddable" && u.current === "2.4.0"));
+
+  // 8. Multiple compatibility compiler versions -> Blocking.
+  const multipleCompat = await runAbi([
+    "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.5.0=kotlinCompilerClasspath",
+    "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.4.0=kotlinAbiValidationCompatClasspath",
+    "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.3.0=kotlinAbiValidationCompatClasspath",
+    "org.jetbrains.kotlin:kotlin-build-tools-impl:2.4.0=kotlinAbiValidationCompatClasspath",
+  ]);
+  assert.equal(multipleCompat.result.updates.length, 3);
+
+  // 9. Arbitrary org.jetbrains.kotlin artifact -> Blocking.
+  const arbitraryKotlin = await runAbi([
+    ...validLines,
+    "org.jetbrains.kotlin:kotlin-test:2.4.0=kotlinAbiValidationCompatClasspath",
+  ]);
+  assert.deepEqual(arbitraryKotlin.result.updates.map((u) => u.name), ["org.jetbrains.kotlin:kotlin-test"]);
+
+  // 10. Compatibility-only kotlin-reflect at 2.2.0 -> Blocking.
+  const compatReflect = await runAbi([
+    ...validLines,
+    "org.jetbrains.kotlin:kotlin-reflect:2.2.0=kotlinAbiValidationCompatClasspath",
+  ]);
+  assert.deepEqual(compatReflect.result.updates.map((u) => [u.name, u.current]), [["org.jetbrains.kotlin:kotlin-reflect", "2.2.0"]]);
+
+  // 11. Compatibility and runtime configurations combined -> Blocking.
+  const combinedRuntime = await runAbi([
+    "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.5.0=kotlinCompilerClasspath",
+    "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.4.0=kotlinAbiValidationCompatClasspath",
+    "org.jetbrains.kotlin:kotlin-build-tools-impl:2.4.0=kotlinAbiValidationCompatClasspath",
+    "org.jetbrains.kotlin:kotlin-stdlib:2.4.0=kotlinAbiValidationCompatClasspath,runtimeClasspath",
+  ]);
+  assert.deepEqual(combinedRuntime.result.updates.map((u) => u.name), ["org.jetbrains.kotlin:kotlin-stdlib"]);
+
+  // 12. Active compiler missing or no newer than compatibility compiler -> Blocking.
+  const noActive = await runAbi(validLines.filter((l) => !l.includes("=kotlinCompilerClasspath")));
+  assert.equal(noActive.result.updates.length, 9);
+  const notNewer = await runAbi([
+    "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.3.0=kotlinCompilerClasspath",
+    "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.4.0=kotlinAbiValidationCompatClasspath",
+    "org.jetbrains.kotlin:kotlin-build-tools-impl:2.4.0=kotlinAbiValidationCompatClasspath",
+  ]);
+  assert.ok(notNewer.result.updates.length > 0);
+});
+
+test("Gradle embedded buildscript Kotlin requires authenticated wrapper distribution, unique newer plugin, and exact embedded version", async () => {
+  const buildscriptPath = "packages/kotlin-android/buildscript-gradle.lockfile";
+  const wrapperPath = "packages/kotlin-android/gradle/wrapper/gradle-wrapper.properties";
+  const validWrapper = [
+    "distributionSha256Sum=4f2135b741f272acc88c168a52202a0a63fceee0cd61ee753da79694cd2b1e4b",
+    "distributionUrl=https\\://services.gradle.org/distributions/gradle-9.9.3-bin.zip",
+  ].join("\n");
+
+  const runEmbedded = async (lockLines, wrapper = validWrapper) => {
+    const files = new Map([[buildscriptPath, [...lockLines, "empty="].join("\n")]]);
+    if (wrapper !== null) files.set(wrapperPath, wrapper);
+    const queries = [];
+    const fetchAdvisories = async (_url, opts) => {
+      queries.push(...JSON.parse(opts.body).queries);
+      return Response.json({ results: JSON.parse(opts.body).queries.map(() => ({})) });
+    };
+    const lookup = async () => ({
+      stable: ["2.0.0", "2.3.0", "2.4.20", "2.4.21", "2.5.0", "2.6.0"],
+      published: ["2.0.0", "2.3.0", "2.4.20", "2.4.21", "2.5.0", "2.6.0"],
+    });
+    const result = await checkDependencyMaintenance({
+      context: { readText: (p) => files.get(p), readJson: (p) => JSON.parse(files.get(p)) },
+      trackedFiles: new Set(files.keys()),
+      root: process.cwd(),
+      run: () => ({ stdout: "{}" }),
+      fetchAdvisories,
+      lookup,
+    });
+    return { result, queries };
+  };
+
+  const validLock = [
+    "org.jetbrains.kotlin:kotlin-gradle-plugin-api:2.5.0=classpath",
+    "org.jetbrains.kotlin:kotlin-reflect:2.4.21=classpath",
+    "org.jetbrains.kotlin:kotlin-stdlib:2.4.21=classpath",
+    "org.jetbrains.kotlin:kotlin-stdlib-jdk7:2.4.21=classpath",
+    "org.jetbrains.kotlin:kotlin-stdlib-jdk8:2.4.21=classpath",
+  ];
+
+  // 1. Verified Gradle 9.9.3, plugin 2.5.0, embedded Kotlin 2.4.21 -> Constrained (and OSV checked).
+  const ok = await runEmbedded(validLock);
+  assert.deepEqual(ok.result.updates.filter((u) => u.name !== "org.jetbrains.kotlin:kotlin-gradle-plugin-api"), []);
+  assert.equal(ok.result.observations.filter((o) => o.classification === "parent-constrained-update").length, 4);
+  assert.ok(ok.queries.some((q) => q.package?.name === "org.jetbrains.kotlin:kotlin-stdlib" && q.version === "2.4.21"));
+
+  // 2. Same graph with reflect 2.0.0 -> Blocking.
+  const badReflect = await runEmbedded([
+    "org.jetbrains.kotlin:kotlin-gradle-plugin-api:2.5.0=classpath",
+    "org.jetbrains.kotlin:kotlin-reflect:2.0.0=classpath",
+    "org.jetbrains.kotlin:kotlin-stdlib:2.4.21=classpath",
+  ]);
+  assert.ok(badReflect.result.updates.some((u) => u.name === "org.jetbrains.kotlin:kotlin-reflect" && u.current === "2.0.0"));
+
+  // 3. Same graph with stdlib 2.4.20 -> Blocking.
+  const badStdlib = await runEmbedded([
+    "org.jetbrains.kotlin:kotlin-gradle-plugin-api:2.5.0=classpath",
+    "org.jetbrains.kotlin:kotlin-reflect:2.4.21=classpath",
+    "org.jetbrains.kotlin:kotlin-stdlib:2.4.20=classpath",
+  ]);
+  assert.ok(badStdlib.result.updates.some((u) => u.name === "org.jetbrains.kotlin:kotlin-stdlib" && u.current === "2.4.20"));
+
+  // 4. All embedded modules consistently downgraded to 2.3.0 -> Blocking.
+  const allDowngraded = await runEmbedded([
+    "org.jetbrains.kotlin:kotlin-gradle-plugin-api:2.5.0=classpath",
+    "org.jetbrains.kotlin:kotlin-reflect:2.3.0=classpath",
+    "org.jetbrains.kotlin:kotlin-stdlib:2.3.0=classpath",
+    "org.jetbrains.kotlin:kotlin-stdlib-jdk7:2.3.0=classpath",
+    "org.jetbrains.kotlin:kotlin-stdlib-jdk8:2.3.0=classpath",
+  ]);
+  assert.equal(allDowngraded.result.updates.filter((u) => u.name !== "org.jetbrains.kotlin:kotlin-gradle-plugin-api").length, 4);
+
+  // 5. Incorrect Gradle distribution checksum -> Blocking.
+  const badChecksum = await runEmbedded(validLock, validWrapper.replace("4f2135b74", "000000000"));
+  assert.equal(badChecksum.result.updates.filter((u) => u.name !== "org.jetbrains.kotlin:kotlin-gradle-plugin-api").length, 4);
+
+  // 6. Unknown Gradle distribution -> Blocking.
+  const unknownDist = await runEmbedded(validLock, validWrapper.replace("gradle-9.9.3-bin.zip", "gradle-9.9.4-bin.zip"));
+  assert.equal(unknownDist.result.updates.filter((u) => u.name !== "org.jetbrains.kotlin:kotlin-gradle-plugin-api").length, 4);
+
+  // 7. Missing wrapper metadata -> Blocking.
+  const missingWrapper = await runEmbedded(validLock, null);
+  assert.equal(missingWrapper.result.updates.filter((u) => u.name !== "org.jetbrains.kotlin:kotlin-gradle-plugin-api").length, 4);
+
+  // 8. Conflicting plugin versions -> Blocking.
+  const conflictingPlugins = await runEmbedded([
+    "org.jetbrains.kotlin:kotlin-gradle-plugin-api:2.5.0=classpath",
+    "org.jetbrains.kotlin:kotlin-compiler-runner:2.6.0=classpath",
+    "org.jetbrains.kotlin:kotlin-stdlib:2.4.21=classpath",
+  ]);
+  assert.ok(conflictingPlugins.result.updates.some((u) => u.name === "org.jetbrains.kotlin:kotlin-stdlib"));
+
+  // 9. Buildscript entry shared with runtime configuration -> Blocking.
+  const sharedRuntime = await runEmbedded([
+    "org.jetbrains.kotlin:kotlin-gradle-plugin-api:2.5.0=classpath",
+    "org.jetbrains.kotlin:kotlin-stdlib:2.4.21=classpath,runtimeClasspath",
+  ]);
+  assert.ok(sharedRuntime.result.updates.some((u) => u.name === "org.jetbrains.kotlin:kotlin-stdlib"));
+
+  // 10. Unrelated Kotlin dependency on buildscript classpath -> Blocking.
+  const unrelatedKotlin = await runEmbedded([
+    ...validLock,
+    "org.jetbrains.kotlin:kotlin-test:2.4.21=classpath",
+  ]);
+  assert.ok(unrelatedKotlin.result.updates.some((u) => u.name === "org.jetbrains.kotlin:kotlin-test"));
 });
