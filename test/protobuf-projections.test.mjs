@@ -101,7 +101,7 @@ function nativeFixture() {
 function nativeDiagnostics(files) {
   const index = JSON.parse(files.get(inventory));
   index.inputs = index.inputs.map(([path]) => [path, hash(files.get(path))]);
-  index.outputs = [...files.keys()].filter(path => path.includes("/generated_contract/") || path === "crates/proto/src/generated/contract_values.rs").sort()
+  index.outputs = [...files.keys()].filter(path => path.includes("/generated_contract/") || path.endsWith(".CompactJweEncryptRequest.rs") || path === "crates/proto/src/generated/contract_values.rs").sort()
     .map(path => [path, hash(files.get(path))]);
   files.set(inventory, JSON.stringify(index, null, 2) + "\n");
   return diagnostics(files);
@@ -350,5 +350,39 @@ test("sealed Kotlin exceptions require schema codes, fixed messages and a reason
     const changed = new Map(files);
     changed.set(target, files.get(target).replace(from, to));
     assert.ok(diagnostics(changed).length, from);
+  }
+});
+
+test("native view accessors preserve the included field type and identity", () => {
+  const files = nativeFixture();
+  const output = "crates/jose/src/jwe/encrypt.CompactJweEncryptRequest.rs";
+  const path = "crates/jose/src/jwe/encrypt.rs";
+  files.set(schema, files.get(schema) + "// Rust view: jwe/encrypt.rs#CompactJweEncryptRequest\n");
+  const banner = source.slice(0, source.indexOf("pub enum"));
+  files.set("crates/proto/src/generated/contract_values.rs", banner + "pub const NATIVE_ABI_VERSION: u32 = 1;\n");
+  files.set(output, banner + "pub struct CompactJweEncryptRequest<'a> {\n    apu: Option<&'a [u8]>,\n    apv: Option<&'a [u8]>,\n}\n");
+  files.set(path, `include!("encrypt.CompactJweEncryptRequest.rs");
+    impl<'a> CompactJweEncryptRequest<'a> {
+      #[must_use] pub const fn new(apu: Option<&'a [u8]>, apv: Option<&'a [u8]>,) -> Self { Self { apu, apv, } }
+      #[must_use] pub const fn apu(&self) -> Option<&'a [u8]> { self.apu }
+      #[must_use] pub const fn with_apv(mut self, apv: &'a [u8]) -> Self { self.apv = Some(apv); self }
+    }`);
+  assert.deepEqual(nativeDiagnostics(files), []);
+  for (const [target, from, to] of [
+    [path, "include!", "#[cfg(test)] include!"],
+    [path, "self.apu", "self.apv"],
+    [path, "self.apv =", "self.apu ="],
+    [path, "Some(apv);", "Some(apv); self.apu = None;"],
+    [path, "Self { apu,", "Self { apu: apv,"],
+    [path, "impl<'a>", "#[cfg(test)] impl<'a>"],
+    [path, "fn apu", "fn alias"],
+    [output, "apu: Option", "apu: Other"],
+    [output, "pub struct", "#[cfg(test)] pub struct"],
+    [output, "pub struct", "mod hidden { pub struct"],
+    [schema, "jwe/encrypt.rs#", "jwe/decrypt.rs#"],
+  ]) {
+    const changed = new Map(files);
+    changed.set(target, files.get(target).replace(from, to));
+    assert.ok(nativeDiagnostics(changed).length, from);
   }
 });

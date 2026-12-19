@@ -875,6 +875,7 @@ export function joseRustBindings(files, generated, native, readText, lex, reject
       allow(owner, index + 1);
     }
   }
+  bindViewAccessors(source, generated, readText, unique, allow, lex);
   bindJweCapabilities(source, unique, allow, lex);
   // Generic wire adapters are only valid for the sealed set of generated
   // messages. In particular, Serialize + Message alone is insufficient.
@@ -1038,6 +1039,75 @@ function bindJweCapabilities(source, unique, allow, lex) {
           if (["pub", "struct"].includes(token.value)) allow(keyPath, indices[i] + offset);
         }
       }
+    }
+  }
+}
+
+// A verified native view owns its field types. Recognize mechanical accessors
+// only in the module that includes that exact generated struct. Any conversion,
+// default policy, mutation of a second field, or new public name stays visible.
+function bindViewAccessors(source, generated, readText, unique, allow, lex) {
+  if (source.includes("/*")) return;
+  const views = source.matchAll(/^\/\/ Rust view: (jw[ekst](?:\/\w+)+)\.rs#(\w+)$/gmu);
+  let count = 0;
+  const sources = new Map();
+  for (const [, file, name] of views) {
+    if (++count > 128) return;
+    const base = "crates/jose/src/" + file;
+    const output = base + "." + name + ".rs";
+    const path = base + ".rs";
+    if (!generated.has(output) || unique(path, 'include!("' + posix.basename(output) + '");') === undefined) continue;
+    const text = readText(output);
+    // Restrict the grammar to a single named-field struct. Do not infer
+    // layout from conditional fields, macro expansion or type aliases.
+    const layout = text.split("\n").filter(line => line && !line.startsWith("//") &&
+      !/^#\[derive\([A-Za-z, ]+\)\]$/u.test(line)).join("\n");
+    const declaration = /^pub struct (\w+)(<'a>)? \{\n([^{}]+)\}$/u.exec(layout);
+    if (declaration?.[1] !== name) continue;
+    const fields = new Map();
+    for (const line of declaration[3].trimEnd().split("\n")) {
+      const field = /^    (?:pub(?:\(super\))? )?([a-z_]\w*): ([\w&' <>[\]]+),$/u.exec(line);
+      if (!field || fields.has(field[1]) || fields.size >= 64) {
+        fields.clear();
+        break;
+      }
+      fields.set(field[1], field[2]);
+    }
+    if (fields.size === 0) continue;
+    const lifetime = declaration[2] ?? "";
+    const header = "impl" + lifetime + " " + name + lifetime + " {";
+    const start = unique(path, header);
+    if (start === undefined) continue;
+    const expected = new Map();
+    const add = (key, method) => expected.set(key, lex("#[must_use] pub const fn " + method));
+    const params = [...fields].map(([key, type]) => key + ": " + type).join(", ");
+    const comma = fields.size === 1 ? "" : ",";
+    add("new", "new(" + params + comma + ") -> Self { Self { " + [...fields.keys()].join(", ") + comma + " } }");
+    for (const [key, type] of fields) {
+      add(key, key + "(&self) -> " + type + " { self." + key + " }");
+      const optional = /^Option<(.+)>$/u.exec(type);
+      if (optional) add("with_" + key, "with_" + key + "(mut self, " + key + ": " + optional[1] +
+        ") -> Self { self." + key + " = Some(" + key + "); self }");
+      if (type === "bool" && key.startsWith("require_")) {
+        add(key + "!", key + "(mut self) -> Self { self." + key + " = true; self }");
+      }
+    }
+    if (!sources.has(path)) sources.set(path, lex(readText(path)));
+    const tokens = sources.get(path);
+    const first = start + lex(header).length;
+    let depth = 1;
+    for (let i = first; i < tokens.length && depth > 0; i++) {
+      const value = tokens[i].value;
+      if (depth === 1 && value === "#" && (i === first || tokens[i - 1].value === "}")) {
+        const key = tokens[i + 7]?.value;
+        for (const pattern of [expected.get(key), expected.get(key + "!")]) {
+          if (pattern?.every((part, j) => part.value === tokens[i + j]?.value && tokens[i + j].literal === undefined)) {
+            allow(path, i + 4);
+          }
+        }
+      }
+      if (["(", "[", "{"].includes(value)) depth++;
+      if ([")", "]", "}"].includes(value)) depth--;
     }
   }
 }
