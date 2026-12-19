@@ -85,6 +85,7 @@ if (
     "scripts/core-source-policies.mjs",
     "scripts/core-workflows.mjs",
     "scripts/core-protobuf.mjs",
+    "scripts/protobuf-buffa.mjs",
     "scripts/protobuf-source.mjs",
     "scripts/protobuf-cose.mjs",
     "scripts/protobuf-cose-sdk.mjs",
