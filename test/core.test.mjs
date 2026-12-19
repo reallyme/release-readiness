@@ -74,6 +74,7 @@ function copyFixtureCore(root) {
     "scripts/protobuf-cose.mjs",
     "scripts/protobuf-cose-sdk.mjs",
     "scripts/protobuf-jose-rust.mjs",
+    "scripts/protobuf-jose-sdk.mjs",
     "scripts/protobuf-rust.mjs",
     "scripts/protobuf-bindings.mjs",
     "scripts/protobuf-json.mjs",

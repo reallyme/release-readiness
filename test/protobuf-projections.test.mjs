@@ -861,3 +861,142 @@ message JoseJwsTransportFrameResult {
     assert.ok(nativeDiagnostics(changed).length, from);
   }
 });
+
+function sdkFixture() {
+  const files = nativeFixture();
+  const banner = source.slice(0, source.indexOf("pub enum"));
+  const generated = [
+    "crates/proto/src/generated/contract_values.rs", "packages/swift/Sources/ReallyMeJOSE/Domain.swift",
+    "packages/swift/Sources/ReallyMeJOSE/ContractValues.swift", "packages/kotlin/src/main/kotlin/me/really/jose/Domain.kt",
+    "packages/kotlin/src/main/kotlin/me/really/jose/ContractValues.kt", "packages/ts/src/sdk-models.ts",
+    "packages/ts/src/contract-verification.ts", "packages/ts/src/facade-shapes.ts", "packages/ts/src/proto/contract-values.ts",
+  ];
+  for (const name of generated) files.set(name, banner + "// " + name + "\n");
+  const routes = [
+    ["JwsSign", "jws_sign"], ["JwsVerify", "jws_verify"], ["JwtSign", "jwt_sign"], ["JwtVerify", "jwt_verify"],
+    ["JwtEncodeUnsigned", "jwt_encode_unsigned"], ["JwtDecodeUnsigned", "jwt_decode_unsigned"],
+    ["JweEncrypt", "jwe_encrypt"], ["JweDecrypt", "jwe_decrypt"],
+  ];
+  const envelope = kind => "message JoseOperation" + kind + " {\n  oneof " + (kind === "Request" ? "operation" : "response") +
+    " {\n" + routes.map(([name, key], i) => "    Jose" + name + kind + " " + key + " = " + (1000 + i) + ";").join("\n") +
+    "\n  }\n}\n";
+  files.set(schema, files.get(schema) + `// Swift capability: Domain.swift#ReallyMeJOSESignatureProvider
+// Kotlin capability: Domain.kt#ReallyMeJoseSignatureProvider
+// TypeScript capability: sdk-models.ts#ReallyMeJoseSignatureProvider
+// TypeScript capability: sdk-models.ts#ReallyMeJoseWasmProvider
+// WASM transport: executeOperation = protobuf
+// WASM transport: executeOperationJson = protojson
+message JoseExternalSignatureInput {
+}
+message JoseExternalSignatureCompleteRequest {
+}
+` + envelope("Request") + envelope("Response") + routes.map(([name]) =>
+    "message Jose" + name + "Request {\n" + (name === "JwsSign" ?
+      "  JoseSignatureAlgorithm algorithm = 1;\n  bytes private_key = 2;\n  bytes payload = 3;" : "  string compact = 1;") +
+    "\n}\n").join(""));
+  const report = changed => {
+    const index = JSON.parse(changed.get(inventory));
+    index.inputs = index.inputs.map(([path]) => [path, hash(changed.get(path))]);
+    index.outputs = generated.concat([...files.keys()].filter(path => path.includes("/generated_contract/")))
+      .sort().map(path => [path, hash(changed.get(path))]);
+    changed.set(inventory, JSON.stringify(index, null, 2) + "\n");
+    return diagnostics(changed);
+  };
+  return { files, report };
+}
+
+test("mobile adapters bind input ownership, operation selectors and response identity", () => {
+  const { files, report } = sdkFixture();
+  const swift = "packages/swift/Sources/ReallyMeJOSE/ReallyMeJOSE.swift";
+  const kt = "packages/kotlin/src/main/kotlin/me/really/jose/ReallyMeJose.kt";
+  files.set(swift, `public struct ReallyMeJOSE: Sendable {
+    public func signJWS(algorithm: ReallyMeJOSESignatureAlgorithm, privateKey: [UInt8], payload: [UInt8])
+        throws(ReallyMeJOSEError) -> String {
+      var operation = ReallyMeProtoJoseJwsSignRequest()
+      operation.algorithm = protoSignatureAlgorithm(algorithm)
+      operation.privateKey = ReallyMeJOSEMemory.ownedData(privateKey)
+      operation.payload = ReallyMeJOSEMemory.ownedData(payload)
+      var request = ReallyMeProtoJoseOperationRequest()
+      request.operation = .jwsSign(operation)
+      var response = try execute(&request)
+      guard case .jwsSign(let selected)? = response.response, selected.unknownFields.data.isEmpty
+        else { throw ReallyMeJOSEError.malformedProviderResponse }
+      switch selected.outcome {
+      case .result(let result): return result.compact
+      case .error(let error): throw try sdkError(error)
+      case nil: throw ReallyMeJOSEError.malformedProviderResponse
+      }
+    }
+  }`);
+  files.set(kt, `public object ReallyMeJose {
+    @JvmStatic public fun signJws(algorithm: ReallyMeJoseSignatureAlgorithm, privateKey: ByteArray, payload: ByteArray): String =
+      withOwned(privateKey, payload) { owned ->
+        val operation = JoseJwsSignRequest.newBuilder().setAlgorithm(protoSignatureAlgorithm(algorithm))
+          .setPrivateKey(wrap(owned[0])).setPayload(wrap(owned[1])).build()
+        execute(JoseOperationRequest.newBuilder().setJwsSign(operation).build()) { response ->
+          if (response.responseCase != JoseOperationResponse.ResponseCase.JWS_SIGN) malformed()
+          val selected = response.jwsSign
+          requireClean(selected)
+          when (selected.outcomeCase) {
+            JoseJwsSignResponse.OutcomeCase.RESULT -> compact(selected.result)
+            JoseJwsSignResponse.OutcomeCase.ERROR -> throw sdkError(selected.error)
+            else -> malformed()
+          }
+        }
+      }
+  }`);
+  assert.deepEqual(report(files), []);
+  for (const [target, from, to] of [
+    [schema, "Response jws_sign = 1000", "Response jws_sign = 999"],
+    [swift, "ownedData(privateKey)", "ownedData(payload)"],
+    [swift, "var operation", 'return "bypass"\nvar operation'],
+    [swift, "case .jwsSign", "case .jwsVerify"],
+    [swift, "public func", "#if false\npublic func"],
+    [kt, "owned[0]", "owned[1]"],
+    [kt, "privateKey: ByteArray", "privateKey: String"],
+    [kt, ".setJwsSign(", ".setJwsVerify("],
+    [kt, "requireClean(selected)", "/* requireClean(selected) */"],
+    [kt, "public object", "public fun other() {} public object"],
+  ]) {
+    const changed = new Map(files);
+    changed.set(target, files.get(target).replace(from, to));
+    assert.ok(report(changed).some(message => message.includes("handwritten public API")), from);
+  }
+});
+
+test("the WASM byte adapters bind the limit and encoding to the exported method", () => {
+  const { files, report } = sdkFixture();
+  const boundary = "packages/ts/src/boundary.ts";
+  const index = "packages/ts/src/index.ts";
+  files.set(index, 'export { executeOperation, executeOperationJson } from "./boundary.js";');
+  files.set(boundary, `const execute = (provider: ReallyMeJoseWasmProvider, input: Uint8Array, maximum: number, json: boolean,): Uint8Array => {
+    const request = borrowBytes(input);
+    if (request.length > maximum) { resourceLimit(); }
+    const raw = json ? provider.executeOperationJson(request) : provider.executeOperation(request);
+    const result = borrowBytes(raw, ReallyMeJoseSdkErrorCode.PROVIDER_FAILURE);
+    ensureIndependentBytes(result, [request]);
+    if (result.length === 0 || result.length > MAX_JOSE_RESPONSE_BYTES) {
+      result.fill(0);
+      throw new ReallyMeJoseError(ReallyMeJoseSdkErrorCode.PROVIDER_FAILURE);
+    }
+    return result;
+  };
+  export const executeOperation = (request: Uint8Array): Uint8Array =>
+    execute(requireReallyMeJoseWasmProvider(), request, COMPACT_BYTES, false,);
+  export const executeOperationJson = (request: Uint8Array): Uint8Array =>
+    execute(requireReallyMeJoseWasmProvider(), request, PROTO_JSON_BYTES, true,);`);
+  assert.deepEqual(report(files), []);
+  for (const [target, from, to] of [
+    [boundary, "COMPACT_BYTES", "PROTO_JSON_BYTES"],
+    [boundary, "true,", "false,"],
+    [boundary, "ensureIndependentBytes(result, [request]);", ""],
+    [boundary, "result.fill(0)", "result.fill(1)"],
+    [index, "./boundary.js", "./other.js"],
+    [index, "executeOperation,", "other,"],
+    [schema, "executeOperationJson = protojson", "executeOperationJson = protobuf"],
+  ]) {
+    const changed = new Map(files);
+    changed.set(target, files.get(target).replace(from, to));
+    assert.ok(report(changed).some(message => message.includes("handwritten public API")), from);
+  }
+});
