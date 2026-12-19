@@ -4,7 +4,7 @@
 
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
-import { generatedBindings } from "./protobuf-bindings.mjs";
+import { generatedBindings, verifiedProjections } from "./protobuf-bindings.mjs";
 import {
   privateCryptoHelperExport, privateCryptoHelpers, privateHelperExport, privateHelpers,
   privateScriptHelperExport, privateScriptHelpers, privateWriterExport, writerPath,
@@ -701,7 +701,7 @@ export function assertProtobufSources({ trackedFiles, readText, fail: report }) 
     return tokenize(source, language, rejectAt);
   });
   const authored = new Set();
-  const generated = new Set();
+  const generated = verifiedProjections(trackedFiles, readText, message => reject(fail, "gen/projections/jose.json", 1, message));
   const fingerprints = new Set();
   const copies = new Map();
   const outputs = new Set();
