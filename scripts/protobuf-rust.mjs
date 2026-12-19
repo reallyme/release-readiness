@@ -1108,7 +1108,7 @@ function bindViewAccessors(source, generated, readText, unique, allow, lex) {
     // layout from conditional fields, macro expansion or type aliases.
     const layout = text.split("\n").filter(line => line && !line.startsWith("//") &&
       !/^#\[derive\([A-Za-z, ]+\)\]$/u.test(line)).join("\n");
-    const declaration = /^pub struct (\w+)(<'a>)? \{\n([^{}]+)\}$/u.exec(layout);
+    const declaration = /^pub struct (\w+)(<'a>)? \{\n([^{}]+)\}((?:\nconst _: fn\([^;{}]*;)*)$/u.exec(layout);
     if (declaration?.[1] !== name) continue;
     const fields = new Map();
     for (const line of declaration[3].trimEnd().split("\n")) {
@@ -1133,7 +1133,11 @@ function bindViewAccessors(source, generated, readText, unique, allow, lex) {
     const comma = fields.size === 1 ? "" : ",";
     add("new", "new(" + params + comma + ") -> Self { Self { " + [...fields.keys()].join(", ") + comma + " } }");
     for (const [key, type] of fields) {
-      add(key, key + "(&self) -> " + type + " { self." + key + " }");
+      if (type === "Zeroizing<Vec<u8>>") {
+        expected.set(key, lex("#[must_use] pub fn " + key + "(&self) -> &[u8] { self." + key + ".as_slice() }"));
+      } else {
+        add(key, key + "(&self) -> " + type + " { self." + key + " }");
+      }
       const optional = /^Option<(.+)>$/u.exec(type);
       if (optional) add("with_" + key, "with_" + key + "(mut self, " + key + ": " + optional[1] +
         ") -> Self { self." + key + " = Some(" + key + "); self }");
@@ -1141,12 +1145,26 @@ function bindViewAccessors(source, generated, readText, unique, allow, lex) {
         add(key + "!", key + "(mut self) -> Self { self." + key + " = true; self }");
       }
     }
+    // A projection is included beside its implementation. Only proofs for
+    // that exact owner apply here. Field accessors still require the exact
+    // assignment or borrow above, even when their signatures coincide.
+    if (declaration[4] && !lifetime) {
+      const methods = new Map();
+      for (const { owner, name: method, type, guard } of indexFunctionChecks(lex(text))) {
+        if (owner !== name || expected.has(method) || guard !== null) continue;
+        const key = owner + "::" + method;
+        methods.set(key, methods.has(key) ? undefined : { type, guard });
+      }
+      const matches = new Set();
+      bindFunctions(tokens, undefined, matches, methods);
+      for (const index of matches) allow(path, index);
+    }
     const first = start + lex(header).length;
     let depth = 1;
     for (let i = first; i < tokens.length && depth > 0; i++) {
       const value = tokens[i].value;
       if (depth === 1 && value === "#" && (i === first || tokens[i - 1].value === "}")) {
-        const key = tokens[i + 7]?.value;
+        const key = tokens[i + (tokens[i + 5]?.value === "const" ? 7 : 6)]?.value;
         for (const pattern of [expected.get(key), expected.get(key + "!")]) {
           if (pattern?.every((part, j) => part.value === tokens[i + j]?.value && tokens[i + j].literal === undefined)) {
             allow(path, i + 4);

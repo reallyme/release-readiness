@@ -416,3 +416,37 @@ test("claim validators may borrow parsed JSON without obtaining a codec exemptio
     assert.ok(nativeDiagnostics(changed).length, from);
   }
 });
+
+test("included JOSE view proofs bind only the declared owner and exact receiver", () => {
+  const files = nativeFixture();
+  const output = "crates/jose/src/jwe/encrypt.CompactJweEncryptRequest.rs";
+  const path = "crates/jose/src/jwe/encrypt.rs";
+  files.set(schema, files.get(schema) + "// Rust view: jwe/encrypt.rs#CompactJweEncryptRequest\n");
+  const banner = source.slice(0, source.indexOf("pub enum"));
+  files.set("crates/proto/src/generated/contract_values.rs", banner + "pub const NATIVE_ABI_VERSION: u32 = 1;\n");
+  const proof = "const _: fn(CompactJweEncryptRequest) -> Vec<u8> = CompactJweEncryptRequest::into_bytes;";
+  files.set(output, banner + "pub struct CompactJweEncryptRequest {\n    bytes: Vec<u8>,\n    data: Zeroizing<Vec<u8>>,\n}\n" + proof + "\n");
+  files.set(path, `include!("encrypt.CompactJweEncryptRequest.rs");
+    impl CompactJweEncryptRequest {
+      #[must_use] pub fn data(&self) -> &[u8] { self.data.as_slice() }
+      pub fn into_bytes(self) -> Vec<u8> { self.bytes }
+    }`);
+  assert.deepEqual(nativeDiagnostics(files), []);
+  for (const [target, from, to] of [
+    [path, "self.data", "self.bytes"],
+    [path, "(self)", "(&self)"],
+    [path, "Vec<u8>", "Vec<i8>"],
+    [path, "impl ", "#[cfg(test)] impl "],
+    [path, "include!", "#[cfg(test)] include!"],
+    [output, proof, proof + "\n" + proof],
+    [output, proof, "#[cfg(test)] " + proof],
+    [output, proof, ""],
+    [output, "CompactJweEncryptRequest::", "Other::"],
+  ]) {
+    const changed = new Map(files);
+    changed.set(target, files.get(target).replace(from, to));
+    assert.ok(nativeDiagnostics(changed).length, from);
+  }
+  files.set(output, files.get(output).replace("Vec<u8>", "Vec<u16>"));
+  assert.ok(diagnostics(files).some(message => message.includes("stale")));
+});
