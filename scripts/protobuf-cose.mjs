@@ -23,6 +23,7 @@ function destinations(source) {
     outputs.set("packages/ts/src/wasm-loader.d.ts", projection);
     for (const lane of ["ffi", "wasm"]) outputs.set("crates/" + lane + "/src/generated_contract/abi.rs", projection);
   }
+  if (/^\/\/ Rust alias:/mu.test(source)) outputs.set(native + "alias_checks.rs", projection);
   if (source.includes("// Rust adapter: generated_contract/sign1_create.rs#")) outputs.set(native + "sign1_create.rs", projection);
   for (const [, module] of source.matchAll(/^\/\/ Rust transport adapter: (api|wire)\.rs#/gmu)) {
     outputs.set(native + module + "_transport.rs", projection);
@@ -149,8 +150,13 @@ export function coseRustBindings(files, generated, readText, lex, reject) {
     const tokens = text => lex(text).filter((token, i, all) => token.value !== "," || all[i + 1]?.value !== ")");
     const actual = tokens(readText(path));
     const wanted = tokens(code);
-    return actual.length === wanted.length && wanted.every((token, i) => token.value === actual[i].value);
+    return actual.length === wanted.length && wanted.every((token, i) => token.value === actual[i].value && token.literal === actual[i].literal);
   };
+  if (generated.has(native + "alias_checks.rs") &&
+      !bindAliases(source, unique, matches, bindings, lex)) {
+    reject("invalid COSE alias or compiler identity check");
+    return new Map();
+  }
   if (generated.has(native + "sign1_create.rs")) {
     const code = sign1Creation(source);
     if (!code || unique(root + "lib.rs", "pub mod sign1;") === undefined ||
@@ -230,4 +236,83 @@ function sign1Creation(source) {
   }
   return seen.size === variants.size * 2 && source.split("// Rust adapter: generated_contract/sign1_create.rs#").length === seen.size + 1
     ? code : undefined;
+}
+
+const proto = "reallyme_cose_proto::generated::proto::reallyme::cose::v1::";
+const crateRoot = "crates/cose/src/";
+
+// Aliases introduce public spellings. Require a schema declaration, a simple
+// re-export or type alias, and a compiler identity check at the exported path.
+function bindAliases(source, unique, matches, bindings, lex) {
+  if (source.includes("/*") || unique(crateRoot + "lib.rs", "mod generated_contract;") === undefined ||
+      unique(native + "mod.rs", "mod alias_checks;") === undefined) return false;
+  const allow = (path, index) => {
+    if (!bindings.has(path)) bindings.set(path, new Set());
+    bindings.get(path).add(index);
+  };
+  const targets = new Map();
+  for (const [, name] of source.matchAll(/^\/\/ Rust (?:closed enum|closed value|byte limits): (\w+)$/gmu)) {
+    targets.set("native." + name, "super::" + name);
+  }
+  for (const [, name] of source.matchAll(/^(?:message|enum) (\w+) \{/gmu)) targets.set("proto." + name, proto + name);
+  if (/^message CoseType \{\n  oneof value \{/mu.test(source)) targets.set("proto.CoseType.value", proto + "cose_type::Value");
+  if (bindReasonOwner(source, unique, allow, lex)) targets.set("native.CoseError", "crate::error::CoseError");
+  const seen = new Set();
+  let code = "";
+  for (const line of source.split("\n")) {
+    if (!line.startsWith("// Rust alias:")) continue;
+    const binding = /^\/\/ Rust alias: ((?:containers|iso18013|key|mac0|policy|sign1)\/[a-z_0-9]+|wire)\.rs#([A-Z]\w*) => ([\w.]+)$/u.exec(line);
+    if (!binding || seen.size >= 128) return false;
+    const [, file, alias, kind] = binding;
+    const target = targets.get(kind);
+    const module = file === "policy/typ" ? "policy::typ" : file.split("/")[0];
+    const publicName = "crate::" + module + "::" + alias;
+    if (!target || seen.has(publicName)) return false;
+    seen.add(publicName);
+    const path = crateRoot + file + ".rs";
+    const type = target.split("::").at(-1);
+    const origins = target.startsWith("super::") ? ["crate::generated_contract::" + type, "crate::containers::" + type,
+      "crate::algorithm::" + type, type] : [target];
+    if (kind === "native.CoseError") origins.push("crate::CoseError", "CoseError");
+    if (kind === "proto.CoseErrorReason") origins.push("crate::error::CoseErrorReason");
+    const hits = origins.flatMap(origin => [
+      unique(path, "pub use " + origin + " as " + alias + ";"),
+      unique(path, "pub type " + alias + " = " + origin + ";"),
+    ]).filter(index => index !== undefined);
+    if (hits.length !== 1) return false;
+    allow(path, hits[0]);
+    const feature = module === "wire" ? "wire" : ["policy::typ", "key"].includes(module) ? undefined : "cose-crypto";
+    if (feature) code += '#[cfg(feature = "' + feature + '")] ';
+    code += "const _: fn(" + publicName + ") -> " + target + " = core::convert::identity;\n";
+  }
+  if (!code || !matches(native + "alias_checks.rs", code)) return false;
+  if (seen.has("crate::wire::CoseErrorProto") && /^message CoseError \{\n  oneof error \{/mu.test(source)) {
+    const path = crateRoot + "wire.rs";
+    const index = unique(path, "pub use " + proto + "__buffa::oneof::cose_error as cose_error_proto;");
+    if (index !== undefined) allow(path, index);
+  }
+  return true;
+}
+
+// The native failure is a private-field view of one generated reason, not
+// the wire error envelope. No second reason enum or diagnostic payload fits.
+function bindReasonOwner(source, unique, allow, lex) {
+  const path = crateRoot + "error.rs";
+  if (!source.includes("\n// Rust view: error.rs#CoseError\nenum CoseErrorReason {") ||
+      !source.includes("\n// Rust value methods: error.rs#CoseError => CoseErrorReason: reason\n") ||
+      unique(path, "pub use " + proto + "CoseErrorReason;") === undefined ||
+      unique(path, "use thiserror::Error;") === undefined) return false;
+  const owner = '#[non_exhaustive] #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)] ' +
+    '#[error("COSE failure: {reason:?}")] pub struct CoseError { reason: CoseErrorReason, }';
+  const view = "impl CoseError { #[must_use] pub const fn reason(self) -> CoseErrorReason { self.reason } " +
+    "pub(crate) const fn from_reason(reason: CoseErrorReason) -> Self { Self { reason: match reason { " +
+    "CoseErrorReason::Unspecified => CoseErrorReason::BackendInternal, other => other, }, } } }";
+  for (const pattern of [owner, view]) {
+    const start = unique(path, pattern);
+    if (start === undefined) return false;
+    for (const [offset, token] of lex(pattern).entries()) {
+      if (["pub", "struct"].includes(token.value)) allow(path, start + offset);
+    }
+  }
+  return true;
 }

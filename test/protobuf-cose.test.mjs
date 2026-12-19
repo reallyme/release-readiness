@@ -240,3 +240,48 @@ test("Sign1 binds mode, registration, AAD and key arguments even for identical R
     "CoseSign1CreateResult sign1_create = 1000;", "CoseSign1CreateResult sign1_create = 1009;")));
   assert.throws(() => check(files), /invalid COSE Sign1/u);
 });
+
+function aliasFixture(mutate = () => {}) {
+  const data = fixture();
+  data.inputs.set(schema, data.inputs.get(schema) +
+    "\n// Rust alias: containers/key.rs#KeyView => native.KeyInfo\n" +
+    "// Rust alias: containers/error.rs#ContainerError => native.CoseError\n" +
+    "// Rust view: error.rs#CoseError\nenum CoseErrorReason {\n  COSE_ERROR_REASON_UNSPECIFIED = 0;\n  COSE_ERROR_REASON_BACKEND_INTERNAL = 301;\n}\n" +
+    "// Rust value methods: error.rs#CoseError => CoseErrorReason: reason\n");
+  data.outputs.set(root + "mod.rs", header + "mod alias_checks;");
+  data.outputs.set(root + "alias_checks.rs", header +
+    '#[cfg(feature = "cose-crypto")] const _: fn(crate::containers::KeyView,) -> super::KeyInfo = core::convert::identity;\n' +
+    '#[cfg(feature = "cose-crypto")] const _: fn(crate::containers::ContainerError) -> crate::error::CoseError = core::convert::identity;');
+  mutate(data);
+  const files = candidate(data);
+  files.set("crates/cose/src/lib.rs", "mod generated_contract;");
+  files.set("crates/cose/src/containers/key.rs", "pub use crate::generated_contract::KeyInfo as KeyView;");
+  files.set("crates/cose/src/containers/error.rs", "pub type ContainerError = crate::CoseError;");
+  files.set("crates/cose/src/error.rs", "use thiserror::Error; pub use reallyme_cose_proto::generated::proto::reallyme::cose::v1::CoseErrorReason;" +
+    '#[non_exhaustive] #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)] #[error("COSE failure: {reason:?}")] ' +
+    "pub struct CoseError { reason: CoseErrorReason, } impl CoseError { #[must_use] pub const fn reason(self) -> CoseErrorReason { self.reason } " +
+    "pub(crate) const fn from_reason(reason: CoseErrorReason) -> Self { Self { reason: match reason { " +
+    "CoseErrorReason::Unspecified => CoseErrorReason::BackendInternal, other => other, }, } } }");
+  return files;
+}
+
+test("COSE alias checks require the exported identity, feature and closed reason owner", () => {
+  check(aliasFixture());
+  for (const [from, to] of [["KeyView", "Other"], ["super::KeyInfo", "Other"], ["cose-crypto", "test"],
+    ["core::convert::identity", "convert"], ["const _:", "#[cfg(test)] const _:"]]) {
+    const files = aliasFixture(({ outputs }) => {
+      const path = root + "alias_checks.rs";
+      outputs.set(path, outputs.get(path).replace(from, to));
+    });
+    assert.throws(() => check(files), /invalid COSE alias/u);
+  }
+  for (const [file, from, to] of [["error", "reason: CoseErrorReason,", "reason: CoseErrorReason, text: String,"],
+    ["error", "self.reason", "CoseErrorReason::Unspecified"], ["error", "BackendInternal", "Unspecified"],
+    ["containers/error", "crate::CoseError", "Other"], ["containers/key", "KeyInfo", "Other"],
+    ["lib", "mod generated_contract;", "#[cfg(test)] mod generated_contract;"]]) {
+    const files = aliasFixture();
+    const path = "crates/cose/src/" + file + ".rs";
+    files.set(path, files.get(path).replace(from, to));
+    assert.throws(() => check(files), /invalid COSE alias/u);
+  }
+});
