@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 
 import {
+  caretIncludes,
   escapeRegExpLiteral,
   scrubCommentsForAssertion,
   scrubJavaScriptCommentsAndStrings,

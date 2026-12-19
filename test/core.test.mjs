@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   copyFileSync,
   mkdtempSync,
   mkdirSync,
@@ -5220,4 +5221,73 @@ test("vendored core policy accepts the complete current core", () => {
   );
 
   assert.equal(result.status, 0, result.stderr);
+});
+
+test("cargo workspace policy validates publishable path dependency caret ranges", () => {
+  const root = createFixture();
+  const binDir = join(root, "bin");
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(join(root, "crates", "alpha"), { recursive: true });
+  mkdirSync(join(root, "crates", "beta"), { recursive: true });
+  const manifest = '[package]\ninclude = ["/src/**/*.rs"]\n[lints]\nworkspace = true\n';
+  writeFileSync(join(root, "crates", "alpha", "Cargo.toml"), manifest);
+  writeFileSync(join(root, "crates", "beta", "Cargo.toml"), manifest);
+  const cargoPath = join(binDir, "cargo");
+  writeFileSync(
+    cargoPath,
+    `#!${process.execPath}
+process.stdout.write(process.env.FAKE_CARGO_METADATA ?? "{}");
+`,
+  );
+  chmodSync(cargoPath, 0o755);
+
+  const makeMetadata = (req) =>
+    JSON.stringify({
+      workspace_members: ["alpha 0.6.0", "beta 0.6.0"],
+      packages: [
+        {
+          id: "alpha 0.6.0",
+          name: "alpha",
+          version: "0.6.0",
+          manifest_path: join(root, "crates", "alpha", "Cargo.toml"),
+          publish: null,
+          dependencies: [
+            {
+              name: "beta",
+              req,
+              source: null,
+              path: join(root, "crates", "beta"),
+            },
+          ],
+        },
+        {
+          id: "beta 0.6.0",
+          name: "beta",
+          version: "0.6.0",
+          manifest_path: join(root, "crates", "beta", "Cargo.toml"),
+          publish: null,
+          dependencies: [],
+        },
+      ],
+    });
+
+  const baseEnv = {
+    ...process.env,
+    PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
+  };
+  const valid = runFixtureScript(root, `context.assertCargoWorkspacePolicy();`, {
+    ...baseEnv,
+    FAKE_CARGO_METADATA: makeMetadata("^0.6.0"),
+  });
+  assert.equal(valid.status, 0, valid.stderr);
+
+  const mismatch = runFixtureScript(root, `context.assertCargoWorkspacePolicy();`, {
+    ...baseEnv,
+    FAKE_CARGO_METADATA: makeMetadata("^0.5.0"),
+  });
+  assert.equal(mismatch.status, 1);
+  assert.match(
+    mismatch.stderr,
+    /alpha publishable path dependency beta \^0\.5\.0 does not match 0\.6\.0/u,
+  );
 });
