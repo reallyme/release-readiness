@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { posix, relative } from "node:path";
 import {
@@ -1480,6 +1480,174 @@ export function createWorkflowPolicies({
     }
   };
 
+  const readWorkflowStepWithValues = (step, lines) => {
+    const inputs = new Map();
+    const withKey = /^(?:with|"with"|'with'):\s*$/u;
+    let inWith = false;
+    for (let index = step.index + 1; index < step.end; index += 1) {
+      const rawLine = lines[index];
+      const line = stripWorkflowInlineComment(rawLine).trimEnd();
+      if (line.trim().length === 0) continue;
+      const depth = countLeadingSpaces(line);
+      if (depth === step.indent + 2) {
+        inWith = withKey.test(line.trimStart());
+        continue;
+      }
+      if (!inWith || depth !== step.indent + 4) continue;
+      const match = /^([a-zA-Z0-9_-]+):\s*(.*)$/u.exec(line.trimStart());
+      if (match === null) continue;
+      const [, key, rawValue] = match;
+      if (/^[|>][+-]?$/u.test(rawValue)) {
+        const blockLines = [];
+        let blockIndent = null;
+        while (index + 1 < step.end) {
+          const next = lines[index + 1];
+          if (next.trim().length === 0) {
+            blockLines.push("");
+            index += 1;
+            continue;
+          }
+          const nextIndent = countLeadingSpaces(next);
+          if (nextIndent <= step.indent + 4) break;
+          blockIndent ??= nextIndent;
+          blockLines.push(next.slice(Math.min(blockIndent, next.length)));
+          index += 1;
+        }
+        inputs.set(key, blockLines.join("\n"));
+      } else {
+        inputs.set(key, unquoteWorkflowScalar(rawValue));
+      }
+    }
+    return inputs;
+  };
+
+  const gitignoreMatchesPath = (candidatePath) => {
+    const normalized = candidatePath
+      .replace(/\$\{\{[^}]*\}\}/gu, "placeholder")
+      .replace(/\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*/gu, "placeholder")
+      .replace(/^\.\//u, "")
+      .replace(/\/+/gu, "/")
+      .replace(/\/$/u, "");
+    if (normalized.length === 0) return false;
+    const segments = normalized.split("/");
+    const scopes = [""];
+    for (let index = 0; index < segments.length - 1; index += 1) {
+      scopes.push(segments.slice(0, index + 1).join("/"));
+    }
+    const patternToRegex = (rawPattern) => {
+      const anchored = rawPattern.startsWith("/") || rawPattern.includes("/");
+      const body = rawPattern.replace(/^\//u, "");
+      const escaped = body
+        .replace(/[.+^${}()|[\]\\]/gu, "\\$&")
+        .replace(/\*\*\//gu, "(?:.*/)?")
+        .replace(/\*\*/gu, ".*")
+        .replace(/\*/gu, "[^/]*")
+        .replace(/\?/gu, "[^/]");
+      return new RegExp(anchored ? `^${escaped}(?:/.*)?$` : `(?:^|/)${escaped}(?:/.*)?$`, "u");
+    };
+    let ignored = false;
+    for (const scope of scopes) {
+      const ignoreFile = scope.length === 0 ? ".gitignore" : `${scope}/.gitignore`;
+      const absolute = resolveRepositoryPath(ignoreFile, "gitignore");
+      if (!existsSync(absolute)) continue;
+      const rel = scope.length === 0 ? normalized : normalized.slice(scope.length + 1);
+      for (const rawLine of readText(ignoreFile).split(/\r?\n/u)) {
+        const trimmed = rawLine.trim();
+        if (trimmed.length === 0 || trimmed.startsWith("#")) continue;
+        const negated = trimmed.startsWith("!");
+        const pattern = (negated ? trimmed.slice(1) : trimmed).replace(/\/$/u, "");
+        if (pattern.length === 0) continue;
+        if (patternToRegex(pattern).test(rel)) {
+          ignored = !negated;
+        }
+      }
+    }
+    return ignored;
+  };
+
+  const assertWorkflowPrivacyWiring = (policy = {}) => {
+    const workflows = policy.workflows ?? null;
+    const workflowFiles = workflows === null
+      ? readdirSync(assertRepositoryDirectory(policy.workflowDirectory ?? ".github/workflows", "workflow directory"))
+          .filter((name) => name.endsWith(".yml") || name.endsWith(".yaml"))
+          .sort()
+          .map((name) => posix.join(policy.workflowDirectory ?? ".github/workflows", name))
+      : workflows;
+    for (const workflow of workflowFiles) {
+      const lines = readText(workflow).replace(/\r\n/gu, "\n").split("\n");
+      const steps = extractWorkflowSteps(workflow);
+      const seenIdsByJob = new Map();
+      for (const step of steps) {
+        const jobIds = seenIdsByJob.get(step.job) ?? new Set();
+        seenIdsByJob.set(step.job, jobIds);
+        // Verify steps.<id>.outcome references resolve to a preceding step in the same job.
+        if (typeof step.condition === "string") {
+          for (const match of step.condition.matchAll(/\bsteps\.([A-Za-z_][A-Za-z0-9_-]*)\.outcome\b/gu)) {
+            if (!jobIds.has(match[1])) {
+              fail(`${workflow} step ${step.name} references unknown preceding step id ${match[1]} in its condition`);
+            }
+          }
+        }
+        const idLine = lines.slice(step.index, step.end)
+          .find((line) => countLeadingSpaces(line) === step.indent + 2 && /^\s*id:\s*([A-Za-z_][A-Za-z0-9_-]*)\s*(?:#.*)?$/u.test(line));
+        if (idLine !== undefined) {
+          const idMatch = /^\s*id:\s*([A-Za-z_][A-Za-z0-9_-]*)/u.exec(idLine);
+          if (idMatch !== null) jobIds.add(idMatch[1]);
+        }
+
+        // F-07: check-artifact-privacy rejects gitignored paths unless a reviewed
+        // release-payload capability is explicitly configured. Wiring it onto a
+        // gitignored crash-artifact path without release-payload deterministically
+        // fails on crash and silently discards all crash artifacts.
+        if (step.uses === "./.github/actions/check-artifact-privacy") {
+          const inputs = readWorkflowStepWithValues(step, lines);
+          const rawPath = inputs.get("path") ?? "";
+          const releasePayload = (inputs.get("release-payload") ?? "").trim();
+          const patterns = rawPath.split(/\r?\n/u).map((entry) => entry.trim()).filter((entry) => entry.length > 0 && !entry.startsWith("!"));
+          if (patterns.length === 0) {
+            fail(`${workflow} step ${step.name} invokes check-artifact-privacy without a path input`);
+          }
+          if (releasePayload.length === 0) {
+            for (const pattern of patterns) {
+              if (gitignoreMatchesPath(pattern)) {
+                fail(`${workflow} step ${step.name} runs check-artifact-privacy on gitignored path ${pattern} without a release-payload capability`);
+              }
+            }
+          }
+        }
+
+        // F-01: check_release_privacy.py rejects gitignored paths (such as build/npm/...)
+        // unless an explicit --release-payload capability is passed, causing publish-time
+        // workflows to fail deterministically.
+        if (typeof step.run === "string") {
+          for (const rawCommand of step.run.split(/\r?\n/u)) {
+            const command = rawCommand.trim();
+            if (command.length === 0 || command.startsWith("#")) continue;
+            const scriptMatch = /\b(?:python3?|node)\s+(scripts\/check_(?:repository|release|artifact)_privacy\.(?:py|mjs))\b(.*)$/u.exec(command);
+            if (scriptMatch === null) continue;
+            const [, scriptPath, rest] = scriptMatch;
+            assertRegularFile(scriptPath, `workflow privacy script in ${workflow}`);
+            if (scriptPath === "scripts/check_release_privacy.py") {
+              const args = [...rest.matchAll(/"([^"]+)"|'([^']+)'|(\S+)/gu)].map((m) => m[1] ?? m[2] ?? m[3]);
+              const hasReleasePayload = args.some((arg) => arg === "--release-payload" || arg.startsWith("--release-payload="));
+              const targets = args.filter((arg, index) =>
+                !arg.startsWith("-") &&
+                args[index - 1] !== "--release-payload" &&
+                args[index - 1] !== "--root");
+              if (!hasReleasePayload) {
+                for (const target of targets) {
+                  if (gitignoreMatchesPath(target)) {
+                    fail(`${workflow} step ${step.name} runs check_release_privacy.py on gitignored path ${target} without --release-payload`);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  };
+
   const assertWorkflowPolicy = (policy) => {
     const {
       path,
@@ -1532,6 +1700,7 @@ export function createWorkflowPolicies({
         assertWorkflowUsesStep(path, step?.name, step?.uses, step?.job ?? null);
       }
     }
+    assertWorkflowPrivacyWiring({ workflows: [path] });
   };
 
   const assertWorkflowActionsPinned = (workflowOptions = {}) => {
@@ -1871,6 +2040,7 @@ export function createWorkflowPolicies({
     trackedKaniHarnesses,
     assertFormalVerificationWorkflow,
     assertWorkflowJobs,
+    assertWorkflowPrivacyWiring,
     assertWorkflowPolicy,
     assertWorkflowActionsPinned,
     assertCargoFuzzWorkflowPolicy,

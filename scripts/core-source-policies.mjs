@@ -926,6 +926,12 @@ export function createSourcePolicies({
     const inlineTest = /\bXCTestCase\b|@[A-Za-z0-9_.]*Test\b|\bfunc[ \t]+test[A-Z_]/u;
     const genericError = /\bthrow[ \t\n]+NSError[ \t\n]*\(|\bResult[ \t\n]*<[^>]+,[ \t\n]*(?:any[ \t\n]+)?Error[ \t\n]*>/u;
     const untypedThrows = /\bthrows\b(?![ \t\n]*\()/u;
+    // Passing a SwiftProtobuf computed property (such as a oneof case or
+    // _storage-backed Data field) as an inout argument to a memory-wiping
+    // helper invokes get/set, triggering Foundation Data COW copies and
+    // leaving decoded buffers unwiped in place.
+    const swiftInoutPropertyWipe =
+      /\b(?:clearOwned|clearSensitiveFields|clearBytes|wipeBytes|zeroize)[ \t]*\([ \t]*(?:[A-Za-z_][A-Za-z0-9_]*[ \t]*:[ \t]*)?&[ \t]*(?!self\.)[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*/u;
     const substantiveFacade = /(?:^|\n)[ \t]*(?:(?:public|package|internal|private|fileprivate|open|final|indirect|nonisolated|isolated|distributed|static|class|mutating|nonmutating|override|required|convenience)[ \t]+)*(?:func|class|struct|enum|actor|protocol|extension|let|var)\b/mu;
     for (const path of state.sourceFiles) {
       const text = readText(path);
@@ -951,6 +957,9 @@ export function createSourcePolicies({
       }
       if (!isTest && requireTypedThrows && untypedThrows.test(source)) {
         fail(`${path} must use typed throws or a typed Result`);
+      }
+      if (!isTest && swiftInoutPropertyWipe.test(source)) {
+        fail(`${path} passes a property as inout to a Swift memory-wiping helper, which can trigger Foundation Data COW copies instead of wiping buffers in place`);
       }
       if (!isTest && forbidConcurrencyEscapeHatches) {
         const observed = [...source.matchAll(/@unchecked[ \t]+Sendable\b|@preconcurrency[ \t]+import[ \t]+NetworkExtension\b|@preconcurrency\b/gu)]

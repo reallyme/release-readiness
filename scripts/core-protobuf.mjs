@@ -3,8 +3,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { relative } from "node:path";
+import { BUFFA_REQUIREMENT, buffaRuntimeMatches, supportedBuffaVersion } from "./protobuf-buffa.mjs";
 import { assertProtobufSources } from "./protobuf-source.mjs";
 import {
+  escapeRegExpLiteral,
   scrubProtoCommentsAndStrings,
   scrubRustCommentsAndStrings,
   scrubSlashCommentsPreservingStrings,
@@ -177,6 +179,32 @@ export function createProtobufPolicies({
     if (/\bextend\s+[.A-Za-z_][.A-Za-z0-9_]*\s*\{/u.test(protoText)) {
       fail(`${protoSchema} protobuf extensions require an explicit scalar-classifier extension`);
     }
+    const stripNestedMessageBlocks = (body) => {
+      if (extractProtoBlocks(body, "message").length === 0) return body;
+      const marked = body.replace(
+        /\bmessage\s+[A-Za-z_][A-Za-z0-9_]*\s*\{/gu,
+        () => "\0NESTED_MSG_START\0",
+      );
+      let stripped = "";
+      let cursor = 0;
+      while (cursor < marked.length) {
+        const marker = marked.indexOf("\0NESTED_MSG_START\0", cursor);
+        if (marker === -1) {
+          stripped += marked.slice(cursor);
+          break;
+        }
+        stripped += marked.slice(cursor, marker);
+        cursor = marker + "\0NESTED_MSG_START\0".length;
+        let depth = 1;
+        while (cursor < marked.length && depth > 0) {
+          if (marked[cursor] === "{") depth += 1;
+          else if (marked[cursor] === "}") depth -= 1;
+          cursor += 1;
+        }
+        stripped += ";";
+      }
+      return stripped;
+    };
     const collectMessageScalars = (scopeText, prefix = "") => {
       for (const { name, body } of extractProtoBlocks(scopeText, "message")) {
         const qualified = prefix.length === 0 ? name : `${prefix}.${name}`;
@@ -185,34 +213,10 @@ export function createProtobufPolicies({
         }
         // Strip nested message blocks from the parent body before scanning its
         // own fields so nested fields are attributed only to their owning message.
-        let ownBody = body;
-        const nestedMessages = extractProtoBlocks(body, "message");
-        if (nestedMessages.length > 0) {
+        if (extractProtoBlocks(body, "message").length > 0) {
           collectMessageScalars(body, qualified);
-          ownBody = body.replace(
-            /\bmessage\s+[A-Za-z_][A-Za-z0-9_]*\s*\{/gu,
-            () => "\0NESTED_MSG_START\0",
-          );
-          let stripped = "";
-          let cursor = 0;
-          while (cursor < ownBody.length) {
-            const marker = ownBody.indexOf("\0NESTED_MSG_START\0", cursor);
-            if (marker === -1) {
-              stripped += ownBody.slice(cursor);
-              break;
-            }
-            stripped += ownBody.slice(cursor, marker);
-            cursor = marker + "\0NESTED_MSG_START\0".length;
-            let depth = 1;
-            while (cursor < ownBody.length && depth > 0) {
-              if (ownBody[cursor] === "{") depth += 1;
-              else if (ownBody[cursor] === "}") depth -= 1;
-              cursor += 1;
-            }
-            stripped += ";";
-          }
-          ownBody = stripped;
         }
+        const ownBody = stripNestedMessageBlocks(body);
         for (const mapMatch of ownBody.matchAll(
           /(?:^|[;{}])\s*map\s*<\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*([A-Za-z_][A-Za-z0-9_.]*)\s*>\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\d+\s*(?=[\[;])/gu,
         )) {
@@ -265,8 +269,8 @@ export function createProtobufPolicies({
         fail(`native Buffa hardening policy requires a ${name} path`);
       }
     }
-    if (typeof buffaVersion !== "string" || !/^\d+\.\d+\.\d+$/u.test(buffaVersion)) {
-      fail("native Buffa hardening policy requires an exact Buffa version");
+    if (!supportedBuffaVersion(buffaVersion)) {
+      fail(`native Buffa hardening policy requires an exact Buffa version satisfying ${BUFFA_REQUIREMENT}`);
     }
 
     const rawProto = readText(protoSchema);
@@ -282,39 +286,90 @@ export function createProtobufPolicies({
     const codeLines = protoText.split(/\n/u);
     const messageStack = [];
     let pendingSensitive = false;
+    let pendingMessageName = null;
+    let pendingFieldCode = "";
+    const inspectSensitiveField = (statement, inOneof) => {
+      const normalized = statement.replace(/\s+/gu, " ").trim();
+      const fieldMatch = /^(?:(?:optional|required|repeated)\s+)?(map\s*<[^>]+>|\.?[A-Za-z_][A-Za-z0-9_.]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\d+\s*(?=[\[;])/u.exec(normalized);
+      if (fieldMatch === null) return false;
+      const [, fieldType, fieldName] = fieldMatch;
+      const qualifiedMessage = messageStack.map(({ name }) => name).join(".");
+      const isOptionalInteger =
+        ["uint64", "sint64"].includes(fieldType) &&
+        ((!inOneof && /^optional\s+(?:uint64|sint64)\s+[a-z][a-z0-9_]*\s*=\s*[1-9]\d*;$/u.test(normalized)) ||
+          (inOneof && /^(?:uint64|sint64)\s+[a-z][a-z0-9_]*\s*=\s*[1-9]\d*;$/u.test(normalized)));
+      if (isOptionalInteger) {
+        if (!integers.has(qualifiedMessage)) integers.set(qualifiedMessage, new Map());
+        integers.get(qualifiedMessage).set(fieldName, fieldType === "uint64" ? "u64" : "i64");
+      } else if (fieldType !== "bytes" && fieldType !== "string") {
+        fail(`${protoSchema} marks non-text field ${qualifiedMessage}.${fieldName} (${fieldType}) as SENSITIVE; non-text sensitive fields cannot silently pass`);
+      } else if (!sensitiveByField.has(`${qualifiedMessage}.${fieldName}`)) {
+        fail(`${protoSchema} marks ${qualifiedMessage}.${fieldName} as SENSITIVE but scalarFieldClassifications did not classify it as sensitive`);
+      }
+      return true;
+    };
     for (const [lineNumber, line] of rawLines.entries()) {
       const hasSensitiveComment = /\/\/\s*SENSITIVE:/u.test(line);
       const code = codeLines[lineNumber].trim();
       const opens = (code.match(/\{/gu) ?? []).length;
       const closes = (code.match(/\}/gu) ?? []).length;
+      if (pendingMessageName !== null) {
+        if (code.startsWith("{")) {
+          if (opens > closes) messageStack.push({ name: pendingMessageName, depth: opens - closes, oneofDepth: 0 });
+          pendingMessageName = null;
+          pendingSensitive = false;
+          pendingFieldCode = "";
+          continue;
+        }
+        if (code.length > 0) {
+          pendingMessageName = null;
+        }
+      }
       const msgOpen = /^message\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/u.exec(code);
       if (msgOpen !== null) {
         // An inline message may also close on this line. Its following
         // siblings must not inherit its path or sensitivity annotations.
-        if (opens > closes) messageStack.push({ name: msgOpen[1], depth: opens - closes });
+        if (opens > closes) messageStack.push({ name: msgOpen[1], depth: opens - closes, oneofDepth: 0 });
         pendingSensitive = false;
+        pendingFieldCode = "";
+        continue;
+      }
+      const msgHeaderOnly = /^message\s+([A-Za-z_][A-Za-z0-9_]*)$/u.exec(code);
+      if (msgHeaderOnly !== null) {
+        pendingMessageName = msgHeaderOnly[1];
+        pendingSensitive = false;
+        pendingFieldCode = "";
         continue;
       }
       if (messageStack.length > 0) {
-        const fieldMatch = /^(?:(?:optional|required|repeated)\s+)?(map\s*<[^>]+>|\.?[A-Za-z_][A-Za-z0-9_.]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\d+\s*(?=[\[;])/u.exec(code);
-        if (fieldMatch !== null && (hasSensitiveComment || pendingSensitive)) {
-          const [, fieldType, fieldName] = fieldMatch;
-          const qualifiedMessage = messageStack.map(({ name }) => name).join(".");
-          if (["uint64", "sint64"].includes(fieldType) && /^optional\s+(?:uint64|sint64)\s+[a-z][a-z0-9_]*\s*=\s*[1-9]\d*;$/u.test(code)) {
-            if (!integers.has(qualifiedMessage)) integers.set(qualifiedMessage, new Map());
-            integers.get(qualifiedMessage).set(fieldName, fieldType === "uint64" ? "u64" : "i64");
-          } else if (fieldType !== "bytes" && fieldType !== "string") {
-            fail(`${protoSchema} marks non-text field ${qualifiedMessage}.${fieldName} (${fieldType}) as SENSITIVE; non-text sensitive fields cannot silently pass`);
-          } else if (!sensitiveByField.has(`${qualifiedMessage}.${fieldName}`)) {
-            fail(`${protoSchema} marks ${qualifiedMessage}.${fieldName} as SENSITIVE but scalarFieldClassifications did not classify it as sensitive`);
+        const current = messageStack.at(-1);
+        const oneofOpen = /^oneof\s+[A-Za-z_][A-Za-z0-9_]*\s*\{(.*)$/u.exec(code);
+        const effectiveCode = oneofOpen !== null ? oneofOpen[1].replace(/\}\s*$/u, "").trim() : code;
+        const inOneof = current.oneofDepth > 0 || oneofOpen !== null;
+        if (hasSensitiveComment || pendingSensitive) {
+          if (effectiveCode.length === 0) {
+            if (hasSensitiveComment) pendingSensitive = true;
+          } else {
+            const candidate = pendingFieldCode.length > 0 ? `${pendingFieldCode} ${effectiveCode}` : effectiveCode;
+            if (inspectSensitiveField(candidate, inOneof)) {
+              pendingSensitive = false;
+              pendingFieldCode = "";
+            } else if (!candidate.includes(";") && !candidate.includes("{") && !candidate.includes("}")) {
+              // Accumulate multiline field declarations (e.g. type on one line, name = tag; on the next).
+              pendingSensitive = true;
+              pendingFieldCode = candidate;
+            } else {
+              pendingSensitive = false;
+              pendingFieldCode = "";
+            }
           }
-          pendingSensitive = false;
-        } else if (code.length === 0 && hasSensitiveComment) {
-          pendingSensitive = true;
-        } else if (code.length > 0) {
-          pendingSensitive = false;
         }
-        messageStack.at(-1).depth += opens - closes;
+        if (oneofOpen !== null && opens > closes) {
+          current.oneofDepth += opens - closes;
+        } else if (current.oneofDepth > 0) {
+          current.oneofDepth = Math.max(0, current.oneofDepth + opens - closes);
+        }
+        current.depth += opens - closes;
         while (messageStack.length > 0 && messageStack.at(-1).depth <= 0) {
           messageStack.pop();
         }
@@ -387,18 +442,42 @@ export function createProtobufPolicies({
     // Transitive sensitive-owner closure: any message that owns a sensitive
     // message (directly, via repeated/optional/oneof, or as a map value) must
     // also satisfy full native Buffa zeroization, redaction, and strict ProtoJSON.
+    const stripNestedMessages = (body) => {
+      if (extractProtoBlocks(body, "message").length === 0) return body;
+      const marked = body.replace(/\bmessage\s+[A-Za-z_][A-Za-z0-9_]*\s*\{/gu, () => "\0NESTED_MSG_START\0");
+      let stripped = "";
+      let cursor = 0;
+      while (cursor < marked.length) {
+        const marker = marked.indexOf("\0NESTED_MSG_START\0", cursor);
+        if (marker === -1) {
+          stripped += marked.slice(cursor);
+          break;
+        }
+        stripped += marked.slice(cursor, marker);
+        cursor = marker + "\0NESTED_MSG_START\0".length;
+        let depth = 1;
+        while (cursor < marked.length && depth > 0) {
+          if (marked[cursor] === "{") depth += 1;
+          else if (marked[cursor] === "}") depth -= 1;
+          cursor += 1;
+        }
+        stripped += ";";
+      }
+      return stripped;
+    };
     const messageRefs = new Map();
     const collectMessageRefs = (scopeText, prefix = "") => {
       for (const { name, body } of extractProtoBlocks(scopeText, "message")) {
         const qualified = prefix.length === 0 ? name : `${prefix}.${name}`;
         const fullPath = qualifyMessage(qualified);
+        const ownBody = stripNestedMessages(body);
         const refs = new Set();
-        for (const mapMatch of body.matchAll(
+        for (const mapMatch of ownBody.matchAll(
           /(?:^|[;{}])\s*map\s*<\s*[A-Za-z_][A-Za-z0-9_]*\s*,\s*(\.?[A-Za-z_][A-Za-z0-9_.]*)\s*>\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*\d+\s*(?=[\[;])/gu,
         )) {
           refs.add(mapMatch[1]);
         }
-        for (const fieldMatch of body.matchAll(
+        for (const fieldMatch of ownBody.matchAll(
           /(?:^|[;{}])\s*(?:(?:optional|required|repeated)\s+)?(\.?[A-Za-z_][A-Za-z0-9_.]*)\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*\d+\s*(?=[\[;])/gu,
         )) {
           refs.add(fieldMatch[1]);
@@ -430,13 +509,38 @@ export function createProtobufPolicies({
       }
     }
 
+    // Extract balanced `{ ... }` blocks from scrubbed Rust source so formatting
+    // (such as indented nested modules or multi-block oneof impls) cannot break
+    // structural assertions.
+    const extractRustBlock = (text, headerPattern) => {
+      const match = headerPattern.exec(text);
+      if (match === null) return null;
+      const openBrace = text.indexOf("{", match.index + match[0].length - 1);
+      if (openBrace === -1) return null;
+      let depth = 0;
+      for (let cursor = openBrace; cursor < text.length; cursor += 1) {
+        if (text[cursor] === "{") depth += 1;
+        else if (text[cursor] === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            return {
+              index: match.index,
+              text: text.slice(match.index, cursor + 1),
+              body: text.slice(openBrace + 1, cursor),
+            };
+          }
+        }
+      }
+      return null;
+    };
+
     // The MessageName impl binds the Rust identifier (which may be prefixed)
     // to the protobuf message whose generator settings were just verified.
     const rustMessages = new Map();
     for (const match of generated.matchAll(
-      /^impl ::buffa::MessageName for ((?:r#)?[A-Za-z_][A-Za-z0-9_]*)\s*\{[^}]*?\bconst FULL_NAME:\s*&'static str\s*=\s*"([A-Za-z0-9_.]+)";/gmu,
+      /^[ \t]*impl ::buffa::MessageName for ((?:r#)?[A-Za-z_][A-Za-z0-9_]*)\s*\{[^}]*?\bconst FULL_NAME:\s*&'static str\s*=\s*"([A-Za-z0-9_.]+)";/gmu,
     )) {
-      if (source.startsWith("impl ::buffa::MessageName for ", match.index)) {
+      if (source.slice(match.index).trimStart().startsWith("impl ::buffa::MessageName for ")) {
         rustMessages.set(`.${match[2]}`, match[1]);
       }
     }
@@ -460,42 +564,55 @@ export function createProtobufPolicies({
       if (name === undefined) {
         fail(`${generatedRust} is missing native Buffa message ${path}`);
       }
+      const escapedName = escapeRegExpLiteral(name);
       const drop = new RegExp(
-        `^impl ::core::ops::Drop for ${name}\\s*\\{\\s*fn drop\\(&mut self\\)\\s*\\{\\s*::buffa::sensitive::Zeroize::zeroize\\(self\\);\\s*\\}\\s*\\}`,
+        `^[ \\t]*impl ::core::ops::Drop for ${escapedName}\\s*\\{\\s*fn drop\\(&mut self\\)\\s*\\{\\s*::buffa::sensitive::Zeroize::zeroize\\(self\\);\\s*\\}\\s*\\}`,
         "mu",
       );
+      const zeroizeImpl = extractRustBlock(
+        source,
+        new RegExp(`^[ \\t]*impl ::buffa::sensitive::Zeroize for ${escapedName}\\s*\\{`, "mu"),
+      );
       if (
-        !source.includes(`impl ::buffa::sensitive::Zeroize for ${name} {`) ||
-        !source.includes(`impl ::buffa::sensitive::ZeroizeOnDrop for ${name} {}`) ||
+        zeroizeImpl === null ||
+        !new RegExp(`^[ \\t]*impl ::buffa::sensitive::ZeroizeOnDrop for ${escapedName}\\s*\\{\\s*\\}`, "mu").test(source) ||
         !drop.test(source)
       ) {
         fail(`${generatedRust} is missing native Buffa zeroization for ${path}`);
       }
-      const message = new RegExp(`^pub struct ${name}\\s*\\{[^}]*\\}`, "mu").exec(source);
-      if (message === null || /\b__buffa_unknown_fields\b/u.test(message[0])) {
+      const message = extractRustBlock(
+        source,
+        new RegExp(`^[ \\t]*pub struct ${escapedName}\\s*\\{`, "mu"),
+      );
+      if (message === null || /\b__buffa_unknown_fields\b/u.test(message.text)) {
         fail(`${generatedRust} must define ${path} without binary unknown-field storage`);
       }
-      const deserialize = new RegExp(
-        `^impl<'de> ::serde::Deserialize<'de> for ${name}\\s*\\{[\\s\\S]*?^\\}`,
-        "mu",
-      ).exec(source);
-      if (!deserialize?.[0].includes("::buffa::sensitive::JsonErrorReason::UnknownField")) {
+      const deserialize = extractRustBlock(
+        source,
+        new RegExp(`^[ \\t]*impl<'de> ::serde::Deserialize<'de> for ${escapedName}\\s*\\{`, "mu"),
+      );
+      if (!deserialize?.text.includes("::buffa::sensitive::JsonErrorReason::UnknownField")) {
         fail(`${generatedRust} must reject unknown ProtoJSON fields for ${path}`);
       }
-      const debug = new RegExp(`^impl ::core::fmt::Debug for ${name}\\s*\\{[\\s\\S]*?^\\}`, "mu").exec(source);
-      const debugBody = debug === null ? "" : generated.slice(debug.index, debug.index + debug[0].length);
+      const debug = extractRustBlock(
+        source,
+        new RegExp(`^[ \\t]*impl ::core::fmt::Debug for ${escapedName}\\s*\\{`, "mu"),
+      );
+      const debugBody = debug === null ? "" : generated.slice(debug.index, debug.index + debug.text.length);
       const fields = [...debugBody.matchAll(/\.field\s*\(/gu)].filter(({ index }) =>
-        debug[0].startsWith(".field", index));
+        debug.text.startsWith(".field", index));
       for (const [field, type] of integerPaths.get(path) ?? []) {
         const storage = new RegExp(`\\bpub\\s+${field}:\\s*::core::option::Option<${type}>,`, "u");
-        const wipe = new RegExp(
-          `^impl ::buffa::sensitive::Zeroize for ${name}\\s*\\{\\s*fn zeroize\\(&mut self\\)\\s*\\{([^{}]*)\\}\\s*\\}`, "mu",
-        ).exec(source)?.[1] ?? "";
+        const wipeFn = extractRustBlock(
+          zeroizeImpl.body,
+          /\bfn zeroize\s*\(\s*&mut self\s*\)\s*\{/u,
+        );
+        const wipe = wipeFn?.body ?? "";
         // Inspect the actual wipe implementation, not a setter that clears
         // the previous value or a comment containing the same statement.
         const statements = wipe.split(";").map(line => line.trim()).filter(Boolean);
         const statement = `::buffa::sensitive::Zeroize::zeroize(&mut self.${field})`;
-        if (!storage.test(message[0]) || !statements.includes(statement) ||
+        if (!storage.test(message.text) || !statements.includes(statement) ||
             statements.some(line => !/^::buffa::sensitive::Zeroize::zeroize\(&mut self\.\w+\)$/u.test(line)) ||
             !fields.some(({ index }) => debugBody.startsWith(`.field("${field}", &::core::format_args!("[REDACTED]"))`, index))) {
           fail(`${generatedRust} must store, wipe and redact sensitive integer ${path}.${field}`);
@@ -541,14 +658,13 @@ export function createProtobufPolicies({
         }],
       }],
     });
-    const acceptsToolchain = (requirement) =>
-      requirement === `=${version}` || requirement === `^${version}`;
+    const acceptsToolchain = (requirement) => buffaRuntimeMatches(requirement, version);
     const runtime = protoPackage.dependencies.find((dependency) =>
       dependency.name === REALLYME_BUFFA_RUNTIME && dependency.rename === "buffa" &&
       dependency.kind === null && dependency.target === null,
     );
     if (!acceptsToolchain(runtime?.req)) {
-      fail(`${protoCargo} registry buffa requirement is ${runtime?.req ?? "missing"}, expected =${version} or ^${version}`);
+      fail(`${protoCargo} registry buffa requirement is ${runtime?.req ?? "missing"}, expected =${version} or a caret within ${BUFFA_REQUIREMENT} accepting ${version}`);
     }
     for (const dependency of protoPackage.dependencies) {
       const isBuffaAlias = dependency.rename === "buffa";
@@ -563,7 +679,7 @@ export function createProtobufPolicies({
         !Object.values(protoPackage.features).every((entries) => Array.isArray(entries))) {
       fail(`${protoCargo} has malformed Cargo feature metadata`);
     }
-    if (runtime.req === `^${version}`) {
+    if (runtime.req.startsWith("^")) {
       // The published requirement permits compatible updates. CI must compile
       // the generated code with the exact runtime used by the generator.
       const locked = readCargoMetadata([
@@ -725,6 +841,9 @@ export function createProtobufPolicies({
 
     assertWorkflowToolVersion(workflow, "BUF_VERSION", bufVersion);
     const toolchainVersion = assertWorkflowToolVersion(workflow, "BUFFA_VERSION", buffaVersion);
+    if (!supportedBuffaVersion(toolchainVersion)) {
+      fail(`${workflow} BUFFA_VERSION must satisfy ${BUFFA_REQUIREMENT}`);
+    }
     assertWorkflowChangePathCovered(workflow, releaseReadinessPath);
     const { generatedPaths } = validateGeneratedArtifactsPolicy(generatedFreshness);
     if (protobufFirst !== undefined) {

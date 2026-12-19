@@ -317,10 +317,13 @@ function swiftProviders(read) {
     const args = jwt ? "claimsJSON: [UInt8], jwkJSON: [UInt8], provider: any ReallyMeJOSESignatureProvider, headerOptions: ReallyMeJOSEJWTHeaderOptions? = nil" :
       "protectedHeaderJSON: [UInt8], payload: [UInt8], provider: any ReallyMeJOSESignatureProvider, allowEmbeddedJWK: Bool = false";
     const selector = method.toLowerCase();
-    external.bind(`public func sign${method}(${args}) throws(ReallyMeJOSEError) -> String {`, "public", extension.body,
-      ["let algorithm = provider.algorithm let publicKey = provider.publicKey", `input.operation = .${selector}(${selector})`,
-        "input.publicKey = ReallyMeJOSEMemory.ownedData(publicKey)", "defer { clearSensitiveFields(&input) }",
-        "return try signExternal(&input, algorithm: algorithm, provider: provider)"]);
+    const header = `public func sign${method}(${args}) throws(ReallyMeJOSEError) -> String {`;
+    const prefix = ["let algorithm = provider.algorithm let publicKey = provider.publicKey", `input.operation = .${selector}(${selector})`,
+      "input.publicKey = ReallyMeJOSEMemory.ownedData(publicKey)"];
+    const tail = "return try signExternal(&input, algorithm: algorithm, provider: provider)";
+    if (!external.bind(header, "public", extension.body, [...prefix, "defer { input = ReallyMeProtoJoseExternalSignatureInput() }", tail])) {
+      external.bind(header, "public", extension.body, [...prefix, "defer { clearSensitiveFields(&input) }", tail]);
+    }
   }
 }
 
