@@ -1137,3 +1137,56 @@ test("restricted Rust visibility with qualifiers is recognized for RPC-named hel
     );
   }
 });
+
+test("named Rust fields in provably private or restricted structs are allowed while pub structs, methods, and macros remain rejected", () => {
+  const domainFields = `{
+    pub p: &'static [u8],
+    pub q: &'static [u8],
+    pub generator: &'static [u8],
+    pub a: &'static [u8],
+    pub b: &'static [u8],
+}`;
+  const collect = (source) => {
+    const findings = [];
+    assertProtobufSources({
+      trackedFiles: new Set(["proto/example.proto", "crates/crypto/src/prime_groups/domain.rs"]),
+      readText: (path) => path === "proto/example.proto"
+        ? 'syntax = "proto3"; package example.v1; message Marker {}'
+        : source,
+      fail: (message) => findings.push(message),
+    });
+    return findings;
+  };
+
+  // Regression pair: pub(super) struct Domain passes, changing only pub(super) to pub restores all five field findings.
+  assert.deepEqual(collect(`pub(super) struct Domain ${domainFields}`), []);
+  const pubFindings = collect(`pub struct Domain ${domainFields}`);
+  assert.equal(pubFindings.length, 6);
+  for (const line of [1, 2, 3, 4, 5, 6]) {
+    assert.ok(
+      pubFindings.some((f) => f.includes(`domain.rs":${line} violates protobuf-first policy: handwritten public API`)),
+      `expected finding on line ${line}, got: ${pubFindings.join("\n")}`,
+    );
+  }
+
+  // Other provably private/restricted named structs also pass.
+  for (const allowed of [
+    `struct Domain ${domainFields}`,
+    `pub(crate) struct Domain ${domainFields}`,
+    `pub(self) struct Domain ${domainFields}`,
+    `pub(in crate::prime_groups) struct Domain ${domainFields}`,
+    `mod inner { pub(super) struct Domain ${domainFields} }`,
+  ]) {
+    assert.deepEqual(collect(allowed), [], allowed);
+  }
+
+  // Public methods, tuple structs, and macro-generated declarations remain rejected.
+  for (const rejected of [
+    `pub(super) struct Domain ${domainFields}\nimpl Domain { pub fn field_len(&self) -> usize { 0 } }`,
+    "pub(super) struct Tuple(pub u8);",
+    `macro_rules! make { () => { pub(super) struct Domain ${domainFields} }; }`,
+    `define_domain! { pub(super) struct Domain ${domainFields} }`,
+  ]) {
+    assert.ok(collect(rejected).some((f) => /handwritten public API/u.test(f)), rejected);
+  }
+});

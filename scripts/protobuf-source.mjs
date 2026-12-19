@@ -428,9 +428,11 @@ function launcher(tokens, index) {
 
 const RUST_EXPORT_ATTRS = new Set(["no_mangle", "export_name", "wasm_bindgen", "link_name"]);
 
-function hasRestrictedRustVisibility(tokens, fnIndex) {
-  let k = fnIndex - 1;
-  while (k >= 0 && ["const", "async", "unsafe"].includes(tokens[k].value)) k--;
+function hasRestrictedRustVisibility(tokens, itemIndex, { allowQualifiers = true, allowOpenBrace = false } = {}) {
+  let k = itemIndex - 1;
+  if (allowQualifiers) {
+    while (k >= 0 && ["const", "async", "unsafe"].includes(tokens[k].value)) k--;
+  }
   if (tokens[k]?.value === "pub") return false;
   if (tokens[k]?.value === ")") {
     let open = k - 1;
@@ -462,7 +464,31 @@ function hasRestrictedRustVisibility(tokens, fnIndex) {
     if (depth !== 0 || open < 0 || tokens[open].value !== "#") return false;
     k = open - 1;
   }
-  return k < 0 || tokens[k].value === ";" || tokens[k].value === "}";
+  return k < 0 || tokens[k].value === ";" || tokens[k].value === "}" || (allowOpenBrace && tokens[k].value === "{");
+}
+
+const RUST_ITEM_KEYWORDS = new Set([
+  "fn", "struct", "enum", "trait", "type", "const", "static", "unsafe", "async", "extern", "union", "macro", "impl", "mod", "use",
+]);
+
+function isPrivateRustStructField(tokens, pubIndex, scopes, parens) {
+  if (scopes.at(-1) !== "privateStruct" || parens !== 0) return false;
+  const field = tokens[pubIndex + 1]?.value;
+  if (!field || !/^[A-Za-z_]\w*$/u.test(field) || RUST_ITEM_KEYWORDS.has(field)) return false;
+  if (tokens[pubIndex + 2]?.value !== ":") return false;
+  let k = pubIndex - 1;
+  while (k >= 0 && tokens[k].value === "]") {
+    let depth = 1;
+    let open = k - 1;
+    while (open >= 0 && depth > 0) {
+      if (tokens[open].value === "]") depth++;
+      else if (tokens[open].value === "[") depth--;
+      open--;
+    }
+    if (depth !== 0 || open < 0 || tokens[open].value !== "#") return false;
+    k = open - 1;
+  }
+  return k >= 0 && (tokens[k].value === "{" || tokens[k].value === ",");
 }
 
 function checkSource(path, tokens, language, contract, rejectAt, generatedModule) {
@@ -516,6 +542,14 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
     if (value === "override" || (language === "java" && value === "Override" && before === "@")) override = true;
     if (rust && value === "type" && scopes.at(-1) === "implementation" && tokens[i + 2]?.value === "=") continue;
     if (rust && value === "impl") pendingScope = "implementation";
+    if (rust && value === "mod" && after && /^[A-Za-z_]\w*$/u.test(after) && scopes.every((s) => s === "mod")) {
+      pendingScope = "mod";
+    }
+    if (rust && value === "struct" && after && /^[A-Za-z_]\w*$/u.test(after) && parens === 0 &&
+        scopes.every((s) => s === "mod") &&
+        hasRestrictedRustVisibility(tokens, i, { allowQualifiers: false, allowOpenBrace: scopes.length > 0 })) {
+      pendingScope = "privateStruct";
+    }
     if (TYPE_KEYWORDS.has(value) && after && before !== "." && before !== "import" &&
         !(value === "type" && javascript && tokens[i + 2]?.value !== "=" && tokens[i + 2]?.value !== "<")) {
       const key = nameKey(after);
@@ -535,7 +569,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
       }
     }
     if (rust && value === "pub" && !["(", "mod", "use"].includes(after)) {
-      if (!bindings.has(i)) {
+      if (!bindings.has(i) && !isPrivateRustStructField(tokens, i, scopes, parens)) {
         rejectAt(line, "handwritten public API");
       }
     }
