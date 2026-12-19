@@ -929,6 +929,7 @@ export function joseRustBindings(files, generated, native, readText, lex, reject
   bindAdapterProofs(source, generated, readText, unique, allow, lex, reject);
   bindViewAccessors(source, generated, readText, unique, allow, lex);
   bindJweCapabilities(source, unique, allow, lex);
+  bindFailureEnums(source, generated, readText, unique, lex, allow);
   // Generic wire adapters are only valid for the sealed set of generated
   // messages. In particular, Serialize + Message alone is insufficient.
   const wire = "crates/jose/src/wire.rs";
@@ -1107,6 +1108,8 @@ function bindJweCapabilities(source, unique, allow, lex) {
       }
     }
 
+    const prepared = encrypt && capabilities.has(keyFile + "#PreparedJweEncryptionKey") &&
+      preparedKeyOwner(traitPath, unique, lex, allow);
     for (const curve of ["Direct", "P256", "P384", "P521"]) {
       const direct = curve === "Direct";
       const module = direct ? file : keyFile;
@@ -1123,10 +1126,10 @@ function bindJweCapabilities(source, unique, allow, lex) {
       const agree = backend + "derive_" + prefix + "_shared_secret";
       let body;
       if (direct) {
+        if (encrypt && !prepared) continue;
         body = encrypt
           ? "validate_content_encryption_key_length(request.enc(), self.key.len())?; " +
-            "Ok(PreparedJweEncryptionKey { alg: JweKeyManagementAlgorithm::Direct, cek: Zeroizing::new(self.key.to_vec()), " +
-            "encrypted_key: Vec::new(), epk: None, })"
+            "PreparedJweEncryptionKey::new(JweKeyManagementAlgorithm::Direct, Zeroizing::new(self.key.to_vec()), Vec::new(), None,)"
           : "validate_resolver_key_management(JweKeyManagementAlgorithm::Direct, header.alg, encrypted_key.len(),)?; " +
             "validate_content_encryption_key_length(header.enc, self.key.len())?; Ok(Zeroizing::new(self.key.to_vec()))";
       } else {
@@ -1389,5 +1392,116 @@ function bindJsonReferences(path, tokens, patterns, allow, lex) {
       if (tokens[i].value === "JsonValue" &&
           parts.every((part, j) => tokens[i - offset + j]?.value === part.value)) allow(path, i);
     }
+  }
+}
+
+// Bind only the public tokens of an exact, unconditional Rust item. Private
+// ownership guards can be prerequisites without exposing any new surface.
+function joseItem(path, pattern, unique, lex, allow) {
+  const start = unique(path, pattern);
+  if (start === undefined) return false;
+  for (const [offset, token] of lex(pattern).entries()) {
+    if (["pub", "serde_json", "JsonValue", "Serialize", "Deserialize", "Deserializer", "Serializer"].includes(token.value)) {
+      allow(path, start + offset);
+    }
+  }
+  return true;
+}
+
+function preparedKeyOwner(path, unique, lex, allow) {
+  const owner = `pub struct PreparedJweEncryptionKey {
+    pub(super) alg: JweKeyManagementAlgorithm, pub(super) cek: Zeroizing<Vec<u8>>,
+    pub(super) encrypted_key: Zeroizing<Vec<u8>>, pub(super) epk: Option<JsonValue>,
+  }`;
+  const cleanup = `impl Drop for PreparedJweEncryptionKey {
+    fn drop(&mut self) {
+      if let Some(epk) = self.epk.take() { crate::zeroize_json::zeroize_json_value(epk); }
+    }
+  }`;
+  const methods = `impl PreparedJweEncryptionKey {
+    pub(crate) const fn algorithm(&self) -> JweKeyManagementAlgorithm { self.alg }
+    pub(crate) fn ephemeral_curve(&self) -> Option<&str> {
+      self.epk.as_ref().and_then(|value| value.get(crate::jwk::member_names::KEY_CRV)).and_then(JsonValue::as_str)
+    }
+    pub fn new(alg: JweKeyManagementAlgorithm, cek: Zeroizing<Vec<u8>>, encrypted_key: Vec<u8>,
+      epk: Option<JsonValue>,) -> Result<Self, JweError> {
+      let prepared = Self { alg, cek, encrypted_key: Zeroizing::new(encrypted_key), epk, };
+      validate_encrypted_key_segment(alg, prepared.encrypted_key.len())?;
+      validate_jwe_header_structure(alg, prepared.epk.is_some(), false, false)?;
+      if let Some(epk) = prepared.epk.as_ref() { PublicEphemeralJwk::try_from(epk)?; }
+      Ok(prepared)
+    }
+  }`;
+  return unique(path, cleanup) !== undefined && unique(path, "impl zeroize::ZeroizeOnDrop for PreparedJweEncryptionKey {}") !== undefined &&
+    unique(path, owner) !== undefined && joseItem(path, methods, unique, lex, allow) && joseItem(path, owner, unique, lex, allow);
+}
+
+// The compiler checks exhaustiveness of the generated match. Independently
+// require a bijection between its arms, the schema annotations and the
+// native variants. Arbitrary payload types are never error context.
+function bindFailureEnums(source, generated, readText, unique, lex, allow) {
+  const base = "crates/jose/src/";
+  const mapping = base + "map_failure.rs";
+  if (source.includes("/*") || !generated.has(mapping) || unique(base + "lib.rs", '#[cfg(any(feature = "native", feature = "wasm"))] mod map_failure;') === undefined) return;
+  const reasons = /^enum JoseErrorReason \{([^{}]*)\}/mu.exec(source)?.[1];
+  if (!reasons) return;
+  const arms = lex(readText(mapping));
+  const positions = new Map();
+  for (const [i, token] of arms.entries()) {
+    if (arms[i + 1]?.value !== ":" || arms[i + 2]?.value !== ":") continue;
+    const key = token.value + "::" + arms[i + 3]?.value;
+    if (!positions.has(key)) positions.set(key, []);
+    positions.get(key).push(i);
+  }
+  const identities = new Map();
+  for (const [, annotations, reason] of reasons.matchAll(/((?:^  \/\/ Rust failure: [^\n]+\n)+)^  (JOSE_ERROR_REASON_[A-Z0-9_]+) = [1-9]\d*;/gmu)) {
+    for (const [, identity] of annotations.matchAll(/Rust failure: (\w+::\w+(?:\(_\))?)\n/gu)) {
+      if (identities.has(identity)) return;
+      identities.set(identity, reason);
+    }
+  }
+  for (const [file, name] of [
+    ["wire", "JoseWireErrorConstructionError"], ["jwe/error", "JweError"], ["jwt/error", "JwtError"],
+    ["jwk/error", "JwkThumbprintErrorReason"], ["jws/transport/error", "JwsTransportErrorReason"],
+    ["jws/suites/eddsa", "JwsEddsaError"], ["jws/suites/es256", "JwsEs256Error"],
+  ]) {
+    const path = base + file + ".rs";
+    const derive = name === "JwtError" || name === "JweError" ? "Debug, Error" :
+      name.endsWith("Reason") ? "Debug, Error, PartialEq, Eq" : "Debug, Clone, Copy, Eq, Error, PartialEq";
+    const attributes = "#[derive(" + derive + ")] #[non_exhaustive]";
+    const start = unique(path, attributes + " pub enum " + name + " {");
+    if (start === undefined) continue;
+    const index = start + lex(attributes).length;
+    const tokens = lex(readText(path));
+    const expected = new Set([...identities.keys()].filter(key => key.startsWith(name + "::")));
+    if (!expected.size) continue;
+    let cursor = index + 4;
+    const eat = text => {
+      const pattern = lex(text);
+      if (!pattern.every((token, j) => tokens[cursor + j]?.value === token.value)) return false;
+      cursor += pattern.length;
+      return true;
+    };
+    while (expected.size && eat("#[error(") && tokens[cursor]?.literal !== undefined) {
+      cursor++;
+      if (!eat(")]")) break;
+      const variant = tokens[cursor++]?.value;
+      let identity = name + "::" + variant;
+      if (name === "JwtError" && (eat("(JwtTemporalClaim)") || eat("(JwtRegisteredClaim)"))) identity += "(_)";
+      if (!eat(",") || !expected.has(identity)) break;
+      const reason = identities.get(identity);
+      const branch = reason.startsWith("JOSE_ERROR_REASON_PROVIDER_") ? "provider" :
+        reason.startsWith("JOSE_ERROR_REASON_BACKEND_") ? "backend" : "primitive";
+      const target = name === "JoseWireErrorConstructionError" ? "JoseErrorReason::" + reason :
+        "JoseWireError::" + branch + "_internal(JoseErrorReason::" + reason + ")";
+      const hits = positions.get(identity.replace("(_)", "")) ?? [];
+      if (hits.length !== 1) break;
+      const matches = text => lex(text).every((part, j) => arms[hits[0] + j]?.value === part.value);
+      const prefix = identity + " => ";
+      if (![target, target.replace(/\)$/u, ",)")].some(value =>
+        matches(prefix + value + ",") || matches(prefix + "{ " + value + " }"))) break;
+      expected.delete(identity);
+    }
+    if (!expected.size && eat("}")) allow(path, index);
   }
 }

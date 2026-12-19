@@ -102,7 +102,7 @@ function nativeDiagnostics(files) {
   const index = JSON.parse(files.get(inventory));
   index.inputs = index.inputs.map(([path]) => [path, hash(files.get(path))]);
   index.outputs = [...files.keys()].filter(path =>
-    path.includes("/generated_contract/") || path.endsWith(".CompactJweEncryptRequest.rs") || path.endsWith(".adapters.rs") ||
+    path.endsWith("/map_failure.rs") || path.includes("/generated_contract/") || path.endsWith(".CompactJweEncryptRequest.rs") || path.endsWith(".adapters.rs") ||
     path.endsWith(".CompactJweProtectedHeader.rs") || path.endsWith(".JwtTemporalValidationPolicy.rs") || path === "crates/proto/src/generated/contract_values.rs").sort()
     .map(path => [path, hash(files.get(path))]);
   files.set(inventory, JSON.stringify(index, null, 2) + "\n");
@@ -669,5 +669,98 @@ pub(super) fn to_epk(kty: &str) -> Result<JsonValue, ()> {
     const changed = new Map(files);
     changed.set(caller, mutated);
     assert.ok(diagnostics(changed).length > 0, label);
+  }
+});
+
+test("native errors require a total generated match to the same schema reasons", () => {
+  const files = nativeFixture();
+  const path = "crates/jose/src/jwe/error.rs";
+  const map = "crates/jose/src/map_failure.rs";
+  const lib = "crates/jose/src/lib.rs";
+  const banner = source.slice(0, source.indexOf("pub enum"));
+  files.set("crates/proto/src/generated/contract_values.rs", banner + "pub const NATIVE_ABI_VERSION: u32 = 1;\n");
+  files.set(schema, files.get(schema) + `enum JoseErrorReason {
+  // Rust failure: JweError::InvalidHeader
+  JOSE_ERROR_REASON_JWE_INVALID_HEADER = 101;
+}
+`);
+  files.set(lib, '#[cfg(any(feature = "native", feature = "wasm"))] mod map_failure;');
+  files.set(path, '#[derive(Debug, Error)] #[non_exhaustive] pub enum JweError { #[error("invalid")] InvalidHeader, }');
+  files.set(map, banner + `pub(crate) const fn jwe(error: &JweError) -> JoseWireError {
+    match error { JweError::InvalidHeader => JoseWireError::primitive_internal(JoseErrorReason::JOSE_ERROR_REASON_JWE_INVALID_HEADER), }
+  }`);
+  assert.deepEqual(nativeDiagnostics(files), []);
+  for (const [target, from, to] of [
+    [map, "primitive_internal", "provider_internal"],
+    [map, "JWE_INVALID_HEADER", "OTHER"],
+    [map, "JweError::InvalidHeader", "_"],
+    [schema, "InvalidHeader", "Other"],
+    [lib, "native", "test"],
+    [path, "InvalidHeader,", "InvalidHeader(String),"],
+    [path, "InvalidHeader,", 'InvalidHeader, #[error("extra")] Extra,'],
+    [path, "pub enum", "#[cfg(test)] pub enum"],
+  ]) {
+    const changed = new Map(files);
+    changed.set(target, files.get(target).replace(from, to));
+    assert.ok(nativeDiagnostics(changed).length, to);
+  }
+});
+
+test("provider output remains protected on every failed validation", () => {
+  const files = nativeFixture();
+  const key = "crates/jose/src/jwe/encrypt/key_management.rs";
+  files.set("crates/proto/src/generated/contract_values.rs", source.slice(0, source.indexOf("pub enum")) +
+    "pub const NATIVE_ABI_VERSION: u32 = 1;\n");
+  files.set(schema, files.get(schema) + `
+    // Rust adapter: jwe/encrypt.rs#encrypt_compact_jwe_bytes
+    // Rust adapter: jwe/encrypt.rs#encrypt_compact_jwe_json
+    JoseJweEncryptWithProviderRequest jwe_encrypt_with_provider = 3011;
+// Rust capability: jwe/encrypt/key_management.rs#JweContentEncryptionKeyEncryptor
+// Rust capability: jwe/encrypt/key_management.rs#PreparedJweEncryptionKey
+message JoseJweEncryptWithProviderRequest {
+  JoseJweEncryptRequest parameters = 1;
+  optional uint64 provider_handle = 2;
+}
+`);
+  files.set(key, `pub trait JweContentEncryptionKeyEncryptor {
+    fn prepare_content_encryption_key(&mut self, request: &CompactJweEncryptRequest<'_>,)
+      -> Result<PreparedJweEncryptionKey, JweError>;
+  }`);
+  files.set(key, files.get(key) + `
+  pub struct PreparedJweEncryptionKey {
+    pub(super) alg: JweKeyManagementAlgorithm, pub(super) cek: Zeroizing<Vec<u8>>,
+    pub(super) encrypted_key: Zeroizing<Vec<u8>>, pub(super) epk: Option<JsonValue>,
+  }
+  impl Drop for PreparedJweEncryptionKey {
+    fn drop(&mut self) {
+      if let Some(epk) = self.epk.take() { crate::zeroize_json::zeroize_json_value(epk); }
+    }
+  }
+  impl zeroize::ZeroizeOnDrop for PreparedJweEncryptionKey {}
+  impl PreparedJweEncryptionKey {
+    pub(crate) const fn algorithm(&self) -> JweKeyManagementAlgorithm { self.alg }
+    pub(crate) fn ephemeral_curve(&self) -> Option<&str> {
+      self.epk.as_ref().and_then(|value| value.get(crate::jwk::member_names::KEY_CRV)).and_then(JsonValue::as_str)
+    }
+    pub fn new(alg: JweKeyManagementAlgorithm, cek: Zeroizing<Vec<u8>>, encrypted_key: Vec<u8>,
+      epk: Option<JsonValue>,) -> Result<Self, JweError> {
+      let prepared = Self { alg, cek, encrypted_key: Zeroizing::new(encrypted_key), epk, };
+      validate_encrypted_key_segment(alg, prepared.encrypted_key.len())?;
+      validate_jwe_header_structure(alg, prepared.epk.is_some(), false, false)?;
+      if let Some(epk) = prepared.epk.as_ref() { PublicEphemeralJwk::try_from(epk)?; }
+      Ok(prepared)
+    }
+  }`);
+  assert.deepEqual(nativeDiagnostics(files), []);
+  for (const [from, to] of [
+    ["zeroize_json_value(epk)", "forget(epk)"],
+    ["cek: Zeroizing<Vec<u8>>", "cek: Vec<u8>"],
+    ["PublicEphemeralJwk::try_from(epk)?;", ""],
+    ["prepared.encrypted_key.len()", "0"],
+    ["prepared.epk.is_some()", "false"],
+  ]) {
+    const changed = new Map(files);
+    changed.set(key, files.get(key).replace(from, to));
+    assert.ok(nativeDiagnostics(changed).length, from);
   }
 });
