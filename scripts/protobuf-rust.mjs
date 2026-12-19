@@ -1194,6 +1194,42 @@ function bindAdapterProofs(source, generated, readText, unique, allow, lex, reje
   }
 }
 
+// Public parameter order need not follow storage order. Require an exact
+// name and type match, then consume each field once by shorthand. Only
+// an omitted optional request field can be initialized to None.
+function viewConstructor(tokens, start, fields, optionalRequest, lex) {
+  let cursor = start;
+  const consume = pattern => {
+    const parts = lex(pattern);
+    if (!parts.every((part, j) => tokens[cursor + j]?.value === part.value &&
+        tokens[cursor + j]?.literal === undefined)) return false;
+    cursor += parts.length;
+    return true;
+  };
+  if (!consume("#[must_use] pub const fn new(")) return false;
+  const supplied = new Set();
+  while (tokens[cursor]?.value !== ")") {
+    const key = tokens[cursor]?.value;
+    if (!fields.has(key) || supplied.has(key) || !consume(key + ": " + fields.get(key))) return false;
+    supplied.add(key);
+    if (!consume(",")) break;
+  }
+  if (!consume(") -> Self { Self {")) return false;
+  const remaining = new Map(fields);
+  while (remaining.size) {
+    const key = tokens[cursor]?.value;
+    if (!remaining.has(key)) return false;
+    if (supplied.has(key)) {
+      if (!consume(key)) return false;
+    } else if (!optionalRequest || !/^Option<.+>$/u.test(remaining.get(key)) || !consume(key + ": None")) {
+      return false;
+    }
+    remaining.delete(key);
+    if (!consume(",") && remaining.size) return false;
+  }
+  return consume("} }");
+}
+
 // A verified native view owns its field types. Recognize mechanical accessors
 // only in the module that includes that exact generated struct. Any conversion,
 // default policy, mutation of a second field, or new public name stays visible.
@@ -1242,9 +1278,7 @@ function bindViewAccessors(source, generated, readText, unique, allow, lex) {
     if (start === undefined) continue;
     const expected = new Map();
     const add = (key, method) => expected.set(key, lex("#[must_use] pub const fn " + method));
-    const params = [...fields].map(([key, type]) => key + ": " + type).join(", ");
-    const comma = fields.size === 1 ? "" : ",";
-    add("new", "new(" + params + comma + ") -> Self { Self { " + [...fields.keys()].join(", ") + comma + " } }");
+    const optionalRequest = file === "jwe/encrypt" && name === "CompactJweEncryptRequest";
     for (const [key, type] of fields) {
       if (type === "Option<String>") {
         expected.set(key, lex("#[must_use] pub fn " + key + "(&self) -> Option<&str> { self." + key + ".as_deref() }"));
@@ -1266,7 +1300,7 @@ function bindViewAccessors(source, generated, readText, unique, allow, lex) {
     if (declaration[4] && !lifetime) {
       const methods = new Map();
       for (const { owner, name: method, type, guard } of indexFunctionChecks(lex(text))) {
-        if (owner !== name || expected.has(method) || guard !== null) continue;
+        if (owner !== name || method === "new" || expected.has(method) || guard !== null) continue;
         const key = owner + "::" + method;
         methods.set(key, methods.has(key) ? undefined : { type, guard });
       }
@@ -1280,6 +1314,7 @@ function bindViewAccessors(source, generated, readText, unique, allow, lex) {
       const value = tokens[i].value;
       if (depth === 1 && value === "#" && (i === first || tokens[i - 1].value === "}")) {
         const key = tokens[i + (tokens[i + 5]?.value === "const" ? 7 : 6)]?.value;
+        if (key === "new" && viewConstructor(tokens, i, fields, optionalRequest, lex)) allow(path, i + 4);
         for (const pattern of [expected.get(key), expected.get(key + "!")]) {
           if (pattern?.every((part, j) => part.value === tokens[i + j]?.value && tokens[i + j].literal === undefined)) {
             allow(path, i + 4);

@@ -408,6 +408,42 @@ test("native view accessors preserve the included field type and identity", () =
   }
 });
 
+test("request constructors bind by field identity and only default absent options", () => {
+  const files = nativeFixture();
+  const output = "crates/jose/src/jwe/encrypt.CompactJweEncryptRequest.rs";
+  const path = "crates/jose/src/jwe/encrypt.rs";
+  files.set(schema, files.get(schema) + "// Rust view: jwe/encrypt.rs#CompactJweEncryptRequest\n");
+  const banner = source.slice(0, source.indexOf("pub enum"));
+  files.set("crates/proto/src/generated/contract_values.rs", banner + "pub const NATIVE_ABI_VERSION: u32 = 1;\n");
+  files.set(output, banner + `pub struct CompactJweEncryptRequest<'a> {
+    enc: Algorithm,
+    plaintext: &'a [u8],
+    apu: Option<&'a [u8]>,
+}
+`);
+  files.set(path, `include!("encrypt.CompactJweEncryptRequest.rs");
+    impl<'a> CompactJweEncryptRequest<'a> {
+      #[must_use] pub const fn new(plaintext: &'a [u8], enc: Algorithm) -> Self {
+        Self { plaintext, enc, apu: None, }
+      }
+    }`);
+  assert.deepEqual(nativeDiagnostics(files), []);
+  for (const [from, to] of [
+    ["enc: Algorithm", "enc: Other"],
+    ["enc: Algorithm", "enc: Algorithm, enc: Algorithm"],
+    ["enc: Algorithm", "enc: Algorithm, apu: Option<&'a [u8]>"],
+    ["plaintext, enc,", "plaintext, plaintext,"],
+    ["plaintext, enc,", "plaintext,"],
+    ["apu: None", "apu: Some(plaintext)"],
+    ["apu: None", "apu: None, ..other"],
+    ["Self { plaintext", "Self { audit(); plaintext"],
+  ]) {
+    const changed = new Map(files);
+    changed.set(path, files.get(path).replace(from, to));
+    assert.ok(nativeDiagnostics(changed).length, to);
+  }
+});
+
 test("claim validators may borrow parsed JSON without obtaining a codec exemption", () => {
   const files = nativeFixture();
   const path = "crates/jose/src/jwt/validate_temporal_claims.rs";
