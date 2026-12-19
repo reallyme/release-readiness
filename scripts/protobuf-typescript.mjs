@@ -731,6 +731,203 @@ function reExportsCryptoModule(otherPath, otherTokens, info) {
   return false;
 }
 
+function countCallArgs(tokens, openParen) {
+  if (tokens[openParen]?.value !== "(") return undefined;
+  if (tokens[openParen + 1]?.value === ")") return 0;
+  let depth = 0;
+  let count = 1;
+  for (let i = openParen + 1; i < tokens.length; i++) {
+    const value = tokens[i].value;
+    if (["(", "[", "{"].includes(value)) depth++;
+    else if ([")", "]", "}"].includes(value)) {
+      if (depth === 0) {
+        // Ignore trailing comma before `)`.
+        if (tokens[i - 1]?.value === ",") count--;
+        return count;
+      }
+      depth--;
+    } else if (depth === 0 && value === ",") {
+      count++;
+    }
+  }
+  return undefined;
+}
+
+function collectCryptoPackageUsage(trackedFiles, readText, isVerificationSource, lex, packagePrivate) {
+  const usage = new Map();
+  for (const path of packagePrivate.keys()) {
+    usage.set(path, { imported: new Set(), arities: new Map(), members: new Map() });
+  }
+  const entrypoints = new Set([root + "src/index.ts", root + "src/proto.ts"]);
+  for (const other of trackedFiles) {
+    if (!other.startsWith(root + "src/") || !/\.[cm]?[jt]sx?$/iu.test(other) ||
+        entrypoints.has(other) || isVerificationSource(other)) continue;
+    const source = readText(other);
+    if (source.length > 8 * 1024 * 1024) continue;
+    const otherDir = posix.dirname(other);
+    const decoded = decodeReference(source);
+    const relevant = [...packagePrivate.entries()].filter(([p, info]) => p !== other && decoded.includes(info.stem));
+    if (relevant.length === 0) continue;
+    const otherTokens = lex(source);
+    const localBindings = new Map();
+    for (let i = 0; i < otherTokens.length; i++) {
+      if (otherTokens[i].value !== "import") continue;
+      let j = i + 1;
+      if (otherTokens[j]?.value === "type") continue;
+      const pairs = [];
+      let specifier;
+      while (j < otherTokens.length && otherTokens[j].value !== ";") {
+        const value = otherTokens[j].value;
+        if (value === "from" && otherTokens[j + 1]?.literal) {
+          specifier = otherTokens[j + 1].literal;
+          break;
+        }
+        if (value === "type") {
+          // Skip inline `type Foo` inside `import { type Foo, bar }`.
+          j += 2;
+          continue;
+        }
+        if (/^[A-Za-z_$][\w$]*$/u.test(value)) {
+          if (otherTokens[j + 1]?.value === "as" && /^[A-Za-z_$][\w$]*$/u.test(otherTokens[j + 2]?.value ?? "")) {
+            pairs.push([value, otherTokens[j + 2].value]);
+            j += 2;
+          } else {
+            pairs.push([value, value]);
+          }
+        }
+        j++;
+      }
+      if (!specifier) continue;
+      for (const [targetPath, info] of relevant) {
+        if (!matchesCryptoModuleSpecifier(otherDir, specifier, info)) continue;
+        const record = usage.get(targetPath);
+        for (const [exported, local] of pairs) {
+          record.imported.add(exported);
+          localBindings.set(local, { targetPath, exported });
+        }
+      }
+    }
+    for (let i = 0; i < otherTokens.length; i++) {
+      const binding = localBindings.get(otherTokens[i].value);
+      if (!binding) continue;
+      if (otherTokens[i - 1]?.value === "." || otherTokens[i - 1]?.value === "import") continue;
+      const record = usage.get(binding.targetPath);
+      if (otherTokens[i + 1]?.value === "(") {
+        const args = countCallArgs(otherTokens, i + 1);
+        if (args !== undefined) {
+          if (!record.arities.has(binding.exported)) record.arities.set(binding.exported, new Set());
+          record.arities.get(binding.exported).add(args);
+        }
+      } else if (otherTokens[i + 1]?.value === "." && /^[A-Za-z_$][\w$]*$/u.test(otherTokens[i + 2]?.value ?? "")) {
+        if (!record.members.has(binding.exported)) record.members.set(binding.exported, new Set());
+        record.members.get(binding.exported).add(otherTokens[i + 2].value);
+      } else if (otherTokens[i - 1]?.value === "=" && otherTokens[i - 2]?.value === "}") {
+        // Destructured member access: `const { a, b } = helper;`.
+        let k = i - 3;
+        while (k >= 0 && otherTokens[k].value !== "{") {
+          const tok = otherTokens[k].value;
+          if (/^[A-Za-z_$][\w$]*$/u.test(tok) && otherTokens[k - 1]?.value !== ":") {
+            if (!record.members.has(binding.exported)) record.members.set(binding.exported, new Set());
+            record.members.get(binding.exported).add(tok);
+          }
+          k--;
+        }
+      }
+    }
+  }
+  return usage;
+}
+
+function parseTsParamList(tokens, openParen, { requireTypes = true } = {}) {
+  if (tokens[openParen]?.value !== "(") return undefined;
+  let depth = 0;
+  let angle = 0;
+  let closeParen = -1;
+  const params = [];
+  let current = [];
+  for (let j = openParen + 1; j < tokens.length; j++) {
+    const value = tokens[j].value;
+    if (["(", "[", "{"].includes(value)) depth++;
+    else if ([")", "]", "}"].includes(value)) {
+      if (depth === 0 && value === ")") {
+        if (current.length > 0) params.push(current);
+        closeParen = j;
+        break;
+      }
+      depth--;
+    } else if (depth === 0 && value === "<" && tokens[j + 1]?.value !== "=") angle++;
+    else if (depth === 0 && value === ">" && tokens[j - 1]?.value !== "=" && tokens[j + 1]?.value !== "=" && angle > 0) angle--;
+    if (depth === 0 && angle === 0 && value === ",") {
+      if (current.length > 0) params.push(current);
+      current = [];
+      continue;
+    }
+    current.push(tokens[j]);
+  }
+  if (closeParen < 0) return undefined;
+  let minArgs = 0;
+  let maxArgs = 0;
+  for (const param of params) {
+    if (param.some((t) => t.value === "any")) return undefined;
+    const isRest = param[0]?.value === "." && param[1]?.value === "." && param[2]?.value === ".";
+    const hasColon = param.some((t) => t.value === ":");
+    if (requireTypes && !hasColon) return undefined;
+    const isOptional = isRest || param.some((t) => t.value === "?" || t.value === "=");
+    if (!isOptional) minArgs++;
+    maxArgs = isRest ? Number.POSITIVE_INFINITY : maxArgs + 1;
+  }
+  return { minArgs, maxArgs, closeParen };
+}
+
+function extractObjectKeys(tokens, openBrace) {
+  if (tokens[openBrace]?.value !== "{") return undefined;
+  const keys = [];
+  let depth = 0;
+  let expectKey = true;
+  for (let j = openBrace + 1; j < tokens.length; j++) {
+    const value = tokens[j].value;
+    if (["(", "[", "{"].includes(value)) {
+      depth++;
+      expectKey = false;
+      continue;
+    }
+    if ([")", "]", "}"].includes(value)) {
+      if (depth === 0 && value === "}") return { keys, closeBrace: j };
+      depth--;
+      continue;
+    }
+    if (depth !== 0) continue;
+    if (value === ",") {
+      expectKey = true;
+      continue;
+    }
+    if (expectKey && /^[A-Za-z_$][\w$]*$/u.test(value)) {
+      keys.push(value);
+      expectKey = false;
+    }
+  }
+  return undefined;
+}
+
+function hasImportedGeneratedType(tokens, typeName) {
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].value !== "import") continue;
+    let j = i + 1;
+    let found = false;
+    let specifier;
+    while (j < tokens.length && tokens[j].value !== ";") {
+      if (tokens[j].value === "from" && tokens[j + 1]?.literal) {
+        specifier = tokens[j + 1].literal;
+        break;
+      }
+      if (tokens[j].value === typeName) found = true;
+      j++;
+    }
+    if (found && specifier && /^\.\/gen\/[^/]+\.js$/u.test(specifier)) return true;
+  }
+  return false;
+}
+
 // Recognize package-private @reallyme/crypto implementation helpers behind
 // verified generated bindings. Requires a closed package.json export map,
 // verified generated signatures, exact consumer boundaries, and no escaping
@@ -833,8 +1030,9 @@ export function privateCryptoHelpers({ trackedFiles, generated, readText, isVeri
   for (const [path, { name, kind }] of candidates) {
     allowed.set(path, { name, kind });
   }
+  const usage = collectCryptoPackageUsage(trackedFiles, readText, isVerificationSource, lex, packagePrivate);
   for (const path of packagePrivate.keys()) {
-    allowed.set(path, { kind: "packagePrivate" });
+    allowed.set(path, { kind: "packagePrivate", usage: usage.get(path) });
   }
   return allowed;
 }
@@ -843,10 +1041,12 @@ export function privateCryptoHelperExport(tokens, i, entry, operations) {
   if (!entry) return false;
   if (entry.kind === "packagePrivate") {
     const next = tokens[i + 1]?.value;
+    const usage = entry.usage;
     if (next === "function" || (next === "async" && tokens[i + 2]?.value === "function")) {
       const nameIndex = next === "function" ? i + 2 : i + 3;
       const name = tokens[nameIndex]?.value;
       if (!/^[A-Za-z_$][\w$]*$/u.test(name ?? "") || operations.has(name.replaceAll("_", "").toLowerCase())) return false;
+      if (!usage?.imported.has(name)) return false;
       let cursor = nameIndex + 1;
       if (tokens[cursor]?.value === "<") {
         let angle = 1;
@@ -858,19 +1058,17 @@ export function privateCryptoHelperExport(tokens, i, entry, operations) {
         }
         if (angle !== 0) return false;
       }
-      if (tokens[cursor]?.value !== "(") return false;
-      let paren = 1;
-      cursor++;
-      while (cursor < tokens.length && paren > 0) {
-        if (tokens[cursor].value === "(") paren++;
-        else if (tokens[cursor].value === ")") paren--;
-        cursor++;
-      }
-      if (paren !== 0) return false;
-      // Require an actual function body `{` (reject ambient/overload declarations without body).
+      const parsed = parseTsParamList(tokens, cursor, { requireTypes: true });
+      if (!parsed) return false;
+      const called = usage.arities.get(name);
+      if (called && [...called].some((n) => n < parsed.minArgs || n > parsed.maxArgs)) return false;
+      // Require explicit return type (`: ...`) before `{` and reject `any`.
+      cursor = parsed.closeParen + 1;
+      if (tokens[cursor]?.value !== ":") return false;
       let depth = 0;
       while (cursor < tokens.length) {
         const value = tokens[cursor].value;
+        if (value === "any") return false;
         if (depth === 0 && value === "{") return true;
         if (depth === 0 && (value === ";" || value === "export")) return false;
         if (["(", "[", "<"].includes(value)) depth++;
@@ -882,10 +1080,12 @@ export function privateCryptoHelperExport(tokens, i, entry, operations) {
     if (next === "const") {
       const name = tokens[i + 2]?.value;
       if (!/^[A-Za-z_$][\w$]*$/u.test(name ?? "") || operations.has(name.replaceAll("_", "").toLowerCase())) return false;
+      if (!usage?.imported.has(name)) return false;
       let depth = 0;
       let angleDepth = 0;
       let assignIndex = -1;
       let sawArrow = false;
+      let arrowIndex = -1;
       for (let j = i + 3; j < tokens.length; j++) {
         const value = tokens[j].value;
         if (["(", "[", "{"].includes(value)) depth++;
@@ -896,7 +1096,10 @@ export function privateCryptoHelperExport(tokens, i, entry, operations) {
         if (depth !== 0 || angleDepth !== 0) continue;
         if (value === "," || value === "export") return false;
         if (value === "=" && tokens[j + 1]?.value === ">") {
-          if (assignIndex >= 0) sawArrow = true;
+          if (assignIndex >= 0 && arrowIndex < 0) {
+            sawArrow = true;
+            arrowIndex = j;
+          }
           j++;
           continue;
         }
@@ -906,14 +1109,61 @@ export function privateCryptoHelperExport(tokens, i, entry, operations) {
         }
         if (value === ";") {
           if (assignIndex < 0) return false;
-          if (sawArrow) return true;
-          // Allow Object.freeze(<obj>) or { ... } as const (reject bare aliases or scalar constants).
           const rhsStart = assignIndex + 1;
+          if (sawArrow) {
+            const hasTypeofContract = tokens[i + 3]?.value === ":" && tokens[i + 4]?.value === "typeof" &&
+              /^[A-Za-z_$][\w$]*$/u.test(tokens[i + 5]?.value ?? "") &&
+              hasImportedGeneratedType(tokens, tokens[i + 5].value);
+            const openParen = tokens[rhsStart]?.value === "async" ? rhsStart + 1 : rhsStart;
+            const parsed = parseTsParamList(tokens, openParen, { requireTypes: !hasTypeofContract });
+            if (!parsed) return false;
+            const called = usage.arities.get(name);
+            if (called && [...called].some((n) => n < parsed.minArgs || n > parsed.maxArgs)) return false;
+            if (!hasTypeofContract) {
+              // Require explicit return type (`: ...`) between `)` and `=>`, and no `any`.
+              if (tokens[parsed.closeParen + 1]?.value !== ":") return false;
+              for (let k = parsed.closeParen + 2; k < arrowIndex; k++) {
+                if (tokens[k].value === "any") return false;
+              }
+            }
+            return true;
+          }
           if (tokens[rhsStart]?.value === "Object" && tokens[rhsStart + 1]?.value === "." &&
               tokens[rhsStart + 2]?.value === "freeze" && tokens[j - 1]?.value === ")") {
+            let openParen = rhsStart + 3;
+            let pickKeys;
+            if (tokens[openParen]?.value === "<") {
+              let angle = 1;
+              const startAngle = openParen;
+              openParen++;
+              while (openParen < j && angle > 0) {
+                if (tokens[openParen].value === "<") angle++;
+                else if (tokens[openParen].value === ">") angle--;
+                openParen++;
+              }
+              if (angle !== 0) return false;
+              const typeArgs = tokens.slice(startAngle + 1, openParen - 1);
+              if (typeArgs[0]?.value === "Pick" && typeArgs[1]?.value === "<" &&
+                  typeArgs[2]?.value === "typeof" && /^[A-Za-z_$][\w$]*$/u.test(typeArgs[3]?.value ?? "") &&
+                  hasImportedGeneratedType(tokens, typeArgs[3].value)) {
+                pickKeys = new Set(typeArgs.filter((t) => t.literal !== undefined).map((t) => t.literal));
+              }
+            }
+            if (tokens[openParen]?.value !== "(" || tokens[openParen + 1]?.value !== "{") return false;
+            const extracted = extractObjectKeys(tokens, openParen + 1);
+            if (!extracted || extracted.keys.length === 0) return false;
+            if (pickKeys) {
+              if (pickKeys.size !== extracted.keys.length || !extracted.keys.every((k) => pickKeys.has(k))) return false;
+            }
+            const usedMembers = usage.members.get(name);
+            if (usedMembers && usedMembers.size > 0 && !extracted.keys.every((k) => usedMembers.has(k))) return false;
             return true;
           }
           if (tokens[rhsStart]?.value === "{" && tokens[j - 2]?.value === "as" && tokens[j - 1]?.value === "const") {
+            const extracted = extractObjectKeys(tokens, rhsStart);
+            if (!extracted || extracted.keys.length === 0) return false;
+            const usedMembers = usage.members.get(name);
+            if (usedMembers && usedMembers.size > 0 && !extracted.keys.every((k) => usedMembers.has(k))) return false;
             return true;
           }
           return false;

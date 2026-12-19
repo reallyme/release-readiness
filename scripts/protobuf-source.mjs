@@ -149,7 +149,8 @@ function isVerificationSource(path) {
   }
   if (directories.some((part) => /^(?:adapters?|wrappers?|facades?)$/iu.test(part))) return false;
   return /^(?:\.github\/scripts|scripts|tools|xtask|fixtures|__fixtures__|packages\/[^/]+\/(?:scripts|tools|fixtures))\//u.test(path) ||
-    /^formal\/(?:[^/]+\/)*(?:verify|check_[^/]+|generate_[^/]+|[^/]+_vectors)\.py$/u.test(path) ||
+    (!directories.some((part) => /^(?:src|Sources|lib|pkg|packages|crates)$/iu.test(part)) &&
+      /^formal\/(?:[^/]+\/)*(?:verify|check_[^/]+|generate_[^/]+|[^/]+_vectors)\.py$/u.test(path)) ||
     (/(?:^|\/)build\.rs$/u.test(path) && !path.includes("/src/") && !path.startsWith("src/"));
 }
 
