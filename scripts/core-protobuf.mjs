@@ -610,10 +610,18 @@ export function createProtobufPolicies({
         const wipe = wipeFn?.body ?? "";
         // Inspect the actual wipe implementation, not a setter that clears
         // the previous value or a comment containing the same statement.
+        // Buffa 0.1.4+ emits `zeroize_option(&mut self.<field>)` for optional
+        // fields so both the contained value and residual Option storage are
+        // wiped, while non-optional sibling fields use `Zeroize::zeroize`.
         const statements = wipe.split(";").map(line => line.trim()).filter(Boolean);
-        const statement = `::buffa::sensitive::Zeroize::zeroize(&mut self.${field})`;
-        if (!storage.test(message.text) || !statements.includes(statement) ||
-            statements.some(line => !/^::buffa::sensitive::Zeroize::zeroize\(&mut self\.\w+\)$/u.test(line)) ||
+        const optionWipe = new RegExp(
+          `^::buffa::sensitive::zeroize_option\\(\\s*&mut\\s+self\\.${field}\\s*,?\\s*\\)$`,
+          "u",
+        );
+        const validStatement =
+          /^::buffa::sensitive::(?:Zeroize::zeroize|zeroize_option)\(\s*&mut\s+self\.\w+\s*,?\s*\)$/u;
+        if (!storage.test(message.text) || !statements.some(line => optionWipe.test(line)) ||
+            statements.some(line => !validStatement.test(line)) ||
             !fields.some(({ index }) => debugBody.startsWith(`.field("${field}", &::core::format_args!("[REDACTED]"))`, index))) {
           fail(`${generatedRust} must store, wipe and redact sensitive integer ${path}.${field}`);
         }
