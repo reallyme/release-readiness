@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { relative } from "node:path";
-import { projectionInventory } from "./protobuf-bindings.mjs";
 import { assertProtobufSources } from "./protobuf-source.mjs";
 import {
   scrubProtoCommentsAndStrings,
@@ -774,12 +773,6 @@ export function createProtobufPolicies({
         if (result.stdout.trim() !== `${executable} ${toolchainVersion}`) {
           fail(`${executable} must report version ${toolchainVersion}`);
         }
-      }
-      if (requireTrackedFiles && loadTrackedFiles().has(projectionInventory)) {
-        // Check before regeneration so a forged inventory cannot authorize
-        // an extra file or have its mismatch overwritten by a later command.
-        requireTracked("scripts/generate-contract-values.mjs");
-        run(process.execPath, ["scripts/generate-contract-values.mjs", "--check"]);
       }
       assertGeneratedArtifactsFresh(generatedFreshness);
     }

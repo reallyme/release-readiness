@@ -453,16 +453,32 @@ const operationSchema = "crates/proto/proto/reallyme/jose/v1/jose.proto";
 const projectionHeader = "// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited\n//\n" +
   "// SPDX-License-Identifier: MIT OR Apache-2.0\n\n" +
   "// Derived from the protobuf contract. Change the schema and regenerate.\n";
+// Closed generator outputs that do not correspond one-to-one to a view.
+// In particular, never admit a new Rust module by directory prefix.
 const projectionRoots = [
-  /^crates\/(?:ffi|jose)\/src\/generated_contract\/\w+\.rs$/u,
-  /^crates\/jose\/src\/jw[ekst]\/\w+\.\w+\.rs$/u,
-  /^crates\/jose\/src\/jw[ekst]\/\w+\/\w+\.\w+\.rs$/u,
+  /^crates\/jose\/src\/generated_contract\/(?:mod|policy_defaults(?:_tests)?)\.rs$/u,
+  /^crates\/jose\/src\/(?:jwt\/(?:validate_header|unsigned)|jws\/parse_header|jwe\/validate_header)\.reader\.rs$/u,
+  /^crates\/jose\/src\/(?:jwe\/(?:validate_ephemeral_key\.PublicEphemeralJwk|validate_header\.(?:PublicEpkJwk|RawCompactJweProtectedHeader)|encrypt\.SerializableCompactJweProtectedHeader)|jws\/encode_x509_protected_header\.X509ProtectedHeader|jwt\/(?:claims\/deserialize_audience\.AudienceWire|validate_header\.JwtHeader|unsigned\.UnsignedJwtHeader))\.rs$/u,
   /^crates\/jose\/src\/(?:map_failure|jws\/transport\/map_reason|jwk\/(?:usage|member_names|borrow_contract_members))\.rs$/u,
   /^crates\/proto\/src\/generated\/(?:package|contract_values)\.rs$/u,
   /^packages\/ts\/src\/(?:proto|proto\/contract-values|wasmModuleTypes|sdk-models|facade-shapes|contract-verification)\.ts$/u,
   /^packages\/swift\/Sources\/ReallyMeJOSE\/(?:Domain|Contract(?:Values|Algorithms|Verification|Memory)|Clear(?:Jws|Jwe|Jwt|Operation)Memory)\.swift$/u,
   /^packages\/kotlin\/src\/main\/kotlin\/me\/really\/jose\/(?:Domain|Contract(?:Values|Algorithms|Verification))\.kt$/u,
 ];
+
+function schemaDestinations(schema) {
+  const paths = new Set();
+  for (const [, name, scope] of schema.matchAll(/^\/\/ Rust selector: (\w+); (public|crate|ffi); \w+; \w+$/gmu)) {
+    const module = name.replace(/([a-z0-9])([A-Z])/gu, "$1_$2").toLowerCase();
+    const base = "crates/" + (scope === "ffi" ? "ffi" : "jose") + "/src/generated_contract/" + module;
+    paths.add(base + ".rs");
+    paths.add(base + "_tests.rs");
+  }
+  for (const [, file, name] of schema.matchAll(/^\/\/ Rust view: (jw[ekst](?:\/\w+)+)\.rs#(\w+)$/gmu)) {
+    paths.add("crates/jose/src/" + file + "." + name + ".rs");
+  }
+  return paths;
+}
 
 export function verifiedProjections(files, readText, fail) {
   if (!files.has(projectionInventory)) return new Set();
@@ -493,15 +509,19 @@ export function verifiedProjections(files, readText, fail) {
   const hash = source => createHash("sha256").update(source).digest("hex");
   if (inputs.some(path => !files.has(path))) return invalid();
   const expected = inputs.map(path => [path, hash(readText(path))]);
+  const schema = readText(operationSchema);
+  if (Buffer.byteLength(schema) > 8 * 1024 * 1024 || !/^package reallyme\.jose\.v1;$/mu.test(schema)) return invalid();
+  const destinations = schemaDestinations(schema);
   const outputs = [];
   let previous = "";
   for (const entry of index.outputs) {
     if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string") return invalid();
     const [path] = entry;
-    if (path <= previous || !files.has(path) || !projectionRoots.some(pattern => pattern.test(path))) return invalid();
+    if (path <= previous || !files.has(path) ||
+        (!destinations.has(path) && !projectionRoots.some(pattern => pattern.test(path)))) return invalid();
     const source = readText(path);
     if (!source.startsWith(projectionHeader) || Buffer.byteLength(source) > 8 * 1024 * 1024 ||
-        /[\0\uFFFD]|\b(?:no_mangle|export_name|wasm_bindgen|link_name)\b/u.test(source)) return invalid();
+        /[\0\uFFFD]|\b(?:no_mangle|export_name|wasm_bindgen|link_name|_cdecl|_silgen_name)\b/u.test(source)) return invalid();
     outputs.push([path, hash(source)]);
     previous = path;
   }
