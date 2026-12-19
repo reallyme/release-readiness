@@ -273,32 +273,39 @@ export function createProtobufPolicies({
     const protoText = scrubProtoCommentsAndStrings(rawProto);
     const sensitiveFields = classifyProtoScalars(protoSchema, protoText, scalarFieldClassifications);
 
-    // Reject non-text fields annotated with `// SENSITIVE:` and ensure any
-    // bytes/string field annotated with `// SENSITIVE:` is classified sensitive.
+    // Presence-bearing integers, such as provider handles and NumericDate
+    // claims, require redaction and a field-specific wipe without a heap owner.
+    // All other non-text annotations remain unsupported.
+    const integers = new Map();
     const sensitiveByField = new Set(sensitiveFields.map(({ message, field }) => `${message}.${field}`));
     const rawLines = rawProto.split(/\r?\n/u);
+    const codeLines = protoText.split(/\n/u);
     const messageStack = [];
     let pendingSensitive = false;
-    for (const line of rawLines) {
+    for (const [lineNumber, line] of rawLines.entries()) {
       const hasSensitiveComment = /\/\/\s*SENSITIVE:/u.test(line);
-      const code = line.replace(/\/\/.*$/u, "").trim();
+      const code = codeLines[lineNumber].trim();
+      const opens = (code.match(/\{/gu) ?? []).length;
+      const closes = (code.match(/\}/gu) ?? []).length;
       const msgOpen = /^message\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/u.exec(code);
       if (msgOpen !== null) {
-        messageStack.push({ name: msgOpen[1], depth: 1 });
+        // An inline message may also close on this line. Its following
+        // siblings must not inherit its path or sensitivity annotations.
+        if (opens > closes) messageStack.push({ name: msgOpen[1], depth: opens - closes });
         pendingSensitive = false;
         continue;
       }
       if (messageStack.length > 0) {
-        const opens = (code.match(/\{/gu) ?? []).length;
-        const closes = (code.match(/\}/gu) ?? []).length;
         const fieldMatch = /^(?:(?:optional|required|repeated)\s+)?(map\s*<[^>]+>|\.?[A-Za-z_][A-Za-z0-9_.]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\d+\s*(?=[\[;])/u.exec(code);
         if (fieldMatch !== null && (hasSensitiveComment || pendingSensitive)) {
           const [, fieldType, fieldName] = fieldMatch;
           const qualifiedMessage = messageStack.map(({ name }) => name).join(".");
-          if (fieldType !== "bytes" && fieldType !== "string") {
+          if (["uint64", "sint64"].includes(fieldType) && /^optional\s+(?:uint64|sint64)\s+[a-z][a-z0-9_]*\s*=\s*[1-9]\d*;$/u.test(code)) {
+            if (!integers.has(qualifiedMessage)) integers.set(qualifiedMessage, new Map());
+            integers.get(qualifiedMessage).set(fieldName, fieldType === "uint64" ? "u64" : "i64");
+          } else if (fieldType !== "bytes" && fieldType !== "string") {
             fail(`${protoSchema} marks non-text field ${qualifiedMessage}.${fieldName} (${fieldType}) as SENSITIVE; non-text sensitive fields cannot silently pass`);
-          }
-          if (!sensitiveByField.has(`${qualifiedMessage}.${fieldName}`)) {
+          } else if (!sensitiveByField.has(`${qualifiedMessage}.${fieldName}`)) {
             fail(`${protoSchema} marks ${qualifiedMessage}.${fieldName} as SENSITIVE but scalarFieldClassifications did not classify it as sensitive`);
           }
           pendingSensitive = false;
@@ -323,7 +330,7 @@ export function createProtobufPolicies({
     if (/\b__reallyme_\w*/u.test(source)) {
       fail(`${generatedRust} contains a legacy hardening shim; regenerate with native Buffa`);
     }
-    if (sensitiveFields.length === 0) {
+    if (sensitiveFields.length === 0 && integers.size === 0) {
       return;
     }
 
@@ -355,7 +362,8 @@ export function createProtobufPolicies({
     const strictJson = booleanOption("deny_unknown_json_fields", false);
     const packageName = /\bpackage\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;/u.exec(protoText)?.[1];
     const qualifyMessage = (name) => (packageName === undefined ? `.${name}` : `.${packageName}.${name}`);
-    const messagePaths = new Set();
+    const integerPaths = new Map([...integers].map(([name, fields]) => [qualifyMessage(name), fields]));
+    const messagePaths = new Set(integerPaths.keys());
     for (const { message, field, kind } of sensitiveFields) {
       const messagePath = qualifyMessage(message);
       const fieldPath = `${messagePath}.${field}`;
@@ -476,7 +484,23 @@ export function createProtobufPolicies({
       }
       const debug = new RegExp(`^impl ::core::fmt::Debug for ${name}\\s*\\{[\\s\\S]*?^\\}`, "mu").exec(source);
       const debugBody = debug === null ? "" : generated.slice(debug.index, debug.index + debug[0].length);
-      const fields = [...debugBody.matchAll(/\.field\s*\(/gu)];
+      const fields = [...debugBody.matchAll(/\.field\s*\(/gu)].filter(({ index }) =>
+        debug[0].startsWith(".field", index));
+      for (const [field, type] of integerPaths.get(path) ?? []) {
+        const storage = new RegExp(`\\bpub\\s+${field}:\\s*::core::option::Option<${type}>,`, "u");
+        const wipe = new RegExp(
+          `^impl ::buffa::sensitive::Zeroize for ${name}\\s*\\{\\s*fn zeroize\\(&mut self\\)\\s*\\{([^{}]*)\\}\\s*\\}`, "mu",
+        ).exec(source)?.[1] ?? "";
+        // Inspect the actual wipe implementation, not a setter that clears
+        // the previous value or a comment containing the same statement.
+        const statements = wipe.split(";").map(line => line.trim()).filter(Boolean);
+        const statement = `::buffa::sensitive::Zeroize::zeroize(&mut self.${field})`;
+        if (!storage.test(message[0]) || !statements.includes(statement) ||
+            statements.some(line => !/^::buffa::sensitive::Zeroize::zeroize\(&mut self\.\w+\)$/u.test(line)) ||
+            !fields.some(({ index }) => debugBody.startsWith(`.field("${field}", &::core::format_args!("[REDACTED]"))`, index))) {
+          fail(`${generatedRust} must store, wipe and redact sensitive integer ${path}.${field}`);
+        }
+      }
       if (fields.length === 0 || fields.some(({ index }) =>
         !/^\.field\(\s*"[A-Za-z_][A-Za-z0-9_]*",\s*&::core::format_args!\("\[REDACTED\]"\),?\s*\)/u
           .test(debugBody.slice(index)),
