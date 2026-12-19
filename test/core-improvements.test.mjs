@@ -439,6 +439,9 @@ let package = Package(
   dependencies: [
     .package(url: "https://github.com/reallyme/crypto.git", exact: "0.5.1"),
     .package(url: "https://github.com/reallyme/codec.git", "0.4.0"..<"0.5.0"),
+    .package(url: "https://github.com/reallyme/csecp256k1", .upToNextMinor(from: "0.1.0")),
+    .package(url: "https://github.com/reallyme/identity", .upToNextMajor(from: "1.0.0")),
+    .package(url: "https://github.com/reallyme/zerozero", .upToNextMinor(from: "0.0.1")),
     .package(url: "https://github.com/reallyme/jose.git", from: "1.2.0"),
     .package(url: "https://github.com/reallyme/cose.git", from: "0.3.0"),
   ]
@@ -461,6 +464,7 @@ let package = Package(
     result.violations.map(({ ecosystem, dependency, requirement }) => [ecosystem, dependency, requirement]),
     [
       ["swift", "reallyme/crypto", "0.5.1"],
+      ["swift", "reallyme/zerozero", "upToNextMinor:0.0.1"],
       ["swift", "reallyme/cose", "0.3.0"],
       ["npm", "@reallyme/crypto", "0.5.1"],
       ["npm", "@reallyme/codec", "=0.4.7"],

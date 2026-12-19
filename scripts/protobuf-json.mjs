@@ -342,11 +342,13 @@ function cryptoBytesJsonPolicy(tokens, lex) {
     deserialize_bytes(deserializer).map(Self)
   }`, secretImpl);
 
-  if (!privWrite || !privRead || !secretWriteOk || !secretRead) return [];
+  const secretSerializeCall = secretWriteBody && find("serializer.serialize_str(text)", secretWriteBody, false);
+  if (!privWrite || !privRead || !secretWriteOk || !secretSerializeCall || !secretRead) return [];
   return [
     privWrite,
     privRead,
-    { start: secretWriteHeader.start, end: secretWriteBody.end + 1 },
+    secretWriteHeader,
+    secretSerializeCall,
     secretRead,
   ];
 }
@@ -411,27 +413,34 @@ function cryptoJwkDeserialize(tokens, lex) {
   const keysImplBody = body(keysImplHeader);
   const keysFn = find("fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {", keysImplBody);
   const keysBody = body(keysFn);
+  const nextKeyDispatch = find("deserializer.deserialize_map(JwkVisitor { expected: None })", nextKeyBody, false);
+  const keysDispatch = find("deserializer.deserialize_any(KeyVisitor)", keysBody, false);
   if (!textImpl ||
       !find("type Value = PublicJwkJsonFields;", jwkVisitor) ||
+      !find("reject_scalar_values!();", jwkVisitor) ||
       !ordered(visitMap,
         "while let Some(Text(name)) = map.next_key::<Text>()? {",
         "if super::is_private_member(&name) { return Err(M::Error::custom(CryptoError::PRIMITIVE_INVALID_PARAMETER)); }",
         "record_member::<M::Error>(&mut seen, name)?;",
         "map.next_value::<Option<Text>>()") ||
       !find("type Value = PublicJwkJsonFields;", nextKeyImpl) ||
+      !nextKeyDispatch || !keysDispatch ||
       !ordered(nextKeyBody,
         "checked_add(1)",
-        "super::Jwks::check_count(next)",
+        "super::Jwks::check_count(next).map_err(D::Error::custom)?;",
         "deserializer.deserialize_map(JwkVisitor { expected: None })") ||
       !ordered(keysBody,
         "type Value = PublicJwksJsonFields;",
+        "reject_scalar_values!();",
         "sequence.next_element_seed(NextKey { count: fields.keys.len(), })?")) return [];
   const ranges = [
     find("Deserialize, Deserializer,", undefined, false),
     textImpl,
-    { start: nextKeyFn.start, end: nextKeyBody.end + 1 },
+    nextKeyFn,
+    nextKeyDispatch,
     keysImplHeader,
-    { start: keysFn.start, end: keysBody.end + 1 },
+    keysFn,
+    keysDispatch,
   ];
   return ranges.every(Boolean) ? ranges : [];
 }
@@ -580,7 +589,14 @@ function guardedViewBindings(tokens, lex, bindings) {
   const decodeWithOptionsHeader = find("pub fn decode_with_options(bytes: Bytes, options: &DecodeOptions) -> Result<Self, DecodeError> {", decodeImpl);
   const decodeWithOptionsBody = body(decodeWithOptionsHeader);
   const admissionBody = body(find("fn admission_options() -> DecodeOptions {"));
+  const countIn = (scope, name) => tokens.slice(scope.start, scope.end).filter((token) => token.value === name).length;
+  const exactLimits = (scope) =>
+    countIn(scope, "with_max_message_size") === 1 &&
+    countIn(scope, "with_recursion_limit") === 1 &&
+    countIn(scope, "reject_unknown_fields") === 1 &&
+    countIn(scope, "allow_unknown_fields") === 0;
   if (!structure || !decodeImpl || !reborrowImpl || !decodeWithOptionsBody || !admissionBody ||
+      !exactLimits(decodeWithOptionsBody) || !exactLimits(admissionBody) ||
       !ordered(decodeWithOptionsBody,
         "options.max_message_size().min(MAX_CRYPTO_PROTO_MESSAGE_BYTES)",
         ".with_max_message_size(limit)",

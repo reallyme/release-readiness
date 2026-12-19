@@ -137,10 +137,36 @@ function npmFindings(path, manifest, findings) {
   }
 }
 
+function swiftPackageCalls(scrubbed) {
+  const calls = [];
+  const pattern = /\.package\s*\(/gu;
+  for (const match of scrubbed.matchAll(pattern)) {
+    const start = match.index + match[0].length;
+    let depth = 1;
+    let inString = false;
+    let cursor = start;
+    while (cursor < scrubbed.length && depth > 0) {
+      const ch = scrubbed[cursor];
+      if (inString) {
+        if (ch === "\\") cursor++;
+        else if (ch === '"') inString = false;
+      } else if (ch === '"') {
+        inString = true;
+      } else if (ch === "(") {
+        depth++;
+      } else if (ch === ")") {
+        depth--;
+      }
+      cursor++;
+    }
+    if (depth === 0) calls.push(scrubbed.slice(start, cursor - 1));
+  }
+  return calls;
+}
+
 function swiftReallyMeFindings(path, source, findings) {
   const scrubbed = scrubSlashCommentsPreservingStrings(source);
-  for (const match of scrubbed.matchAll(/\.package\s*\(([^)]*)\)/gu)) {
-    const body = match[1];
+  for (const body of swiftPackageCalls(scrubbed)) {
     const urlMatch = /url\s*:\s*"https:\/\/github\.com\/(reallyme\/[A-Za-z0-9_.-]+?)(?:\.git)?"/iu.exec(body);
     if (urlMatch === null) continue;
     const dependency = urlMatch[1].toLowerCase();
@@ -148,12 +174,22 @@ function swiftReallyMeFindings(path, source, findings) {
     if (rangeMatch !== null && stable(rangeMatch[1]) && upperBound(rangeMatch[1]) === rangeMatch[2]) {
       continue;
     }
-    const fromMatch = /\bfrom\s*:\s*"([^"]+)"/u.exec(body);
-    if (fromMatch !== null && stable(fromMatch[1]) && !fromMatch[1].startsWith("0.")) {
+    const minorMatch = /\.upToNextMinor\s*\(\s*from\s*:\s*"([^"]+)"\s*\)/u.exec(body);
+    if (minorMatch !== null && stable(minorMatch[1])) {
+      const [major, minor] = minorMatch[1].split(".").map(BigInt);
+      if (major === 0n && minor > 0n) continue;
+    }
+    const majorMatch = /\.upToNextMajor\s*\(\s*from\s*:\s*"([^"]+)"\s*\)/u.exec(body);
+    if (majorMatch !== null && stable(majorMatch[1]) && !majorMatch[1].startsWith("0.")) {
       continue;
     }
-    const reqMatch = /\b(?:exact|revision|branch|from)\s*:\s*"([^"]+)"|"([^"]+)"\s*\.\.[.<]\s*"([^"]+)"/u.exec(body);
-    const requirement = reqMatch === null ? "unbounded" : (reqMatch[1] ?? `${reqMatch[2]}..${reqMatch[3]}`);
+    const fromMatch = /\bfrom\s*:\s*"([^"]+)"/u.exec(body);
+    if (minorMatch === null && majorMatch === null &&
+        fromMatch !== null && stable(fromMatch[1]) && !fromMatch[1].startsWith("0.")) {
+      continue;
+    }
+    const reqMatch = /\.(upToNext(?:Minor|Major))\s*\(\s*from\s*:\s*"([^"]+)"\s*\)|\b(?:exact|revision|branch|from)\s*:\s*"([^"]+)"|"([^"]+)"\s*\.\.[.<]\s*"([^"]+)"/u.exec(body);
+    const requirement = reqMatch === null ? "unbounded" : (reqMatch[1] ? `${reqMatch[1]}:${reqMatch[2]}` : (reqMatch[3] ?? `${reqMatch[4]}..${reqMatch[5]}`));
     findings.push({
       ecosystem: "swift",
       manifest: path,

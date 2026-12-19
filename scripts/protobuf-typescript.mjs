@@ -638,9 +638,47 @@ const cryptoHelperSpecs = [
   },
 ];
 
-function reExportsCryptoModule(otherPath, otherTokens, { noExt, stem }) {
+function matchesCryptoModuleSpecifier(otherDir, literal, { noExt, stem }) {
+  const decoded = decodeReference(literal);
+  const normalized = decoded.replace(/[?#].*$/u, "").replace(/\.[cm]?[jt]s$/iu, "");
+  if (normalized.startsWith(".")) return posix.join(otherDir, normalized) === noExt;
+  return !normalized.endsWith("/gen/" + stem) &&
+    (normalized === noExt || normalized.endsWith("/" + noExt) ||
+      (normalized.startsWith("@reallyme/crypto/") && normalized.endsWith("/" + stem)));
+}
+
+function reExportsCryptoModule(otherPath, otherTokens, info) {
   const otherDir = posix.dirname(otherPath);
+  const importedNames = new Set();
   for (let i = 0; i < otherTokens.length; i++) {
+    if (otherTokens[i].value === "import") {
+      let j = i + 1;
+      if (otherTokens[j]?.value === "type") j++;
+      const locals = [];
+      let inBraces = false;
+      let specifier;
+      while (j < otherTokens.length && otherTokens[j].value !== ";") {
+        const value = otherTokens[j].value;
+        if (value === "from" && otherTokens[j + 1]?.literal) {
+          specifier = otherTokens[j + 1].literal;
+          break;
+        }
+        if (value === "{") inBraces = true;
+        else if (value === "}") inBraces = false;
+        else if (value === "as" && /^[A-Za-z_$][\w$]*$/u.test(otherTokens[j + 1]?.value ?? "")) {
+          if (locals.length > 0) locals.pop();
+          locals.push(otherTokens[j + 1].value);
+          j++;
+        } else if (value !== "*" && value !== "," && value !== "type" &&
+            /^[A-Za-z_$][\w$]*$/u.test(value)) {
+          locals.push(value);
+        }
+        j++;
+      }
+      if (specifier && matchesCryptoModuleSpecifier(otherDir, specifier, info)) {
+        for (const name of locals) importedNames.add(name);
+      }
+    }
     if (otherTokens[i].value !== "export") continue;
     let j = i + 1;
     let depth = 0;
@@ -650,16 +688,44 @@ function reExportsCryptoModule(otherPath, otherTokens, { noExt, stem }) {
       else if ([")", "]", "}"].includes(value)) depth--;
       else if (depth === 0 && value === ";") break;
       if (depth === 0 && value === "from" && otherTokens[j + 1]?.literal) {
-        const decoded = decodeReference(otherTokens[j + 1].literal);
-        const normalized = decoded.replace(/[?#].*$/u, "").replace(/\.[cm]?[jt]s$/iu, "");
-        if (normalized.startsWith(".")) {
-          if (posix.join(otherDir, normalized) === noExt) return true;
-        } else if (!normalized.endsWith("/gen/" + stem) &&
-            (normalized === noExt || normalized.endsWith("/" + noExt) || normalized.endsWith("/" + stem))) {
-          return true;
-        }
+        if (matchesCryptoModuleSpecifier(otherDir, otherTokens[j + 1].literal, info)) return true;
       }
       j++;
+    }
+  }
+  if (importedNames.size === 0) return false;
+  // Detect indirect re-exports of imported helper bindings (`export { foo }`,
+  // `export default foo`, `export const x = foo;`, or `const alias = foo; export { alias }`).
+  const aliases = new Set(importedNames);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let i = 0; i < otherTokens.length; i++) {
+      if (["const", "let", "var"].includes(otherTokens[i].value) &&
+          /^[A-Za-z_$][\w$]*$/u.test(otherTokens[i + 1]?.value ?? "") &&
+          otherTokens[i + 2]?.value === "=" &&
+          aliases.has(otherTokens[i + 3]?.value) &&
+          otherTokens[i + 4]?.value === ";") {
+        if (!aliases.has(otherTokens[i + 1].value)) {
+          aliases.add(otherTokens[i + 1].value);
+          changed = true;
+        }
+      }
+    }
+  }
+  for (let i = 0; i < otherTokens.length; i++) {
+    if (otherTokens[i].value !== "export") continue;
+    const next = otherTokens[i + 1]?.value;
+    if (next === "default" && aliases.has(otherTokens[i + 2]?.value)) return true;
+    if (next === "{") {
+      for (let j = i + 2; j < otherTokens.length && otherTokens[j].value !== "}"; j++) {
+        if (aliases.has(otherTokens[j].value)) return true;
+      }
+    }
+    if (next === "const" && otherTokens[i + 3]?.value === "=" &&
+        aliases.has(otherTokens[i + 4]?.value) &&
+        [";", "as"].includes(otherTokens[i + 5]?.value)) {
+      return true;
     }
   }
   return false;
@@ -781,15 +847,45 @@ export function privateCryptoHelperExport(tokens, i, entry, operations) {
       const nameIndex = next === "function" ? i + 2 : i + 3;
       const name = tokens[nameIndex]?.value;
       if (!/^[A-Za-z_$][\w$]*$/u.test(name ?? "") || operations.has(name.replaceAll("_", "").toLowerCase())) return false;
-      const afterName = tokens[nameIndex + 1]?.value;
-      return afterName === "(" || afterName === "<";
+      let cursor = nameIndex + 1;
+      if (tokens[cursor]?.value === "<") {
+        let angle = 1;
+        cursor++;
+        while (cursor < tokens.length && angle > 0) {
+          if (tokens[cursor].value === "<") angle++;
+          else if (tokens[cursor].value === ">") angle--;
+          cursor++;
+        }
+        if (angle !== 0) return false;
+      }
+      if (tokens[cursor]?.value !== "(") return false;
+      let paren = 1;
+      cursor++;
+      while (cursor < tokens.length && paren > 0) {
+        if (tokens[cursor].value === "(") paren++;
+        else if (tokens[cursor].value === ")") paren--;
+        cursor++;
+      }
+      if (paren !== 0) return false;
+      // Require an actual function body `{` (reject ambient/overload declarations without body).
+      let depth = 0;
+      while (cursor < tokens.length) {
+        const value = tokens[cursor].value;
+        if (depth === 0 && value === "{") return true;
+        if (depth === 0 && (value === ";" || value === "export")) return false;
+        if (["(", "[", "<"].includes(value)) depth++;
+        else if ([")", "]", ">"].includes(value) && tokens[cursor - 1]?.value !== "=") depth--;
+        cursor++;
+      }
+      return false;
     }
     if (next === "const") {
       const name = tokens[i + 2]?.value;
       if (!/^[A-Za-z_$][\w$]*$/u.test(name ?? "") || operations.has(name.replaceAll("_", "").toLowerCase())) return false;
       let depth = 0;
       let angleDepth = 0;
-      let sawAssign = false;
+      let assignIndex = -1;
+      let sawArrow = false;
       for (let j = i + 3; j < tokens.length; j++) {
         const value = tokens[j].value;
         if (["(", "[", "{"].includes(value)) depth++;
@@ -799,8 +895,29 @@ export function privateCryptoHelperExport(tokens, i, entry, operations) {
         if (depth < 0) return false;
         if (depth !== 0 || angleDepth !== 0) continue;
         if (value === "," || value === "export") return false;
-        if (value === "=") sawAssign = true;
-        if (value === ";") return sawAssign;
+        if (value === "=" && tokens[j + 1]?.value === ">") {
+          if (assignIndex >= 0) sawArrow = true;
+          j++;
+          continue;
+        }
+        if (value === "=" && assignIndex < 0) {
+          assignIndex = j;
+          continue;
+        }
+        if (value === ";") {
+          if (assignIndex < 0) return false;
+          if (sawArrow) return true;
+          // Allow Object.freeze(<obj>) or { ... } as const (reject bare aliases or scalar constants).
+          const rhsStart = assignIndex + 1;
+          if (tokens[rhsStart]?.value === "Object" && tokens[rhsStart + 1]?.value === "." &&
+              tokens[rhsStart + 2]?.value === "freeze" && tokens[j - 1]?.value === ")") {
+            return true;
+          }
+          if (tokens[rhsStart]?.value === "{" && tokens[j - 2]?.value === "as" && tokens[j - 1]?.value === "const") {
+            return true;
+          }
+          return false;
+        }
       }
       return false;
     }
