@@ -236,15 +236,21 @@ export function reviewDependencyVersions(dependencies, latest, exceptions, { rel
       if (dependency.kind === "swift" && (!(release.revisions instanceof Map) || release.revisions.get(dependency.current) !== dependency.revision)) {
         reject("SWIFT_RELEASE_REVISION_MISMATCH", dependency.path);
       }
-      const { compatible, nextMinor, nextMajor } = selectSecondaryUpdates(dependency.current, release.stable);
+      const { constraints, ...reported } = dependency;
+      const { compatible, constrained, nextMinor, nextMajor } = selectSecondaryUpdates(
+        dependency.current, release.stable, constraints,
+      );
+      if (constrained !== null && constrained !== compatible) {
+        observations.push({ ...reported, latest: constrained, classification: "parent-constrained-update" });
+      }
       if (nextMinor !== null) {
-        observations.push({ ...dependency, latest: nextMinor, classification: "pre-1.0-minor-upgrade" });
+        observations.push({ ...reported, latest: nextMinor, classification: "pre-1.0-minor-upgrade" });
       }
       if (nextMajor !== null) {
-        observations.push({ ...dependency, latest: nextMajor, classification: "major-upgrade" });
+        observations.push({ ...reported, latest: nextMajor, classification: "major-upgrade" });
       }
       if (compatible === dependency.current) continue;
-      const issue = { ...dependency, latest: compatible, classification: "compatible-lockfile-update" };
+      const issue = { ...reported, latest: compatible, classification: "compatible-lockfile-update" };
       const hold = exceptions.find((entry) => policyKeys.slice(0, 5).every((key) => entry[key] === issue[key]));
       if (hold !== undefined) { used.add(hold); held.push({ ...issue, reason: hold.reason, expires: hold.expires }); }
       else if (releaseEcosystem === undefined || releaseEcosystem === dependency.kind) updates.push(issue);

@@ -58,6 +58,39 @@ function validateNpmRegistryEntry(entry, name, path) {
   }
 }
 
+function resolveNpmTargetKey(packages, ownerKey, depName) {
+  let prefix = ownerKey;
+  while (true) {
+    const candidate = prefix === "" ? `node_modules/${depName}` : `${prefix}/node_modules/${depName}`;
+    if (Object.hasOwn(packages, candidate)) return candidate;
+    if (prefix === "") return undefined;
+    const marker = prefix.lastIndexOf("/node_modules/");
+    prefix = marker < 0 ? "" : prefix.slice(0, marker);
+  }
+}
+
+function collectNpmParentConstraints(packages) {
+  const constraints = new Map();
+  for (const [ownerKey, owner] of Object.entries(packages)) {
+    if (!record(owner)) continue;
+    const sections = ownerKey === "" ? dependencySections : ["dependencies", "optionalDependencies", "peerDependencies"];
+    for (const section of sections) {
+      const map = owner[section];
+      if (!record(map)) continue;
+      for (const [depName, rawRange] of Object.entries(map)) {
+        if (typeof rawRange !== "string") continue;
+        const targetKey = resolveNpmTargetKey(packages, ownerKey, depName);
+        if (!targetKey) continue;
+        const cleaned = rawRange.replace(/^workspace:/u, "").replace(/^npm:(?:@[^@]+\/)?[^@]+@/u, "").trim();
+        if (!cleaned) continue;
+        if (!constraints.has(targetKey)) constraints.set(targetKey, new Set());
+        constraints.get(targetKey).add(cleaned);
+      }
+    }
+  }
+  return constraints;
+}
+
 function auditNpmLocks(context, trackedFiles, paths, root, run, dependencies) {
   const directories = new Set();
   for (const path of paths) {
@@ -73,6 +106,7 @@ function auditNpmLocks(context, trackedFiles, paths, root, run, dependencies) {
     const lock = context.readJson(path);
     if (!record(lock) || ![2, 3].includes(lock.lockfileVersion) ||
         !record(lock.packages) || !record(lock.packages[""]) || !record(pkg)) reject("INVALID_NPM_LOCKFILE", path);
+    const parentConstraints = collectNpmParentConstraints(lock.packages);
     for (const [key, entry] of Object.entries(lock.packages)) {
       if (key === "") continue;
       if (!record(entry) || (entry.link !== undefined && typeof entry.link !== "boolean")) reject("INVALID_NPM_LOCKFILE", path);
@@ -81,7 +115,11 @@ function auditNpmLocks(context, trackedFiles, paths, root, run, dependencies) {
       const name = entry.name ?? module;
       if (typeof name !== "string" || !npmPackageName.test(name)) reject("INVALID_NPM_LOCKFILE", path);
       if (firstParty.npm(name)) validateNpmRegistryEntry(entry, name, path);
-      addRelease(dependencies, { kind: "npm", path, name, current: entry.version });
+      const ranges = [...(parentConstraints.get(key) ?? [])].sort();
+      addRelease(dependencies, {
+        kind: "npm", path, name, current: entry.version,
+        ...(ranges.length > 0 ? { constraints: { kind: "npm", ranges } } : {}),
+      });
     }
     // A stale root manifest can change a dependency without changing the graph
     // handed to npm audit. Verify both agree even when the advisory report is clean.
@@ -123,7 +161,64 @@ function localMavenPublications(context, trackedFiles) {
   return publications;
 }
 
-function inventoryGradle(text, path, dependencies, queries, publications) {
+function isBoundedGradleConstraint(version) {
+  return version.endsWith("!!") || /^[[(].*[\])]$/.test(version) || /\.\+$/u.test(version);
+}
+
+function collectGradleParentConstraints(context, trackedFiles, lockPath) {
+  const constraints = new Map();
+  const add = (coord, range) => {
+    if (!mavenPackageName.test(coord) || !isBoundedGradleConstraint(range)) return;
+    if (!constraints.has(coord)) constraints.set(coord, new Set());
+    constraints.get(coord).add(range);
+  };
+  const lockDir = lockPath.includes("/dependency-locks/")
+    ? posix.dirname(posix.dirname(posix.dirname(lockPath)))
+    : posix.dirname(lockPath);
+  const inScope = (p) => lockDir === "." ? !p.includes("/") || p.startsWith("gradle/") : (p === lockDir || p.startsWith(`${lockDir}/`));
+
+  for (const path of trackedFiles) {
+    if (!inScope(path)) continue;
+    if (/(?:^|\/)build\.gradle(?:\.kts)?$/u.test(path)) {
+      const text = context.readText(path);
+      for (const match of text.matchAll(/["']([A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+):([^"'\r\n$]+)["']/gu)) {
+        add(match[1], match[2].trim());
+      }
+      for (const match of text.matchAll(/["']([A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+)["']\s*\)\s*\{\s*version\s*\{\s*strictly\s*\(\s*["']([^"'\r\n$]+)["']\s*\)/gu)) {
+        const version = match[2].trim();
+        add(match[1], isBoundedGradleConstraint(version) ? version : `${version}!!`);
+      }
+    } else if (/(?:^|\/)libs\.versions\.toml$/u.test(path)) {
+      const text = context.readText(path);
+      const versions = new Map();
+      let section = "";
+      for (const rawLine of text.split(/\r?\n/u)) {
+        const line = rawLine.replace(/#.*$/u, "").trim();
+        if (!line) continue;
+        if (line.startsWith("[")) { section = line; continue; }
+        if (section === "[versions]") {
+          const simple = /^([A-Za-z0-9_.-]+)\s*=\s*"([^"]+)"$/u.exec(line);
+          if (simple) versions.set(simple[1], simple[2]);
+          const strict = /^([A-Za-z0-9_.-]+)\s*=\s*\{[^}]*\bstrictly\s*=\s*"([^"]+)"/u.exec(line);
+          if (strict) versions.set(strict[1], isBoundedGradleConstraint(strict[2]) ? strict[2] : `${strict[2]}!!`);
+        } else if (section === "[libraries]") {
+          const mod = /\bmodule\s*=\s*"([A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+)"/u.exec(line)?.[1];
+          const grp = /\bgroup\s*=\s*"([A-Za-z0-9_.-]+)"/u.exec(line)?.[1];
+          const nm = /\bname\s*=\s*"([A-Za-z0-9_.-]+)"/u.exec(line)?.[1];
+          const coord = mod ?? (grp && nm ? `${grp}:${nm}` : undefined);
+          if (!coord) continue;
+          const ref = /\bversion\.ref\s*=\s*"([^"]+)"/u.exec(line)?.[1];
+          const direct = /\bversion\s*=\s*"([^"]+)"/u.exec(line)?.[1];
+          const version = ref ? versions.get(ref) : direct;
+          if (version) add(coord, version);
+        }
+      }
+    }
+  }
+  return constraints;
+}
+
+function inventoryGradle(text, path, dependencies, queries, publications, parentConstraints = new Map()) {
   const seen = new Set();
   const legacy = path.includes("/dependency-locks/");
   for (const line of text.split(/\r?\n/u)) {
@@ -142,7 +237,13 @@ function inventoryGradle(text, path, dependencies, queries, publications) {
     seen.add(coordinate);
     // The consumer smoke test can lock an artifact built from this candidate
     // before publication. Its upstream dependencies still use Central's graph.
-    if (!publications.has(coordinate)) addRelease(dependencies, { kind: "maven", path, name, current });
+    const ranges = [...(parentConstraints.get(name) ?? [])].sort();
+    if (!publications.has(coordinate)) {
+      addRelease(dependencies, {
+        kind: "maven", path, name, current,
+        ...(ranges.length > 0 ? { constraints: { kind: "maven", ranges } } : {}),
+      });
+    }
     queries.push({ path, query: { package: { ecosystem: "Maven", name }, version: current } });
   }
 }
@@ -347,7 +448,9 @@ export async function secondaryInventory(context, trackedFiles, root, run, fetch
   checkResolutionCoverage(context, trackedFiles, npm, gradle, scanner);
   auditNpmLocks(context, trackedFiles, npm, root, run, dependencies);
   const publications = gradle.length === 0 ? new Set() : localMavenPublications(context, trackedFiles);
-  for (const path of gradle) inventoryGradle(context.readText(path), path, dependencies, queries, publications);
+  for (const path of gradle) {
+    inventoryGradle(context.readText(path), path, dependencies, queries, publications, collectGradleParentConstraints(context, trackedFiles, path));
+  }
   for (const path of swift) inventorySwift(context.readJson(path), path, dependencies, queries);
   for (const path of go) inventoryGo(context.readText(path), path, dependencies, queries);
   for (const path of nuget) inventoryNuget(context.readJson(path), path, dependencies, queries);

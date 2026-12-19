@@ -35,12 +35,148 @@ export const record = (value) => value !== null && typeof value === "object" && 
 export const validStableVersion = (value) => typeof value === "string" && value.length <= 256 &&
   !/[\r\n]/u.test(value) && stableVersion.test(value);
 
-export function selectSecondaryUpdates(current, releases) {
+function parsePartialSemver(text) {
+  const match = /^v?(\d+)(?:\.(\d+|x|X|\*)(?:\.(\d+|x|X|\*))?)?$/u.exec(text.trim());
+  if (!match) return null;
+  const major = BigInt(match[1]);
+  const minor = match[2] === undefined || /^[xX*]$/u.test(match[2]) ? null : BigInt(match[2]);
+  const patch = match[3] === undefined || /^[xX*]$/u.test(match[3]) ? null : BigInt(match[3]);
+  return { major, minor, patch };
+}
+
+function compareToTuple(version, major, minor, patch) {
+  const [, vMaj, vMin, vPat] = stableVersion.exec(version);
+  const a = [BigInt(vMaj), BigInt(vMin), BigInt(vPat)];
+  const b = [major, minor, patch];
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+function satisfiesNpmComparator(version, token) {
+  const trimmed = token.trim();
+  if (!trimmed || trimmed === "*" || trimmed === "x" || trimmed === "X") return true;
+  if (trimmed.startsWith("^")) {
+    const p = parsePartialSemver(trimmed.slice(1));
+    if (!p) return true;
+    const min = [p.major, p.minor ?? 0n, p.patch ?? 0n];
+    if (compareToTuple(version, min[0], min[1], min[2]) < 0) return false;
+    if (p.major > 0n) return compareToTuple(version, p.major + 1n, 0n, 0n) < 0;
+    if (p.minor === null) return compareToTuple(version, 1n, 0n, 0n) < 0;
+    if (p.minor > 0n) return compareToTuple(version, 0n, p.minor + 1n, 0n) < 0;
+    if (p.patch === null) return compareToTuple(version, 0n, 1n, 0n) < 0;
+    return compareToTuple(version, 0n, 0n, p.patch + 1n) < 0;
+  }
+  if (trimmed.startsWith("~")) {
+    const p = parsePartialSemver(trimmed.slice(1));
+    if (!p) return true;
+    const min = [p.major, p.minor ?? 0n, p.patch ?? 0n];
+    if (compareToTuple(version, min[0], min[1], min[2]) < 0) return false;
+    if (p.minor === null) return compareToTuple(version, p.major + 1n, 0n, 0n) < 0;
+    return compareToTuple(version, p.major, p.minor + 1n, 0n) < 0;
+  }
+  const opMatch = /^(>=|<=|>|<|=)(.+)$/u.exec(trimmed);
+  if (opMatch) {
+    const [, op, rest] = opMatch;
+    const p = parsePartialSemver(rest);
+    if (!p) return true;
+    if (op === ">=") return compareToTuple(version, p.major, p.minor ?? 0n, p.patch ?? 0n) >= 0;
+    if (op === "<") return compareToTuple(version, p.major, p.minor ?? 0n, p.patch ?? 0n) < 0;
+    if (op === ">") {
+      if (p.minor === null) return compareToTuple(version, p.major + 1n, 0n, 0n) >= 0;
+      if (p.patch === null) return compareToTuple(version, p.major, p.minor + 1n, 0n) >= 0;
+      return compareToTuple(version, p.major, p.minor, p.patch) > 0;
+    }
+    if (op === "<=") {
+      if (p.minor === null) return compareToTuple(version, p.major + 1n, 0n, 0n) < 0;
+      if (p.patch === null) return compareToTuple(version, p.major, p.minor + 1n, 0n) < 0;
+      return compareToTuple(version, p.major, p.minor, p.patch) <= 0;
+    }
+    if (op === "=") {
+      if (p.minor === null) return compareToTuple(version, p.major, 0n, 0n) >= 0 && compareToTuple(version, p.major + 1n, 0n, 0n) < 0;
+      if (p.patch === null) return compareToTuple(version, p.major, p.minor, 0n) >= 0 && compareToTuple(version, p.major, p.minor + 1n, 0n) < 0;
+      return compareToTuple(version, p.major, p.minor, p.patch) === 0;
+    }
+  }
+  const p = parsePartialSemver(trimmed);
+  if (!p) return true;
+  if (p.minor === null) return compareToTuple(version, p.major, 0n, 0n) >= 0 && compareToTuple(version, p.major + 1n, 0n, 0n) < 0;
+  if (p.patch === null) return compareToTuple(version, p.major, p.minor, 0n) >= 0 && compareToTuple(version, p.major, p.minor + 1n, 0n) < 0;
+  return compareToTuple(version, p.major, p.minor, p.patch) === 0;
+}
+
+export function satisfiesNpmRange(version, range) {
+  if (!validStableVersion(version) || typeof range !== "string") return true;
+  const trimmed = range.trim();
+  if (!trimmed || trimmed === "*" || trimmed === "latest") return true;
+  return trimmed.split("||").some((branch) => {
+    const part = branch.trim();
+    if (!part) return false;
+    const hyphen = /^(\S+)\s+-\s+(\S+)$/u.exec(part);
+    if (hyphen) {
+      return satisfiesNpmComparator(version, `>=${hyphen[1]}`) && satisfiesNpmComparator(version, `<=${hyphen[2]}`);
+    }
+    const normalized = part.replace(/([<>]=?|=|\^|~)\s+/gu, "$1");
+    return normalized.split(/\s+/u).every((token) => satisfiesNpmComparator(version, token));
+  });
+}
+
+export function satisfiesGradleConstraint(version, constraint) {
+  if (!validStableVersion(version) || typeof constraint !== "string") return true;
+  const trimmed = constraint.trim();
+  if (!trimmed) return true;
+  if (trimmed.endsWith("!!")) {
+    const exact = trimmed.slice(0, -2).trim();
+    return validStableVersion(exact) ? compareVersions(version, exact) === 0 : true;
+  }
+  const exactBracket = /^\[([^,\]]+)\]$/u.exec(trimmed);
+  if (exactBracket) {
+    return validStableVersion(exactBracket[1].trim()) ? compareVersions(version, exactBracket[1].trim()) === 0 : true;
+  }
+  const interval = /^([[(])([^,]*),([^,\]()]+)([\])])$/u.exec(trimmed);
+  if (interval) {
+    const [, open, low, high, close] = interval;
+    const lowStr = low.trim();
+    const highStr = high.trim();
+    if (lowStr && validStableVersion(lowStr)) {
+      const cmp = compareVersions(version, lowStr);
+      if (open === "[" ? cmp < 0 : cmp <= 0) return false;
+    }
+    if (highStr && validStableVersion(highStr)) {
+      const cmp = compareVersions(version, highStr);
+      if (close === "]" ? cmp > 0 : cmp >= 0) return false;
+    }
+    return true;
+  }
+  const prefix = /^(\d+)\.(\d+)\.\+$/u.exec(trimmed);
+  if (prefix) {
+    const maj = BigInt(prefix[1]);
+    const min = BigInt(prefix[2]);
+    return compareToTuple(version, maj, min, 0n) >= 0 && compareToTuple(version, maj, min + 1n, 0n) < 0;
+  }
+  const majorPrefix = /^(\d+)\.\+$/u.exec(trimmed);
+  if (majorPrefix) {
+    const maj = BigInt(majorPrefix[1]);
+    return compareToTuple(version, maj, 0n, 0n) >= 0 && compareToTuple(version, maj + 1n, 0n, 0n) < 0;
+  }
+  return true;
+}
+
+export function selectSecondaryUpdates(current, releases, constraints = null) {
   if (!validStableVersion(current) || !Array.isArray(releases)) reject("INVALID_RELEASE_INVENTORY");
   const [, currentMajor, currentMinor, currentPatch] = stableVersion.exec(current);
   const currentMajorNumber = BigInt(currentMajor);
   const currentMinorNumber = BigInt(currentMinor);
+  const checkConstraint = constraints?.kind === "npm" ? satisfiesNpmRange
+    : constraints?.kind === "maven" ? satisfiesGradleConstraint
+    : null;
+  const ranges = Array.isArray(constraints?.ranges) && constraints.ranges.length > 0 ? constraints.ranges : null;
+  const allowedByParents = (version) => !checkConstraint || !ranges ||
+    ranges.every((range) => checkConstraint(version, range));
+
   let compatible = current;
+  let constrained = null;
   let nextMinor = null;
   let nextMinorNumber = null;
   let nextMajor = null;
@@ -56,7 +192,12 @@ export function selectSecondaryUpdates(current, releases) {
     }
     const sameLine = major !== "0" || (minor === currentMinor && (minor !== "0" || patch === currentPatch));
     if (sameLine) {
-      if (compareVersions(version, compatible) > 0) compatible = version;
+      if (allowedByParents(version)) {
+        if (compareVersions(version, compatible) > 0) compatible = version;
+      } else if (compareVersions(version, current) > 0 &&
+          (constrained === null || compareVersions(version, constrained) > 0)) {
+        constrained = version;
+      }
       continue;
     }
     // Show the nearest migration separately so newer minor or major releases
@@ -69,7 +210,7 @@ export function selectSecondaryUpdates(current, releases) {
       nextMinorNumber = minorNumber;
     }
   }
-  return { compatible, nextMinor, nextMajor };
+  return { compatible, constrained, nextMinor, nextMajor };
 }
 
 export async function readDependencyResponse(request, url, options, operation) {

@@ -377,3 +377,60 @@ test("case-distinct Maven coordinates cannot share a cached registry response", 
     "https://repo.maven.apache.org/maven2/AndroidX/lib/maven-metadata.xml",
   ]);
 });
+
+test("npm and Gradle parent requirements bound compatible updates instead of blocking on unreachable same-major releases", async () => {
+  const files = new Map([
+    ["packages/ts/package.json", JSON.stringify({ dependencies: { parent: "^1.0.0" } })],
+    [npmPath, JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        "": { dependencies: { parent: "^1.0.0" } },
+        "node_modules/parent": {
+          version: "1.0.0",
+          dependencies: { "tilde-dep": "~1.2.3", "exact-dep": "2.1.0" },
+        },
+        "node_modules/tilde-dep": { version: "1.2.3" },
+        "node_modules/exact-dep": { version: "2.1.0" },
+      },
+    })],
+    ["packages/kotlin/build.gradle.kts", `dependencies {
+      implementation("org.example:ranged:[3.6.0,3.7.0)")
+      implementation("org.example:strict:1.4.0!!")
+    }`],
+    [jvmPath, "org.example:ranged:3.6.2=runtimeClasspath\norg.example:strict:1.4.0=runtimeClasspath\nempty=\n"],
+  ]);
+  const context = { readText: (p) => files.get(p), readJson: (p) => JSON.parse(files.get(p)) };
+  const run = () => ({ stdout: JSON.stringify(auditReport) });
+  const fetchAdvisories = async (_url, opts) =>
+    Response.json({ results: JSON.parse(opts.body).queries.map(() => ({})) });
+  const lookup = async (kind, name) => {
+    const table = {
+      "npm:parent": ["1.0.0"],
+      "npm:tilde-dep": ["1.2.3", "1.2.9", "1.5.0"],
+      "npm:exact-dep": ["2.1.0", "2.4.0"],
+      "maven:org.example:ranged": ["3.6.2", "3.6.5", "3.8.0"],
+      "maven:org.example:strict": ["1.4.0", "1.9.0"],
+    };
+    const stable = table[`${kind}:${name.toLowerCase()}`];
+    assert(stable, `${kind}:${name}`);
+    return { stable, published: stable };
+  };
+  const result = await checkDependencyMaintenance({
+    context, trackedFiles: new Set(files.keys()), root: process.cwd(), run, fetchAdvisories, lookup,
+  });
+  // Only versions permitted by parent constraints become blocking compatible-lockfile-updates.
+  assert.deepEqual(result.updates.map(({ kind, name, latest }) => [kind, name, latest]), [
+    ["npm", "tilde-dep", "1.2.9"],
+    ["maven", "org.example:ranged", "3.6.5"],
+  ]);
+  // Higher same-major versions blocked by parent constraints are reported as observations.
+  assert.deepEqual(
+    result.observations.map(({ classification, kind, name, latest }) => [classification, kind, name, latest]),
+    [
+      ["parent-constrained-update", "npm", "tilde-dep", "1.5.0"],
+      ["parent-constrained-update", "npm", "exact-dep", "2.4.0"],
+      ["parent-constrained-update", "maven", "org.example:ranged", "3.8.0"],
+      ["parent-constrained-update", "maven", "org.example:strict", "1.9.0"],
+    ],
+  );
+});

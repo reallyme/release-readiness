@@ -335,6 +335,7 @@ function runConsumerChecker(standardCiPaths) {
     repositoryContext.run(process.execPath, ["scripts/generate-contract-values.mjs", "--check"]);
   }
   if (args.includes("--generated-freshness") && trackedFiles.has(coseInventory)) {
+    repositoryContext.requireTracked("scripts/generate_cose_contract.mjs");
     repositoryContext.run(process.execPath, ["scripts/generate_cose_contract.mjs", "--check"]);
   }
   const requiredSourcePolicies = new Set();
