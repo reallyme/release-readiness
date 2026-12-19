@@ -189,6 +189,7 @@ export function coseRustBindings(files, generated, readText, lex, reject) {
       bindings.set(path, new Set([index]));
     }
   }
+  bindOwners(source, unique, bindings, lex, readText);
   return bindings;
 }
 
@@ -417,4 +418,98 @@ function bindSignatures(source, files, readText, unique, matches, bindings, lex)
     bindings.set(path, indices);
   }
   return true;
+}
+
+// Capability owners have no public storage. Check the specific backing value
+// and its cleanup contract, rather than exempting declarations by name.
+function bindOwners(source, unique, bindings, lex, readText) {
+  if (source.includes("/*")) return;
+  const metadata = new Set(source.split("\n"));
+  const declared = (kind, file, name) => metadata.has("// Rust " + kind + ": " + file + ".rs#" + name);
+  function bind(file, name, declaration, evidence) {
+    const path = crateRoot + file + ".rs";
+    if (!declared("view", file, name) || evidence.some(item => unique(path, item) === undefined)) return;
+    const start = unique(path, declaration);
+    if (start === undefined) return;
+    const indices = bindings.get(path) ?? new Set();
+    for (const [offset, token] of lex(declaration).entries()) {
+      if (token.value === "pub" || token.value === "struct") indices.add(start + offset);
+    }
+    bindings.set(path, indices);
+  }
+  for (const [file, name, fields, extra] of [
+    ["containers/agreement_key", "AgreementKey", "pub(super) received: InspectedPeerKey, pub(super) normalized: Zeroizing<Vec<u8>>,", "use zeroize::{ZeroizeOnDrop, Zeroizing};"],
+    ["containers/peer_key", "ValidatedPeerKey", "key: InspectedPeerKey,", "use zeroize::ZeroizeOnDrop;"],
+    ["containers/provider", "CryptoVerificationKey", "suite: SignatureSuite, context: Zeroizing<[u8; 32]>, verifier: Iso18013CryptoVerifier,", "use zeroize::{ZeroizeOnDrop, Zeroizing};"],
+    ["iso18013/provider", "Iso18013CryptoVerifier", "suite: Iso18013SignatureSuite, public_key: Zeroizing<Vec<u8>>,", "use zeroize::{ZeroizeOnDrop, Zeroizing};"],
+    ["key/owned", "CoseKey", "inner: coset::CoseKey,", "use zeroize::{Zeroize, ZeroizeOnDrop};"],
+    ["mac0/key", "CoseMacKey", "algorithm: CoseMacAlgorithm, secret: SecretBox<HmacKey>,", "use secrecy::{ExposeSecret, SecretBox};"],
+  ]) {
+    if (!declared("capability owner", file, name)) continue;
+    const evidence = [extra, "impl ZeroizeOnDrop for " + name + " {}"];
+    if (name === "CoseKey") evidence.push("impl Drop for CoseKey { fn drop(&mut self) { zeroize_cose_key(&mut self.inner); } }");
+    if (name === "CoseMacKey") evidence.push("use reallyme_crypto::hmac::{self, HmacKey};", "use zeroize::{ZeroizeOnDrop, Zeroizing};");
+    bind(file, name, (name === "CoseKey" ? "#[must_use] " : "") + "pub struct " + name + " { " + fields + " }", evidence);
+  }
+  for (const [file, name, port, owner] of [
+    ["containers/normalize_agreement_key", "CryptoAgreementKeyProvider", "AgreementKeyProvider", "containers/agreement_key"],
+    ["containers/peer_key", "CryptoPeerKeyValidator", "PeerKeyValidator", "containers/peer_key"],
+    ["operation_contract/providers", "BuiltinProviders", "OperationProviders", "operation_contract/providers"],
+  ]) {
+    if (declared("capability owner", file, name) && declared("port", owner, port)) {
+      bind(file, name, "pub struct " + name + ";", ["impl " + port + " for " + name + " {"]);
+    }
+  }
+  const policy = "policy/validate";
+  const options = "sign1/encode_options";
+  if (declared("message owner", policy, "CosePolicy => CoseVerificationPolicy") && /^message CoseVerificationPolicy \{/mu.test(source)) {
+    bind(policy, "CosePolicy", "#[must_use] #[derive(Debug, Clone)] pub struct CosePolicy { contract: ContractPolicy, }",
+      ["use " + proto + "{ CoseByteLimits as ContractLimits, CoseSignatureAlgorithm as ContractAlgorithm, CoseVerificationPolicy as ContractPolicy, };"]);
+    bindPolicyIterators(source, unique, bindings, lex, readText);
+  }
+  if (declared("message owner", options, "CoseSign1EncodeOptions => CoseSign1Options") && /^message CoseSign1Options \{/mu.test(source) &&
+      unique(crateRoot + "api.rs", "pub use " + proto.slice(0, -2) + " as contract;") !== undefined) {
+    bind(options, "CoseSign1EncodeOptions",
+      "#[must_use] #[derive(Clone, Debug, Eq, PartialEq)] pub struct CoseSign1EncodeOptions { contract: crate::api::contract::CoseSign1Options, }", []);
+  }
+  const cert = "containers/read_headers";
+  if (declared("borrowed view", cert, "CertificateHeaders") && declared("value methods", cert,
+    "CertificateHeaders => CoseProviderCertificateRequest: certificates, placement, sha256_thumbprint") &&
+    /^message CoseProviderCertificateRequest \{/mu.test(source)) {
+    bind(cert, "CertificateHeaders", "pub struct CertificateHeaders<'a> { certificates: [&'a [u8]; MAX_COSE_X5CHAIN_CERTIFICATES], " +
+      "count: usize, placement: Option<X5ChainHeaderPlacement>, thumbprint: Option<&'a [u8; 32]>, } " +
+      "impl CertificateHeaders<'_> { pub fn certificates(&self) -> impl ExactSizeIterator<Item = &[u8]> { self.certificates.iter().take(self.count).copied() } " +
+      "#[must_use] pub const fn placement(&self) -> Option<X5ChainHeaderPlacement> { self.placement } " +
+      "#[must_use] pub const fn sha256_thumbprint(&self) -> Option<&[u8; 32]> { self.thumbprint } }", []);
+  }
+}
+
+// Opaque iterators cannot be represented by a function pointer. Require the
+// exact projection or fallible fold through the checked single-item builder.
+function bindPolicyIterators(source, unique, bindings, lex, readText) {
+  const path = crateRoot + "policy/validate.rs";
+  const indices = bindings.get(path);
+  if (!indices) return;
+  const start = unique(path, "impl CosePolicy {");
+  if (start === undefined) return;
+  const declared = new Set(/^\/\/ Rust value methods: policy\/validate\.rs#CosePolicy => CoseVerificationPolicy: (.+)$/mu.exec(source)?.[1].split(", "));
+  const patterns = new Map();
+  patterns.set("allowed_cose_algorithms", "pub fn allowed_cose_algorithms(&self) -> impl Iterator<Item = CoseSignatureAlgorithm> + '_ " +
+    "{ exact_signature_registrations(&self.contract.allowed_algorithms) }");
+  for (const [suffix, item] of [["algorithms", "Algorithm"], ["cose_algorithms", "CoseSignatureAlgorithm"]]) {
+    patterns.set("with_allowed_" + suffix, "pub fn with_allowed_" + suffix + "(mut self, values: impl IntoIterator<Item = " + item + ">,) " +
+      "-> Result<Self, CoseError> { self.contract.allowed_algorithms.clear(); self.contract.allow_any_algorithm = false; " +
+      "values.into_iter().try_fold(self, Self::allow_" + suffix.slice(0, -1) + ") }");
+  }
+  const tokens = lex(readText(path));
+  let depth = 1;
+  for (let i = start + 3; i < tokens.length && depth; i++) {
+    if (depth === 1 && tokens[i].value === "pub" && ["{", "}"].includes(tokens[i - 1].value)) {
+      const name = tokens[i + 2]?.value;
+      if (declared.has(name) && patterns.has(name) && lex(patterns.get(name)).every((part, j) =>
+        part.value === tokens[i + j]?.value && tokens[i + j].literal === undefined)) indices.add(i);
+    }
+    if (["{", "(", "["].includes(tokens[i].value)) depth++;
+    if (["}", ")", "]"].includes(tokens[i].value)) depth--;
+  }
 }

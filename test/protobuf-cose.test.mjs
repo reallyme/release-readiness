@@ -329,3 +329,42 @@ test("COSE function and method assignments must reach the exact source and order
     assert.throws(() => check(files), /invalid COSE Rust signatures/u);
   }
 });
+
+test("native keys retain their private cleanup owner and cannot grow a parallel DTO", () => {
+  const data = fixture();
+  data.inputs.set(schema, data.inputs.get(schema) +
+    "\n// Rust view: key/owned.rs#CoseKey\n// Rust capability owner: key/owned.rs#CoseKey\n");
+  const path = "crates/cose/src/key/owned.rs";
+  const source = "use zeroize::{Zeroize, ZeroizeOnDrop}; #[must_use] pub struct CoseKey { inner: coset::CoseKey, } " +
+    "impl Drop for CoseKey { fn drop(&mut self) { zeroize_cose_key(&mut self.inner); } } impl ZeroizeOnDrop for CoseKey {}";
+  const files = candidate(data);
+  files.set(path, source);
+  check(files);
+  for (const [from, to] of [["inner:", "pub inner:"], ["inner:", "other: Vec<u8>, inner:"],
+    ["zeroize_cose_key", "ignore"], ["impl Drop", "#[cfg(test)] impl Drop"], ["#[must_use]", "#[derive(Clone)] #[must_use]"]]) {
+    files.set(path, source.replace(from, to));
+    assert.throws(() => check(files), /handwritten public API/u);
+  }
+});
+
+test("policy owners may expose exactly the generated policy and checked iterator fold", () => {
+  const data = fixture();
+  data.inputs.set(schema, data.inputs.get(schema) +
+    "\nmessage CoseVerificationPolicy {}\n// Rust view: policy/validate.rs#CosePolicy\n" +
+    "// Rust message owner: policy/validate.rs#CosePolicy => CoseVerificationPolicy\n" +
+    "// Rust value methods: policy/validate.rs#CosePolicy => CoseVerificationPolicy: with_allowed_algorithms\n");
+  const files = candidate(data);
+  const path = "crates/cose/src/policy/validate.rs";
+  const source = "use reallyme_cose_proto::generated::proto::reallyme::cose::v1::{ CoseByteLimits as ContractLimits, " +
+    "CoseSignatureAlgorithm as ContractAlgorithm, CoseVerificationPolicy as ContractPolicy, }; " +
+    "#[must_use] #[derive(Debug, Clone)] pub struct CosePolicy { contract: ContractPolicy, } " +
+    "impl CosePolicy { pub fn with_allowed_algorithms(mut self, values: impl IntoIterator<Item = Algorithm>,) -> Result<Self, CoseError> { " +
+    "self.contract.allowed_algorithms.clear(); self.contract.allow_any_algorithm = false; values.into_iter().try_fold(self, Self::allow_algorithm) } }";
+  files.set(path, source);
+  check(files);
+  for (const [from, to] of [["false", "true"], ["Self::allow_algorithm", "Self::allow_any_algorithm"],
+    ["CoseVerificationPolicy as", "Other as"], ["contract: ContractPolicy,", "contract: ContractPolicy, flag: bool,"]]) {
+    files.set(path, source.replace(from, to));
+    assert.throws(() => check(files), /handwritten public API/u);
+  }
+});
