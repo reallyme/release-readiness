@@ -1981,3 +1981,29 @@ test("multi-helper package-private Crypto TS modules require closed export map a
     assert.throws(() => check(files), /handwritten public API/u);
   }
 });
+
+test("generated banners can follow retained schema notices but never code or an unbounded prefix", () => {
+  const verify = (prefix) => check([
+    ["buf.gen.yaml", "plugins:\n  - local: protoc-gen-es\n    out: src/generated"],
+    ["src/generated/options.ts", prefix + banner + "export const schema = {};"],
+  ]);
+  verify("// " + "x".repeat(1008) + "\n");
+  for (const prefix of ["const x = 1;\n", "// " + "x".repeat(8200) + "\n", "// " + "x".repeat(8160) + "\n"]) {
+    assert.throws(() => verify(prefix), /handwritten public API/u);
+  }
+});
+
+test("only declared cargo-fuzz binaries may serialize a borrowed value for verification", () => {
+  const manifest = '[package]\npublish = false\n[package.metadata]\ncargo-fuzz = true\n[[bin]]\npath = "fuzz_targets/wire.rs"';
+  const body = "#![no_main]\nuse libfuzzer_sys::fuzz_target;\nfuzz_target!(|data: &[u8]| { serde_json::to_string(&request); });";
+  const verify = (source, cargo = manifest, path = "fuzz/fuzz_targets/wire.rs") =>
+    check([["fuzz/Cargo.toml", cargo], [path, source]]);
+  verify(body);
+  assert.throws(() => verify(body, manifest, "src/fuzz_targets/wire.rs"), /JSON/u);
+  assert.throws(() => verify(body, manifest.replace("wire.rs", "other.rs")), /JSON/u);
+  assert.throws(() => verify(body, manifest.replace("[[bin]]", "[other]")), /JSON/u);
+  assert.throws(() => verify(body, manifest.replace("publish = false", "publish = true")), /JSON/u);
+  assert.throws(() => verify(body.replace("no_main", "no_std")), /JSON/u);
+  assert.throws(() => verify(body.replace("to_string", "from_str")), /JSON/u);
+  assert.throws(() => verify(body + "pub fn manual() {}"), /public API/u);
+});
