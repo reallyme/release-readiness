@@ -183,21 +183,62 @@ export function nativeDeclarations(tokens, rejectAt, maxDepth, index) {
   return exports;
 }
 
+const ARRAY_LENGTH_FORBIDDEN = new Set([
+  "unsafe", "extern", "pub", "fn", "impl", "where", "Self", "mut", "ref",
+  "const", "static", "let", "if", "else", "match", "for", "while", "loop",
+]);
+
+function isValidArrayLength(lenTokens) {
+  if (lenTokens.length === 0 || lenTokens.some((token) => token.literal !== undefined)) return false;
+  if (lenTokens.every((token) => /^[0-9]$/u.test(token.value))) return true;
+  let index = 0;
+  let segments = 0;
+  while (index < lenTokens.length) {
+    const seg = lenTokens[index].value;
+    if (!/^[A-Za-z_]\w*$/u.test(seg) || ARRAY_LENGTH_FORBIDDEN.has(seg)) return false;
+    segments++;
+    index++;
+    if (index === lenTokens.length) {
+      return seg !== "crate" && seg !== "super" && seg !== "self";
+    }
+    if (lenTokens[index]?.value !== ":" || lenTokens[index + 1]?.value !== ":" || index + 2 >= lenTokens.length) {
+      return false;
+    }
+    index += 2;
+  }
+  return segments > 0;
+}
+
 // A generated function-pointer assignment checks the implementation at compile
 // time, without introducing a second callable function. Keep evidence local to
 // the including module or its explicitly named, private, direct child.
 function functionType(tokens, start, end, named) {
   const parts = [];
-  let depth = 0;
+  const brackets = [];
   let parameters = true;
   if (tokens[start]?.value !== "(" || end - start > 256) return undefined;
   for (let i = start; i < end; i++) {
     const { value, literal } = tokens[i];
+    if (value === ";") {
+      if (brackets.at(-1) !== "[") return undefined;
+      let close = i + 1;
+      while (close < end && tokens[close].value !== "]") close++;
+      if (close >= end || !isValidArrayLength(tokens.slice(i + 1, close))) return undefined;
+      parts.push(";");
+      for (let j = i + 1; j < close; j++) parts.push(tokens[j].value);
+      parts.push("]");
+      brackets.pop();
+      i = close;
+      continue;
+    }
     if (literal !== undefined || !/^(?:[a-zA-Z_]\w*|[(),'&<>:\[\]-])$/u.test(value) ||
         ["unsafe", "extern", "pub", "fn", "impl", "where", "self", "Self"].includes(value)) return undefined;
-    if (value === "(" || value === "<" || value === "[") depth++;
-    if (value === ")" || value === "]" || (value === ">" && tokens[i - 1]?.value !== "-")) depth--;
-    if (depth < 0) return undefined;
+    if (value === "(" || value === "<" || value === "[") brackets.push(value);
+    if (value === ")" || value === "]" || (value === ">" && tokens[i - 1]?.value !== "-")) {
+      const expected = value === ")" ? "(" : value === "]" ? "[" : "<";
+      if (brackets.pop() !== expected) return undefined;
+    }
+    const depth = brackets.length;
     if (parameters && named && depth === 1 && ["(", ","].includes(tokens[i - 1]?.value) &&
         tokens[i + 1]?.value === ":" && tokens[i + 2]?.value !== ":") {
       i++;
@@ -207,7 +248,7 @@ function functionType(tokens, start, end, named) {
     if (value === ")" && depth === 0) parameters = false;
     parts.push(value);
   }
-  return depth === 0 ? parts.join(" ") : undefined;
+  return brackets.length === 0 ? parts.join(" ") : undefined;
 }
 
 function topLevel(tokens, visit) {
@@ -316,7 +357,14 @@ export function indexFunctionChecks(tokens) {
       return;
     }
     let end = rhs + (lifetime ? 6 : 1);
-    while (end < tokens.length && end - rhs < 256 && tokens[end].value !== ";") end++;
+    let aliasDepth = 0;
+    while (end < tokens.length && end - rhs < 256 && !(aliasDepth === 0 && tokens[end].value === ";")) {
+      const tok = tokens[end].value;
+      if (tok === "(" || tok === "[" || tok === "<") aliasDepth++;
+      else if (tok === ")" || tok === "]" || (tok === ">" && tokens[end - 1]?.value !== "-")) aliasDepth--;
+      if (aliasDepth < 0) break;
+      end++;
+    }
     const type = functionType(tokens, rhs + (lifetime ? 6 : 1), end, false);
     if (type && tokens[end]?.value === ";") {
       aliases.set(aliasName, aliases.has(aliasName) ? undefined : (lifetime ? "for " : "") + type);
