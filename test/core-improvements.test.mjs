@@ -542,17 +542,22 @@ test("repository privacy blocks Gemini and other AI co-author trailers in commit
   const root = createTempRepo(t);
   writeFileSync(join(root, "README.md"), "# Demo\n");
   initGit(root);
-  installPrivacyHooks({ root });
+  // These are local commits in an independent repository. The workflow's
+  // event refers to a documentation baseline that exists only in its checkout.
+  const env = { ...process.env, GITHUB_ACTIONS: "" };
+  const gitOptions = { cwd: root, encoding: "utf8", env };
+  installPrivacyHooks({ root, env });
   writeFileSync(join(root, "README.md"), "# Demo updated\n");
-  assert.equal(spawnSync("git", ["add", "README.md"], { cwd: root, encoding: "utf8" }).status, 0);
+  const staged = spawnSync("git", ["add", "README.md"], gitOptions);
+  assert.equal(staged.status, 0, staged.stderr);
   const blocked = spawnSync(
     "git",
     ["commit", "-m", "Update readme\n\nCo-Authored-By: Gemini <gemini@google.com>"],
-    { cwd: root, encoding: "utf8" },
+    gitOptions,
   );
   assert.notEqual(blocked.status, 0);
   assert.match(blocked.stderr, /FORBIDDEN_AI_ATTRIBUTION/u);
-  const allowed = spawnSync("git", ["commit", "-m", "Update readme"], { cwd: root, encoding: "utf8" });
+  const allowed = spawnSync("git", ["commit", "-m", "Update readme"], gitOptions);
   assert.equal(allowed.status, 0, allowed.stderr);
 });
 
