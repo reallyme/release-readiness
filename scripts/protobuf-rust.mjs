@@ -216,7 +216,7 @@ function isValidArrayLength(lenTokens) {
 // A generated function-pointer assignment checks the implementation at compile
 // time, without introducing a second callable function. Keep evidence local to
 // the including module or its explicitly named, private, direct child.
-function functionType(tokens, start, end, named) {
+function functionType(tokens, start, end, named, owner = null) {
   const parts = [];
   const brackets = [];
   let parameters = true;
@@ -234,6 +234,17 @@ function functionType(tokens, start, end, named) {
       brackets.pop();
       i = close;
       continue;
+    }
+    if (owner && value === "Self") {
+      parts.push(owner);
+      continue;
+    }
+    if (owner && parameters && named && brackets.length === 1) {
+      if (value === "mut" && tokens[i - 1]?.value === "(" && tokens[i + 1]?.value === "self") continue;
+      if (value === "self" && (tokens[i + 1]?.value === "," || tokens[i + 1]?.value === ")")) {
+        parts.push(owner);
+        continue;
+      }
     }
     if (literal !== undefined || !/^(?:[a-zA-Z_]\w*|[(),'&<>:\[\]-])$/u.test(value) ||
         ["unsafe", "extern", "pub", "fn", "impl", "where", "self", "Self"].includes(value)) return undefined;
@@ -392,12 +403,17 @@ export function indexFunctionChecks(tokens) {
       const lifetime = tokens.slice(cursor + 3, cursor + 9).map(({ value }) => value).join("") === "for<'a>fn";
       if (!lifetime && typeToken !== "fn") return;
       const type = functionType(tokens, cursor + (lifetime ? 9 : 4), end, false);
-      const module = tokens[end + 1]?.value;
+      const target = tokens[end + 1]?.value;
       const name = tokens[end + 4]?.value;
       if (type && tokens[end]?.value === "=" && tokens[end + 2]?.value === ":" &&
           tokens[end + 3]?.value === ":" && tokens[end + 5]?.value === ";" &&
-          /^[a-z]\w*$/u.test(module ?? "") && /^[a-z]\w*$/u.test(name ?? "")) {
-        checks.push({ module, name, type: (lifetime ? "for " : "") + type, guard: parsed.guard });
+          /^[a-z]\w*$/u.test(name ?? "")) {
+        const fullType = (lifetime ? "for " : "") + type;
+        if (/^[a-z]\w*$/u.test(target ?? "")) {
+          checks.push({ module: target, name, type: fullType, guard: parsed.guard });
+        } else if (/^[A-Z]\w*$/u.test(target ?? "")) {
+          checks.push({ owner: target, name, type: fullType, guard: parsed.guard });
+        }
       }
       return;
     }
@@ -406,12 +422,16 @@ export function indexFunctionChecks(tokens) {
     if (/^[A-Za-z_]\w*$/u.test(typeToken ?? "") && tokens[cursor + 4]?.value === "=") {
       const resolvedType = aliases.get(typeToken);
       const end = cursor + 4;
-      const module = tokens[end + 1]?.value;
+      const target = tokens[end + 1]?.value;
       const name = tokens[end + 4]?.value;
       if (resolvedType && tokens[end + 2]?.value === ":" &&
           tokens[end + 3]?.value === ":" && tokens[end + 5]?.value === ";" &&
-          /^[a-z]\w*$/u.test(module ?? "") && /^[a-z]\w*$/u.test(name ?? "")) {
-        checks.push({ module, name, type: resolvedType, guard: parsed.guard });
+          /^[a-z]\w*$/u.test(name ?? "")) {
+        if (/^[a-z]\w*$/u.test(target ?? "")) {
+          checks.push({ module: target, name, type: resolvedType, guard: parsed.guard });
+        } else if (/^[A-Z]\w*$/u.test(target ?? "")) {
+          checks.push({ owner: target, name, type: resolvedType, guard: parsed.guard });
+        }
       }
     }
   });
@@ -431,7 +451,16 @@ export function checkedFunctions(path, tokens, checks, resolve) {
   if (!valid) return;
   for (const relative of includes) {
     if (!/^(?:\.\.\/)*(?:gen|generated)(?:\/[a-z_][a-z_0-9]*)*\/[a-z_0-9]+\.rs$/u.test(relative)) continue;
-    for (const { module, name, type, guard } of checks.generated.get(resolve(relative)) ?? []) {
+    for (const entry of checks.generated.get(resolve(relative)) ?? []) {
+      const { module, owner, name, type, guard } = entry;
+      if (owner) {
+        if (!checks.methods) checks.methods = new Map();
+        if (!checks.methods.has(path)) checks.methods.set(path, new Map());
+        const methodEntries = checks.methods.get(path);
+        const key = `${owner}::${name}`;
+        methodEntries.set(key, methodEntries.has(key) ? undefined : { type, guard });
+        continue;
+      }
       const local = module === "self";
       if (!local && (!children.has(module) || !/(?:^|\/)(lib|mod)\.rs$/u.test(path))) continue;
       const target = local ? path : resolve(module + ".rs");
@@ -442,11 +471,12 @@ export function checkedFunctions(path, tokens, checks, resolve) {
   }
 }
 
-export function bindFunctions(tokens, types, bindings) {
-  if (!types?.size) return;
+export function bindFunctions(tokens, types, bindings, methods) {
+  if (!types?.size && !methods?.size) return;
   const candidates = new Map();
   let depth = 0;
   let attrStart;
+  let implOwner = null;
   for (let i = 0; i < tokens.length; i++) {
     const value = tokens[i].value;
     if (depth === 0 && value === "#" && tokens[i + 1]?.value === "!" && tokens[i + 2]?.value === "[") {
@@ -464,7 +494,7 @@ export function bindFunctions(tokens, types, bindings) {
       i = cursor - 1;
       continue;
     }
-    if (depth === 0 && value === "#" && tokens[i + 1]?.value === "[") {
+    if ((depth === 0 || (depth === 1 && implOwner !== null)) && value === "#" && tokens[i + 1]?.value === "[") {
       if (attrStart === undefined) attrStart = i;
       let cursor = i + 2;
       let bracketDepth = 1;
@@ -477,32 +507,47 @@ export function bindFunctions(tokens, types, bindings) {
       i = cursor - 1;
       continue;
     }
-    if (depth === 0 && value === "pub" &&
+    if (depth === 0 && value === "impl" && /^[A-Z]\w*$/u.test(tokens[i + 1]?.value ?? "") &&
+        tokens[i + 2]?.value === "{") {
+      const parsed = parseFeatureGuard(tokens, attrStart ?? i, { allowOtherAttributes: true });
+      attrStart = undefined;
+      implOwner = parsed.supported && parsed.guard === null && parsed.item === i ? tokens[i + 1].value : null;
+      depth++;
+      i += 2;
+      continue;
+    }
+    const atTopFn = depth === 0 && types?.size;
+    const atImplMethod = depth === 1 && implOwner !== null && methods?.size;
+    if ((atTopFn || atImplMethod) && value === "pub" &&
         (tokens[i + 1]?.value === "fn" || (tokens[i + 1]?.value === "const" && tokens[i + 2]?.value === "fn"))) {
       const fnPos = tokens[i + 1].value === "fn" ? i + 1 : i + 2;
       const parsed = parseFeatureGuard(tokens, attrStart ?? i, { allowOtherAttributes: true });
       attrStart = undefined;
       const name = tokens[fnPos + 1]?.value;
-      const expected = types.get(name);
+      const key = atImplMethod ? `${implOwner}::${name}` : name;
+      const expected = atImplMethod ? methods.get(key) : types.get(name);
       if (!expected) continue;
-      if (candidates.has(name)) {
-        candidates.set(name, undefined);
+      if (candidates.has(key)) {
+        candidates.set(key, undefined);
         continue;
       }
       if (!parsed.supported || parsed.item !== i || parsed.guard !== expected.guard) {
-        candidates.set(name, undefined);
+        candidates.set(key, undefined);
         continue;
       }
       let end = fnPos + 2;
       while (end < tokens.length && end - i < 256 && tokens[end].value !== "{") end++;
       const lifetime = tokens.slice(fnPos + 2, fnPos + 6).map(({ value }) => value).join("") === "<'a>";
-      const type = functionType(tokens, fnPos + (lifetime ? 6 : 2), end, true);
-      candidates.set(name, tokens[end]?.value === "{" && expected.type === (lifetime ? "for " : "") + type ? [i, fnPos] : undefined);
+      const type = functionType(tokens, fnPos + (lifetime ? 6 : 2), end, true, atImplMethod ? implOwner : null);
+      candidates.set(key, tokens[end]?.value === "{" && expected.type === (lifetime ? "for " : "") + type ? [i, fnPos] : undefined);
       continue;
     }
-    if (depth === 0) attrStart = undefined;
+    if (depth === 0 || (depth === 1 && implOwner !== null)) attrStart = undefined;
     if (["{", "(", "["].includes(value)) depth++;
-    if (["}", ")", "]"].includes(value)) depth--;
+    if (["}", ")", "]"].includes(value)) {
+      depth--;
+      if (depth === 0) implOwner = null;
+    }
     if (depth < 0) return;
   }
   for (const match of candidates.values()) {

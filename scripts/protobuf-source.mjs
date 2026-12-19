@@ -718,7 +718,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
   const bindings = rust ? nativeDeclarations(tokens, rejectAt, MAX_DEPTH, contract.schemaNative.get(path) ?? contract.native) : undefined;
   if (rust) {
     contract.references.constants(path, tokens, bindings);
-    bindFunctions(tokens, contract.checks.sources.get(path), bindings);
+    bindFunctions(tokens, contract.checks.sources.get(path), bindings, contract.checks.methods?.get(path));
     const lex = (code) => tokenize(code, "rs", rejectAt);
     storageBindings(path, tokens, contract, lex, bindings);
   }
