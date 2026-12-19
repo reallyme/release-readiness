@@ -10,6 +10,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { createReleaseReadinessContext, RELEASE_READINESS_VERSION } from "../core.mjs";
+import { coseInventory } from "./protobuf-cose.mjs";
 import { assertProtobufSources } from "./protobuf-source.mjs";
 import { readPublicCiConfig, renderPublicCi } from "./public-ci.mjs";
 import {
@@ -326,6 +327,11 @@ async function reviewDependencies(validate, releaseEcosystem) {
 }
 
 function runConsumerChecker(standardCiPaths) {
+  // A digest supplied by the candidate cannot establish generator origin.
+  // Check fresh outputs before the consumer has a chance to repair drift.
+  if (args.includes("--generated-freshness") && trackedFiles.has(coseInventory)) {
+    repositoryContext.run(process.execPath, ["scripts/generate_cose_contract.mjs", "--check"]);
+  }
   const requiredSourcePolicies = new Set();
   for (const path of trackedFiles) {
     if (path.endsWith(".rs")) {

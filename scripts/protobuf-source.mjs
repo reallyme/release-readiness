@@ -4,6 +4,7 @@
 
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
+import { coseInventory, coseProjections } from "./protobuf-cose.mjs";
 import { generatedBindings, verifiedProjections } from "./protobuf-bindings.mjs";
 import {
   privateCryptoHelperExport, privateCryptoHelpers, privateHelperExport, privateHelpers,
@@ -702,6 +703,9 @@ export function assertProtobufSources({ trackedFiles, readText, fail: report }) 
   });
   const authored = new Set();
   const generated = verifiedProjections(trackedFiles, readText, message => reject(fail, "gen/projections/jose.json", 1, message));
+  for (const path of coseProjections(trackedFiles, readText, message => reject(fail, coseInventory, 1, message))) {
+    generated.add(path);
+  }
   const fingerprints = new Set();
   const copies = new Map();
   const outputs = new Set();
