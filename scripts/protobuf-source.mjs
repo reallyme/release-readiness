@@ -662,6 +662,34 @@ function kotlinJoseExceptions(tokens, codes, rejectAt) {
   return j === expected.length ? allowed : undefined;
 }
 
+// Rust permits unit tests beside the implementation. Restrict the
+// exception to literals inside a private top-level test-only module.
+// Continue checking declarations and codec calls within the module.
+function rustTestLiteralIndices(tokens) {
+  const prefix = ["#", "[", "cfg", "(", "test", ")", "]", "mod", "tests", "{"];
+  const literals = new Set();
+  let depth = 0;
+  let inTests = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (depth === 0 && token.value === "#" &&
+        (i === 0 || [";", "}"].includes(tokens[i - 1].value)) &&
+        prefix.every((part, offset) => tokens[i + offset]?.value === part)) {
+      i += prefix.length - 1;
+      depth = 1;
+      inTests = true;
+      continue;
+    }
+    if (["(", "[", "{"].includes(token.value)) depth++;
+    if ([")", "]", "}"].includes(token.value)) {
+      if (--depth < 0) return undefined;
+      if (depth === 0) inTests = false;
+    }
+    if (inTests && token.value === "<literal>") literals.add(i);
+  }
+  return depth === 0 ? literals : undefined;
+}
+
 function checkSource(path, tokens, language, contract, rejectAt, generatedModule) {
   const { names, operations, shapes } = contract;
   checkRecordShapes(tokens, shapes, rejectAt);
@@ -681,6 +709,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
   const projected = kotlin && path === "packages/kotlin/src/main/kotlin/me/really/jose/Errors.kt"
     ? kotlinJoseExceptions(tokens, contract.joseSdkCodes, rejectAt)
     : rust ? contract.joseRust.get(path) : undefined;
+  const testLiterals = rust ? rustTestLiteralIndices(tokens) : undefined;
   const fuzzUse = rust ? fuzzJsonUse(path, tokens, contract.fuzzManifest) : undefined;
   const primitives = rust ? codecPrimitives(path, tokens, contract, (code) => tokenize(code, "rs", rejectAt), rejectAt) : undefined;
   // An extern ABI determines calling convention, not visibility. A private
@@ -700,7 +729,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
     const before = tokens[i - 1]?.value;
     const next = tokens[i + 1];
     const after = next?.value;
-    if (!primitives?.has(i) && !projected?.has(i) && !(value === "serde_json" && fuzzUse?.(i)) &&
+    if (!primitives?.has(i) && !projected?.has(i) && !testLiterals?.has(i) && !(value === "serde_json" && fuzzUse?.(i)) &&
         !(contract.joseFixture && fixtureJson(path, tokens, i))) {
       checkJson(token, before, after, language, rejectAt, { tokens, index: i, unreboundTomllib });
     }

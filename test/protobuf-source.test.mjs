@@ -2114,3 +2114,19 @@ test("internal Kotlin policy singletons may group checks without exposing a cont
     body.replace("n == MASK", "Json.decodeFromString(input)"),
   ]) assert.throws(() => verify(change), /protobuf-first/u);
 });
+
+test("inline Rust fixture literals stay confined to test-only modules", () => {
+  const fixture = 'fn fixture() { let _ = br#"{"a":1,"a":2}"#; }';
+  const module = "#[cfg(test)] mod tests { " + fixture + " }";
+  const verify = source => check([["src/check.rs", source]]);
+  verify("use crate::Input; " + module);
+  for (const source of [
+    module.replace("#[cfg(test)]", ""),
+    module.replace("test)", 'any(test, feature = "shipping"))'),
+    module.replace("mod tests", "pub mod tests"),
+    module + fixture,
+    "macro_rules! wrapper { () => { " + module + " } }",
+    module.replace("fn fixture", "pub fn fixture"),
+    module.replace(fixture, "fn parse() { serde_json::from_slice(bytes); }"),
+  ]) assert.throws(() => verify(source), /handwritten/u);
+});
