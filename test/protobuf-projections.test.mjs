@@ -764,3 +764,100 @@ message JoseJweEncryptWithProviderRequest {
     assert.ok(nativeDiagnostics(changed).length, from);
   }
 });
+
+test("JWT typed adapters must preserve the validated bytes, policy and wipe owner", () => {
+  const files = nativeFixture();
+  const strict = "crates/jose/src/jwt/strict_json.rs";
+  const verify = "crates/jose/src/jwt/verify.rs";
+  const banner = source.slice(0, source.indexOf("pub enum"));
+  files.set("crates/proto/src/generated/contract_values.rs", banner + "pub const NATIVE_ABI_VERSION: u32 = 1;\n");
+  files.set(schema, files.get(schema) + `
+    // Rust adapter: jwt/verify.rs#decode_verify_jwt_with_claims_validation_and_header_validation
+    // Rust adapter: jwt/verify.rs#decode_verify_jwt_claims_json_with_claims_validation_and_header_validation
+    JoseJwtVerifyRequest jwt_verify = 2003;
+`);
+  files.set(strict, `use crate::reject_duplicate_json_members::reject_duplicate_json_members as reject_duplicates;
+    pub(crate) struct SensitiveJsonValue(JsonValue);
+    impl Drop for SensitiveJsonValue { fn drop(&mut self) { zeroize_json_value(self.0.take()); } }
+    pub(super) struct UniqueJson<'a>(&'a [u8]);
+    impl UniqueJson<'_> { pub(super) const fn bytes(&self) -> &[u8] { self.0 } }
+    pub(crate) fn reject_duplicate_object_members(bytes: &[u8]) -> Result<(), JwtError> {
+      reject_duplicates(bytes).map_err(|_| JwtError::InvalidClaims)
+    }
+    pub(crate) fn parse_sensitive_json(bytes: &[u8]) -> Result<SensitiveJsonValue, JwtError> {
+      reject_duplicate_object_members(bytes)?; deserialize_unique_json(UniqueJson(bytes))
+    }
+    pub(super) fn deserialize_unique_json(input: UniqueJson<'_>,) -> Result<SensitiveJsonValue, JwtError> {
+      serde_json::from_slice(input.bytes()).map(SensitiveJsonValue).map_err(|_| JwtError::Serialization)
+    }
+    pub(super) fn serialize_claims_or_header<T: serde::Serialize>(value: &T,)
+      -> Result<crate::Zeroizing<Vec<u8>>, JwtError> {
+      crate::serialize_bounded::encode(value, super::MAX_COMPACT_JWT_BYTES, JwtError::InputTooLarge, JwtError::Serialization,)
+    }`);
+  const operation = "decode_verify_jwt_claims_json_with_claims_validation_and_header_validation";
+  files.set("crates/jose/src/jwt/verify.adapters.rs", banner +
+    "type Verify = fn(&str, &Jwk, &[u8], u64, JwtClaimsValidationPolicy<'_>, &JwtHeaderValidationOptions<'_>,) -> Result<Zeroizing<Vec<u8>>, JwtError>;\nconst _: Verify = self::" + operation + ";\n");
+  files.set(verify, `include!("verify.adapters.rs");
+    pub fn ${operation}(jwt: &str, jwk: &Jwk, public_key: &[u8], now_unix: u64,
+      claims_policy: JwtClaimsValidationPolicy<'_>, header_validation: &JwtHeaderValidationOptions<'_>,)
+      -> Result<Zeroizing<Vec<u8>>, JwtError> { verify_claims(jwt, jwk, public_key, now_unix, claims_policy, header_validation) }
+    pub fn decode_verify_jwt_with_claims_validation_and_header_validation<C: DeserializeOwned>(
+      jwt: &str, jwk: &Jwk, public_key: &[u8], now_unix: u64, claims_policy: JwtClaimsValidationPolicy<'_>,
+      header_validation: &JwtHeaderValidationOptions<'_>,) -> Result<C, JwtError> {
+      let payload = ${operation}(jwt, jwk, public_key, now_unix, claims_policy, header_validation,)?;
+      serde_json::from_slice(&payload).map_err(|_| JwtError::Serialization)
+    }`);
+  assert.deepEqual(nativeDiagnostics(files), []);
+  for (const [target, before, after] of [
+    [strict, "reject_duplicate_object_members(bytes)?;", ""],
+    [strict, "zeroize_json_value", "forget"],
+    [strict, "UniqueJson(bytes)", "UniqueJson(other)"],
+    [strict, "input.bytes()", "other"],
+    [strict, "super::MAX_COMPACT_JWT_BYTES", "usize::MAX"],
+    [verify, "now_unix, claims_policy, header_validation,)?", "0, other, header_validation,)?"],
+    [verify, "&payload", "jwt.as_bytes()"],
+    [schema, "JoseJwtVerifyRequest", "JoseJwtSignRequest"],
+  ]) {
+    const changed = new Map(files);
+    changed.set(target, files.get(target).replace(before, after));
+    assert.ok(nativeDiagnostics(changed).length, before);
+  }
+});
+
+test("a borrowed frame exposes only the exact encoded slices", () => {
+  const files = nativeFixture();
+  const file = "crates/jose/src/jws/transport/frame.rs";
+  const banner = source.slice(0, source.indexOf("pub enum"));
+  files.set("crates/proto/src/generated/contract_values.rs", banner + "pub const NATIVE_ABI_VERSION: u32 = 1;\n");
+  files.set(schema, files.get(schema) + `// Rust adapter: jws/transport/frame.rs#frame_compact_jws_unauthenticated
+// Rust view: jws/transport/frame.rs#UnauthenticatedCompactJwsView
+message JoseJwsTransportFrameResult {
+  uint64 protected_header_end = 1;
+  uint64 payload_end = 2;
+  uint64 signature_start = 3;
+}
+`);
+  files.set("crates/jose/src/jws/transport/frame.adapters.rs", banner +
+    "type Frame = fn(&str) -> UnauthenticatedCompactJwsView<'_>;\nconst _: Frame = self::frame_compact_jws_unauthenticated;\n");
+  files.set(file, `include!("frame.adapters.rs");
+    pub fn frame_compact_jws_unauthenticated(value: &str) -> UnauthenticatedCompactJwsView<'_> { split(value) }
+    pub struct UnauthenticatedCompactJwsView<'a> {
+      protected_header: &'a str, payload: &'a str, signature: &'a str, signing_input: &'a str,
+    }
+    impl<'a> UnauthenticatedCompactJwsView<'a> {
+      fn internal(&self) {}
+      #[must_use] pub const fn payload(&self) -> &'a str { self.payload }
+    }`);
+  assert.deepEqual(nativeDiagnostics(files), []);
+  for (const [target, from, to] of [
+    [schema, "payload_end", "other"],
+    [file, "self.payload", "self.signature"],
+    [file, "signature: &'a str", "signature: String"],
+    [file, "fn internal", "pub fn internal"],
+    [file, "impl<'a>", "#[cfg(test)] impl<'a>"],
+  ]) {
+    const changed = new Map(files);
+    changed.set(target, files.get(target).replace(from, to));
+    assert.ok(nativeDiagnostics(changed).length, from);
+  }
+});

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { posix } from "node:path";
+import { bindJsonReferences, preparedKeyOwner, bindFailureEnums, bindJoseRuntime, bindJoseClaims } from "./protobuf-jose-rust.mjs";
 
 // Only an attribute attached to this declaration can authorize an export.
 // Looking at the whole file would also exempt unrelated public functions.
@@ -930,6 +931,8 @@ export function joseRustBindings(files, generated, native, readText, lex, reject
   bindViewAccessors(source, generated, readText, unique, allow, lex);
   bindJweCapabilities(source, unique, allow, lex);
   bindFailureEnums(source, generated, readText, unique, lex, allow);
+  bindJoseClaims(source, generated, readText, unique, lex, allow);
+  bindJoseRuntime(source, generated, readText, unique, lex, allow);
   // Generic wire adapters are only valid for the sealed set of generated
   // messages. In particular, Serialize + Message alone is insufficient.
   const wire = "crates/jose/src/wire.rs";
@@ -1282,6 +1285,23 @@ function bindViewAccessors(source, generated, readText, unique, allow, lex) {
     const expected = new Map();
     const add = (key, method) => expected.set(key, lex("#[must_use] pub const fn " + method));
     const optionalRequest = file === "jwe/encrypt" && name === "CompactJweEncryptRequest";
+    if (name === "CompactJwePolicy" && file === "jwe/validate_header" && fields.size === 9 &&
+        fields.get("allowed_compression_algorithms") === "&'a [JweCompressionAlgorithm]") {
+      add("new", `new(allowed_key_management_algorithms: &'a [JweKeyManagementAlgorithm],
+        allowed_content_encryption_algorithms: &'a [JweContentEncryptionAlgorithm],) -> Self {
+        Self { allowed_key_management_algorithms, allowed_content_encryption_algorithms,
+          allowed_compression_algorithms: &[], require_kid: false, expected_kid: None, expected_typ: None,
+          expected_cty: None, expected_apu: None, expected_apv: None, }
+      }`);
+      add("with_allowed_compression_algorithms", `with_allowed_compression_algorithms(mut self,
+        algorithms: &'a [JweCompressionAlgorithm],) -> Self { self.allowed_compression_algorithms = algorithms; self }`);
+    }
+    if (name === "JwtClaimsValidationPolicy" && file === "jwt/validate_registered_claims" &&
+        fields.get("expected_audience") === "&'a str" && fields.get("temporal_policy") === "JwtTemporalValidationPolicy") {
+      add("strict", `strict(expected_audience: &'a str) -> Self {
+        Self::new(JwtTemporalValidationPolicy::strict(), expected_audience, None, None,)
+      }`);
+    }
     for (const [key, type] of fields) {
       if (type === "Option<String>") {
         expected.set(key, lex("#[must_use] pub fn " + key + "(&self) -> Option<&str> { self." + key + ".as_deref() }"));
@@ -1381,127 +1401,5 @@ function bindEphemeralKeyTypes(readText, unique, allow, lex) {
     if (index === undefined) continue;
     allow(path, index + lex(imports).findIndex(token => token.value === "JsonValue"));
     if (patterns.length) bindJsonReferences(path, lex(readText(path)), patterns, allow, lex);
-  }
-}
-
-function bindJsonReferences(path, tokens, patterns, allow, lex) {
-  for (const pattern of patterns) {
-    const parts = lex(pattern);
-    const offset = parts.findIndex(token => token.value === "JsonValue");
-    for (let i = 0; i < tokens.length; i++) {
-      if (tokens[i].value === "JsonValue" &&
-          parts.every((part, j) => tokens[i - offset + j]?.value === part.value)) allow(path, i);
-    }
-  }
-}
-
-// Bind only the public tokens of an exact, unconditional Rust item. Private
-// ownership guards can be prerequisites without exposing any new surface.
-function joseItem(path, pattern, unique, lex, allow) {
-  const start = unique(path, pattern);
-  if (start === undefined) return false;
-  for (const [offset, token] of lex(pattern).entries()) {
-    if (["pub", "serde_json", "JsonValue", "Serialize", "Deserialize", "Deserializer", "Serializer"].includes(token.value)) {
-      allow(path, start + offset);
-    }
-  }
-  return true;
-}
-
-function preparedKeyOwner(path, unique, lex, allow) {
-  const owner = `pub struct PreparedJweEncryptionKey {
-    pub(super) alg: JweKeyManagementAlgorithm, pub(super) cek: Zeroizing<Vec<u8>>,
-    pub(super) encrypted_key: Zeroizing<Vec<u8>>, pub(super) epk: Option<JsonValue>,
-  }`;
-  const cleanup = `impl Drop for PreparedJweEncryptionKey {
-    fn drop(&mut self) {
-      if let Some(epk) = self.epk.take() { crate::zeroize_json::zeroize_json_value(epk); }
-    }
-  }`;
-  const methods = `impl PreparedJweEncryptionKey {
-    pub(crate) const fn algorithm(&self) -> JweKeyManagementAlgorithm { self.alg }
-    pub(crate) fn ephemeral_curve(&self) -> Option<&str> {
-      self.epk.as_ref().and_then(|value| value.get(crate::jwk::member_names::KEY_CRV)).and_then(JsonValue::as_str)
-    }
-    pub fn new(alg: JweKeyManagementAlgorithm, cek: Zeroizing<Vec<u8>>, encrypted_key: Vec<u8>,
-      epk: Option<JsonValue>,) -> Result<Self, JweError> {
-      let prepared = Self { alg, cek, encrypted_key: Zeroizing::new(encrypted_key), epk, };
-      validate_encrypted_key_segment(alg, prepared.encrypted_key.len())?;
-      validate_jwe_header_structure(alg, prepared.epk.is_some(), false, false)?;
-      if let Some(epk) = prepared.epk.as_ref() { PublicEphemeralJwk::try_from(epk)?; }
-      Ok(prepared)
-    }
-  }`;
-  return unique(path, cleanup) !== undefined && unique(path, "impl zeroize::ZeroizeOnDrop for PreparedJweEncryptionKey {}") !== undefined &&
-    unique(path, owner) !== undefined && joseItem(path, methods, unique, lex, allow) && joseItem(path, owner, unique, lex, allow);
-}
-
-// The compiler checks exhaustiveness of the generated match. Independently
-// require a bijection between its arms, the schema annotations and the
-// native variants. Arbitrary payload types are never error context.
-function bindFailureEnums(source, generated, readText, unique, lex, allow) {
-  const base = "crates/jose/src/";
-  const mapping = base + "map_failure.rs";
-  if (source.includes("/*") || !generated.has(mapping) || unique(base + "lib.rs", '#[cfg(any(feature = "native", feature = "wasm"))] mod map_failure;') === undefined) return;
-  const reasons = /^enum JoseErrorReason \{([^{}]*)\}/mu.exec(source)?.[1];
-  if (!reasons) return;
-  const arms = lex(readText(mapping));
-  const positions = new Map();
-  for (const [i, token] of arms.entries()) {
-    if (arms[i + 1]?.value !== ":" || arms[i + 2]?.value !== ":") continue;
-    const key = token.value + "::" + arms[i + 3]?.value;
-    if (!positions.has(key)) positions.set(key, []);
-    positions.get(key).push(i);
-  }
-  const identities = new Map();
-  for (const [, annotations, reason] of reasons.matchAll(/((?:^  \/\/ Rust failure: [^\n]+\n)+)^  (JOSE_ERROR_REASON_[A-Z0-9_]+) = [1-9]\d*;/gmu)) {
-    for (const [, identity] of annotations.matchAll(/Rust failure: (\w+::\w+(?:\(_\))?)\n/gu)) {
-      if (identities.has(identity)) return;
-      identities.set(identity, reason);
-    }
-  }
-  for (const [file, name] of [
-    ["wire", "JoseWireErrorConstructionError"], ["jwe/error", "JweError"], ["jwt/error", "JwtError"],
-    ["jwk/error", "JwkThumbprintErrorReason"], ["jws/transport/error", "JwsTransportErrorReason"],
-    ["jws/suites/eddsa", "JwsEddsaError"], ["jws/suites/es256", "JwsEs256Error"],
-  ]) {
-    const path = base + file + ".rs";
-    const derive = name === "JwtError" || name === "JweError" ? "Debug, Error" :
-      name.endsWith("Reason") ? "Debug, Error, PartialEq, Eq" : "Debug, Clone, Copy, Eq, Error, PartialEq";
-    const attributes = "#[derive(" + derive + ")] #[non_exhaustive]";
-    const start = unique(path, attributes + " pub enum " + name + " {");
-    if (start === undefined) continue;
-    const index = start + lex(attributes).length;
-    const tokens = lex(readText(path));
-    const expected = new Set([...identities.keys()].filter(key => key.startsWith(name + "::")));
-    if (!expected.size) continue;
-    let cursor = index + 4;
-    const eat = text => {
-      const pattern = lex(text);
-      if (!pattern.every((token, j) => tokens[cursor + j]?.value === token.value)) return false;
-      cursor += pattern.length;
-      return true;
-    };
-    while (expected.size && eat("#[error(") && tokens[cursor]?.literal !== undefined) {
-      cursor++;
-      if (!eat(")]")) break;
-      const variant = tokens[cursor++]?.value;
-      let identity = name + "::" + variant;
-      if (name === "JwtError" && (eat("(JwtTemporalClaim)") || eat("(JwtRegisteredClaim)"))) identity += "(_)";
-      if (!eat(",") || !expected.has(identity)) break;
-      const reason = identities.get(identity);
-      const branch = reason.startsWith("JOSE_ERROR_REASON_PROVIDER_") ? "provider" :
-        reason.startsWith("JOSE_ERROR_REASON_BACKEND_") ? "backend" : "primitive";
-      const target = name === "JoseWireErrorConstructionError" ? "JoseErrorReason::" + reason :
-        "JoseWireError::" + branch + "_internal(JoseErrorReason::" + reason + ")";
-      const hits = positions.get(identity.replace("(_)", "")) ?? [];
-      if (hits.length !== 1) break;
-      const matches = text => lex(text).every((part, j) => arms[hits[0] + j]?.value === part.value);
-      const prefix = identity + " => ";
-      if (![target, target.replace(/\)$/u, ",)")].some(value =>
-        matches(prefix + value + ",") || matches(prefix + "{ " + value + " }"))) break;
-      expected.delete(identity);
-    }
-    if (!expected.size && eat("}")) allow(path, index);
   }
 }
