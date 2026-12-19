@@ -238,6 +238,16 @@ def main():
     try:
         if len(sys.argv) != 3:
             raise InvalidMetadata()
+        if sys.argv[1] == "--registry-pom":
+            source = sys.stdin.read(MAX_METADATA_BYTES + 1)
+            if len(source) > MAX_METADATA_BYTES:
+                raise InvalidMetadata()
+            pom = read_pom(source)
+            coordinate = (pom["group"], pom["name"], pom["version"])
+            if not all(coordinate) or list(coordinate) != sys.argv[2].split(":"):
+                raise InvalidMetadata()
+            sys.stdout.write(pom["version"])
+            return 0
         if sys.argv[1] == "--registry-versions":
             name = sys.argv[2]
             source = sys.stdin.read(MAX_METADATA_BYTES + 1)

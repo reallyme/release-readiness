@@ -8,7 +8,7 @@ import { realpathSync } from "node:fs";
 import { dirname, isAbsolute, posix, relative, resolve } from "node:path";
 import {
   actionVersion, compareVersions, crateVersion, createVersionLookup, DependencyMaintenanceError, gitDependency,
-  record, reject, secondaryKinds, selectSecondaryUpdates, stableVersion, validDependency, validStableVersion, workflowDependencies,
+  record, registryKey, reject, secondaryKinds, selectSecondaryUpdates, stableVersion, validDependency, validStableVersion, workflowDependencies,
 } from "./dependency-versions.mjs";
 import {
   cargoDeclarations, cargoGraph, cargoKey, cargoManifestPaths, cargoUpdates, classifyCargoDependency,
@@ -204,7 +204,7 @@ export function reviewDependencyVersions(dependencies, latest, exceptions, { rel
       else { used.add(hold); held.push({ ...dependency, reason: hold.reason, expires: hold.expires }); }
       continue;
     }
-    const release = latest.get(`${versionLookupKind(dependency.kind)}:${dependency.name.toLowerCase()}`);
+    const release = latest.get(registryKey(versionLookupKind(dependency.kind), dependency.name));
     if (secondaryKinds.includes(dependency.kind)) {
       if (!record(release) || !Array.isArray(release.published) || release.published.some((version) => !validStableVersion(version))) {
         reject("INVALID_RELEASE_INVENTORY");
@@ -495,7 +495,7 @@ function validateSecondaryProjects(context, trackedFiles, root, run) {
 }
 
 export async function checkDependencyMaintenance({ context, trackedFiles, root, validate = false, releaseEcosystem,
-  run = dependencyCommand(root), lookup = createVersionLookup(run), fetchAdvisories, today } = {}) {
+  run = dependencyCommand(root), lookup, fetchAdvisories, today } = {}) {
   const exceptions = readDependencyExceptions(context, trackedFiles, today);
   const inputs = [...trackedFiles].filter((path) => secondaryDependencyInput(path) || /(?:^|\/)(?:Cargo\.(?:toml|lock)|rust-toolchain(?:\.toml)?|\.cargo\/config(?:\.toml)?|package-lock\.json|npm-shrinkwrap\.json|\.npmrc|go\.sum|pyproject\.toml|Directory\.Packages\.props|[^/]+\.(?:csproj|fsproj|vbproj))$/u.test(path) ||
     path === DEPENDENCY_POLICY || path === DEPENDABOT_PATH || path === ".github/release-readiness.json" ||
@@ -512,9 +512,10 @@ export async function checkDependencyMaintenance({ context, trackedFiles, root, 
   for (const path of inputs.filter((path) => /^\.github\/workflows\/.+\.ya?ml$/u.test(path))) {
     dependencies.push(...workflowDependencies(context, path, { trackedFiles }));
   }
+  const resolveVersion = lookup ?? createVersionLookup(run, { dependencies: resolvedSecondary });
   const latest = new Map();
   const requests = [...new Map(dependencies.filter(({ kind }) => kind !== "cargo-resolution").map(({ kind, name }) =>
-    [`${versionLookupKind(kind)}:${name.toLowerCase()}`,
+    [registryKey(versionLookupKind(kind), name),
       { kind: versionLookupKind(kind), name }])).entries()];
   // Limit concurrency for crates.io's rate limits; deduplicate every lookup
   // across all workspaces and CI installation lanes in this invocation.
@@ -523,7 +524,7 @@ export async function checkDependencyMaintenance({ context, trackedFiles, root, 
   for (const kind of ["action", "git", "swift", "crate", "npm", "maven", "nuget", "go", "pypi"]) {
     const selected = requests.filter(([, request]) => request.kind === kind);
     for (let offset = 0; offset < selected.length; offset += 4) {
-      await Promise.all(selected.slice(offset, offset + 4).map(async ([key, request]) => latest.set(key, await lookup(request.kind, request.name))));
+      await Promise.all(selected.slice(offset, offset + 4).map(async ([key, request]) => latest.set(key, await resolveVersion(request.kind, request.name))));
     }
   }
   const result = reviewDependencyVersions(dependencies, latest, exceptions, { releaseEcosystem });

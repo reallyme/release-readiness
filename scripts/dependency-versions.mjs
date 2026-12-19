@@ -163,7 +163,32 @@ export function selectStableAction(output, { allowPartial = true } = {}) {
   return latest;
 }
 
-export function createVersionLookup(run, { fetchRegistry = fetch } = {}) {
+// Maven repository paths are case-sensitive, including the group used for routing.
+export function registryKey(kind, name) {
+  return `${kind}:${kind === "maven" ? name : name.toLowerCase()}`;
+}
+
+// Select one trusted origin before fetching. A registry failure must never
+// redirect a coordinate to a different publisher with the same name.
+function mavenRegistry(group, artifact) {
+  if (/^(?:androidx|com\.android)(?:\.|$)/u.test(group)) {
+    return { base: "https://dl.google.com/dl/android/maven2", operation: "GOOGLE_MAVEN" };
+  }
+  if ((group === "org.jlleitschuh.gradle" && artifact === "ktlint-gradle") ||
+      (group === "org.jlleitschuh.gradle.ktlint" && artifact === "org.jlleitschuh.gradle.ktlint.gradle.plugin")) {
+    return { base: "https://plugins.gradle.org/m2", operation: "GRADLE_PLUGIN_PORTAL" };
+  }
+  return { base: "https://repo.maven.apache.org/maven2", operation: "MAVEN_CENTRAL" };
+}
+
+export function createVersionLookup(run, { fetchRegistry = fetch, dependencies = [] } = {}) {
+  const lockedMaven = new Map();
+  for (const { kind, name, current } of dependencies) {
+    if (kind !== "maven") continue;
+    if (!validStableVersion(current)) reject("INVALID_DEPENDENCY_INVENTORY");
+    if (!lockedMaven.has(name)) lockedMaven.set(name, new Set());
+    lockedMaven.get(name).add(current);
+  }
   const requests = new Map();
   return async (kind, name) => {
     if (!["crate", "action", "git", ...secondaryKinds].includes(kind)) reject("INVALID_DEPENDENCY_KIND");
@@ -176,7 +201,7 @@ export function createVersionLookup(run, { fetchRegistry = fetch } = {}) {
       pypi: pypiPackageName,
     }[kind] ?? actionName;
     if (typeof name !== "string" || name.length > 256 || /[\x00-\x20\x7f]/u.test(name) || !pattern.test(name)) reject("INVALID_DEPENDENCY_NAME");
-    const key = `${kind}:${name.toLowerCase()}`;
+    const key = registryKey(kind, name);
     if (!requests.has(key)) {
       requests.set(key, (async () => {
         if (kind === "npm") {
@@ -200,16 +225,34 @@ export function createVersionLookup(run, { fetchRegistry = fetch } = {}) {
         }
         if (kind === "maven") {
           const [group, artifact] = name.split(":");
-          const operation = "MAVEN_CENTRAL";
-          const input = await readDependencyResponse(fetchRegistry,
-            `https://repo.maven.apache.org/maven2/${group.replaceAll(".", "/")}/${artifact}/maven-metadata.xml`, {}, operation);
+          const { base, operation } = mavenRegistry(group, artifact);
+          const directory = `${base}/${group.replaceAll(".", "/")}/${artifact}`;
+          const input = await readDependencyResponse(fetchRegistry, `${directory}/maven-metadata.xml`, {}, operation);
           const parser = fileURLToPath(new URL("./dependency-metadata.py", import.meta.url));
           const data = dependencyJson(run("python3", ["-I", parser, "--registry-versions", name], { input, operation }).stdout, operation);
           if (!Array.isArray(data) || data.length === 0 || data.some((version) => typeof version !== "string")) {
             reject("INVALID_MAVEN_REGISTRY_RESPONSE");
           }
-          const stable = data.filter(validStableVersion);
-          if (stable.length === 0 || new Set(stable).size !== stable.length) reject("INVALID_MAVEN_REGISTRY_RESPONSE");
+          // The Plugin Portal lists some historical releases more than once.
+          // Only collapse identical versions after validating the XML coordinate.
+          const versions = data.filter(validStableVersion);
+          const stable = [...new Set(versions)];
+          if (stable.length === 0 || (operation !== "GRADLE_PLUGIN_PORTAL" && stable.length !== versions.length)) {
+            reject("INVALID_MAVEN_REGISTRY_RESPONSE");
+          }
+          // Central's index omits some legacy versions. Require an exact POM
+          // from the same origin before including an unlisted locked release.
+          if (operation === "MAVEN_CENTRAL") {
+            for (const version of lockedMaven.get(name) ?? []) {
+              if (stable.includes(version)) continue;
+              const url = `${directory}/${version}/${artifact}-${version}.pom`;
+              const pom = await readDependencyResponse(fetchRegistry, url, {}, operation);
+              const verified = run("python3", ["-I", parser, "--registry-pom", `${name}:${version}`],
+                { input: pom, operation }).stdout;
+              if (verified !== version) reject("INVALID_MAVEN_REGISTRY_RESPONSE");
+              stable.push(version);
+            }
+          }
           return { stable, published: stable };
         }
         if (kind === "nuget") {

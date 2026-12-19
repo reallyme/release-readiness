@@ -286,3 +286,94 @@ test("live registry adapters retain stable versions from npm, Maven Central and 
   assert.equal((await lookup("swift", "reallyme/crypto")).revisions.get("0.5.2"), patched);
   assert.deepEqual(urls, ["https://registry.npmjs.org/%40reallyme%2Fcrypto", "https://repo.maven.apache.org/maven2/me/really/crypto/maven-metadata.xml"]);
 });
+
+test("Maven metadata uses the publishing registry and retains only stable releases", async () => {
+  const google = "https://dl.google.com/dl/android/maven2";
+  const portal = "https://plugins.gradle.org/m2";
+  const central = "https://repo.maven.apache.org/maven2";
+  for (const [group, artifact, base] of [
+    ["androidx.databinding", "databinding-common", google],
+    ["com.android.application", "com.android.application.gradle.plugin", google],
+    ["org.jlleitschuh.gradle", "ktlint-gradle", portal],
+    ["org.jlleitschuh.gradle.ktlint", "org.jlleitschuh.gradle.ktlint.gradle.plugin", portal],
+    ["org.jlleitschuh.gradle", "another-artifact", central],
+    ["com.androidx", "library", central],
+    ["androidxexample", "library", central],
+  ]) {
+    const requests = [];
+    const lookup = createVersionLookup(dependencyCommand(process.cwd()), { fetchRegistry: async (url, options) => {
+      requests.push([url, options.redirect]);
+      const repeated = base === portal ? "<version>1.0.0</version>" : "";
+      return new Response(`<metadata><groupId>${group}</groupId><artifactId>${artifact}</artifactId>
+        <versioning><versions><version>1.0.0</version>${repeated}<version>1.1.0-beta</version>
+        </versions></versioning></metadata>`);
+    } });
+    assert.deepEqual(await lookup("maven", `${group}:${artifact}`), { stable: ["1.0.0"], published: ["1.0.0"] });
+    assert.deepEqual(requests, [[`${base}/${group.replaceAll(".", "/")}/${artifact}/maven-metadata.xml`, "error"]]);
+  }
+});
+
+test("Maven failures never switch registries or relax duplicate checks outside the portal", async () => {
+  for (const name of ["androidx.databinding:databinding-common", "org.jlleitschuh.gradle:ktlint-gradle", "me.really:crypto"]) {
+    let requests = 0;
+    const unavailable = createVersionLookup(dependencyCommand(process.cwd()), { fetchRegistry: async () => {
+      requests += 1;
+      return new Response(null, { status: 404 });
+    } });
+    await assert.rejects(() => unavailable("maven", name), errorCode("DEPENDENCY_SERVICE_UNAVAILABLE"));
+    assert.equal(requests, 1);
+  }
+  for (const group of ["androidx.databinding", "me.really"]) {
+    const lookup = createVersionLookup(dependencyCommand(process.cwd()), { fetchRegistry: async () =>
+      new Response(`<metadata><groupId>${group}</groupId><artifactId>lib</artifactId><versioning><versions>
+        <version>1.0.0</version><version>1.0.0</version></versions></versioning></metadata>`) });
+    await assert.rejects(() => lookup("maven", `${group}:lib`), errorCode("INVALID_MAVEN_REGISTRY_RESPONSE"));
+  }
+});
+
+test("unlisted Central releases require matching POM coordinates and retain newer index entries", async () => {
+  const name = "net.sf.kxml:kxml2";
+  const directory = "https://repo.maven.apache.org/maven2/net/sf/kxml/kxml2";
+  const metadata = `<metadata><groupId>net.sf.kxml</groupId><artifactId>kxml2</artifactId>
+    <versioning><versions><version>2.4.0</version></versions></versioning></metadata>`;
+  const pom = `<project><groupId>net.sf.kxml</groupId><artifactId>kxml2</artifactId><version>2.3.0</version></project>`;
+  const requests = [];
+  const lookupFor = (source) => createVersionLookup(dependencyCommand(process.cwd()), {
+    dependencies: ["2.3.0", "2.4.0", "2.3.0"].map((current) => ({ kind: "maven", name, current })),
+    fetchRegistry: async (url, options) => {
+      requests.push([url, options.redirect]);
+      return new Response(url.endsWith("maven-metadata.xml") ? metadata : source);
+    },
+  });
+  for (const source of [pom, pom.replace("<project>", '<project xmlns="http://maven.apache.org/POM/4.0.0">')]) {
+    requests.length = 0;
+    const result = await lookupFor(source)("maven", name);
+    assert.deepEqual(result, { published: ["2.4.0", "2.3.0"], stable: ["2.4.0", "2.3.0"] });
+    assert.deepEqual(requests, [
+      [`${directory}/maven-metadata.xml`, "error"],
+      [`${directory}/2.3.0/kxml2-2.3.0.pom`, "error"],
+    ]);
+  }
+  for (const source of [
+    pom.replace("net.sf.kxml", "other"), pom.replace("kxml2", "other"), pom.replace("2.3.0", "2.3.1"),
+    pom.replace("</project>", "<version>2.3.0</version></project>"), `<!DOCTYPE project>${pom}`, "<project>",
+  ]) {
+    await assert.rejects(() => lookupFor(source)("maven", name), errorCode("DEPENDENCY_COMMAND_FAILED"));
+  }
+});
+
+test("case-distinct Maven coordinates cannot share a cached registry response", async () => {
+  const requests = [];
+  const lookup = createVersionLookup(dependencyCommand(process.cwd()), { fetchRegistry: async (url) => {
+    requests.push(url);
+    const group = url.includes("/AndroidX/") ? "AndroidX" : "androidx";
+    return new Response(`<metadata><groupId>${group}</groupId><artifactId>lib</artifactId>
+      <versioning><versions><version>1.0.0</version></versions></versioning></metadata>`);
+  } });
+  await lookup("maven", "androidx:lib");
+  await lookup("maven", "AndroidX:lib");
+  assert.deepEqual(requests, [
+    "https://dl.google.com/dl/android/maven2/androidx/lib/maven-metadata.xml",
+    "https://repo.maven.apache.org/maven2/AndroidX/lib/maven-metadata.xml",
+  ]);
+});
