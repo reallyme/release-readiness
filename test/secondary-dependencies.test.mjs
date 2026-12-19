@@ -434,3 +434,75 @@ test("npm and Gradle parent requirements bound compatible updates instead of blo
     ],
   );
 });
+
+test("Kotlin ABI compat classpath and Gradle embedded buildscript Kotlin are constrained only when active toolchain is newer and runtime classpaths remain blocking", async () => {
+  const buildscriptPath = "packages/kotlin-android/buildscript-gradle.lockfile";
+  const files = new Map([
+    [jvmPath, [
+      "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.4.0=kotlinAbiValidationCompatClasspath",
+      "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.5.0=kotlinCompilerClasspath",
+      "org.jetbrains.kotlin:kotlin-stdlib:2.4.0=kotlinAbiValidationCompatClasspath",
+      "org.jetbrains.kotlin:kotlin-stdlib:2.5.0=runtimeClasspath",
+      "org.jetbrains.kotlin:kotlin-script-runtime:2.4.0=kotlinAbiValidationCompatClasspath,runtimeClasspath",
+      "org.example:compat-tool:1.0.0=kotlinAbiValidationCompatClasspath",
+      "empty=",
+    ].join("\n")],
+    [buildscriptPath, [
+      "org.jetbrains.kotlin:kotlin-gradle-plugin-api:2.5.0=classpath",
+      "org.jetbrains.kotlin:kotlin-stdlib:2.4.21=classpath",
+      "org.jetbrains.kotlin:kotlin-reflect:2.4.21=classpath",
+      "empty=",
+    ].join("\n")],
+  ]);
+  const context = { readText: (p) => files.get(p), readJson: (p) => JSON.parse(files.get(p)) };
+  const queries = [];
+  const fetchAdvisories = async (_url, opts) => {
+    queries.push(...JSON.parse(opts.body).queries);
+    return Response.json({ results: JSON.parse(opts.body).queries.map(() => ({})) });
+  };
+  const lookup = async (_kind, name) => {
+    const stable = name === "org.example:compat-tool"
+      ? ["1.0.0", "1.1.0"]
+      : ["2.4.0", "2.4.21", "2.5.0"];
+    return { stable, published: stable };
+  };
+  const result = await checkDependencyMaintenance({
+    context, trackedFiles: new Set(files.keys()), root: process.cwd(), run: () => ({ stdout: "{}" }), fetchAdvisories, lookup,
+  });
+  // Only the runtime-mixed Kotlin artifact and the non-Kotlin artifact remain blocking.
+  assert.deepEqual(result.updates.map(({ name, current, latest }) => [name, current, latest]), [
+    ["org.jetbrains.kotlin:kotlin-script-runtime", "2.4.0", "2.5.0"],
+    ["org.example:compat-tool", "1.0.0", "1.1.0"],
+  ]);
+  // Constrained compat-only and embedded-buildscript Kotlin entries are non-blocking observations.
+  assert.deepEqual(
+    result.observations.map(({ classification, path, name, current, latest }) => [classification, path, name, current, latest]),
+    [
+      ["parent-constrained-update", buildscriptPath, "org.jetbrains.kotlin:kotlin-stdlib", "2.4.21", "2.5.0"],
+      ["parent-constrained-update", buildscriptPath, "org.jetbrains.kotlin:kotlin-reflect", "2.4.21", "2.5.0"],
+      ["parent-constrained-update", jvmPath, "org.jetbrains.kotlin:kotlin-compiler-embeddable", "2.4.0", "2.5.0"],
+      ["parent-constrained-update", jvmPath, "org.jetbrains.kotlin:kotlin-stdlib", "2.4.0", "2.5.0"],
+    ],
+  );
+  // All constrained entries still receive OSV advisory queries.
+  assert.ok(queries.some((q) => q.package?.name === "org.jetbrains.kotlin:kotlin-stdlib" && q.version === "2.4.21"));
+  assert.ok(queries.some((q) => q.package?.name === "org.jetbrains.kotlin:kotlin-compiler-embeddable" && q.version === "2.4.0"));
+
+  // Negative: when the buildscript Kotlin plugin itself is NOT newer, embedded Kotlin remains blocking.
+  const outdatedBuildscript = new Map([
+    [buildscriptPath, [
+      "org.jetbrains.kotlin:kotlin-gradle-plugin-api:2.4.21=classpath",
+      "org.jetbrains.kotlin:kotlin-stdlib:2.4.21=classpath",
+      "empty=",
+    ].join("\n")],
+  ]);
+  const outdatedResult = await checkDependencyMaintenance({
+    context: { readText: (p) => outdatedBuildscript.get(p), readJson: (p) => JSON.parse(outdatedBuildscript.get(p)) },
+    trackedFiles: new Set(outdatedBuildscript.keys()),
+    root: process.cwd(),
+    run: () => ({ stdout: "{}" }),
+    fetchAdvisories,
+    lookup,
+  });
+  assert.equal(outdatedResult.updates.length, 2);
+});

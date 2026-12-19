@@ -5,7 +5,7 @@
 import { devNull } from "node:os";
 import { isAbsolute, posix, relative, resolve } from "node:path";
 import {
-  dependencyJson, goModuleName, mavenPackageName, npmPackageName, nugetPackageName, pypiPackageName,
+  compareVersions, dependencyJson, goModuleName, mavenPackageName, npmPackageName, nugetPackageName, pypiPackageName,
   readDependencyResponse, record, reject, validStableVersion,
 } from "./dependency-versions.mjs";
 import { dependencyUpdateProjects } from "./dependency-updates.mjs";
@@ -218,9 +218,21 @@ function collectGradleParentConstraints(context, trackedFiles, lockPath) {
   return constraints;
 }
 
+const embeddedBuildscriptKotlin = new Set([
+  "org.jetbrains.kotlin:kotlin-reflect",
+  "org.jetbrains.kotlin:kotlin-stdlib",
+  "org.jetbrains.kotlin:kotlin-stdlib-jdk7",
+  "org.jetbrains.kotlin:kotlin-stdlib-jdk8",
+]);
+
 function inventoryGradle(text, path, dependencies, queries, publications, parentConstraints = new Map()) {
   const seen = new Set();
   const legacy = path.includes("/dependency-locks/");
+  const isBuildscript = /(?:^|\/)buildscript-gradle\.lockfile$/u.test(path);
+  const parsed = [];
+  let maxCompilerVersion = null;
+  let maxBuildscriptPluginVersion = null;
+
   for (const line of text.split(/\r?\n/u)) {
     if (line === "" || line.startsWith("#")) continue;
     const marker = line.indexOf("=");
@@ -229,19 +241,51 @@ function inventoryGradle(text, path, dependencies, queries, publications, parent
     }
     const coordinate = legacy ? line : line.slice(0, marker);
     if (coordinate === "empty") continue;
+    const configs = legacy ? "" : line.slice(marker + 1);
     const separator = coordinate.lastIndexOf(":");
     const name = coordinate.slice(0, separator);
     const current = coordinate.slice(separator + 1);
     if (!mavenPackageName.test(name) || !hasVersions(current) || seen.has(coordinate) ||
         (!legacy && marker === line.length - 1)) reject("INVALID_GRADLE_LOCKFILE", path);
     seen.add(coordinate);
+    const configSet = new Set(configs.split(",").filter(Boolean));
+    if (name === "org.jetbrains.kotlin:kotlin-compiler-embeddable" && configSet.has("kotlinCompilerClasspath") &&
+        validStableVersion(current) && (maxCompilerVersion === null || compareVersions(current, maxCompilerVersion) > 0)) {
+      maxCompilerVersion = current;
+    }
+    if (isBuildscript && configSet.has("classpath") &&
+        ["org.jetbrains.kotlin:kotlin-gradle-plugin-api", "org.jetbrains.kotlin:kotlin-compiler-runner"].includes(name) &&
+        validStableVersion(current) &&
+        (maxBuildscriptPluginVersion === null || compareVersions(current, maxBuildscriptPluginVersion) > 0)) {
+      maxBuildscriptPluginVersion = current;
+    }
+    parsed.push({ coordinate, name, current, configs });
+  }
+
+  for (const { coordinate, name, current, configs } of parsed) {
     // The consumer smoke test can lock an artifact built from this candidate
     // before publication. Its upstream dependencies still use Central's graph.
-    const ranges = [...(parentConstraints.get(name) ?? [])].sort();
+    const ranges = new Set(parentConstraints.get(name) ?? []);
+    // Kotlin ABI compatibility validation intentionally resolves an older
+    // compiler series onto its isolated compat classpath while the project's
+    // active compiler classpath uses the newer Kotlin version.
+    if (!isBuildscript && configs === "kotlinAbiValidationCompatClasspath" &&
+        name.startsWith("org.jetbrains.kotlin:") && maxCompilerVersion !== null &&
+        validStableVersion(current) && compareVersions(current, maxCompilerVersion) < 0) {
+      ranges.add(`${current}!!`);
+    }
+    // Gradle's embedded Kotlin runtime pins kotlin-stdlib/kotlin-reflect on
+    // buildscript-gradle.lockfile even when the Kotlin Gradle plugin is newer.
+    if (isBuildscript && configs === "classpath" &&
+        embeddedBuildscriptKotlin.has(name) && maxBuildscriptPluginVersion !== null &&
+        validStableVersion(current) && compareVersions(current, maxBuildscriptPluginVersion) < 0) {
+      ranges.add(`${current}!!`);
+    }
+    const sortedRanges = [...ranges].sort();
     if (!publications.has(coordinate)) {
       addRelease(dependencies, {
         kind: "maven", path, name, current,
-        ...(ranges.length > 0 ? { constraints: { kind: "maven", ranges } } : {}),
+        ...(sortedRanges.length > 0 ? { constraints: { kind: "maven", ranges: sortedRanges } } : {}),
       });
     }
     queries.push({ path, query: { package: { ecosystem: "Maven", name }, version: current } });
