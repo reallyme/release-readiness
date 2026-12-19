@@ -70,8 +70,8 @@ allow = [
 if (packageJson.version !== RELEASE_READINESS_VERSION) {
   fail("package version must match the shared core release version");
 }
-if (RELEASE_READINESS_VERSION !== "0.9.23") {
-  fail("package version must remain 0.9.23 for this release");
+if (RELEASE_READINESS_VERSION !== "0.9.24") {
+  fail("package version must remain 0.9.24 for this release");
 }
 if (
   JSON.stringify(packageJson.files) !==
@@ -119,7 +119,7 @@ for (const field of ["dependencies", "optionalDependencies", "peerDependencies"]
   }
 }
 
-assertContains("core.mjs", 'RELEASE_READINESS_VERSION = "0.9.23"');
+assertContains("core.mjs", 'RELEASE_READINESS_VERSION = "0.9.24"');
 assertNotContains("core.mjs", "RELEASE_READINESS_CORE_CONTRACT_VERSION");
 if (Buffer.byteLength(readText("core.mjs"), "utf8") > 200_000) {
   fail("core.mjs must stay well below MAX_SHARED_CORE_BYTES (262144) by modularizing under scripts/core-*.mjs");
@@ -277,7 +277,7 @@ assertContains("README.md", "buf generate");
 assertContains("README.md", "ReallyMe Buffa generator");
 assertContains("README.md", "actions/workflows/ci.yml/badge.svg");
 assertContains("README.md", "docs/public-ci.md");
-assertContains("README.md", 'RELEASE_READINESS_VERSION = "0.9.23"');
+assertContains("README.md", 'RELEASE_READINESS_VERSION = "0.9.24"');
 assertContains("README.md", "repository: reallyme/release-readiness");
 assertContains("README.md", "ref: FULL_RELEASE_READINESS_COMMIT_SHA");
 assertContains("README.md", "persist-credentials: false");
@@ -305,7 +305,7 @@ for (const needle of [
   "validatePublishablePathDependencies: true",
   "rustRelease: {",
   "rustSource: {",
-  'version: "0.9.23"',
+  'version: "0.9.24"',
   "repositoryShape: {",
   'archetype: "protocol-engine"',
   "typescriptSource: {",

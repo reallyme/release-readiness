@@ -20,7 +20,11 @@ import { secondaryDependencyInput, secondaryInventory } from "./secondary-depend
 export { DependencyMaintenanceError } from "./dependency-versions.mjs";
 export const DEPENDENCY_POLICY = ".github/dependency-maintenance.json";
 const approvalDays = 30;
+const DAY_MS = 86_400_000;
 const policyKeys = ["kind", "path", "name", "current", "latest", "reason", "expires"];
+const approvedHoldKeys = [...policyKeys, "approvedBy", "approvedOn"];
+const validApprover = (approver) => typeof approver === "string" && approver.trim().length >= 2 &&
+  approver.length <= 120 && !/[\x00-\x1f\x7f]/u.test(approver);
 const commitSha = /^[a-f0-9]{40}$/u;
 const versionLookupKind = (kind) => {
   if (kind === "crate" || kind === "requirement") return "crate";
@@ -40,8 +44,9 @@ const validExpiry = (expires) => typeof expires === "string" && /^\d{4}-\d{2}-\d
 export function readDependencyPolicy(context, trackedFiles) {
   if (!trackedFiles.has(DEPENDENCY_POLICY)) return { exceptions: [], cargoCaretExceptions: [] };
   const policy = context.readJson(DEPENDENCY_POLICY);
-  if (!onlyKeys(policy, ["schema", "exceptions", "cargoCaretExceptions", "rangeExceptions"]) || policy.schema !== 1 ||
+  if (!onlyKeys(policy, ["schema", "exceptions", "approvedHolds", "cargoCaretExceptions", "rangeExceptions"]) || policy.schema !== 1 ||
       !Array.isArray(policy.exceptions) ||
+      (Object.hasOwn(policy, "approvedHolds") && !Array.isArray(policy.approvedHolds)) ||
       (Object.hasOwn(policy, "rangeExceptions") && !Array.isArray(policy.rangeExceptions)) ||
       (Object.hasOwn(policy, "cargoCaretExceptions") && !Array.isArray(policy.cargoCaretExceptions))) {
     reject("INVALID_DEPENDENCY_POLICY");
@@ -51,20 +56,33 @@ export function readDependencyPolicy(context, trackedFiles) {
 
 export function readDependencyExceptions(context, trackedFiles, today = new Date().toISOString().slice(0, 10)) {
   const policy = readDependencyPolicy(context, trackedFiles);
-  validateVersionHolds(policy.exceptions, trackedFiles, today);
-  return policy.exceptions;
+  const approvedHolds = policy.approvedHolds ?? [];
+  const keys = new Set();
+  validateVersionHolds(policy.exceptions, trackedFiles, today, { keys });
+  validateVersionHolds(approvedHolds, trackedFiles, today, { keys, requireApproval: true });
+  return [...policy.exceptions, ...approvedHolds];
 }
 
-function validateVersionHolds(exceptions, trackedFiles, today) {
-  const keys = new Set();
+function validateVersionHolds(exceptions, trackedFiles, today, { keys = new Set(), requireApproval = false } = {}) {
   for (const entry of exceptions) {
-    if (!onlyKeys(entry, policyKeys) || policyKeys.some((key) => !Object.hasOwn(entry, key)) || !validDependency(entry) ||
+    const hasApproval = requireApproval || Object.hasOwn(entry, "approvedBy") || Object.hasOwn(entry, "approvedOn");
+    const allowed = hasApproval ? approvedHoldKeys : policyKeys;
+    if (!onlyKeys(entry, allowed) || allowed.some((key) => !Object.hasOwn(entry, key)) || !validDependency(entry) ||
         !safePath(entry.path) || !trackedFiles.has(entry.path) ||
         typeof entry.latest !== "string" || !(stableVersion.test(entry.latest) ||
           (entry.kind === "action" && commitSha.test(entry.latest)) ||
           (entry.kind === "cargo-resolution" && /^[a-f0-9]{64}$/u.test(entry.latest))) ||
         !validReason(entry.reason) || !validExpiry(entry.expires)) {
       reject("INVALID_DEPENDENCY_EXCEPTION");
+    }
+    if (hasApproval) {
+      if (!validApprover(entry.approvedBy) || !validExpiry(entry.approvedOn)) {
+        reject("INVALID_DEPENDENCY_EXCEPTION");
+      }
+      const span = Date.parse(entry.expires) - Date.parse(entry.approvedOn);
+      if (span < 0 || span > approvalDays * DAY_MS) {
+        reject("HOLD_EXTENSION_EXCEEDS_30_DAYS");
+      }
     }
     if (today !== undefined && entry.expires < today) reject("EXPIRED_DEPENDENCY_EXCEPTION");
     const key = holdKey(entry);

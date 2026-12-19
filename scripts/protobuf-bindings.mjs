@@ -9,6 +9,8 @@ const identifier = /^[A-Za-z_][A-Za-z_0-9]*$/u;
 const constant = /^[A-Z][A-Z0-9_]*$/u;
 const integer = /^(?:u|i)(?:8|16|32|64|128|size)$/u;
 const swiftScalar = /^(?:U?Int(?:8|16|32|64)?|Float|Double|Void)$/u;
+const swiftIntScalar = /^U?Int(?:8|16|32|64)?$/u;
+const kotlinIntScalar = /^(?:U?Byte|U?Short|U?Int|U?Long)$/u;
 
 // Compare two Swift declarations in the same language. A C spelling alone
 // cannot establish pointer optionality, ownership or the Swift calling convention.
@@ -258,24 +260,185 @@ function rustResolver(files, readText, lex, outputs) {
   };
 }
 
+function indexSwiftConstants(tokens, constants) {
+  // Conditional output cannot establish a constant for another build.
+  if (tokens.some(({ value }) => value === "#")) return;
+  const scopes = [];
+  let pendingScope;
+  let restricted = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const value = tokens[i].value;
+    if (["private", "fileprivate", "internal"].includes(value)) restricted = true;
+    if (["enum", "struct", "class", "actor"].includes(value) && identifier.test(tokens[i + 1]?.value ?? "")) {
+      pendingScope = restricted ? { kind: "private" } : { kind: "type", name: tokens[i + 1].value };
+    }
+    if (value === "func" || value === "init") pendingScope = { kind: "block" };
+    if (value === "{") {
+      scopes.push(pendingScope ?? { kind: "block" });
+      pendingScope = undefined;
+      restricted = false;
+      continue;
+    }
+    if (value === "}") {
+      scopes.pop();
+      pendingScope = undefined;
+      restricted = false;
+      continue;
+    }
+    if (value === ";") {
+      pendingScope = undefined;
+      restricted = false;
+      continue;
+    }
+    if (value === "public" && !scopes.some((s) => s.kind !== "type")) {
+      let j = i + 1;
+      if (tokens[j]?.value === "static") j++;
+      if (tokens[j]?.value === "let" && identifier.test(tokens[j + 1]?.value ?? "") &&
+          tokens[j + 2]?.value === ":" && swiftIntScalar.test(tokens[j + 3]?.value ?? "") &&
+          tokens[j + 4]?.value === "=") {
+        const name = tokens[j + 1].value;
+        const type = tokens[j + 3].value;
+        const owner = scopes.map((s) => s.name).join(".");
+        const key = owner ? `${owner}.${name}` : name;
+        constants.set(key, constants.has(key) ? undefined : type);
+      }
+    }
+  }
+}
+
+function matchSwiftConstants(tokens, constants, allowed) {
+  if (!constants.size) return;
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].value !== "public" || tokens[i - 1]?.value === ".") continue;
+    let j = i + 1;
+    if (tokens[j]?.value === "static") j++;
+    if (tokens[j]?.value !== "let") continue;
+    const name = tokens[j + 1]?.value;
+    const type = tokens[j + 3]?.value;
+    if (!identifier.test(name ?? "") || tokens[j + 2]?.value !== ":" ||
+        !swiftIntScalar.test(type ?? "") || tokens[j + 4]?.value !== "=") continue;
+    let k = j + 5;
+    const parts = [];
+    while (identifier.test(tokens[k]?.value ?? "") && tokens[k + 1]?.value === ".") {
+      if (parts.length >= 16) break;
+      parts.push(tokens[k].value);
+      k += 2;
+    }
+    if (!parts.length || tokens[k]?.value !== name) continue;
+    const next = tokens[k + 1];
+    if (next && next.line === tokens[k].line && next.value !== ";" && next.value !== "}") continue;
+    const fullKey = `${parts.join(".")}.${name}`;
+    const shortKey = `${parts.at(-1)}.${name}`;
+    const resolved = constants.has(fullKey) ? constants.get(fullKey) :
+      (parts.length > 1 && constants.has(shortKey) ? constants.get(shortKey) : undefined);
+    if (resolved === type) allowed.add(i);
+  }
+}
+
+function indexKotlinConstants(tokens, constants) {
+  const scopes = [];
+  let pendingScope;
+  let restricted = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const value = tokens[i].value;
+    if (["private", "internal", "protected"].includes(value)) restricted = true;
+    if (["object", "class", "interface"].includes(value) && identifier.test(tokens[i + 1]?.value ?? "")) {
+      pendingScope = restricted ? { kind: "private" } : { kind: "type", name: tokens[i + 1].value };
+    } else if (value === "companion" && tokens[i + 1]?.value === "object") {
+      pendingScope = restricted ? { kind: "private" } : { kind: "companion" };
+    }
+    if (value === "fun") pendingScope = { kind: "block" };
+    if (value === "{") {
+      scopes.push(pendingScope ?? { kind: "block" });
+      pendingScope = undefined;
+      restricted = false;
+      continue;
+    }
+    if (value === "}") {
+      scopes.pop();
+      pendingScope = undefined;
+      restricted = false;
+      continue;
+    }
+    if (value === ";") {
+      pendingScope = undefined;
+      restricted = false;
+      continue;
+    }
+    if (value === "val" && !restricted && !scopes.some((s) => s.kind === "block" || s.kind === "private")) {
+      const name = tokens[i + 1]?.value;
+      const type = tokens[i + 3]?.value;
+      if (identifier.test(name ?? "") && tokens[i + 2]?.value === ":" &&
+          kotlinIntScalar.test(type ?? "") && tokens[i + 4]?.value === "=") {
+        const owner = scopes.filter((s) => s.kind === "type").map((s) => s.name).join(".");
+        const key = owner ? `${owner}.${name}` : name;
+        constants.set(key, constants.has(key) ? undefined : type);
+      }
+    }
+    if (["val", "var", "fun", "class", "object", "interface"].includes(value)) restricted = false;
+  }
+}
+
+function matchKotlinConstants(tokens, constants) {
+  const allowed = new Set();
+  if (!constants.size) return allowed;
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].value !== "val") continue;
+    const name = tokens[i + 1]?.value;
+    const type = tokens[i + 3]?.value;
+    if (!identifier.test(name ?? "") || tokens[i + 2]?.value !== ":" ||
+        !kotlinIntScalar.test(type ?? "") || tokens[i + 4]?.value !== "=") continue;
+    let k = i + 5;
+    const parts = [];
+    while (identifier.test(tokens[k]?.value ?? "") && tokens[k + 1]?.value === ".") {
+      if (parts.length >= 16) break;
+      parts.push(tokens[k].value);
+      k += 2;
+    }
+    if (!parts.length || tokens[k]?.value !== name) continue;
+    const next = tokens[k + 1];
+    if (next && next.line === tokens[k].line && next.value !== ";" && next.value !== "}") continue;
+    const fullKey = `${parts.join(".")}.${name}`;
+    const shortKey = `${parts.at(-1)}.${name}`;
+    const resolved = constants.has(fullKey) ? constants.get(fullKey) :
+      (parts.length > 1 && constants.has(shortKey) ? constants.get(shortKey) : undefined);
+    if (resolved === type) allowed.add(i);
+  }
+  return allowed;
+}
+
 export function generatedBindings(files, readText, lex) {
   const outputs = new Set();
   const symbols = new Map();
+  const swiftConsts = new Map();
+  const kotlinConsts = new Map();
   return {
     constants: rustResolver(files, readText, lex, outputs),
     index(path, source) {
       if (path.endsWith(".rs")) outputs.add(path);
-      if (!path.endsWith(".swift") || !source.includes("_silgen_name")) return;
-      swiftDeclarations(lex(path, source, "swift"), true, (_, { symbol, signature }) => {
-        symbols.set(symbol, symbols.has(symbol) ? undefined : signature);
-      });
+      if (path.endsWith(".swift")) {
+        const tokens = lex(path, source, "swift");
+        indexSwiftConstants(tokens, swiftConsts);
+        if (source.includes("_silgen_name")) {
+          swiftDeclarations(tokens, true, (_, { symbol, signature }) => {
+            symbols.set(symbol, symbols.has(symbol) ? undefined : signature);
+          });
+        }
+      }
+      if (path.endsWith(".kt")) {
+        indexKotlinConstants(lex(path, source, "kt"), kotlinConsts);
+      }
     },
     swift(tokens) {
       const allowed = new Set();
       if (symbols.size) swiftDeclarations(tokens, false, (index, { symbol, signature }) => {
         if (symbols.get(symbol) === signature) allowed.add(index);
       });
+      matchSwiftConstants(tokens, swiftConsts, allowed);
       return allowed;
+    },
+    kotlin(tokens) {
+      return matchKotlinConstants(tokens, kotlinConsts);
     },
   };
 }

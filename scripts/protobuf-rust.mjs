@@ -258,19 +258,31 @@ function parseFeatureGuard(tokens, start, { allowOtherAttributes = false } = {})
     if (head === "cfg_attr") {
       supported = false;
     } else if (head === "cfg") {
-      if (
-        guard !== null ||
-        attr.length !== 6 ||
-        attr[1]?.value !== "(" ||
-        attr[2]?.value !== "feature" ||
-        attr[3]?.value !== "=" ||
-        attr[4]?.quote !== '"' ||
-        !FEATURE_NAME.test(attr[4]?.literal ?? "") ||
-        attr[5]?.value !== ")"
-      ) {
+      const singleFeature =
+        attr.length === 6 &&
+        attr[1]?.value === "(" &&
+        attr[2]?.value === "feature" &&
+        attr[3]?.value === "=" &&
+        attr[4]?.quote === '"' &&
+        FEATURE_NAME.test(attr[4]?.literal ?? "") &&
+        attr[5]?.value === ")";
+      const kaniTestVectors =
+        attr.length === 11 &&
+        attr[1]?.value === "(" &&
+        attr[2]?.value === "any" &&
+        attr[3]?.value === "(" &&
+        attr[4]?.value === "kani" &&
+        attr[5]?.value === "," &&
+        attr[6]?.value === "feature" &&
+        attr[7]?.value === "=" &&
+        attr[8]?.quote === '"' &&
+        attr[8]?.literal === "test-vectors" &&
+        attr[9]?.value === ")" &&
+        attr[10]?.value === ")";
+      if (guard !== null || (!singleFeature && !kaniTestVectors)) {
         supported = false;
       } else {
-        guard = attr[4].literal;
+        guard = singleFeature ? `feature:${attr[4].literal}` : 'any(kani,feature="test-vectors")';
       }
     } else if (!allowOtherAttributes || attr.some((token) => token.value === "cfg" || token.value === "cfg_attr")) {
       supported = false;
@@ -280,24 +292,75 @@ function parseFeatureGuard(tokens, start, { allowOtherAttributes = false } = {})
 }
 
 export function indexFunctionChecks(tokens) {
+  const aliases = new Map();
+  const aliasPass = topLevel(tokens, (i) => {
+    // Reject conditional or public type aliases from ever authorizing a proof,
+    // and poison any conflicting alias name so a duplicate cannot leave a match.
+    const parsed = parseFeatureGuard(tokens, i, { allowOtherAttributes: true });
+    const cursor = parsed.item;
+    const isPub = tokens[cursor]?.value === "pub";
+    const typePos = isPub ? cursor + 1 : cursor;
+    if (tokens[typePos]?.value !== "type") return;
+    const aliasName = tokens[typePos + 1]?.value;
+    if (!/^[A-Za-z_]\w*$/u.test(aliasName ?? "")) return;
+    // Must be private, unconditional (zero attributes), and non-generic (`type Name = ...`).
+    if (cursor !== i || isPub || tokens[typePos + 2]?.value !== "=") {
+      aliases.set(aliasName, undefined);
+      return;
+    }
+    const rhs = typePos + 3;
+    const lifetime = tokens.slice(rhs, rhs + 6).map(({ value }) => value).join("") === "for<'a>fn";
+    if (!lifetime && tokens[rhs]?.value !== "fn") {
+      // Reject non-fn-pointer aliases and alias chains (`type A = B;`).
+      aliases.set(aliasName, undefined);
+      return;
+    }
+    let end = rhs + (lifetime ? 6 : 1);
+    while (end < tokens.length && end - rhs < 256 && tokens[end].value !== ";") end++;
+    const type = functionType(tokens, rhs + (lifetime ? 6 : 1), end, false);
+    if (type && tokens[end]?.value === ";") {
+      aliases.set(aliasName, aliases.has(aliasName) ? undefined : (lifetime ? "for " : "") + type);
+    } else {
+      aliases.set(aliasName, undefined);
+    }
+  });
+  if (!aliasPass) return [];
+
   const checks = [];
   const valid = topLevel(tokens, (i) => {
     const parsed = parseFeatureGuard(tokens, i, { allowOtherAttributes: false });
     if (!parsed.supported) return;
     const cursor = parsed.item;
     if (tokens[cursor]?.value !== "const" || tokens[cursor + 1]?.value !== "_" ||
-        tokens[cursor + 2]?.value !== ":" || (tokens[cursor + 3]?.value !== "fn" && tokens[cursor + 3]?.value !== "for")) return;
-    let end = cursor + 4;
-    while (end < tokens.length && end - cursor < 256 && tokens[end].value !== "=") end++;
-    const lifetime = tokens.slice(cursor + 3, cursor + 9).map(({ value }) => value).join("") === "for<'a>fn";
-    if (!lifetime && tokens[cursor + 3]?.value !== "fn") return;
-    const type = functionType(tokens, cursor + (lifetime ? 9 : 4), end, false);
-    const module = tokens[end + 1]?.value;
-    const name = tokens[end + 4]?.value;
-    if (type && tokens[end]?.value === "=" && tokens[end + 2]?.value === ":" &&
-        tokens[end + 3]?.value === ":" && tokens[end + 5]?.value === ";" &&
-        /^[a-z]\w*$/u.test(module ?? "") && /^[a-z]\w*$/u.test(name ?? "")) {
-      checks.push({ module, name, type: (lifetime ? "for " : "") + type, guard: parsed.guard });
+        tokens[cursor + 2]?.value !== ":") return;
+    const typeToken = tokens[cursor + 3]?.value;
+    if (typeToken === "fn" || typeToken === "for") {
+      let end = cursor + 4;
+      while (end < tokens.length && end - cursor < 256 && tokens[end].value !== "=") end++;
+      const lifetime = tokens.slice(cursor + 3, cursor + 9).map(({ value }) => value).join("") === "for<'a>fn";
+      if (!lifetime && typeToken !== "fn") return;
+      const type = functionType(tokens, cursor + (lifetime ? 9 : 4), end, false);
+      const module = tokens[end + 1]?.value;
+      const name = tokens[end + 4]?.value;
+      if (type && tokens[end]?.value === "=" && tokens[end + 2]?.value === ":" &&
+          tokens[end + 3]?.value === ":" && tokens[end + 5]?.value === ";" &&
+          /^[a-z]\w*$/u.test(module ?? "") && /^[a-z]\w*$/u.test(name ?? "")) {
+        checks.push({ module, name, type: (lifetime ? "for " : "") + type, guard: parsed.guard });
+      }
+      return;
+    }
+    // Resolve a unique, unconditional, private, non-generic fn-pointer alias
+    // defined in this same verified generated file.
+    if (/^[A-Za-z_]\w*$/u.test(typeToken ?? "") && tokens[cursor + 4]?.value === "=") {
+      const resolvedType = aliases.get(typeToken);
+      const end = cursor + 4;
+      const module = tokens[end + 1]?.value;
+      const name = tokens[end + 4]?.value;
+      if (resolvedType && tokens[end + 2]?.value === ":" &&
+          tokens[end + 3]?.value === ":" && tokens[end + 5]?.value === ";" &&
+          /^[a-z]\w*$/u.test(module ?? "") && /^[a-z]\w*$/u.test(name ?? "")) {
+        checks.push({ module, name, type: resolvedType, guard: parsed.guard });
+      }
     }
   });
   return valid ? checks : [];

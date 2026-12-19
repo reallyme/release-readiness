@@ -23,7 +23,7 @@ export { scrubCommentsForAssertion };
 // This module is the release package's shared policy core. The public runner
 // supplies this exact immutable module to consumers so release-critical checks
 // cannot drift independently from the pinned package revision.
-export const RELEASE_READINESS_VERSION = "0.9.23";
+export const RELEASE_READINESS_VERSION = "0.9.24";
 
 const DEFAULT_FAILURE_PREFIX = "release readiness check failed";
 const MAX_CARGO_METADATA_BYTES = 16 * 1024 * 1024;

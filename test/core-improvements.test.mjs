@@ -13,7 +13,7 @@ import test from "node:test";
 
 import { createReleaseReadinessContext, RELEASE_READINESS_VERSION } from "../core.mjs";
 import { checkDependencySources } from "../scripts/dependency-compatibility.mjs";
-import { checkDependencyMaintenance } from "../scripts/dependency-maintenance.mjs";
+import { checkDependencyMaintenance, readDependencyExceptions } from "../scripts/dependency-maintenance.mjs";
 import { dependencyUpdateProjects } from "../scripts/dependency-updates.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 import {
@@ -882,5 +882,40 @@ jobs:
   assert.throws(
     () => assertLinuxJniGlibcFloorWorkflow(throwingContext, ".github/workflows/maven-preflight-missing.yml", "2.31"),
     /GLIBC_2\.31/u,
+  );
+});
+
+test("approvedHolds allows 30-day bounded approved dependency holds and rejects >30-day extensions", () => {
+  const tracked = new Set([".github/dependency-maintenance.json", "Cargo.lock"]);
+  const hold = {
+    kind: "crate",
+    path: "Cargo.lock",
+    name: "rsa",
+    current: "0.9.8",
+    latest: "0.10.0",
+    reason: "Upstream 0.10 breaks PKCS#1 v1.5 API; migration scheduled.",
+    approvedBy: "brent",
+    approvedOn: "2026-12-19",
+    expires: "2027-01-18",
+  };
+  const read = (policy, today = "2026-12-19") =>
+    readDependencyExceptions({ readJson: () => policy }, tracked, today);
+
+  // Valid 30-day approved hold passes.
+  const accepted = read({ schema: 1, exceptions: [], approvedHolds: [hold] });
+  assert.equal(accepted.length, 1);
+  assert.equal(accepted[0].approvedBy, "brent");
+
+  // >30-day extension (31 days) must fail closed.
+  assert.throws(
+    () => read({ schema: 1, exceptions: [], approvedHolds: [{ ...hold, expires: "2027-01-19" }] }),
+    (error) => error.code === "HOLD_EXTENSION_EXCEEDS_30_DAYS",
+  );
+
+  // Missing approvedBy in approvedHolds must fail closed.
+  const { approvedBy: _, ...withoutApprover } = hold;
+  assert.throws(
+    () => read({ schema: 1, exceptions: [], approvedHolds: [withoutApprover] }),
+    (error) => error.code === "INVALID_DEPENDENCY_EXCEPTION",
   );
 });
