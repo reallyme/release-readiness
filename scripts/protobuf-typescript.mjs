@@ -372,3 +372,288 @@ export function privateScriptHelperExport(tokens, i) {
   }
   return false;
 }
+
+const cryptoTargets = new Map([
+  [".", { types: "./dist/index.d.ts", default: "./dist/index.js" }],
+  ["./proto", { types: "./dist/proto.d.ts", default: "./dist/proto.js" }],
+  ["./wasm/reallyme_crypto_wasm.js", { types: "./dist/gen/wasmModuleTypes.d.ts", default: "./dist/wasm/reallyme_crypto_wasm.js" }],
+  ["./wasm/reallyme_crypto_wasm_bg.wasm", { default: "./dist/wasm/reallyme_crypto_wasm_bg.wasm" }],
+]);
+
+const cryptoForbiddenPackageFields = [
+  "module", "browser", "typesVersions", "typings", "imports", "react-native",
+];
+
+function closedCryptoPackage(text) {
+  let pkg;
+  try {
+    pkg = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (pkg?.name !== "@reallyme/crypto" || pkg.type !== "module" ||
+      pkg.main !== "./dist/index.js" || pkg.types !== "./dist/index.d.ts" ||
+      cryptoForbiddenPackageFields.some((key) => Object.hasOwn(pkg, key)) ||
+      !pkg.exports || typeof pkg.exports !== "object" || Array.isArray(pkg.exports) ||
+      !Object.hasOwn(pkg.exports, ".")) return false;
+  const entries = Object.entries(pkg.exports);
+  if (entries.length !== cryptoTargets.size) return false;
+  return entries.every(([key, entry]) => {
+    const expected = cryptoTargets.get(key);
+    if (!expected || !entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+    const expectedKeys = Object.keys(expected);
+    return Object.keys(entry).length === expectedKeys.length &&
+      expectedKeys.every((field) => entry[field] === expected[field]);
+  });
+}
+
+function hasTrackedSchemaOrigin(source, schemas) {
+  let matched = false;
+  for (const line of source.slice(0, 1024).split(/\r?\n/u)) {
+    if (line.trim() && !line.startsWith("//")) break;
+    const origin = /^\/\/[ \t]*source:[ \t]*([\w./-]+\.proto)[ \t]*$/iu.exec(line)?.[1];
+    if (origin) {
+      if (matched || schemas.filter((schema) => schema === origin || schema.endsWith("/" + origin)).length !== 1) return false;
+      matched = true;
+    }
+  }
+  return matched;
+}
+
+const cryptoPrimeAgreementType = `type PrimeAgreement = Readonly<{
+  generateKeyPair: () => ReallyMeKeyAgreementKeyPair;
+  deriveKeyPair: (secretKey: Uint8Array) => ReallyMeKeyAgreementKeyPair;
+  derivePublicKey: (secretKey: Uint8Array) => Uint8Array;
+  deriveSharedSecret: (publicKey: Uint8Array, secretKey: Uint8Array) => Uint8Array;
+}>;`;
+
+const cryptoPrimeSignatureType = `type PrimeSignature = Readonly<{
+  generateKeyPair: () => ReallyMeSignatureKeyPair;
+  deriveKeyPair: (secretKey: Uint8Array) => ReallyMeSignatureKeyPair;
+  derivePublicKey: (secretKey: Uint8Array) => Uint8Array;
+  sign: (message: Uint8Array, secretKey: Uint8Array) => Uint8Array;
+  verify: (signature: Uint8Array, message: Uint8Array, publicKey: Uint8Array) => void;
+}>;`;
+
+const cryptoP256NormalizationType = `type P256Normalization = Readonly<{
+  normalizeDerSignatureLowS: (signature: Uint8Array) => Uint8Array;
+  normalizeJoseSignatureLowS: (signature: Uint8Array) => Uint8Array;
+}>;`;
+
+function verifyCryptoGeneratedAgreement(tokens, lex) {
+  const curves = [
+    ["p256", "P256"],
+    ["p384", "P384"],
+    ["p521", "P521"],
+  ];
+  const required = [
+    'import { bindPrimeAgreement } from "../primeAgreement.js";',
+    cryptoPrimeAgreementType,
+    ...curves.flatMap(([lower, upper]) => [
+      `const ${lower}Agreement = bindPrimeAgreement(${lower}, {
+        secret: ${upper}_ECDH_SECRET_KEY_LENGTH,
+        compressed: ${upper}_ECDH_COMPRESSED_PUBLIC_KEY_LENGTH,
+        shared: ${upper}_ECDH_SHARED_SECRET_LENGTH,
+      });`,
+      `export const ReallyMe${upper}Ecdh: PrimeAgreement = {
+        generateKeyPair: ${lower}Agreement.generateKeyPair,
+        deriveKeyPair: ${lower}Agreement.deriveKeyPair,
+        derivePublicKey: ${lower}Agreement.derivePublicKey,
+        deriveSharedSecret: ${lower}Agreement.deriveSharedSecret,
+      };`,
+    ]),
+  ];
+  if (!required.every((snippet) => occurrences(tokens, lex(snippet)).length === 1)) return false;
+  if (tokens.filter(({ value }) => value === "export").length !== 3) return false;
+  if (tokens.filter(({ value }) => value === "bindPrimeAgreement").length !== 4) return false;
+  if (tokens.filter(({ literal }) => literal && decodeReference(literal).includes("primeagreement")).length !== 1) return false;
+  return curves.every(([lower]) => tokens.filter(({ value }) => value === `${lower}Agreement`).length === 5);
+}
+
+function verifyCryptoGeneratedSignature(tokens, lex) {
+  const curves = [
+    ["p256", "P256", "sha256", true],
+    ["p384", "P384", "sha384", false],
+    ["p521", "P521", "sha512", false],
+  ];
+  const required = [
+    'import { bindPrimeSignature } from "../primeSignature.js";',
+    'import { p256Normalization } from "../p256Normalization.js";',
+    cryptoPrimeSignatureType,
+    cryptoP256NormalizationType,
+    ...curves.flatMap(([lower, upper, hash, hasNorm]) => [
+      `const ${lower}Signature = bindPrimeSignature(${lower}, ${hash}, {
+        secret: ${upper}_ECDSA_SECRET_KEY_LENGTH,
+        compressed: ${upper}_ECDSA_COMPRESSED_PUBLIC_KEY_LENGTH,
+        uncompressed: ${upper}_ECDSA_UNCOMPRESSED_PUBLIC_KEY_LENGTH,
+        derMax: ${upper}_ECDSA_DER_SIGNATURE_MAX_LENGTH,
+      });`,
+      hasNorm
+        ? `export const ReallyMe${upper}Ecdsa: PrimeSignature & P256Normalization = {
+            generateKeyPair: ${lower}Signature.generateKeyPair,
+            deriveKeyPair: ${lower}Signature.deriveKeyPair,
+            derivePublicKey: ${lower}Signature.derivePublicKey,
+            sign: ${lower}Signature.sign,
+            verify: ${lower}Signature.verify,
+            normalizeDerSignatureLowS: p256Normalization.normalizeDerSignatureLowS,
+            normalizeJoseSignatureLowS: p256Normalization.normalizeJoseSignatureLowS,
+          };`
+        : `export const ReallyMe${upper}Ecdsa: PrimeSignature = {
+            generateKeyPair: ${lower}Signature.generateKeyPair,
+            deriveKeyPair: ${lower}Signature.deriveKeyPair,
+            derivePublicKey: ${lower}Signature.derivePublicKey,
+            sign: ${lower}Signature.sign,
+            verify: ${lower}Signature.verify,
+          };`,
+    ]),
+  ];
+  if (!required.every((snippet) => occurrences(tokens, lex(snippet)).length === 1)) return false;
+  if (tokens.filter(({ value }) => value === "export").length !== 3) return false;
+  if (tokens.filter(({ value }) => value === "bindPrimeSignature").length !== 4) return false;
+  if (tokens.filter(({ value }) => value === "p256Normalization").length !== 3) return false;
+  if (tokens.filter(({ literal }) => literal && decodeReference(literal).includes("primesignature")).length !== 1) return false;
+  if (tokens.filter(({ literal }) => literal && decodeReference(literal).includes("p256normalization")).length !== 1) return false;
+  return curves.every(([lower]) => tokens.filter(({ value }) => value === `${lower}Signature`).length === 6);
+}
+
+function verifyCryptoPrimeKeysConsumer(tokens, lex) {
+  const required = [
+    'import { bindPrimeKeys } from "./primeKeys.js";',
+    "...bindPrimeKeys(curve, widths),",
+  ];
+  return required.every((snippet) => occurrences(tokens, lex(snippet)).length === 1) &&
+    tokens.filter(({ value }) => value === "bindPrimeKeys").length === 2 &&
+    tokens.filter(({ literal }) => literal && decodeReference(literal).includes("primekeys")).length === 1;
+}
+
+function referencesCryptoHelper(otherPath, otherTokens, { name, noExt, stem }) {
+  const otherDir = posix.dirname(otherPath);
+  for (const token of otherTokens) {
+    if (token.value === name) return true;
+    if (!token.literal) continue;
+    const decoded = decodeReference(token.literal);
+    if (decoded.includes(name.toLowerCase())) return true;
+    if (!decoded.includes(stem)) continue;
+    const normalized = decoded.replace(/[?#].*$/u, "").replace(/\.[cm]?[jt]s$/iu, "");
+    if (normalized.startsWith(".")) {
+      const resolved = posix.join(otherDir, normalized);
+      if (resolved === noExt) return true;
+    } else if (!normalized.endsWith("/gen/" + stem) &&
+        (normalized === noExt || normalized.endsWith("/" + noExt) || normalized.endsWith("/" + stem))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const cryptoHelperSpecs = [
+  {
+    path: root + "src/primeKeys.ts",
+    name: "bindPrimeKeys",
+    kind: "function",
+    consumers: new Set([root + "src/primeAgreement.ts", root + "src/primeSignature.ts"]),
+  },
+  {
+    path: root + "src/primeAgreement.ts",
+    name: "bindPrimeAgreement",
+    kind: "function",
+    consumers: new Set([root + "src/gen/primeAgreement.ts"]),
+  },
+  {
+    path: root + "src/primeSignature.ts",
+    name: "bindPrimeSignature",
+    kind: "function",
+    consumers: new Set([root + "src/gen/primeSignature.ts"]),
+  },
+  {
+    path: root + "src/p256Normalization.ts",
+    name: "p256Normalization",
+    kind: "constObject",
+    consumers: new Set([root + "src/gen/primeSignature.ts"]),
+  },
+];
+
+// Recognize package-private @reallyme/crypto implementation helpers behind
+// verified generated bindings. Requires a closed package.json export map,
+// verified generated signatures, exact consumer boundaries, and no escaping
+// aliases or indirect public exposure.
+export function privateCryptoHelpers({ trackedFiles, generated, readText, isVerificationSource, lex }) {
+  const allowed = new Map();
+  const genAgreement = root + "src/gen/primeAgreement.ts";
+  const genSignature = root + "src/gen/primeSignature.ts";
+  if (!trackedFiles.has(manifest) || !trackedFiles.has(root + "src/index.ts") ||
+      !closedCryptoPackage(readText(manifest))) {
+    return allowed;
+  }
+  const schemas = [...trackedFiles].filter((path) => path.endsWith(".proto"));
+  const agreementOk = generated.has(genAgreement) &&
+    hasTrackedSchemaOrigin(readText(genAgreement), schemas) &&
+    verifyCryptoGeneratedAgreement(lex(readText(genAgreement)), lex);
+  const signatureOk = generated.has(genSignature) &&
+    hasTrackedSchemaOrigin(readText(genSignature), schemas) &&
+    verifyCryptoGeneratedSignature(lex(readText(genSignature)), lex);
+
+  const candidates = new Map();
+  for (const spec of cryptoHelperSpecs) {
+    if (!trackedFiles.has(spec.path)) continue;
+    if (spec.path === root + "src/primeAgreement.ts" && !agreementOk) continue;
+    if ((spec.path === root + "src/primeSignature.ts" || spec.path === root + "src/p256Normalization.ts") && !signatureOk) continue;
+    if (spec.path === root + "src/primeKeys.ts") {
+      if (!agreementOk || !signatureOk) continue;
+      const agreementPath = root + "src/primeAgreement.ts";
+      const signaturePath = root + "src/primeSignature.ts";
+      if (!trackedFiles.has(agreementPath) || !trackedFiles.has(signaturePath)) continue;
+      if (!verifyCryptoPrimeKeysConsumer(lex(readText(agreementPath)), lex) ||
+          !verifyCryptoPrimeKeysConsumer(lex(readText(signaturePath)), lex)) continue;
+    }
+    const stem = posix.basename(spec.path, ".ts").toLowerCase();
+    const noExt = spec.path.slice(0, -3).toLowerCase();
+    candidates.set(spec.path, { ...spec, stem, noExt });
+  }
+  if (candidates.size === 0) return allowed;
+
+  for (const other of trackedFiles) {
+    if (!/\.[cm]?[jt]sx?$/iu.test(other) || isVerificationSource(other)) continue;
+    const source = readText(other);
+    if (source.length > 8 * 1024 * 1024) return new Map();
+    const decoded = decodeReference(source);
+    let otherTokens;
+    for (const [candidatePath, spec] of [...candidates]) {
+      if (other === candidatePath || spec.consumers.has(other)) continue;
+      if (!decoded.includes(spec.stem) && !decoded.includes(spec.name.toLowerCase())) continue;
+      otherTokens ??= lex(source);
+      if (referencesCryptoHelper(other, otherTokens, spec)) {
+        candidates.delete(candidatePath);
+      }
+    }
+  }
+  for (const [path, { name, kind }] of candidates) {
+    allowed.set(path, { name, kind });
+  }
+  return allowed;
+}
+
+export function privateCryptoHelperExport(tokens, i, entry, operations) {
+  if (!entry || operations.has(entry.name.replaceAll("_", "").toLowerCase())) return false;
+  if (tokens.filter(({ value }) => value === "export").length !== 1) return false;
+  if (entry.kind === "function") {
+    return tokens[i + 1]?.value === "function" &&
+      tokens[i + 2]?.value === entry.name &&
+      tokens[i + 3]?.value === "(";
+  }
+  if (entry.kind === "constObject") {
+    if (tokens[i + 1]?.value !== "const" || tokens[i + 2]?.value !== entry.name ||
+        tokens[i + 3]?.value !== "=" || tokens[i + 4]?.value !== "{") return false;
+    let depth = 0;
+    for (let j = i + 4; j < tokens.length; j++) {
+      const value = tokens[j].value;
+      if (["(", "[", "{"].includes(value)) depth++;
+      if ([")", "]", "}"].includes(value)) depth--;
+      if (depth < 0) return false;
+      if (depth === 0) {
+        return tokens[j + 1]?.value === "as" && tokens[j + 2]?.value === "const" && tokens[j + 3]?.value === ";";
+      }
+    }
+  }
+  return false;
+}

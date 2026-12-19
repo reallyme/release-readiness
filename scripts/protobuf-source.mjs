@@ -6,7 +6,8 @@ import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { generatedBindings } from "./protobuf-bindings.mjs";
 import {
-  privateHelperExport, privateHelpers, privateScriptHelperExport, privateScriptHelpers, privateWriterExport, writerPath,
+  privateCryptoHelperExport, privateCryptoHelpers, privateHelperExport, privateHelpers,
+  privateScriptHelperExport, privateScriptHelpers, privateWriterExport, writerPath,
 } from "./protobuf-typescript.mjs";
 import { codecEvidence, codecPrimitives, storageBindings } from "./protobuf-json.mjs";
 import { bindFunctions, checkedFunctions, indexFunctionChecks, indexGeneratedRust, nativeDeclarations } from "./protobuf-rust.mjs";
@@ -503,6 +504,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
         !(nextFile && scopes.length === 0 && nextFrameworkExport(nextFile, staticRoute, tokens, i)) &&
         !(path === writerPath && contract.writerExport === i) &&
         !(scopes.length === 0 && privateHelperExport(tokens, i, contract.helpers.get(path), operations)) &&
+        !(scopes.length === 0 && privateCryptoHelperExport(tokens, i, contract.cryptoHelpers?.get(path), operations)) &&
         !(scopes.length === 0 && contract.scriptHelpers?.has(path) && privateScriptHelperExport(tokens, i))) {
       // A direct re-export of a generated module introduces no declaration.
       let j = i + 1;
@@ -642,6 +644,10 @@ export function assertProtobufSources({ trackedFiles, readText, fail: report }) 
     /<activity\s+android:name="\.ConsumerR8RuntimeActivity"\s+android:exported="true">/u.test(
       readText(manifest).replace(/<!--[\s\S]*?-->/gu, ""));
   contract.helpers = privateHelpers({ trackedFiles, generated, readText });
+  contract.cryptoHelpers = privateCryptoHelpers({
+    trackedFiles, generated, readText, isVerificationSource,
+    lex: (text) => tokenize(text, "ts", () => {}),
+  });
   contract.scriptHelpers = privateScriptHelpers({ trackedFiles, generated, readText, isVerificationSource });
   for (const path of [...schemas, ...authored]) {
     const source = readText(path);
