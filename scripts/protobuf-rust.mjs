@@ -701,16 +701,21 @@ export function privateRustUnitStructs({ trackedFiles, readText, lex }) {
 // A native proof binds the schema declaration, Rust function pointer and
 // implementation in the same module. Type assignments alone cannot verify a
 // JS export name or tell two adjacent equal-width parameters apart.
-export function joseNativeChecks(files, generated, readText, lex, reject) {
+export function schemaNativeChecks(files, generated, readText, lex, reject) {
   const byModule = new Map();
-  const schema = "crates/proto/proto/reallyme/jose/v1/jose.proto";
+  const cose = files.has("gen/projections/cose.json");
+  const schema = cose ? "crates/proto/proto/reallyme/cose/v1/cose.proto" : "crates/proto/proto/reallyme/jose/v1/jose.proto";
   const proofs = ["ffi", "wasm"].map(lane => "crates/" + lane + "/src/generated_contract/abi.rs");
   if (!proofs.some(path => generated.has(path))) return byModule;
   const source = readText(schema);
-  const definitions = /^((?:\/\/ ABI [^\n]+\n)+)\n(?:\/\/[^\n]*\n)*enum JoseNativeAbiVersion \{[^}]*JOSE_NATIVE_ABI_VERSION_V1 = 1;/mu.exec(source);
+  const version = cose && /^\/\/ Mobile ABI version: ([1-9]\d*)$/mu.exec(source)?.[1];
+  const definitions = cose ? /^\/\/ Mobile ABI version: [1-9]\d*\n((?:\/\/ ABI [^\n]+\n)+)/mu.exec(source) :
+    /^((?:\/\/ ABI [^\n]+\n)+)\n(?:\/\/[^\n]*\n)*enum JoseNativeAbiVersion \{[^}]*JOSE_NATIVE_ABI_VERSION_V1 = 1;/mu.exec(source);
 
   const expected = new Map([
-    ["ffi", "use crate::JoseOwnedResponse; use jni::{objects::{JByteArray, JObject},sys::{jbyteArray, jint, jlong},EnvUnowned,};"],
+    ["ffi", cose ? 'use crate::c_abi::{Callback, Input, Output, Receipt}; use core::ffi::c_void; ' +
+      '#[cfg(feature = "jvm-jni")] use jni::{objects::{JByteArray, JObject},sys::{jboolean, jint},EnvUnowned,}; ' +
+      'pub(crate) const ABI_VERSION: i32 = ' + version + ';' : "use crate::JoseOwnedResponse; use jni::{objects::{JByteArray, JObject},sys::{jbyteArray, jint, jlong},EnvUnowned,};"],
     ["wasm", "use js_sys::Uint8Array;"],
   ]);
   const seen = new Set();
@@ -719,11 +724,15 @@ export function joseNativeChecks(files, generated, readText, lex, reject) {
     return new Map();
   };
   if (!definitions || source.match(/^\/\/ ABI /gmu)?.length !== definitions[1].trim().split("\n").length) return invalid();
+  if (cose && (Number(version) > 0x7fff_ffff || source.match(/^\/\/ Mobile ABI version:/gmu)?.length !== 1)) return invalid();
   for (const line of definitions[1].trim().split("\n")) {
-    const match = /^\/\/ ABI (operation|owned_response|kotlin|wasm): ((?:#\[wasm_bindgen\(js_name = \w+\)\] )?pub (?:const )?((?:unsafe )?extern "(?:C|system)" )?fn (\w+)(<'local>)?\(([\w :*<>'&,]*)\) -> (\w+))$/u.exec(line);
+    const match = /^\/\/ ABI (operation|owned_response|kotlin|wasm|c_abi|jni): ((?:#\[wasm_bindgen\(js_name = \w+\)\] )?pub (?:const )?((?:unsafe )?extern "(?:C|system)" )?fn (\w+)(<'local>)?\(([\w :*<>'&,]*)\) -> (\w+))$/u.exec(line);
     if (!match) return invalid();
     const [, module, declaration, abi, name, lifetime, parameters, result] = match;
     const lane = module === "wasm" ? "wasm" : "ffi";
+    if (cose ? !["c_abi", "jni", "wasm"].includes(module) : ["c_abi", "jni"].includes(module)) return invalid();
+    if ((module === "c_abi" && !abi?.endsWith('extern "C" ')) ||
+        (module === "jni" && abi !== 'extern "system" ')) return invalid();
     if (seen.has(name) || Boolean(abi) !== (lane === "ffi") ||
         declaration.startsWith("#") !== (lane === "wasm")) return invalid();
     seen.add(name);
@@ -736,9 +745,11 @@ export function joseNativeChecks(files, generated, readText, lex, reject) {
     if (!byModule.has(path)) byModule.set(path, new Map());
     byModule.get(path).set(entry.key, entry.signature);
     const target = lane === "wasm" ? "operation" : module;
-    expected.set(lane, expected.get(lane) + " const _: " + (lifetime ? "for<'local> " : "") +
+    const gate = module === "jni" ? '#[cfg(feature = "jvm-jni")] ' : "";
+    expected.set(lane, expected.get(lane) + gate + " const _: " + (lifetime ? "for<'local> " : "") +
       (abi ?? "") + "fn(" + parameters + ") -> " + result + " = crate::" + target + "::" + name + ";");
   }
+  if (cose && byModule.size !== 3) return invalid();
   for (const [path, required] of byModule) {
     const tokens = lex(readText(path));
     const remaining = new Set(required.keys());
@@ -767,7 +778,13 @@ export function joseNativeChecks(files, generated, readText, lex, reject) {
     if (lane === "ffi" && canonical(tokens.slice(0, nativeOnly.length)) === canonical(nativeOnly)) {
       tokens = tokens.slice(nativeOnly.length);
     }
-    const binding = lex('#[path = "generated_contract/abi.rs"] mod abi;');
+    if (cose && lane === "wasm") {
+      const prefix = lex('#![forbid(unsafe_code)] #![cfg(target_arch = "wasm32")]');
+      if (canonical(tokens.slice(0, prefix.length)) !== canonical(prefix)) return invalid();
+      tokens = tokens.slice(prefix.length);
+    }
+    const gate = cose && lane === "ffi" ? '#[cfg(all(feature = "native", not(target_arch = "wasm32")))] ' : "";
+    const binding = lex(gate + '#[path = "generated_contract/abi.rs"] mod abi;');
     let count = 0;
     if (!topLevel(tokens, i => {
       if (tokens[i].value === "#" &&

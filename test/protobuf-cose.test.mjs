@@ -18,7 +18,7 @@ const entries = map => [...map.keys()].sort().map(path =>
 
 function fixture() {
   const inputs = new Map(["buf.yaml", "buf.gen.yaml", "rust-toolchain.toml"].map(path => [path, ""]));
-  for (const name of ["generate_cose_contract", "generate_mobile_errors", "generate_native_projections",
+  for (const name of ["generate_cose_contract", "generate_mobile_errors", "generate_native_abi", "generate_native_projections",
     "generate_native_records", "generate_sdk_sign1", "native_adapter_bindings",
     "schema_contract", "release-readiness/operation-contract-routing"]) inputs.set("scripts/" + name + ".mjs", "");
   inputs.set(schema, 'syntax = "proto3";\n// Rust closed value: KeyInfo\nmessage KeyInfo {}\n' +
@@ -65,5 +65,55 @@ test("recomputed hashes cannot authorize arbitrary destinations or linkage", () 
     const data = fixture();
     data.outputs.set(root + file, source);
     assert.throws(() => check(candidate(data)), /projection inventory/u);
+  }
+});
+
+function nativeFixture() {
+  const { inputs, outputs } = fixture();
+  const c = 'pub extern "C" fn flags(first: bool, second: bool) -> i32';
+  const jni = 'pub extern "system" fn size(value: jint) -> jint';
+  const wasm = '#[wasm_bindgen(js_name = maxBytes)] pub fn max_bytes() -> usize';
+  inputs.set(schema, inputs.get(schema) + "\n// Mobile ABI version: 6\n// ABI c_abi: " + c +
+    "\n// ABI jni: " + jni + "\n// ABI wasm: " + wasm + "\n");
+  const ffiRoot = "crates/ffi/src/";
+  const wasmRoot = "crates/wasm/src/";
+  outputs.set(ffiRoot + "generated_contract/abi.rs", header +
+    'use crate::c_abi::{Callback, Input, Output, Receipt}; use core::ffi::c_void; ' +
+    '#[cfg(feature = "jvm-jni")] use jni::{objects::{JByteArray, JObject},sys::{jboolean, jint},EnvUnowned,}; ' +
+    'pub(crate) const ABI_VERSION: i32 = 6; const _: extern "C" fn(first: bool, second: bool) -> i32 = crate::c_abi::flags; ' +
+    '#[cfg(feature = "jvm-jni")] const _: extern "system" fn(value: jint) -> jint = crate::jni::size;');
+  outputs.set(wasmRoot + "generated_contract/abi.rs", header +
+    "use js_sys::Uint8Array; const _: fn() -> usize = crate::operation::max_bytes;");
+  outputs.set("packages/ts/src/wasm-loader.d.ts", header + '\ndeclare module "*reallyme_cose_wasm.js" {\n' +
+    "  const init: unknown;\n  export default init;\n  export const maxBytes: unknown;\n}\n");
+  const files = candidate({ inputs, outputs });
+  const binding = '#[path = "generated_contract/abi.rs"] mod abi;';
+  files.set(ffiRoot + "lib.rs", '#[cfg(all(feature = "native", not(target_arch = "wasm32")))] ' + binding + " mod c_abi; mod jni;");
+  files.set(wasmRoot + "lib.rs", '#![forbid(unsafe_code)] #![cfg(target_arch = "wasm32")] ' + binding + " mod operation;");
+  files.set(ffiRoot + "c_abi.rs", "#[no_mangle] " + c + " { 0 }");
+  files.set(ffiRoot + "jni.rs", "#[no_mangle] " + jni + " { value }");
+  files.set(wasmRoot + "operation.rs", wasm + " { 0 }");
+  return { files, inputs, outputs };
+}
+
+test("COSE ABI declarations bind argument order, feature gates, version and JS exports", () => {
+  check(nativeFixture().files);
+  for (const [path, before, after] of [
+    ["crates/ffi/src/c_abi.rs", "first: bool, second: bool", "second: bool, first: bool"],
+    ["crates/ffi/src/jni.rs", 'extern "system"', 'extern "C"'],
+    ["crates/ffi/src/lib.rs", 'feature = "native"', "test"],
+    ["crates/ffi/src/generated_contract/abi.rs", "i32 = 6", "i32 = 5"],
+    ["crates/ffi/src/generated_contract/abi.rs", 'feature = "jvm-jni"', "test"],
+    ["crates/wasm/src/operation.rs", "maxBytes", "other"],
+    ["crates/wasm/src/lib.rs", '"wasm32"', '"wasm64"'],
+    ["packages/ts/src/wasm-loader.d.ts", "maxBytes: unknown", "maxBytes: number"],
+  ]) {
+    const { files, inputs, outputs } = nativeFixture();
+    files.set(path, files.get(path).replace(before, after));
+    if (outputs.has(path)) {
+      outputs.set(path, files.get(path));
+      files.set(inventory, candidate({ inputs, outputs }).get(inventory));
+    }
+    assert.throws(() => check(files), /ABI assignment|projection inventory/u, path);
   }
 });
