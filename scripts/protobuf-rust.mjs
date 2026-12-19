@@ -868,6 +868,43 @@ export function joseRustBindings(files, generated, native, readText, lex, reject
       allow(owner, index + 1);
     }
   }
+  // These process-local capabilities borrow one key. Only the private
+  // single-field wrapper and its constructor qualify, and only when the
+  // implementation delegates every operation to the matching curve.
+  const keyFile = "jwe/encrypt/key_management.rs";
+  const keyPath = "crates/jose/src/" + keyFile;
+  for (const curve of ["P256", "P384", "P521"]) {
+    const prefix = curve.toLowerCase();
+    const guard = curve === "P256" ? "" : '#[cfg(feature = "native")] ';
+    const backend = "reallyme_crypto::" + prefix + "::";
+    const agree = backend + "derive_" + prefix + "_shared_secret";
+    for (const role of ["Encryptor", "Resolver"]) {
+      const name = curve + "EcdhEsJweKey" + role;
+      const annotation = "\n// Rust capability: " + keyFile + "#" + name + "\n";
+      if (!source.includes(annotation)) continue;
+      const encrypt = role === "Encryptor";
+      const field = encrypt ? "recipient_public_key_sec1" : "recipient_private_key";
+      const wrapper = guard + "pub struct " + name + "<'a> { " + field + ": &'a [u8], }";
+      const constructor = guard + "impl<'a> " + name + "<'a> { #[must_use] pub const fn new(" +
+        field + ": &'a [u8]) -> Self { Self { " + field + ", } } }";
+      const method = encrypt
+        ? "fn prepare_content_encryption_key(&mut self, request: &CompactJweEncryptRequest<'_>,) " +
+          "-> Result<PreparedJweEncryptionKey, JweError> { prepare_ecdh_es_cek(request, self." + field +
+          ", " + backend + "generate_" + prefix + "_keypair(), " + agree + ", " + prefix + "_epk_from_sec1_public_key,) }"
+        : "fn resolve_content_encryption_key(&self, header: &CompactJweProtectedHeader, encrypted_key: &[u8],) " +
+          "-> Result<Zeroizing<Vec<u8>>, JweError> { resolve_ecdh_es_cek(header, encrypted_key, self." +
+          field + ", " + prefix + "_public_key_from_jwk, " + agree + ",) }";
+      const implementation = guard + "impl JweContentEncryptionKey" + role + " for " + name + "<'_> { " + method + " }";
+      const declarations = [wrapper, constructor, implementation];
+      const indices = declarations.map(declaration => unique(keyPath, declaration));
+      if (indices.some(index => index === undefined)) continue;
+      for (const i of [0, 1]) {
+        for (const [offset, token] of lex(declarations[i]).entries()) {
+          if (["pub", "struct"].includes(token.value)) allow(keyPath, indices[i] + offset);
+        }
+      }
+    }
+  }
   // Generic wire adapters are only valid for the sealed set of generated
   // messages. In particular, Serialize + Message alone is insufficient.
   const wire = "crates/jose/src/wire.rs";

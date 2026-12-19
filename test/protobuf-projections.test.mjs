@@ -250,3 +250,38 @@ message JoseOperationResponse {}
     assert.ok(nativeDiagnostics(changed).length, from);
   }
 });
+
+test("borrowed ECDH capabilities require private storage, exact construction and matching curve dispatch", () => {
+  const files = nativeFixture();
+  const values = "crates/proto/src/generated/contract_values.rs";
+  files.set(values, source.slice(0, source.indexOf("pub enum")) + "pub const NATIVE_ABI_VERSION: u32 = 1;\n");
+  const file = "jwe/encrypt/key_management.rs";
+  const path = "crates/jose/src/" + file;
+  files.set(schema, files.get(schema) + "// Rust capability: " + file + "#P256EcdhEsJweKeyResolver\n");
+  files.set(path, `pub struct P256EcdhEsJweKeyResolver<'a> { recipient_private_key: &'a [u8], }
+    impl<'a> P256EcdhEsJweKeyResolver<'a> {
+      #[must_use] pub const fn new(recipient_private_key: &'a [u8]) -> Self { Self { recipient_private_key, } }
+    }
+    impl JweContentEncryptionKeyResolver for P256EcdhEsJweKeyResolver<'_> {
+      fn resolve_content_encryption_key(&self, header: &CompactJweProtectedHeader, encrypted_key: &[u8],)
+          -> Result<Zeroizing<Vec<u8>>, JweError> {
+        resolve_ecdh_es_cek(header, encrypted_key, self.recipient_private_key, p256_public_key_from_jwk,
+          reallyme_crypto::p256::derive_p256_shared_secret,)
+      }
+    }`);
+  assert.deepEqual(nativeDiagnostics(files), []);
+  for (const [target, from, to] of [
+    [schema, "#P256", "#P384"],
+    [path, "recipient_private_key:", "pub recipient_private_key:"],
+    [path, "&'a [u8]", "Vec<u8>"],
+    [path, "Self { recipient_private_key,", "Self { recipient_private_key: &[],"],
+    [path, "derive_p256", "derive_p384"],
+    [path, "impl Jwe", "#[cfg(test)] impl Jwe"],
+    [path, "pub struct", "#[derive(Debug)] pub struct"],
+    [path, "pub struct", "pub fn unrelated() {} pub struct"],
+  ]) {
+    const changed = new Map(files);
+    changed.set(target, files.get(target).replace(from, to));
+    assert.ok(nativeDiagnostics(changed).length, from);
+  }
+});
