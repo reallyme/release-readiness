@@ -639,3 +639,35 @@ message JoseJweProtectedHeader {
     assert.ok(nativeDiagnostics(changed).length > 0, to);
   }
 });
+
+test("verified generated JSON projections allow to_value while rejecting arbitrary JSON construction or shadowing", () => {
+  const projPath = "crates/jose/src/jwe/validate_ephemeral_key.PublicEphemeralJwk.rs";
+  const projSource = "// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited\n//\n" +
+    "// SPDX-License-Identifier: MIT OR Apache-2.0\n\n" +
+    "// Derived from the protobuf contract. Change the schema and regenerate.\n\n" +
+    "#[derive(serde::Serialize)]\npub(super) struct PublicEphemeralJwk<'a> { pub(super) kty: &'a str }\n";
+  const caller = "crates/jose/src/jwe/encrypt/ec_keys.rs";
+  const validCaller = `use crate::jwe::validate_ephemeral_key::PublicEphemeralJwk;
+use crate::JsonValue;
+
+pub(super) fn to_epk(kty: &str) -> Result<JsonValue, ()> {
+    serde_json::to_value(PublicEphemeralJwk { kty }).map_err(|_| ())
+}
+`;
+  const files = fixture(projPath, projSource);
+  files.set(caller, validCaller);
+  assert.deepEqual(diagnostics(files), []);
+
+  for (const [label, mutated] of [
+    ["arbitrary json! macro", validCaller + 'fn bad() { let _ = serde_json::json!({"kty": "EC"}); }\n'],
+    ["JsonValue constructor", validCaller + "fn bad() -> JsonValue { JsonValue::Null }\n"],
+    ["serde_json::from_str", validCaller + "fn bad(s: &str) { let _ = serde_json::from_str::<()>(s); }\n"],
+    ["unverified struct", validCaller.replace("PublicEphemeralJwk { kty }", "OtherStruct { kty }")],
+    ["local shadowing struct", "struct PublicEphemeralJwk<'a> { kty: &'a str }\n" + validCaller],
+    ["missing import", validCaller.replace("use crate::jwe::validate_ephemeral_key::PublicEphemeralJwk;\n", "")],
+  ]) {
+    const changed = new Map(files);
+    changed.set(caller, mutated);
+    assert.ok(diagnostics(changed).length > 0, label);
+  }
+});

@@ -2216,3 +2216,153 @@ test("inline Rust fixture literals stay confined to test-only modules", () => {
     module.replace(fixture, "fn parse() { serde_json::from_slice(bytes); }"),
   ]) assert.throws(() => verify(source), /handwritten/u);
 });
+
+test("JOSE bounded JSON serialization verifies SecretBytes limit checks and rejects unguarded codecs", () => {
+  const valid = `use std::io::{self, Write};
+use reallyme_jose_proto::SecretBytes;
+use serde::Serialize;
+use crate::Zeroizing;
+
+pub(crate) fn encode<T: Serialize, E>(
+    value: &T,
+    limit: usize,
+    too_large: E,
+    invalid: E,
+) -> Result<Zeroizing<Vec<u8>>, E> {
+    let mut output = BoundedOutput {
+        bytes: SecretBytes::default(),
+        limit,
+        failure: None,
+    };
+    let result = serde_json::to_writer(&mut output, value);
+    match output.failure {
+        Some(io::ErrorKind::FileTooLarge) => Err(too_large),
+        Some(_) => Err(invalid),
+        None => result.map(|()| output.bytes.into_zeroizing()).map_err(|_| invalid),
+    }
+}
+
+struct BoundedOutput {
+    bytes: SecretBytes,
+    limit: usize,
+    failure: Option<io::ErrorKind>,
+}
+
+impl Write for BoundedOutput {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+        if let Some(kind) = self.failure {
+            return Err(kind.into());
+        }
+        if self.bytes.len().checked_add(chunk.len()).is_none_or(|len| len > self.limit) {
+            self.failure = Some(io::ErrorKind::FileTooLarge);
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        self.bytes.write(chunk)
+    }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+`;
+  check([["crates/jose/src/serialize_bounded.rs", valid]]);
+  for (const bad of [
+    valid.replace("self.bytes.len().checked_add(chunk.len()).is_none_or(|len| len > self.limit)", "false"),
+    valid.replace("pub(crate) fn encode", '#[cfg(feature = "fast")]\npub(crate) fn encode'),
+    valid + "\nfn extra(s: &str) { let _ = serde_json::from_str::<()>(s); }\n",
+  ]) {
+    assert.throws(() => check([["crates/jose/src/serialize_bounded.rs", bad]]), /handwritten JSON/u);
+  }
+});
+
+test("JOSE duplicate-member guard verifies zeroization, visitor rejection, and pre-decode check", () => {
+  const valid = `use std::collections::BTreeSet;
+use std::fmt;
+use serde::de::{DeserializeSeed, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer as _};
+use zeroize::Zeroize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DuplicateJsonMemberError;
+
+pub(crate) fn reject_duplicate_json_members(bytes: &[u8]) -> Result<(), DuplicateJsonMemberError> {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    deserializer.deserialize_any(DuplicateRejectingJson).map_err(|_| DuplicateJsonMemberError)?;
+    deserializer.end().map_err(|_| DuplicateJsonMemberError)
+}
+
+pub(crate) fn decode_unique_json<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, DuplicateJsonMemberError> {
+    reject_duplicate_json_members(bytes)?;
+    serde_json::from_slice(bytes).map_err(|_| DuplicateJsonMemberError)
+}
+
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+struct SensitiveString(String);
+
+impl Drop for SensitiveString {
+    fn drop(&mut self) { self.0.zeroize(); }
+}
+
+impl<'de> Deserialize<'de> for SensitiveString {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        String::deserialize(deserializer).map(Self)
+    }
+}
+
+struct DuplicateRejectingJson;
+
+impl<'de> DeserializeSeed<'de> for DuplicateRejectingJson {
+    type Value = ();
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for DuplicateRejectingJson {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("json") }
+    fn visit_string<E>(self, mut value: String) -> Result<Self::Value, E> { value.zeroize(); Ok(()) }
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(DuplicateRejectingJson)
+    }
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut seen = BTreeSet::new();
+        while let Some(key) = map.next_key::<SensitiveString>()? {
+            if !seen.insert(key) {
+                return Err(serde::de::Error::custom(DuplicateJsonMemberError));
+            }
+            map.next_value_seed(DuplicateRejectingJson)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reject_duplicate_json_members;
+    #[test]
+    fn rejects() { let _ = reject_duplicate_json_members(br#"{"a":1,"a":2}"#); }
+}
+`;
+  check([["crates/jose/src/reject_duplicate_json_members.rs", valid]]);
+  for (const bad of [
+    valid.replace("reject_duplicate_json_members(bytes)?;", ""),
+    valid.replace("value.zeroize();", ""),
+    valid.replace("self.0.zeroize();", ""),
+    valid.replace("pub(crate) fn decode_unique_json", '#[cfg(feature = "skip")]\npub(crate) fn decode_unique_json'),
+    valid.replace("#[cfg(test)]", "fn sneak(s: &str) { let _ = serde_json::from_str::<()>(s); }\n#[cfg(test)]"),
+  ]) {
+    assert.throws(() => check([["crates/jose/src/reject_duplicate_json_members.rs", bad]]), /handwritten JSON/u);
+  }
+});

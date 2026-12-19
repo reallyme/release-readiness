@@ -595,6 +595,132 @@ function jsonValueCleanup(tokens, lex) {
   return ranges.every(Boolean) ? ranges : [];
 }
 
+function joseBoundedSerialize(tokens, lex) {
+  const { find, body, ordered } = matcher(tokens, lex);
+  const importSecret = find("use reallyme_jose_proto::SecretBytes;");
+  const importSerialize = find("use serde::Serialize;");
+  const importZeroizing = find("use crate::Zeroizing;");
+  const encodeHeader = find("pub(crate) fn encode<T: Serialize, E>(value: &T, limit: usize, too_large: E, invalid: E,) -> Result<Zeroizing<Vec<u8>>, E> {");
+  const encodeBody = body(encodeHeader);
+  const writeImpl = body(find("impl Write for BoundedOutput {"));
+  const writeBody = body(find("fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {", writeImpl));
+  if (!importSecret || !importSerialize || !importZeroizing || !encodeBody || !writeBody) return [];
+  for (let i = 0; i <= writeImpl.end; i++) {
+    if (tokens[i].value === "#" && tokens[i + 1]?.value === "[" &&
+        ["cfg", "cfg_attr"].includes(tokens[i + 2]?.value)) return [];
+  }
+  const toWriter = find("let result = serde_json::to_writer(&mut output, value);", encodeBody, false);
+  if (!toWriter ||
+      !ordered(encodeBody,
+        "let mut output = BoundedOutput { bytes: SecretBytes::default(), limit, failure: None, };",
+        "let result = serde_json::to_writer(&mut output, value);",
+        "Some(io::ErrorKind::FileTooLarge) => Err(too_large),",
+        "output.bytes.into_zeroizing()") ||
+      !ordered(writeBody,
+        "if let Some(kind) = self.failure { return Err(kind.into()); }",
+        "self.bytes.len().checked_add(chunk.len()).is_none_or(|len| len > self.limit)",
+        "self.failure = Some(io::ErrorKind::FileTooLarge);",
+        "self.bytes.write(chunk)")) return [];
+  return [importSerialize, encodeHeader, toWriter];
+}
+
+function joseDuplicateMemberGuard(tokens, lex) {
+  const { find, body, ordered } = matcher(tokens, lex);
+  const importZeroize = find("use zeroize::Zeroize;");
+  const importSerde = find("use serde::{Deserialize, Deserializer as _};");
+  const rejectHeader = find("pub(crate) fn reject_duplicate_json_members(bytes: &[u8]) -> Result<(), DuplicateJsonMemberError> {");
+  const rejectBody = body(rejectHeader);
+  const decodeHeader = find("pub(crate) fn decode_unique_json<T: serde::de::DeserializeOwned>(bytes: &[u8],) -> Result<T, DuplicateJsonMemberError> {");
+  const decodeBody = body(decodeHeader);
+  const dropImpl = find("impl Drop for SensitiveString { fn drop(&mut self) { self.0.zeroize(); } }");
+  const sensitiveDe = find("impl<'de> Deserialize<'de> for SensitiveString { fn deserialize<D>(deserializer: D) -> Result<Self, D::Error> where D: serde::Deserializer<'de>, { String::deserialize(deserializer).map(Self) } }");
+  const seedImpl = find("impl<'de> DeserializeSeed<'de> for DuplicateRejectingJson { type Value = (); fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error> where D: serde::Deserializer<'de>, { deserializer.deserialize_any(self) } }");
+  const visitorImpl = body(find("impl<'de> Visitor<'de> for DuplicateRejectingJson {"));
+  const visitString = body(find("fn visit_string<E>(self, mut value: String) -> Result<Self::Value, E> {", visitorImpl));
+  const visitSome = find("fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error> where D: serde::Deserializer<'de>, { deserializer.deserialize_any(DuplicateRejectingJson) }", visitorImpl);
+  const visitMap = body(find("fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error> where A: MapAccess<'de>, {", visitorImpl));
+  if (!importZeroize || !importSerde || !rejectBody || !decodeBody || !dropImpl ||
+      !sensitiveDe || !seedImpl || !visitString || !visitSome || !visitMap) return [];
+  for (let i = 0; i <= visitorImpl.end; i++) {
+    if (tokens[i].value === "#" && tokens[i + 1]?.value === "[" &&
+        ["cfg", "cfg_attr"].includes(tokens[i + 2]?.value)) return [];
+  }
+  const fromSliceDe = find("let mut deserializer = serde_json::Deserializer::from_slice(bytes);", rejectBody, false);
+  const deserializeAny = find("deserializer.deserialize_any(DuplicateRejectingJson)", rejectBody, false);
+  const decodeFromSlice = find("serde_json::from_slice(bytes)", decodeBody, false);
+  if (!fromSliceDe || !deserializeAny || !decodeFromSlice ||
+      !ordered(rejectBody,
+        "let mut deserializer = serde_json::Deserializer::from_slice(bytes);",
+        "deserializer.deserialize_any(DuplicateRejectingJson)",
+        "deserializer.end()") ||
+      !ordered(decodeBody,
+        "reject_duplicate_json_members(bytes)?;",
+        "serde_json::from_slice(bytes)") ||
+      !find("value.zeroize();", visitString, false) ||
+      !ordered(visitMap,
+        "let mut seen = BTreeSet::new();",
+        "while let Some(key) = map.next_key::<SensitiveString>()? {",
+        "if !seen.insert(key) { return Err(serde::de::Error::custom(DuplicateJsonMemberError)); }",
+        "map.next_value_seed(DuplicateRejectingJson)?;")) return [];
+  const ranges = [importSerde, fromSliceDe, deserializeAny, decodeFromSlice, sensitiveDe, seedImpl, visitSome];
+  const testMod = find("#[cfg(test)] mod tests {");
+  const testBody = body(testMod);
+  if (testBody && testBody.start > visitorImpl.end) {
+    ranges.push({ start: testBody.start, end: testBody.end + 1 });
+  }
+  return ranges;
+}
+
+function verifiedProjectionJsonValue(tokens, projections) {
+  if (!projections?.size) return [];
+  const projectionTypes = new Set();
+  for (const projPath of projections) {
+    const match = /\.([A-Z]\w+)\.rs$/u.exec(projPath);
+    if (match) projectionTypes.add(match[1]);
+  }
+  if (projectionTypes.size === 0) return [];
+  // Only recognize files that serialize a verified generated projection struct
+  // via `serde_json::to_value(VerifiedProjection { ... })` and never construct
+  // arbitrary JsonValue objects, maps, or json! macros.
+  const ranges = [];
+  const usedTypes = new Set();
+  for (let i = 0; i < tokens.length; i++) {
+    const value = tokens[i].value;
+    if (value === "json" && tokens[i + 1]?.value === "!") return [];
+    if (value === "JsonValue" && tokens[i + 1]?.value === ":" && tokens[i + 2]?.value === ":") return [];
+    if (value === "serde_json") {
+      if (tokens[i + 1]?.value === ":" && tokens[i + 2]?.value === ":" &&
+          tokens[i + 3]?.value === "to_value" && tokens[i + 4]?.value === "(" &&
+          projectionTypes.has(tokens[i + 5]?.value) && tokens[i + 6]?.value === "{") {
+        usedTypes.add(tokens[i + 5].value);
+        ranges.push({ start: i, end: i + 1 });
+      } else {
+        return [];
+      }
+    }
+  }
+  if (usedTypes.size === 0) return [];
+  for (const typeName of usedTypes) {
+    let imported = false;
+    for (let i = 0; i < tokens.length; i++) {
+      const value = tokens[i].value;
+      if ((value === "struct" || value === "enum" || value === "type") && tokens[i + 1]?.value === typeName) {
+        return [];
+      }
+      if (value === "use") {
+        for (let j = i + 1; j < tokens.length && tokens[j].value !== ";"; j++) {
+          if (tokens[j].value === typeName) imported = true;
+        }
+      }
+    }
+    if (!imported) return [];
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].value === "JsonValue") ranges.push({ start: i, end: i + 1 });
+  }
+  return ranges;
+}
+
 function verifiedProjectionSerdeImports(path, tokens, projections, lex) {
   if (!projections?.size) return [];
   const dir = posix.dirname(path);
@@ -650,6 +776,10 @@ export function codecPrimitives(path, tokens, contract, lex, rejectAt) {
     ranges = secretBox.primitives;
   } else if (path === "crates/jose/src/zeroize_json.rs") {
     ranges = jsonValueCleanup(tokens, lex);
+  } else if (path === "crates/jose/src/serialize_bounded.rs") {
+    ranges = joseBoundedSerialize(tokens, lex);
+  } else if (path === "crates/jose/src/reject_duplicate_json_members.rs") {
+    ranges = joseDuplicateMemberGuard(tokens, lex);
   } else if (path === "crates/proto/src/secret_json_bytes.rs" || path === "crates/proto/src/secret_json_string.rs") {
     ranges = secretVisitor(path, tokens, contract, lex);
   } else if (path === "crates/cose/src/wire.rs" && contract.codec?.coseRequest &&
@@ -680,8 +810,9 @@ export function codecPrimitives(path, tokens, contract, lex, rejectAt) {
     ranges = framing(matcher(tokens, lex));
   } else {
     const projectionImports = verifiedProjectionSerdeImports(path, tokens, contract.projections, lex);
-    if (projectionImports.length === 0) return undefined;
-    ranges = projectionImports;
+    const projectionJson = verifiedProjectionJsonValue(tokens, contract.projections);
+    ranges = [...projectionImports, ...projectionJson];
+    if (ranges.length === 0) return undefined;
   }
   const allowed = new Set();
   for (const range of ranges) {
