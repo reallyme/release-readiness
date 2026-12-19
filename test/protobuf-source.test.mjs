@@ -2007,3 +2007,18 @@ test("only declared cargo-fuzz binaries may serialize a borrowed value for verif
   assert.throws(() => verify(body.replace("to_string", "from_str")), /JSON/u);
   assert.throws(() => verify(body + "pub fn manual() {}"), /public API/u);
 });
+
+test("cargo-fuzz permits direct decoder probes and JSON fixture types only", () => {
+  const manifest = '[package]\npublish = false\n[package.metadata]\ncargo-fuzz = true\n[[bin]]\npath = "fuzz_targets/wire.rs"';
+  const source = "#![no_main]\nuse libfuzzer_sys::fuzz_target;\nuse serde_json::{Map, Number, Value};\n" +
+    "fuzz_target!(|data: &[u8]| { let _ = serde_json::from_slice::<Header>(data); " +
+    "let _: Result<serde_json::Value, _> = decode(data); });";
+  const verify = (body, cargo = manifest) =>
+    check([["fuzz/Cargo.toml", cargo], ["fuzz/fuzz_targets/wire.rs", body]]);
+  verify(source);
+  assert.throws(() => verify(source, manifest.replace("publish = false", "publish = true")), /JSON/u);
+  assert.throws(() => verify(source.replace("Header>(data)", "Header>(payload)")), /JSON/u);
+  assert.throws(() => verify(source.replace("Map, Number", "from_slice, Number")), /JSON/u);
+  assert.throws(() => verify(source.replace("from_slice", "from_str")), /JSON/u);
+  assert.throws(() => verify(source + "fn helper(data: &[u8]) { let _ = serde_json::from_slice::<Header>(data); }"), /JSON/u);
+});

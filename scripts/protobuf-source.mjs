@@ -508,7 +508,7 @@ function isPrivateRustStructField(tokens, pubIndex, scopes, parens) {
 
 // A dedicated cargo-fuzz binary can serialize a generated message for
 // round-trip verification. Keep the rest of the source under normal policy.
-function fuzzSerializer(path, tokens, manifest) {
+function fuzzJsonUse(path, tokens, manifest) {
   const name = /^fuzz\/fuzz_targets\/([a-zA-Z0-9_]+)\.rs$/u.exec(path)?.[1];
   if (!name || !manifest || /"{3}|'{3}/u.test(manifest)) return undefined;
   // Do not accept keys in other tables or strings that look like tables.
@@ -522,8 +522,35 @@ function fuzzSerializer(path, tokens, manifest) {
   if (!matches(0, ["#", "!", "[", "no_main", "]"]) ||
       !tokens.some((_, i) => matches(i, ["use", "libfuzzer_sys", ":", ":", "fuzz_target", ";"])) ||
       !tokens.some((_, i) => matches(i, ["fuzz_target", "!", "("]))) return undefined;
-  return (i) => matches(i, ["serde_json", ":", ":", "to_string", "(", "&"]) &&
-    /^[a-zA-Z_]\w*$/u.test(tokens[i + 6]?.value ?? "") && tokens[i + 7]?.value === ")";
+  // A fuzz target may exercise an existing decoder directly against the
+  // fuzzer's input. Never grant the same allowance to a helper in the file.
+  const start = tokens.findIndex((_, i) => matches(i, [
+    "fuzz_target", "!", "(", "|", "data", ":", "&", "[", "u8", "]", "|", "{",
+  ]));
+  const body = new Set();
+  if (start >= 0) {
+    let depth = 1;
+    for (let i = start + 12; i < tokens.length && depth; i++) {
+      if (tokens[i].value === "{") depth++;
+      if (tokens[i].value === "}") depth--;
+      if (depth) body.add(i);
+    }
+  }
+  const identifier = i => /^[a-zA-Z_]\w*$/u.test(tokens[i]?.value ?? "");
+  return i => {
+    if (matches(i, ["serde_json", ":", ":", "to_string", "(", "&"]) &&
+        identifier(i + 6) && tokens[i + 7]?.value === ")") return true;
+    if (start < 0) return false;
+    if (matches(i - 1, ["use", "serde_json", ":", ":", "{", "Map", ",", "Number", ",", "Value", "}", ";"])) {
+      return i < start;
+    }
+    if (!body.has(i)) return false;
+    if (matches(i - 5, ["let", "_", ":", "Result", "<", "serde_json", ":", ":", "Value", ",", "_", ">", "="])) {
+      return true;
+    }
+    return matches(i - 3, ["let", "_", "=", "serde_json", ":", ":", "from_slice", ":", ":", "<"]) &&
+      identifier(i + 7) && matches(i + 8, [">", "(", "data", ")", ";"]);
+  };
 }
 
 function checkSource(path, tokens, language, contract, rejectAt, generatedModule) {
@@ -542,7 +569,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
   let override = false;
   let pendingScope;
   let parens = 0;
-  const serializer = rust ? fuzzSerializer(path, tokens, contract.fuzzManifest) : undefined;
+  const fuzzUse = rust ? fuzzJsonUse(path, tokens, contract.fuzzManifest) : undefined;
   const primitives = rust ? codecPrimitives(path, tokens, contract, (code) => tokenize(code, "rs", rejectAt), rejectAt) : undefined;
   // An extern ABI determines calling convention, not visibility. A private
   // function can still export a symbol through linkage attributes, so check
@@ -561,7 +588,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
     const before = tokens[i - 1]?.value;
     const next = tokens[i + 1];
     const after = next?.value;
-    if (!primitives?.has(i) && !(value === "serde_json" && serializer?.(i))) {
+    if (!primitives?.has(i) && !(value === "serde_json" && fuzzUse?.(i))) {
       checkJson(token, before, after, language, rejectAt, { tokens, index: i, unreboundTomllib });
     }
     if (value === "(") parens++;
