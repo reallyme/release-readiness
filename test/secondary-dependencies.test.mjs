@@ -617,6 +617,28 @@ test("Gradle embedded buildscript Kotlin requires authenticated wrapper distribu
   assert.equal(ok.result.observations.filter((o) => o.classification === "parent-constrained-update").length, 4);
   assert.ok(ok.queries.some((q) => q.package?.name === "org.jetbrains.kotlin:kotlin-stdlib" && q.version === "2.4.21"));
 
+  const wrapper994 = validWrapper.replace("9.9.3-bin", "9.9.4-bin").replace(
+    "4f2135b741f272acc88c168a52202a0a63fceee0cd61ee753da79694cd2b1e4b",
+    "b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b",
+  );
+  const split = [
+    "org.jetbrains.kotlin:kotlin-compiler-runner:2.5.0=classpath",
+    ...validLock.map(line => line.includes(":kotlin-stdlib:") ? line : line.replace("2.4.21", "2.5.0")),
+  ];
+  const mixed = await runEmbedded(split, wrapper994);
+  assert.deepEqual(mixed.result.observations.filter(o => o.classification === "parent-constrained-update")
+    .map(o => o.name), ["org.jetbrains.kotlin:kotlin-stdlib"]);
+  assert.ok(mixed.queries.some(q => q.package?.name === "org.jetbrains.kotlin:kotlin-stdlib" && q.version === "2.4.21"));
+  for (const [graph, wrapper] of [
+    [split.slice(1), wrapper994],
+    [split.map(line => line.replace("reflect:2.5.0", "reflect:2.4.21")), wrapper994],
+    [split.map(line => line.replace("2.4.21=classpath", "2.4.21=classpath,runtimeClasspath")), wrapper994],
+    [split, wrapper994.replace("b2e94884", "00000000")],
+  ]) {
+    const rejected = await runEmbedded(graph, wrapper);
+    assert.ok(rejected.result.updates.some(u => u.name === "org.jetbrains.kotlin:kotlin-stdlib"));
+  }
+
   // 2. Same graph with reflect 2.0.0 -> Blocking.
   const badReflect = await runEmbedded([
     "org.jetbrains.kotlin:kotlin-gradle-plugin-api:2.5.0=classpath",
@@ -648,7 +670,7 @@ test("Gradle embedded buildscript Kotlin requires authenticated wrapper distribu
   assert.equal(badChecksum.result.updates.filter((u) => u.name !== "org.jetbrains.kotlin:kotlin-gradle-plugin-api").length, 4);
 
   // 6. Unknown Gradle distribution -> Blocking.
-  const unknownDist = await runEmbedded(validLock, validWrapper.replace("gradle-9.9.3-bin.zip", "gradle-9.9.4-bin.zip"));
+  const unknownDist = await runEmbedded(validLock, validWrapper.replace("gradle-9.9.3-bin.zip", "gradle-9.9.5-bin.zip"));
   assert.equal(unknownDist.result.updates.filter((u) => u.name !== "org.jetbrains.kotlin:kotlin-gradle-plugin-api").length, 4);
 
   // 7. Missing wrapper metadata -> Blocking.

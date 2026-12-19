@@ -245,6 +245,10 @@ const verifiedKotlinAbiCompat = new Map([
 ]);
 
 const verifiedGradleDistributions = new Map([
+  ["https://services.gradle.org/distributions/gradle-9.9.4-bin.zip", {
+    sha256: "b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b",
+    embeddedKotlin: "2.4.21",
+  }],
   ["https://services.gradle.org/distributions/gradle-9.9.3-bin.zip", {
     sha256: "4f2135b741f272acc88c168a52202a0a63fceee0cd61ee753da79694cd2b1e4b",
     embeddedKotlin: "2.4.21",
@@ -353,11 +357,22 @@ function inventoryGradle(text, path, dependencies, queries, publications, parent
   }
 
   let verifiedEmbeddedKotlin = null;
-  if (isBuildscript && expectedEmbeddedKotlin !== null &&
-      buildscriptPluginVersions.size === 1 &&
-      observedEmbeddedVersions.size === 1 && observedEmbeddedVersions.has(expectedEmbeddedKotlin)) {
+  if (isBuildscript && expectedEmbeddedKotlin !== null && buildscriptPluginVersions.size === 1 &&
+      observedEmbeddedVersions.has(expectedEmbeddedKotlin)) {
     const [pluginVersion] = buildscriptPluginVersions;
-    if (validStableVersion(pluginVersion) && compareVersions(expectedEmbeddedKotlin, pluginVersion) < 0) {
+    // Gradle pins stdlib strictly on the plugin classpath. Android builds
+    // can resolve reflect and both JDK bridges at the compiler version.
+    // Require the whole split graph so a stale bridge cannot claim that pin.
+    const pinnedStdlib = "org.jetbrains.kotlin:kotlin-stdlib";
+    const splitClasspath = observedEmbeddedVersions.size === 2 &&
+      ["org.jetbrains.kotlin:kotlin-gradle-plugin-api", "org.jetbrains.kotlin:kotlin-compiler-runner",
+        ...embeddedBuildscriptKotlin].every(name => {
+        const rows = parsed.filter(item => item.name === name);
+        return rows.length === 1 && rows[0].configs === "classpath" &&
+          rows[0].current === (name === pinnedStdlib ? expectedEmbeddedKotlin : pluginVersion);
+      });
+    if ((observedEmbeddedVersions.size === 1 || splitClasspath) &&
+        validStableVersion(pluginVersion) && compareVersions(expectedEmbeddedKotlin, pluginVersion) < 0) {
       verifiedEmbeddedKotlin = expectedEmbeddedKotlin;
     }
   }
