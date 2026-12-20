@@ -65,13 +65,37 @@ export function verifyCargoPanicSafetyConfig({
   return { ok: diagnostics.length === 0, diagnostics };
 }
 
+const RUST_NON_INDEX_KEYWORDS = Object.freeze(new Set([
+  "as", "async", "box", "break", "const", "continue", "dyn", "else", "enum",
+  "extern", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
+  "move", "mut", "pub", "ref", "return", "static", "struct", "trait", "type",
+  "unsafe", "use", "vec", "where", "while", "yield",
+]));
+
+const RUST_PRIMITIVE_SLICE_TYPES = Object.freeze(new Set([
+  "bool", "char", "f32", "f64", "i8", "i16", "i32", "i64", "i128", "isize",
+  "str", "u8", "u16", "u32", "u64", "u128", "usize",
+]));
+
+function isRustNonIndexBracket(before, target, expr) {
+  if (RUST_NON_INDEX_KEYWORDS.has(target)) return true;
+  // Lifetime-qualified slice types such as `&'a [u8]`, `&'static [T]`, `&'_ [u8]`.
+  if (before.endsWith("'")) return true;
+  const trimmedBefore = before.trimEnd();
+  if (/#\s*!?$/u.test(trimmedBefore) || trimmedBefore.endsWith("!")) return true;
+  // Array types `[T; N]`, repeat expressions `[0; N]`, and slice types `[u8]`, `[&str]`.
+  if (expr.includes(";") || expr.startsWith("&") || expr.startsWith("*")) return true;
+  if (RUST_PRIMITIVE_SLICE_TYPES.has(expr)) return true;
+  return false;
+}
+
 // Detect unchecked indexing/slicing (`data[i]`, `&buf[a..b]`) in scrubbed production Rust code
-// while ignoring attributes `#[...]`, slice types `&[T]`, array types `[u8; 32]`, and array literals.
+// while ignoring attributes `#[...]`, slice types (`&[T]`, `&'a [u8]`, `&mut [u8]`, `*const [u8]`),
+// array types `[u8; 32]`, slice patterns, and array literals.
 export function detectRustUncheckedIndexing(filePath, scrubbedSource) {
   const findings = [];
   const lines = scrubbedSource.split("\n");
   const indexPattern = /(?:\b([a-z_][a-z0-9_]*)|(\)))\s*\[([^\]\n;]+)\]/gu;
-  const keywordOrMacro = new Set(["vec", "if", "while", "match", "return", "let", "const", "static", "pub", "fn", "in", "as", "type"]);
 
   for (const [idx, line] of lines.entries()) {
     const trimmed = line.trim();
@@ -82,10 +106,7 @@ export function detectRustUncheckedIndexing(filePath, scrubbedSource) {
       const target = match[1] ?? "expr()";
       const expr = match[3].trim();
       const before = line.slice(0, match.index);
-      const isAttribute = /#\s*!?$/u.test(before.trimEnd());
-      const isArrayTypeOrRepeat = expr.includes(";");
-      const isMacroCall = before.trimEnd().endsWith("!");
-      if (!isAttribute && !isArrayTypeOrRepeat && !isMacroCall && !keywordOrMacro.has(target)) {
+      if (!isRustNonIndexBracket(before, target, expr)) {
         findings.push({
           rule: "SAFETY-002",
           file: filePath,
@@ -100,14 +121,14 @@ export function detectRustUncheckedIndexing(filePath, scrubbedSource) {
   return findings;
 }
 
-// Verify FFI entrypoints (`extern "C"` / `#[no_mangle]` / `#[export_name]`) isolate panics
-// via `catch_unwind` or explicit panic-free boundary wrappers so unwinding never crosses FFI.
+// Verify FFI entrypoints (`extern "C"` / `#[no_mangle]` / `#[unsafe(no_mangle)]` / `export_name`)
+// isolate panics via `catch_unwind` or explicit panic-free boundary wrappers.
 export function detectUnguardedFfiBoundaries(filePath, scrubbedSource) {
   const findings = [];
   // scrubRustCommentsAndStrings blanks out the ABI string literal (e.g. `"C"` -> `   `),
   // so match `extern` with an optional scrubbed/literal ABI token before `fn`.
   const ffiFnPattern =
-    /(?:#\[(?:no_mangle|export_name\s*=\s*[^\]]+)\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?extern\s+(?:"[^"]*"\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)[^{;]*\{/gu;
+    /(?:#\[(?:unsafe\s*\(\s*)?(?:no_mangle|export_name\s*=\s*[^\]]+)\)?\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?extern\s+(?:"[^"]*"\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)[^{;]*\{/gu;
   for (const match of scrubbedSource.matchAll(ffiFnPattern)) {
     const fnName = match[1];
     const bodyStart = match.index + match[0].length;
@@ -119,7 +140,7 @@ export function detectUnguardedFfiBoundaries(filePath, scrubbedSource) {
       cursor += 1;
     }
     const body = scrubbedSource.slice(bodyStart, Math.max(bodyStart, cursor - 1));
-    const hasGuard = /\bcatch_unwind\b|\bffi_boundary\b|\babort_on_panic\b|\bno_panic\b/u.test(body);
+    const hasGuard = /\b(?:catch_unwind\w*|ffi_boundary\w*|guard_ffi\w*|with_ffi_guard\w*|abort_on_panic|no_panic)\b/u.test(body);
     if (!hasGuard) {
       const line = scrubbedSource.slice(0, match.index).split("\n").length;
       findings.push({
@@ -134,8 +155,21 @@ export function detectUnguardedFfiBoundaries(filePath, scrubbedSource) {
   return findings;
 }
 
-// Detect unbounded allocations on untrusted dynamic lengths (`Vec::with_capacity(n)` without
-// `try_reserve` or explicit upper-bound comparison in the same scope).
+function hasPrecedingTryReserve(lines, lineIdx, bufferName, lengthExpr) {
+  const start = Math.max(0, lineIdx - 8);
+  for (let k = start; k < lineIdx; k++) {
+    const prev = lines[k];
+    if (prev.includes("try_reserve") &&
+        (bufferName === null || prev.includes(`${bufferName}.try_reserve`)) &&
+        prev.includes(lengthExpr)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Detect unbounded allocations on untrusted dynamic lengths (`Vec::with_capacity(n)`,
+// dynamic `vec![...; n]`, or `.resize(n, ...)` without a preceding `try_reserve`/`try_reserve_exact`).
 export function detectUnboundedRustAllocations(filePath, scrubbedSource) {
   const findings = [];
   const lines = scrubbedSource.split("\n");
@@ -159,14 +193,18 @@ export function detectUnboundedRustAllocations(filePath, scrubbedSource) {
         message: `${filePath}:${idx + 1} uses dynamic vec![...; ${vecMacro[1].trim()}] allocation without a compile-time constant or upper bound`,
       });
     }
-    const resizeMatch = /\.resize\s*\(\s*([^,)]+),/u.exec(line);
-    if (resizeMatch !== null && !isBoundedExpr(resizeMatch[1].trim())) {
-      findings.push({
-        rule: "SAFETY-005",
-        file: filePath,
-        line: idx + 1,
-        message: `${filePath}:${idx + 1} calls .resize(${resizeMatch[1].trim()}, ...) without a constant or explicit bound; validate bounds and use try_reserve_exact first`,
-      });
+    const resizeMatch = /(?:\b([a-z_][a-z0-9_]*)\s*)?\.resize\s*\(\s*([^,)]+),/u.exec(line);
+    if (resizeMatch !== null) {
+      const bufferName = resizeMatch[1] ?? null;
+      const lenArg = resizeMatch[2].trim();
+      if (!isBoundedExpr(lenArg) && !hasPrecedingTryReserve(lines, idx, bufferName, lenArg)) {
+        findings.push({
+          rule: "SAFETY-005",
+          file: filePath,
+          line: idx + 1,
+          message: `${filePath}:${idx + 1} calls .resize(${lenArg}, ...) without a constant or preceding try_reserve_exact`,
+        });
+      }
     }
   }
   return findings;

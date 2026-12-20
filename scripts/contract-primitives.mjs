@@ -137,7 +137,7 @@ export function verifyRustPrimitiveImplementation({ mapping, sourceText }) {
   if (fixedMatch !== null) {
     const expectedLen = fixedMatch[1];
     const fixedArrayPattern = new RegExp(
-      `\\bpub\\s+struct\\s+${typeName}\\s*(?:\\(\\s*(?:pub(?:\\([^)]*\\))?\\s+)?\\[u8\\s*;\\s*${expectedLen}\\s*\\]\\s*\\)|\\{[\\s\\S]*?\\[u8\\s*;\\s*${expectedLen}\\s*\\][\\s\\S]*?\\})`,
+      `\\bpub\\s+struct\\s+${typeName}\\s*(?:\\(\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:(?:zeroize::)?Zeroizing\\s*<\\s*)?\\[u8\\s*;\\s*${expectedLen}\\s*\\](?:\\s*>)?\\s*\\)|\\{[\\s\\S]*?\\[u8\\s*;\\s*${expectedLen}\\s*\\][\\s\\S]*?\\})`,
       "u",
     );
     const weakenedVecPattern = new RegExp(
@@ -151,7 +151,7 @@ export function verifyRustPrimitiveImplementation({ mapping, sourceText }) {
     }
   }
   if (mapping.invariant === "guarded-secret" || mapping.guarded === true) {
-    if (!/\bZeroizeOnDrop\b|\bZeroizing\b|\bzeroize\s*\(/u.test(scrubbed)) {
+    if (!/\bZeroizeOnDrop\b|\bZeroizing\b|\bzeroize_option\b|\bzeroize\s*\(/u.test(scrubbed)) {
       issues.push(`guarded primitive ${mapping.nativeType} must implement ZeroizeOnDrop or unconditional zeroization`);
     }
   }

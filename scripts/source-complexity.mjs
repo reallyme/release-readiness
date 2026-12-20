@@ -15,14 +15,17 @@ export const FORBIDDEN_NOUN_BAG_STEMS = Object.freeze(new Set([
   "manager", "handler", "processor", "service", "base", "core_helpers", "misc_utils",
 ]));
 
-// Structural, entrypoint, error, and contract-role filenames that are
-// legitimately noun-named rather than action-verb implementation modules.
+// Structural, entrypoint, error, guarded-storage, and contract-role filenames
+// that are legitimately noun-named rather than action-verb implementation modules.
 export const STRUCTURAL_EXEMPT_STEMS = Object.freeze(new Set([
-  "lib", "mod", "main", "build", "index",
-  "error", "errors", "error_types", "error_reason",
+  "lib", "mod", "main", "build", "index", "facade",
+  "error", "errors", "error_types", "error_reason", "error_aliases",
   "types", "constants", "config", "schema", "wire",
-  "api", "abi", "ffi", "jni", "wasm", "exports",
-  "package", "contract", "manifest", "budget", "limits", "state", "context",
+  "api", "abi", "ffi", "jni", "wasm", "exports", "boundary", "memory", "domain",
+  "package", "contract", "contract_values", "contract_extensions", "manifest",
+  "budget", "limits", "state", "context",
+  "guarded_view", "secret_bytes", "secret_string", "secret_json_bytes", "secret_json_string",
+  "json_bytes", "json_string",
 ]));
 
 export const DEFAULT_ACTION_VERBS = Object.freeze(new Set([

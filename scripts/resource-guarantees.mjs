@@ -8,6 +8,31 @@ import { escapeRegExpLiteral, scrubCommentsForAssertion, scrubRustCommentsAndStr
 // sensitive-memory ownership/copy discipline, and measured performance
 // regression verification against tracked baselines.
 
+function parseNumericConstant(expr) {
+  const cleaned = expr.replaceAll("_", "").replace(/(?:usize|u128|u64|u32|u16|u8|isize|i64|i32)\b/gu, "").trim();
+  const atom = (text) => {
+    const t = text.trim();
+    if (/^0x[0-9a-f]+$/iu.test(t)) return Number.parseInt(t.slice(2), 16);
+    if (/^\d+$/u.test(t)) return Number(t);
+    return null;
+  };
+  const direct = atom(cleaned);
+  if (direct !== null) return direct;
+  const mul = /^(.+)\*(.+)$/u.exec(cleaned);
+  if (mul !== null) {
+    const left = atom(mul[1]);
+    const right = atom(mul[2]);
+    return left !== null && right !== null ? left * right : null;
+  }
+  const shift = /^(.+)<<(.+)$/u.exec(cleaned);
+  if (shift !== null) {
+    const left = atom(shift[1]);
+    const right = atom(shift[2]);
+    return left !== null && right !== null && right >= 0 && right <= 48 ? left * (2 ** right) : null;
+  }
+  return null;
+}
+
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -62,8 +87,7 @@ export function verifyResourceBounds({ bounds = [], trackedFiles, readText, coll
       continue;
     }
     if (Number.isSafeInteger(bound.maxAllowedValue)) {
-      const numericText = expr.replaceAll("_", "").replace(/(?:usize|u64|u32|u16|u8)$/u, "").trim();
-      const parsed = /^\d+$/u.test(numericText) ? Number(numericText) : null;
+      const parsed = parseNumericConstant(expr);
       if (parsed !== null && (parsed <= 0 || parsed > bound.maxAllowedValue)) {
         add({
           rule: "SAFETY-005",
@@ -117,13 +141,25 @@ export function verifySensitiveMemoryHandling({
         message: `sensitive type ${typeSpec.name} derives Clone, risking unwiped memory copies`,
       });
     }
-    const hasWipe = /\bZeroizeOnDrop\b|\bZeroizing\b|\bzeroize\s*\(|\bDrop\s+for\b/u.test(text);
+    const isSwift = typeSpec.path.endsWith(".swift");
+    const hasWipe = isSwift
+      ? /\b(?:clearOwned|clearSensitiveFields|clearBytes|wipeBytes|zeroize)\s*\(/u.test(text)
+      : /\bZeroizeOnDrop\b|\bZeroizing\b|\bzeroize_option\b|\bzeroize\s*\(|\bDrop\s+for\b|\.fill\(\s*0\s*\)/u.test(text);
     if (!hasWipe) {
       add({
         rule: "SAFETY-006",
         file: typeSpec.path,
         symbol: typeSpec.name,
-        message: `sensitive type ${typeSpec.name} lacks verified ZeroizeOnDrop or Drop wiping`,
+        message: `sensitive type ${typeSpec.name} lacks verified zeroization or unconditional wiping`,
+      });
+    }
+    if (isSwift &&
+        /\b(?:clearOwned|clearSensitiveFields|clearBytes|wipeBytes|zeroize)[ \t]*\([ \t]*(?:[A-Za-z_][A-Za-z0-9_]*[ \t]*:[ \t]*)?&[ \t]*(?!self\.)[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*/u.test(text)) {
+      add({
+        rule: "SAFETY-006",
+        file: typeSpec.path,
+        symbol: typeSpec.name,
+        message: `sensitive Swift type ${typeSpec.name} passes a property as inout to a wiping helper (COW copy risk)`,
       });
     }
   }

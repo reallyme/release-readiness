@@ -22,6 +22,9 @@ export const DEFAULT_CAPABILITY_OWNERSHIP_REGISTRY = Object.freeze({
   }),
   "encodings-canonicalization": Object.freeze({
     owner: "reallyme-codec",
+    // ProtoJSON runtime (reallyme-buffa) and PEM/DER crypto primitives (reallyme-crypto)
+    // may transitively depend on base64 codecs without consumers introducing competing encodings.
+    allowedTransitiveOwners: Object.freeze(["reallyme-buffa", "reallyme-crypto"]),
     competingCargoCrates: Object.freeze([
       "ciborium", "serde_cbor", "minicbor", "base64", "base64ct", "bs58", "multibase", "serde_jcs",
     ]),
@@ -39,7 +42,10 @@ export const DEFAULT_CAPABILITY_OWNERSHIP_REGISTRY = Object.freeze({
   }),
   "protobuf-runtime": Object.freeze({
     owner: "reallyme-buffa",
-    competingCargoCrates: Object.freeze(["prost", "prost-types", "prost-build", "protobuf", "buffa", "buffa-types"]),
+    competingCargoCrates: Object.freeze([
+      "prost", "prost-types", "prost-build", "protobuf",
+      "buffa", "buffa-types", "buffa-codegen", "buffa-build", "protoc-gen-buffa",
+    ]),
     competingNpmPackages: Object.freeze([]),
   }),
   "identity-protocol": Object.freeze({
@@ -193,14 +199,15 @@ export function verifyCapabilityOwnership({
     ? extractNpmDependencyClosure({ packageJson: npmPackageJson, packageLockJson: npmPackageLockJson })
     : new Map();
 
-  const isThroughOwner = (chain, ownerCrate) =>
-    chain.slice(0, -1).some((node) => node === ownerCrate || node.startsWith(`${ownerCrate}-`));
+  const isThroughAuthorizedOwner = (chain, owners) =>
+    chain.slice(0, -1).some((node) => owners.some((owner) => node === owner || node.startsWith(`${owner}-`)));
 
   for (const [capability, spec] of Object.entries(registry)) {
     if (owned.has(capability)) continue;
+    const cargoOwners = [spec.owner, ...(spec.allowedTransitiveOwners ?? [])];
     for (const crateName of spec.competingCargoCrates ?? []) {
       const chain = cargoClosure.get(crateName);
-      if (chain === undefined || isThroughOwner(chain, spec.owner)) continue;
+      if (chain === undefined || isThroughAuthorizedOwner(chain, cargoOwners)) continue;
       if (isApprovedBoundary(approvedBoundaries, capability, crateName, todayIso)) continue;
       report({
         symbol: crateName,
@@ -208,10 +215,10 @@ export function verifyCapabilityOwnership({
         message: `Cargo dependency graph introduces competing ${capability} crate ${crateName} (${chain.join(" -> ")}); delegate to authoritative owner ${spec.owner}`,
       });
     }
+    const npmOwners = cargoOwners.map((owner) => `@reallyme/${owner.replace(/^reallyme-/u, "")}`);
     for (const pkgName of spec.competingNpmPackages ?? []) {
       const chain = npmClosure.get(pkgName);
-      const npmOwner = `@reallyme/${spec.owner.replace(/^reallyme-/u, "")}`;
-      if (chain === undefined || isThroughOwner(chain, npmOwner)) continue;
+      if (chain === undefined || isThroughAuthorizedOwner(chain, npmOwners)) continue;
       if (isApprovedBoundary(approvedBoundaries, capability, pkgName, todayIso)) continue;
       report({
         symbol: pkgName,

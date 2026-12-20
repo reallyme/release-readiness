@@ -19,6 +19,7 @@ import {
   verifyArchitectureGraph,
 } from "../scripts/architecture-graph.mjs";
 import { verifyCapabilityOwnership } from "../scripts/capability-ownership.mjs";
+import { verifyNativePrimitiveMappings } from "../scripts/contract-primitives.mjs";
 import {
   createDependencyResolutionSnapshot,
   resolveEnforcementStage,
@@ -549,5 +550,159 @@ test("adversarial checks reject TOML/YAML/source comment spoofing, dynamic vec!/
   });
   assert.equal(selfRes.ok, false);
   assert.equal(selfRes.diagnostics[0].rule, "SAFETY-001");
+});
+
+test("panic-safety indexing detector ignores Rust slice types like &'a [u8] and &mut [u8] while still catching real indexing", () => {
+  const safeSliceTypes = new Map([
+    [
+      "Cargo.toml",
+      `[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+[profile.release]
+overflow-checks = true
+`,
+    ],
+    [
+      "crates/ssi/src/verify.rs",
+      `pub fn verify<'a, T>(
+  input: &'a [u8],
+  mutable: &mut [u8],
+  lifetime_mut: &'a mut [u8],
+  static_slice: &'static [u8],
+  anon_slice: &'_ [u8],
+  generic_slice: &'a [T],
+  raw_const: *const [u8],
+  raw_mut: *mut [u8],
+  nested: &'a [&'a str],
+) -> Option<&'a [u8]> {
+  let [first, _rest @ ..] = [0u8, 1u8];
+  let _ = (mutable, lifetime_mut, static_slice, anon_slice, generic_slice, raw_const, raw_mut, nested, first);
+  input.get(0..4)
+}
+`,
+    ],
+  ]);
+  const safeResult = verifyPanicSafetyPolicy({
+    trustBoundaryFiles: ["crates/ssi/src/verify.rs"],
+    trackedFiles: new Set(safeSliceTypes.keys()),
+    readText: (p) => safeSliceTypes.get(p),
+  });
+  assert.equal(safeResult.ok, true, JSON.stringify(safeResult.diagnostics));
+
+  const unsafeIndexing = new Map(safeSliceTypes);
+  unsafeIndexing.set(
+    "crates/ssi/src/verify.rs",
+    `pub fn slice_bad<'a>(input: &'a [u8], mutable: &mut [u8], n: usize) -> u8 {
+  let _ = &input[..n];
+  mutable[0]
+}
+`,
+  );
+  const unsafeResult = verifyPanicSafetyPolicy({
+    trustBoundaryFiles: ["crates/ssi/src/verify.rs"],
+    trackedFiles: new Set(unsafeIndexing.keys()),
+    readText: (p) => unsafeIndexing.get(p),
+  });
+  assert.equal(unsafeResult.ok, false);
+  const safety002 = unsafeResult.diagnostics.filter((d) => d.rule === "SAFETY-002");
+  assert.equal(safety002.length, 2);
+  assert.equal(safety002[0].symbol, "input");
+  assert.equal(safety002[1].symbol, "mutable");
+});
+
+test("v0.10.0 policies preserve legitimate COSE, Codec, Crypto, and JOSE idioms from v0.9.18..v0.9.24", () => {
+  // 1. JOSE safe try_reserve_exact + resize idiom and Rust 2024 #[unsafe(no_mangle)] FFI guard pass panic-safety.
+  const joseFiles = new Map([
+    [
+      "Cargo.toml",
+      '[workspace.lints.clippy]\nunwrap_used = "deny"\nexpect_used = "deny"\npanic = "deny"\nindexing_slicing = "deny"\n[profile.release]\noverflow-checks = true\n',
+    ],
+    [
+      "crates/jose/src/encode_measured.rs",
+      `fn encode_measured(measured: usize) -> Result<Vec<u8>, ()> {
+  let mut bytes = Vec::new();
+  bytes.try_reserve_exact(measured).map_err(|_| ())?;
+  bytes.resize(measured, 0);
+  Ok(bytes)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn jose_ffi_exec() -> i32 {
+  with_ffi_guard(|| 0)
+}`,
+    ],
+  ]);
+  const panicOk = verifyPanicSafetyPolicy({
+    trustBoundaryFiles: ["crates/jose/src/encode_measured.rs"],
+    trackedFiles: new Set(joseFiles.keys()),
+    readText: (p) => joseFiles.get(p),
+  });
+  assert.equal(panicOk.ok, true, JSON.stringify(panicOk.diagnostics));
+
+  // 2. Resource guarantees evaluate `64 * 1024`, accept Buffa zeroize_option & TS fill(0), and reject Swift COW inout property wipe.
+  const resFiles = new Map([
+    ["crates/cose/src/limits.rs", "pub const MAX_COSE_BYTES: usize = 64 * 1024;\n"],
+    ["crates/proto/src/opt.rs", "pub struct OptHandle { pub h: Option<u64> }\nfn clear(v: &mut OptHandle) { zeroize_option(&mut v.h); }\n"],
+    ["packages/swift/Sources/Wipe.swift", "struct SecretHolder { var data: Data }\nfunc wipe(h: inout SecretHolder) { clearOwned(&h.data) }\n"],
+  ]);
+  const resCheck = verifyResourceGuaranteesPolicy({
+    bounds: [{ path: "crates/cose/src/limits.rs", constant: "MAX_COSE_BYTES", maxAllowedValue: 32_768 }],
+    sensitiveTypes: [
+      { name: "OptHandle", path: "crates/proto/src/opt.rs" },
+      { name: "SecretHolder", path: "packages/swift/Sources/Wipe.swift" },
+    ],
+    trackedFiles: new Set(resFiles.keys()),
+    readText: (p) => resFiles.get(p),
+  });
+  assert.equal(resCheck.ok, false);
+  assert.ok(resCheck.diagnostics.some((d) => d.rule === "SAFETY-005" && d.symbol === "MAX_COSE_BYTES"));
+  assert.ok(resCheck.diagnostics.some((d) => d.rule === "SAFETY-006" && d.symbol === "SecretHolder"));
+  assert.ok(!resCheck.diagnostics.some((d) => d.symbol === "OptHandle"));
+
+  // 3. Guarded Zeroizing<[u8; 32]> primitive satisfies fixed-length:32 + guarded-secret.
+  const primFiles = new Map([
+    ["proto/key.proto", 'syntax = "proto3";\nmessage Key { bytes k = 1 [(reallyme.fixed_length) = 32]; }\n'],
+    ["crates/crypto/src/secret_key.rs", "pub struct SecretKey32(Zeroizing<[u8; 32]>);\n"],
+  ]);
+  const primOk = verifyNativePrimitiveMappings({
+    mappings: [{
+      protoMessage: "Key",
+      protoField: "k",
+      nativeType: "reallyme_crypto::SecretKey32",
+      ownerCrate: "reallyme-crypto",
+      invariant: "fixed-length:32",
+      guarded: true,
+      sourcePath: "crates/crypto/src/secret_key.rs",
+    }],
+    protoFiles: ["proto/key.proto"],
+    trackedFiles: new Set(primFiles.keys()),
+    readText: (p) => primFiles.get(p),
+  });
+  assert.equal(primOk.ok, true, JSON.stringify(primOk.diagnostics));
+
+  // 4. Capability ownership allows base64 transitively through reallyme-buffa while rejecting upstream buffa-codegen.
+  const capMeta = {
+    workspace_members: ["ssi-id"],
+    packages: [
+      { id: "ssi-id", name: "reallyme-ssi", dependencies: [] },
+      { id: "buffa-id", name: "reallyme-buffa", dependencies: [] },
+      { id: "b64-id", name: "base64", dependencies: [] },
+      { id: "up-id", name: "buffa-codegen", dependencies: [] },
+    ],
+    resolve: {
+      nodes: [
+        { id: "ssi-id", deps: [{ pkg: "buffa-id", dep_kinds: [] }, { pkg: "up-id", dep_kinds: [] }] },
+        { id: "buffa-id", deps: [{ pkg: "b64-id", dep_kinds: [] }] },
+        { id: "b64-id", deps: [] },
+        { id: "up-id", deps: [] },
+      ],
+    },
+  };
+  const capRes = verifyCapabilityOwnership({ ownedCapabilities: ["identity-protocol"], cargoMetadata: capMeta });
+  assert.equal(capRes.ok, false);
+  assert.equal(capRes.diagnostics.length, 1);
+  assert.equal(capRes.diagnostics[0].symbol, "buffa-codegen");
 });
 
