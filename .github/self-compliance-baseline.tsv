@@ -75,9 +75,6 @@ scripts/protobuf-jose-sdk.mjs	typescriptFacade	35	5
 scripts/protobuf-json.mjs	codecPrimitives	39	2
 scripts/protobuf-json.mjs	cryptoStorageBindings	59	3
 scripts/protobuf-json.mjs	storageBindings	38	2
-scripts/protobuf-lex.mjs	tokenize	47	5
-scripts/protobuf-lex.mjs	hasUnreboundTomllib	22	5
-scripts/protobuf-lex.mjs	checkJson	41	2
 scripts/protobuf-projections.mjs	verifiedProjections	29	2
 scripts/protobuf-runtime.mjs	hasRestrictedRustVisibility	35	4
 scripts/protobuf-rust.mjs	schemaNativeChecks	49	3

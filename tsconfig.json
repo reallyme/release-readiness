@@ -19,6 +19,7 @@
     "scripts/isolated-regeneration.mjs",
     "scripts/npm-declarations.mjs",
     "scripts/panic-safety.mjs",
+    "scripts/protobuf-lex.mjs",
     "scripts/protobuf-package-surface.mjs",
     "scripts/resource-guarantees.mjs",
     "scripts/rustdoc-api.mjs",

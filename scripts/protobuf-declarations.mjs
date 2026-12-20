@@ -36,7 +36,7 @@ import {
   writerPath,
 } from "./protobuf-typescript.mjs";
 
-/** @typedef {Readonly<{value: string, line: number, literal?: string, quote?: string}>} Token
+/** @typedef {import("./protobuf-lex.mjs").Token} Token
  * @typedef {readonly Token[]} Tokens
  * @typedef {(line: number, reason: string) => void} Reject
  * @typedef {ReadonlySet<number>} Indices

@@ -3,8 +3,32 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import test from "node:test";
+import { tokenize, MAX_DEPTH } from "../scripts/protobuf-lex.mjs";
 import { check, banner, codecFiles, codecOutput, codecSchema, framingPath } from "./source-fixtures.mjs";
 import assert from "node:assert/strict";
+
+test("a collecting diagnostic sink cannot resume with a truncated token stream", () => {
+  for (const [source, reason] of [
+    ["valid " + "/*".repeat(MAX_DEPTH + 1), "comment nesting limit exceeded"],
+    ["valid /*", "unterminated comment"],
+    ['valid "broken', "unterminated literal"],
+    [";".repeat(500_001), "source token limit exceeded"],
+  ]) {
+    const problems = [];
+    const tokens = tokenize(source, "rs", (line, message) => problems.push([line, message]));
+    assert.deepEqual(problems, [[1, reason]]);
+    assert.deepEqual(tokens, []);
+  }
+});
+
+test("Rust literals preserve scalar boundaries and source locations", () => {
+  const tokens = tokenize(`'🚀'\r\ncr#"a " b"#\rpub`, "rs", (_line, reason) => assert.fail(reason));
+  assert.deepEqual(tokens.map(({ value, line }) => [value, line]), [
+    ["<literal>", 1], ["<literal>", 2], ["pub", 3],
+  ]);
+  assert.throws(() => check([["src/lib.rs", "const C: char = '🚀'; pub fn transfer() {}"]]),
+    /handwritten public API/u);
+});
 
 test("private invariant types, generated bindings and runtime implementations remain usable", () => {
   check([

@@ -213,6 +213,10 @@ test("Python stdlib tomllib.loads is distinguished from handwritten JSON while r
   verifyPy("import tomllib\ndef _read(text):\n    return tomllib.loads(text)\n");
   verifyPy("import tomllib\ndef _read_file(fp):\n    return tomllib.load(fp)\n");
 
+  verifyPy("import sys, tomllib, pathlib\ndef _read(text):\n    return tomllib.loads(text)\n");
+  verifyPy("from os import path\nimport tomllib\n# json.loads ignored\n_x = tomllib.load(fp)\n");
+  verifyPy("_note = '''# quoted text // ' and \\''' literal'''\n");
+
   // Rebound, aliased, non-stdlib, or missing import must still fail closed.
   for (const bad of [
     "import json as tomllib\ndef _read(text):\n    return tomllib.loads(text)\n",
@@ -221,6 +225,14 @@ test("Python stdlib tomllib.loads is distinguished from handwritten JSON while r
     "def _read(text):\n    return tomllib.loads(text)\n",
     "import tomllib\nimport json\ndef _read(text):\n    return json.loads(text)\n",
     "import tomllib as t\ndef _read(text):\n    return t.loads(text)\n",
+    "from fake import other, tomllib\n_x = tomllib.loads(text)\n",
+    "import tomllib\ndef _read(tomllib, text):\n    return tomllib.loads(text)\n",
+    "import tomllib\nfor tomllib in decoders:\n    _x = tomllib.loads(text)\n",
+    "import tomllib\ntomllib.loads = other\n_x = tomllib.loads(text)\n",
+    "import tomllib\nfrom fake import *\n_x = tomllib.loads(text)\n",
+    "import tomllib\ndef _read(text):\n    return 10 // codec.loads(text)\n",
+    "from json import loads as decode\n_x = decode(text)\n",
+    "_doc = '''# words // ' text '''\n_x = codec.loads(text)\n",
   ]) {
     assert.throws(() => verifyPy(bad), /handwritten JSON/u);
   }
