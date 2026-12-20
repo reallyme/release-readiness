@@ -102,19 +102,59 @@ export function verifyResourceBounds({ bounds = [], trackedFiles, readText, coll
   return { ok: diagnostics.length === 0, diagnostics };
 }
 
-export function hasRustWipe(text, type) {
-  const declaration = new RegExp(`\\b(?:struct|enum)\\s+${type}\\b([^{}]*?)(?:;|\\{([^{}]*)\\})`, "u").exec(text);
-  if (!declaration) return false;
-  if (/\bZeroizing\s*</u.test(declaration[0])) return true;
-  if (new RegExp(`\\bimpl\\s+(?:zeroize::)?ZeroizeOnDrop\\s+for\\s+${type}\\b`, "u").test(text)) return true;
-  if (/#\[derive\([^\]]*\bZeroizeOnDrop\b[^\]]*\)\]\s*(?:#\[[^\]]+\]\s*)*(?:pub\s+)?$/u.test(text.slice(0, declaration.index))) return true;
+// ZeroizeOnDrop is a marker trait. Accept an owning wrapper or a derive
+// that actually emits cleanup, never an empty marker implementation alone.
+function guardedField(field) {
+  const storage = field.trim().replace(/^pub(?:\([^)]*\))?\s+/u, "")
+    .replace(/^\w+\s*:(?!:)\s*/u, "").replace(/\s+/gu, "");
+  return /^(?:(?:(?:zeroize::)?Zeroizing|(?:secrecy::)?Secret(?:Box|Vec)?)<[^,]+>|(?:secrecy::)?SecretString)$/u.test(storage);
+}
+
+function explicitDrop(text, type, fields) {
+  const drop = new RegExp(
+    `\\bimpl\\s+(?:core::ops::|std::ops::)?Drop\\s+for\\s+${type}\\s*\\{\\s*fn\\s+drop\\s*\\(\\s*&mut\\s+self\\s*\\)\\s*\\{([^{}]*)\\}\\s*\\}`, "u",
+  ).exec(text);
+  if (!drop) return false;
+  let body = drop[1].trim();
+  if (/^self\s*\.\s*zeroize\s*\(\s*\)\s*;?$/u.test(body)) {
+    const zeroize = new RegExp(
+      `\\bimpl\\s+(?:zeroize::)?Zeroize\\s+for\\s+${type}\\s*\\{\\s*fn\\s+zeroize\\s*\\(\\s*&mut\\s+self\\s*\\)\\s*\\{([^{}]*)\\}\\s*\\}`, "u",
+    ).exec(text);
+    if (!zeroize) return false;
+    body = zeroize[1].trim();
+  }
+  const calls = body.replace(/\s+/gu, "").replace(/;$/u, "").split(";");
+  if (!calls.every(call => /^self\.\w+\.zeroize\(\)$/u.test(call))) return false;
+  return fields.every((field, index) => {
+    const name = /(?:^|\s)(\w+)\s*:(?!:)/u.exec(field)?.[1] ?? index;
+    return guardedField(field) || calls.includes(`self.${name}.zeroize()`);
+  });
+}
+
+function optionCleanup(text, type, fields) {
   const cleanup = new RegExp(`\\bfn\\s+\\w+\\s*\\(\\s*(\\w+)\\s*:\\s*&mut\\s+${type}\\s*\\)\\s*\\{([^{}]*)\\}`, "gu");
   for (const [, receiver, body] of text.matchAll(cleanup)) {
-    const fields = [...(declaration[2] ?? "").matchAll(/\b(\w+)\s*:\s*Option\s*</gu)];
-    if (fields.length && fields.every(([, field]) =>
-      new RegExp(`\\bzeroize_option\\s*\\(\\s*&mut\\s+${receiver}\\.${field}\\s*\\)`, "u").test(body))) return true;
+    const calls = body.replace(/\s+/gu, "").replace(/;$/u, "").split(";");
+    if (fields.every(field => {
+      const name = /\b(\w+)\s*:\s*Option\s*</u.exec(field)?.[1];
+      return name && calls.includes(`zeroize_option(&mut${receiver}.${name})`);
+    }) && calls.length === fields.length) return true;
   }
   return false;
+}
+
+export function hasRustWipe(text, type, { requireDrop = false } = {}) {
+  const record = new RegExp(`\\b(?:struct|enum)\\s+${type}\\s*(?:\\(([^{}]*?)\\)\\s*;|\\{([^{}]*)\\})`, "gu");
+  const declarations = [...text.matchAll(record)];
+  if (declarations.length !== 1) return false;
+  const [declaration] = declarations;
+  if (/#\s*\[\s*zeroize\s*\(\s*skip\b/u.test(declaration[0])) return false;
+  if (/#\[derive\([^\]]*\bZeroizeOnDrop\b[^\]]*\)\]\s*(?:#\[[^\]]+\]\s*)*(?:pub(?:\([^)]*\))?\s+)?$/u.test(text.slice(0, declaration.index))) return true;
+  const fields = (declaration[1] ?? declaration[2]).trim().replace(/,$/u, "").split(",");
+  if (fields.every(guardedField) || explicitDrop(text, type, fields)) return true;
+  // A generated cleanup function is useful evidence for an explicit wipe
+  // contract. It cannot prove that a native primitive is wiped on drop.
+  return !requireDrop && optionCleanup(text, type, fields);
 }
 
 function wipeEvidence(path, text, type) {

@@ -171,7 +171,8 @@ export function extractRustdocPublicApi(rustdocJson) {
     if (seenIds.has(key)) return;
     seenIds.add(key);
     symbols.push({
-      crateName,
+      crateName: item.crate_id === undefined || item.crate_id === (rootItem.crate_id ?? 0)
+        ? crateName : rustdocJson.external_crates?.[String(item.crate_id)]?.name ?? null,
       name: exportedName,
       kind,
       originalName: item.name,
@@ -331,8 +332,8 @@ export function verifySemanticContracts({
     if (sym.file && generatedFiles.has(sym.file) && (!sym.originalName || sym.originalName === sym.name)) return;
     // A short name may occur in several packages or languages. Native
     // approvals belong only to the verified definition, never an alias.
-    if (lang === "Rust" && sym.kind === "struct" && sym.name === sym.originalName &&
-        approvedPrimitives.has(sym.file + "#" + sym.name)) return;
+    if (lang === "Rust" && sym.kind === "struct" && sym.name === sym.originalName && sym.crateName &&
+        approvedPrimitives.has([sym.crateName, sym.file, sym.name].join("#"))) return;
     const key = normalizeSymbolKey(sym.name);
     const matchingProto = protoShortNames.get(key) ??
       protoShortNames.get(key.replace(/(?:dto|model|wire|record|data)$/u, ""));

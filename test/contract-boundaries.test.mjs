@@ -50,6 +50,7 @@ test("inline nested fields bind only the declared primitive and actual generated
   }
   for (const files of [
     { "gen.rs": "pub struct Key { pub k: Vec<u8>, pub other: reallyme_crypto::Key32 }" },
+    { "key.rs": "pub struct Key32([u8; 32]); impl ZeroizeOnDrop for Key32 {}" },
     { "key.rs": "pub struct Key32([u8; 32]); pub struct Other(Zeroizing<[u8; 32]>);" },
     { "key.rs": "pub struct Key32 { data: Vec<u8> } pub struct Other { data: Zeroizing<[u8; 32]> }" },
     { "key.proto": "message Key { bytes k = 1; }" },
@@ -58,14 +59,17 @@ test("inline nested fields bind only the declared primitive and actual generated
 
 test("public API exemptions stay scoped to their declaration", () => {
   const protoContract = extractProtoDescriptorContract({ file: [{ name: "key.proto", messageType: [{ name: "Key32" }] }] });
-  const rust = { name: "Key32", kind: "struct", originalName: "Key32" };
+  const rust = { name: "Key32", kind: "struct", originalName: "Key32", crateName: "reallyme_crypto" };
   const result = verifySemanticContracts({
     protoContract,
-    rustApis: [{ symbols: [{ ...rust, file: "key.rs" }, { ...rust, file: "other.rs" }] }],
-    approvedPrimitives: new Set(["Key32", "key.rs#Key32"]),
+    rustApis: [{ symbols: [
+      { ...rust, file: "key.rs" }, { ...rust, file: "other.rs" },
+      { ...rust, file: "key.rs", crateName: "unrelated" },
+    ] }],
+    approvedPrimitives: new Set(["Key32", "key.rs#Key32", "reallyme_crypto#key.rs#Key32"]),
     approvedPlatformSymbols: new Set(["Key32"]),
   });
-  assert.deepEqual(result.diagnostics.map(d => d.file), ["other.rs"]);
+  assert.deepEqual(result.diagnostics.map(d => d.file), ["other.rs", "key.rs"]);
   const api = extractKotlinApiInventory("public final class org/API {\n public static final fun verify ()Z\n}");
   assert.deepEqual(api.symbols.map(symbol => symbol.name), ["API", "verify"]);
   assert.throws(() => extractKotlinApiInventory("public unknown x"), { code: "INVALID_COMPILER_INVENTORY" });

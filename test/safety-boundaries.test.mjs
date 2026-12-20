@@ -71,3 +71,29 @@ test("missing or invalid performance data cannot satisfy an allocation budget", 
     assert.equal(check({ measuredNs: invalid, allocations: 0 }), false);
   }
 });
+
+test("sensitive Rust storage requires an owner or cleanup covering the actual fields", () => {
+  const check = source => verifySensitiveMemoryHandling({
+    trackedFiles: new Set(["lib.rs"]), sensitiveTypes: [{ name: "Key", path: "lib.rs" }],
+    readText: () => source,
+  }).ok;
+  const marker = "impl ZeroizeOnDrop for Key {}";
+  const plain = "struct Key([u8; 32]);";
+  const drop = "impl Drop for Key { fn drop(&mut self) { self.zeroize(); } }";
+  for (const source of [
+    "struct Key(Zeroizing<[u8; 32]>);",
+    "struct Key { value: secrecy::SecretBox<Vec<u8>> }",
+    "#[derive(ZeroizeOnDrop)] " + plain,
+    plain + drop + "impl Zeroize for Key { fn zeroize(&mut self) { self.0.zeroize(); } }",
+    plain + "impl Drop for Key { fn drop(&mut self) { self.0.zeroize(); } }",
+  ]) assert.equal(check(source), true, source);
+  for (const source of [
+    plain + marker,
+    plain + marker + drop,
+    plain + "impl Drop for Key { fn drop(&mut self) { return; self.0.zeroize(); } }",
+    "struct Key { first: Zeroizing<Vec<u8>>, second: Vec<u8> }",
+    "struct Key(ManuallyDrop<Zeroizing<Vec<u8>>>);",
+    "#[derive(ZeroizeOnDrop)] struct Key { #[zeroize(skip)] raw: Vec<u8> }",
+    "struct Key { data: Option<Vec<u8>> } fn wipe(v: &mut Key) { return; zeroize_option(&mut v.data); }",
+  ]) assert.equal(check(source), false, source);
+});

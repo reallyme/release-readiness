@@ -181,7 +181,7 @@ export function createV10Policies({
     });
     failOnDiagnostics("native primitive mapping policy failed", result.diagnostics);
     primitiveBindings = new Set(policy.mappings.map(mapping =>
-      [mapping.sourcePath, mapping.nativeType.split("::").at(-1)].join("#")));
+      [mapping.ownerCrate.replaceAll("-", "_"), mapping.sourcePath, mapping.nativeType.split("::").at(-1)].join("#")));
     return result;
   };
 

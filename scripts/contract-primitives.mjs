@@ -6,6 +6,7 @@ import {
   escapeRegExpLiteral,
   scrubRustCommentsAndStrings,
 } from "./core-scrub.mjs";
+import { hasRustWipe } from "./resource-guarantees.mjs";
 import { tokenize, MAX_DEPTH, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
 import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
 
@@ -152,9 +153,7 @@ export function verifyRustPrimitiveImplementation({ mapping, sourceText }) {
     issues.push("invariant has no supported implementation verifier");
   }
   if (mapping.invariant === "guarded-secret" || mapping.guarded === true) {
-    const derives = /#\[derive\([^\]]*\bZeroizeOnDrop\b[^\]]*\)\]\s*$/u.test(scrubbed.slice(0, declaration.index));
-    const implementsDrop = new RegExp(`\\bimpl\\s+(?:zeroize::)?ZeroizeOnDrop\\s+for\\s+${typeName}\\b`, "u");
-    if (!guardedStorage && !derives && !implementsDrop.test(scrubbed)) {
+    if (!hasRustWipe(scrubbed, typeName, { requireDrop: true })) {
       issues.push("guarded primitive requires type-specific zeroization");
     }
   }
