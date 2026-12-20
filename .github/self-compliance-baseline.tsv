@@ -1,5 +1,5 @@
 # Exact AST complexity baseline for pre-0.10.0 legacy functions exceeding maxFunctionComplexity=20 or maxNestingDepth=5.
-# Format: path<TAB>function<TAB>complexity<TAB>nesting. Entries expire automatically as soon as a function changes.
+# Format: path<TAB>function<TAB>complexity<TAB>nesting. An entry expires when either measured value changes.
 scripts/android-publication.mjs	checkAndroidPublication	21	2
 scripts/android-runtime.mjs	main	30	2
 scripts/cargo-dependencies.mjs	cargoGraph	52	4
@@ -75,7 +75,7 @@ scripts/protobuf-bindings.mjs	matchSwiftConstants	24	3
 scripts/protobuf-bindings.mjs	indexKotlinConstants	23	4
 scripts/protobuf-bindings.mjs	matchKotlinConstants	21	3
 scripts/protobuf-cose.mjs	coseRustBindings	38	3
-scripts/protobuf-declarations.mjs	checkSource	176	4
+scripts/protobuf-declarations.mjs	checkSource	175	4
 scripts/protobuf-framework.mjs	nextFrameworkExport	21	1
 scripts/protobuf-jose-rust.mjs	bindFailureEnums	34	4
 scripts/protobuf-jose-rust.mjs	bindJoseClaims	30	1

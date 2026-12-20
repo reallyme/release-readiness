@@ -558,9 +558,10 @@ test("adversarial checks reject comment spoofing, enforce scoped capability toke
       },
     },
     readText: (path) => new Map([
+      ["dist/index.js", "export function decodeEnvelope(bytes) { return bytes; }"],
       ["dist/index.d.ts", "export declare function decodeEnvelope(bytes: Uint8Array): Uint8Array;\n"],
     ]).get(path),
   });
-  assert.equal(wasmPkgApi.symbols.length, 1);
+  assert.equal(wasmPkgApi.symbols.length, 2);
   assert.equal(wasmPkgApi.symbols[0].name, "decodeEnvelope");
 });

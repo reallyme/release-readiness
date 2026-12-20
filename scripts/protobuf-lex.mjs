@@ -191,15 +191,17 @@ function shape(fields) {
 
 function addSchema(tokens, { names, operations, shapes, fieldsByName }) {
   const bodies = [];
-  for (let i = 0; i + 1 < tokens.length; i++) {
+  // The last token often closes the final message. Its fields must enter
+  // the shape index even when no other declaration follows it.
+  for (let i = 0; i < tokens.length; i++) {
     const kind = tokens[i].value;
-    const name = nameKey(tokens[i + 1].value);
+    const name = nameKey(tokens[i + 1]?.value ?? "");
     if (kind === "{") {
       bodies.push(tokens[i - 2]?.value === "message" ? new Set() : null);
     } else if (kind === "}") {
       const fields = bodies.pop();
       if (fields?.size > 1) shapes.add(shape(fields));
-    } else if (kind === "=" && /^\d$/u.test(name)) {
+    } else if (kind === "=" && /^\d$/u.test(name) && /^[A-Za-z_]\w*$/u.test(tokens[i - 1]?.value ?? "")) {
       if (bodies.at(-1)) {
         const field = nameKey(tokens[i - 1].value);
         bodies.at(-1).add(field);

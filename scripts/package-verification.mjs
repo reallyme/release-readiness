@@ -15,8 +15,8 @@ const DEFAULT_FORBIDDEN_PACKAGED_PATTERNS = Object.freeze([
   /(?:^|\/)fuzz\//u,
   /(?:^|\/)AGENTS\.md$/u,
   /(?:^|\/)CLAUDE\.md$/u,
-  /(?:^|\/)\.env(?:\.|$)/u,
-  /(?:^|\/)[^/]+\.local\.[^/]+$/u,
+  /(?:^|\/)\.env(?:\.|$)/iu,
+  /(?:^|\/)(?:\.npmrc|\.netrc|\.pypirc|[^/]+\.(?:pem|p12|key))$/iu,
   /(?:^|\/)(?:__tests__|testFixtures)\//u,
   /(?:^|\/)[^/]+\.(?:test|spec)\.[cm]?[jt]sx?$/u,
   /(?:^|\/)[^/]+_tests?\.rs$/u,
@@ -124,7 +124,14 @@ export function verifyPackagedArtifactFiles({
     add("PACKAGE-002", { symbol: packageName, message: "ambiguous or unsafe packaged file path" });
   }
 
+  const approvedExtras = new Set(allowedExtraFiles);
   for (const file of normalized) {
+    // A documented local command can be part of the product. Require
+    // explicit inventory and approval, and still check every forbidden path.
+    if (/\.local\.[^/]+$/iu.test(file) &&
+        !(approvedExtras.has(file) && requiredFiles.includes(file) && file.endsWith(".sh"))) {
+      add("PACKAGE-002", { file, symbol: packageName, message: "undeclared local file in package" });
+    }
     for (const pattern of forbiddenPatterns) {
       if (pattern.test(file)) {
         add("PACKAGE-002", {

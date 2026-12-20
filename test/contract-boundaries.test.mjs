@@ -6,7 +6,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { detectDependencyCycles } from "../scripts/architecture-graph.mjs";
 import { extractProtoPrimitiveAnnotations, verifyNativePrimitiveMappings } from "../scripts/contract-primitives.mjs";
-import { extractKotlinApiInventory, extractProtoDescriptorContract, verifySemanticContracts } from "../scripts/semantic-analysis.mjs";
+import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
+import { extractTypeScriptPublishedApi, extractKotlinApiInventory, extractProtoDescriptorContract, verifySemanticContracts } from "../scripts/semantic-analysis.mjs";
 
 const schema = `syntax = "proto3"; package sample;
 message Outer { message Key { bytes k = 1 [
@@ -71,4 +72,38 @@ test("long acyclic dependency paths cannot exhaust the checker stack", () => {
   for (let i = 0; i < 20000; i++) adjacency.set(i, new Set([i + 1]));
   adjacency.set(20000, new Set([19999]));
   assert.deepEqual(detectDependencyCycles(adjacency), [[19999, 20000, 19999]]);
+});
+
+test("private execution policies require neither a wire schema nor a rename", () => {
+  const check = source => {
+    const files = new Map([
+      ["api.proto", "message Transfer { string id = 1; bytes value = 2; }"],
+      ["src/lib.rs", source],
+    ]);
+    const issues = [];
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: path => files.get(path), fail: m => issues.push(m) });
+    return issues;
+  };
+  assert.deepEqual(check("struct RetryPolicy { attempts: usize }"), []);
+  assert.ok(check("pub struct RetryPolicy { attempts: usize }").length);
+  assert.ok(check("struct RetryPolicy { id: String, value: Vec<u8> }").length);
+  assert.ok(check("struct Transfer { id: String }").length);
+});
+
+test("the TypeScript compiler evaluates both runtime and declaration exports", () => {
+  const files = new Map([
+    ["dist/index.d.ts", "export declare function verify(): boolean;"],
+    ["dist/index.js", 'export * from "./runtime.js";'],
+    ["dist/runtime.d.ts", "export declare function verify(): boolean;"],
+    ["dist/runtime.js", "export function verify() { return true; } export const hidden = 1;"],
+  ]);
+  const inspect = () => extractTypeScriptPublishedApi({
+    packageJson: { exports: { ".": { types: "./dist/index.d.ts", import: "./dist/index.js" } } },
+    trackedFiles: new Set(files.keys()), readText: path => files.get(path),
+  });
+  const inventory = inspect();
+  assert.deepEqual(inventory.entrypoints, ["dist/index.d.ts", "dist/index.js"]);
+  assert.equal(inventory.symbols.find(s => s.name === "hidden")?.file, "dist/runtime.js");
+  files.delete("dist/runtime.js");
+  assert.throws(inspect, { code: "INVALID_COMPILER_INVENTORY" });
 });

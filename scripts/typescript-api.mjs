@@ -42,6 +42,7 @@ function normalizeExportPath(target) {
 
 /** @param {Record<string, unknown>} manifest */
 function entrypoints(manifest) {
+  /** @type {Set<string>} */
   const entries = new Set();
   /** @param {unknown} target @param {number} depth */
   function visit(target, depth) {
@@ -52,20 +53,8 @@ function entrypoints(manifest) {
       return;
     }
     if (record(target)) {
-      // When a conditional export pairs `types` (.d.ts) with runtime JS, validate
-      // every sibling path for safety and inspect `types` as the authoritative API surface.
-      if (typeof target.types === "string") {
-        for (const child of Object.values(target)) {
-          if (typeof child === "string") {
-            if (!/\.(?:[cm]?[jt]sx?|wasm)$/u.test(child)) invalidInventory();
-            normalizeExportPath(child);
-          } else {
-            visit(child, depth + 1);
-          }
-        }
-        visit(target.types, depth + 1);
-        return;
-      }
+      // Declaration and runtime branches are independently publishable.
+      // A clean .d.ts file cannot vouch for additional JavaScript exports.
       for (const child of Object.values(target)) visit(child, depth + 1);
       return;
     }
@@ -73,15 +62,8 @@ function entrypoints(manifest) {
     const local = normalizeExportPath(target);
     if (!local.endsWith(".wasm")) entries.add(local);
   }
-  const hasTopLevelTypes = typeof manifest.types === "string" || typeof manifest.typings === "string";
   for (const key of ["types", "typings", "exports", "main", "module"]) {
-    if (!Object.hasOwn(manifest, key)) continue;
-    if (hasTopLevelTypes && (key === "main" || key === "module")) {
-      if (typeof manifest[key] !== "string" || !/\.[cm]?[jt]sx?$/u.test(manifest[key])) invalidInventory();
-      normalizeExportPath(manifest[key]);
-      continue;
-    }
-    visit(manifest[key], 0);
+    if (Object.hasOwn(manifest, key)) visit(manifest[key], 0);
   }
   if (!entries.size || manifest.typesVersions !== undefined) invalidInventory();
   return [...entries].sort();
@@ -94,14 +76,15 @@ function entrypoints(manifest) {
  * @param {(path: string) => string | undefined} readText
  * @param {string} packageDir
  * @param {ReadonlySet<string> | undefined} tracked
+ * @param {boolean} runtime
  */
-function packageHost(ts, readText, packageDir, tracked) {
+function packageHost(ts, readText, packageDir, tracked, runtime) {
   /** @type {Map<string, string | undefined>} */
   const sources = new Map();
   /** @param {string} file */
   function read(file) {
     const path = posix.normalize(file);
-    if (!path.startsWith("/pkg/")) return undefined;
+    if (!path.startsWith("/pkg/") || (runtime && /\.[cm]?tsx?$/u.test(path))) return undefined;
     if (sources.has(path)) return sources.get(path);
     const relative = posix.join(packageDir, path.slice(5));
     if (tracked && !tracked.has(relative)) return undefined;
@@ -138,8 +121,25 @@ export function extractTypeScriptPublishedApi({ packageJson, readText, packageDi
   if (!record(packageJson) || posix.isAbsolute(packageDir) || packageDir.split("/").includes("..")) invalidInventory();
   const ts = compiler();
   const names = entrypoints(packageJson);
-  const host = packageHost(ts, readText, packageDir, trackedFiles);
-  const roots = names.map(name => "/pkg/" + name);
+  /** @param {string} path */
+  const isRuntime = path => /\.[cm]?jsx?$/u.test(path);
+  const symbols = [];
+  for (const runtime of [false, true]) {
+    const roots = names.filter(name => isRuntime(name) === runtime).map(name => "/pkg/" + name);
+    if (!roots.length) continue;
+    const host = packageHost(ts, readText, packageDir, trackedFiles, runtime);
+    symbols.push(...publishedSymbols(ts, roots, host, packageDir));
+  }
+  return { packageName: packageJson.name, entrypoints: names, symbols };
+}
+
+/**
+ * @param {typeof import("typescript")} ts
+ * @param {string[]} roots
+ * @param {import("typescript").CompilerHost} host
+ * @param {string} packageDir
+ */
+function publishedSymbols(ts, roots, host, packageDir) {
   const program = ts.createProgram(roots, {
     noEmit: true, noLib: true, strict: true, allowJs: true, types: [],
     module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
@@ -155,7 +155,8 @@ export function extractTypeScriptPublishedApi({ packageJson, readText, packageDi
   }
   for (const root of roots) {
     const source = program.getSourceFile(root);
-    const module = source && checker.getSymbolAtLocation(source);
+    if (source?.fileName !== root) invalidInventory();
+    const module = checker.getSymbolAtLocation(source);
     if (!module) invalidInventory();
     const exports = checker.getExportsOfModule(module);
     if (!exports.length) invalidInventory();
@@ -172,7 +173,7 @@ export function extractTypeScriptPublishedApi({ packageJson, readText, packageDi
       });
     }
   }
-  return { packageName: packageJson.name, entrypoints: names, symbols };
+  return symbols;
 }
 
 /**

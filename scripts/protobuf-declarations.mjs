@@ -35,6 +35,15 @@ import {
   writerPath,
 } from "./protobuf-typescript.mjs";
 
+function isContractType(names, name, privateStruct, internalObject) {
+  const key = nameKey(name);
+  if (names.has(key) || names.has(key.replace(/(?:dto|model|wire|record|data)$/u, ""))) return true;
+  // Private execution policies are allowed only after checking schema
+  // identity. Field shapes and serialization remain independently checked.
+  if (privateStruct && name.endsWith("Policy")) return false;
+  return CONTRACT_SUFFIX.test(name) && !internalObject;
+}
+
 function checkSource(path, tokens, language, contract, rejectAt, generatedModule) {
   const { names, operations, shapes } = contract;
   checkRecordShapes(tokens, shapes, rejectAt);
@@ -106,9 +115,9 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
     }
     if (!isAuthorized(i) && TYPE_KEYWORDS.has(value) && after && before !== "." && before !== "import" &&
         !(value === "type" && javascript && tokens[i + 2]?.value !== "=" && tokens[i + 2]?.value !== "<")) {
-      const key = nameKey(after);
-      if (names.has(key) || names.has(key.replace(/(?:dto|model|wire|record|data)$/u, "")) ||
-          (CONTRACT_SUFFIX.test(after) && !(kotlin && scopes.length === 0 && internalPolicyObject(tokens, i)))) {
+      const privatePolicy = rust && value === "struct" && pendingScope === "privateStruct";
+      const internalObject = kotlin && scopes.length === 0 && internalPolicyObject(tokens, i);
+      if (isContractType(names, after, privatePolicy, internalObject)) {
         rejectAt(line, "duplicate or handwritten contract type");
       }
       if (kotlin || swift) pendingScope = restricted ? "private" : "type";
