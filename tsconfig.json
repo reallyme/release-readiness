@@ -17,6 +17,7 @@
     "scripts/isolated-regeneration.mjs",
     "scripts/npm-declarations.mjs",
     "scripts/rustdoc-api.mjs",
+    "scripts/semantic-analysis.mjs",
     "scripts/typescript-api.mjs"
   ]
 }

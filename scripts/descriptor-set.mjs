@@ -116,7 +116,7 @@ function validateDeclarations(set) {
 // google.protobuf schema, then link imports, fields, services and extensions.
 // Custom options are only available after loading the extension definitions.
 // The first pass builds that registry. Only the strict second pass is consumed.
-/** @param {unknown} input */
+/** @param {unknown} input @returns {import("@bufbuild/protobuf/wkt").FileDescriptorSetJson} */
 export function checkedDescriptorSet(input) {
   const { runtime, wkt } = compiler();
   const schema = wkt.FileDescriptorSetSchema;
@@ -125,7 +125,7 @@ export function checkedDescriptorSet(input) {
       if (input.byteLength > MAX_DESCRIPTOR_BYTES) invalid();
       const set = runtime.fromBinary(schema, input);
       validateDeclarations(set);
-      return runtime.toJson(schema, set, { registry: runtime.createFileRegistry(set) });
+      return runtime.toJson(schema, set, { registry: runtime.createFileRegistry(set), enumAsInteger: false });
     }
     if (typeof input === "string" && Buffer.byteLength(input) > MAX_DESCRIPTOR_BYTES) invalid();
     if (!jsonValue(input)) invalid();
@@ -137,7 +137,7 @@ export function checkedDescriptorSet(input) {
     const strict = typeof input === "string"
       ? runtime.fromJsonString(schema, input, { registry })
       : runtime.fromJson(schema, input, { registry });
-    return runtime.toJson(schema, strict, { registry });
+    return runtime.toJson(schema, strict, { registry, enumAsInteger: false });
   } catch {
     return invalid();
   }

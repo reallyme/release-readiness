@@ -243,6 +243,39 @@ function uniqueOwners(crates) {
   return owners;
 }
 
+// rustdoc assigns the exported derive a path id distinct from the
+// proc-macro function's item id. Only a unique public derive directly
+// declared at the crate root can own such a path.
+/** @param {NodeRecord} index @param {string} rootId @param {ReadonlySet<string>} reachable */
+function rootDerives(index, rootId, reachable) {
+  const root = declaration(index, rootId);
+  if (!record(root.body)) invalid();
+  /** @type {Map<string, number>} */
+  const counts = new Map();
+  for (const id of references(root.body.items)) {
+    if (!reachable.has(id)) continue;
+    const { kind, item, body } = declaration(index, id);
+    if (kind !== "proc_macro" || !record(body) || body.kind !== "derive" || item.visibility !== "public") continue;
+    const name = identifier(item.name);
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/** @param {NodeRecord} paths @param {number} crateId @param {string} crateName
+ * @param {ReadonlyMap<string, number>} derives @param {Map<string, string | null>} declarations
+ */
+function linkDerives(paths, crateId, crateName, derives, declarations) {
+  if (!derives.size) return;
+  for (const path of Object.values(paths)) {
+    if (!record(path) || path.crate_id !== crateId || path.kind !== "proc_derive") continue;
+    const origin = canonicalPath(path);
+    if (!origin || origin.qualified !== crateName + "::" + origin.name || derives.get(origin.name) !== 1) continue;
+    const key = "proc_derive#" + origin.qualified;
+    declarations.set(key, declarations.has(key) ? null : origin.name);
+  }
+}
+
 /** @param {NodeRecord} input @param {number} crateId @param {string} crateName
  * @param {ReadonlySet<string>} reachable
  */
@@ -262,6 +295,8 @@ function indexPublicPaths(input, crateId, crateName, reachable) {
     const key = kind + "#" + origin.qualified;
     declarations.set(key, declarations.has(key) ? null : origin.name);
   }
+  const derives = rootDerives(input.index, itemId(input.root), reachable);
+  linkDerives(input.paths, crateId, crateName, derives, declarations);
   return { declarations, owners: uniqueOwners(input.external_crates), format, target: input.target.triple };
 }
 

@@ -18,7 +18,7 @@ import { resolveNpmReexports } from "../scripts/npm-declarations.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 import {
   compileProtoDescriptorSet, extractKotlinApiInventory, extractProtoDescriptorContract,
-  extractRustdocPublicApi, extractTypeScriptPublishedApi, verifySemanticContracts,
+  extractRustdocPublicApi, extractSwiftSymbolGraphApi, extractTypeScriptPublishedApi, verifySemanticContracts,
 } from "../scripts/semantic-analysis.mjs";
 
 const schema = `syntax = "proto3"; package sample;
@@ -81,6 +81,36 @@ test("public API exemptions stay scoped to their declaration", () => {
   const api = extractKotlinApiInventory("public final class org/API {\n public static final fun verify ()Z\n}");
   assert.deepEqual(api.symbols.map(symbol => symbol.name), ["API", "verify"]);
   assert.throws(() => extractKotlinApiInventory("public unknown x"), { code: "INVALID_COMPILER_INVENTORY" });
+});
+
+test("Swift graphs preserve source positions and reject incomplete public declarations", () => {
+  const symbol = {
+    accessLevel: "open", pathComponents: ["Client", "read()"], kind: { identifier: "swift.method" },
+    location: { uri: "file:///src/api.swift", position: { line: 0 } },
+  };
+  const inspect = other => extractSwiftSymbolGraphApi({ module: { name: "SDK" }, symbols: [symbol, other] });
+  const api = inspect({ accessLevel: "package" });
+  assert.deepEqual(api.symbols, [{
+    moduleName: "SDK", name: "read()", path: "Client.read()", kind: "swift.method",
+    file: "file:///src/api.swift", line: 1,
+  }]);
+  for (const other of [
+    null, { ...symbol, accessLevel: "future" }, { ...symbol, kind: {} },
+    { ...symbol, pathComponents: [] }, { ...symbol, pathComponents: [null] },
+    { ...symbol, names: { title: 7 } }, { ...symbol, location: { uri: "bad" } },
+    ...[-1, 0.5, Number.MAX_SAFE_INTEGER, "1"].map(line => ({
+      ...symbol, location: { uri: "file:///src/api.swift", position: { line } },
+    })),
+  ]) assert.throws(() => inspect(other), { code: "INVALID_COMPILER_INVENTORY" });
+});
+
+test("Kotlin inventories reject truncated or unsupported declarations alongside valid classes", () => {
+  const complete = "public final class sdk/Reader {\n public fun read ()Z\n}\n";
+  for (const suffix of [
+    "public final class sdk/Other {", "}", "public fun read ()Z", "garbage",
+    "public class sdk/X {\npublic class sdk/Y {\n}", "public final class sdk/Other",
+  ]) assert.throws(() => extractKotlinApiInventory(complete + suffix), { code: "INVALID_COMPILER_INVENTORY" });
+  assert.throws(() => extractKotlinApiInventory(null), { code: "INVALID_COMPILER_INVENTORY" });
 });
 
 test("long acyclic dependency paths cannot exhaust the checker stack", () => {
@@ -417,6 +447,39 @@ test("Rust aliases preserve the original declaration and enum globs expose the v
     rustApis: [api], generatedFiles: new Set(["types.rs"]),
   });
   assert.deepEqual(result.diagnostics.map(d => d.symbol), ["State"]);
+});
+
+test("a separate rustdoc derive path requires exactly one matching public root macro", () => {
+  const compiler = { target: { triple: "aarch64-apple-darwin" }, format_version: 61, includes_private: false };
+  const path = ["macros", "Record"];
+  const client = {
+    ...compiler, root: 0, external_crates: { 1: { name: "macros" } },
+    index: {
+      0: { name: "client", inner: { module: { items: [1] } } },
+      1: { visibility: "public", inner: { use: { id: 9, name: "Record" } } },
+    },
+    paths: { 9: { crate_id: 1, path, kind: "proc_derive" } },
+  };
+  const derive = { name: "Record", visibility: "public", inner: { proc_macro: { kind: "derive" } } };
+  const exported = { crate_id: 0, path, kind: "proc_derive" };
+  const inspect = (item, paths = { 2: exported }, items = [1]) => {
+    const owner = {
+      ...compiler, root: 0, paths,
+      index: { 0: { name: "macros", inner: { module: { items } } }, 1: item, 3: derive },
+    };
+    return verifySemanticContracts({
+      protoContract: extractProtoDescriptorContract({ file: [{ name: "types.proto" }] }),
+      rustApis: [client, owner].map(extractRustdocPublicApi),
+    }).diagnostics;
+  };
+  assert.deepEqual(inspect(derive).map(d => d.rule), ["CONTRACT-002"]);
+  for (const diagnostics of [
+    inspect({ ...derive, visibility: "default" }),
+    inspect({ ...derive, inner: { proc_macro: { kind: "attr" } } }),
+    inspect({ ...derive, name: "Other" }), inspect(derive, {}),
+    inspect(derive, { 2: { ...exported, path: ["macros", "inner", "Record"] } }),
+    inspect(derive, { 2: exported, 4: exported }), inspect(derive, undefined, [1, 3]),
+  ]) assert.ok(diagnostics.some(d => d.rootCause === "unresolved-external-export"));
 });
 
 test("rustdoc resolves re-exports only through the checked owner and canonical public declaration", () => {

@@ -7,10 +7,33 @@ import { checkedDescriptorSet } from "./descriptor-set.mjs";
 export { compileProtoDescriptorSet } from "./descriptor-set.mjs";
 import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
 
+/** @typedef {import("@bufbuild/protobuf/wkt").DescriptorProtoJson} Message
+ * @typedef {import("@bufbuild/protobuf/wkt").FieldDescriptorProtoJson} Field
+ * @typedef {import("@bufbuild/protobuf/wkt").EnumDescriptorProtoJson} EnumDescriptor
+ * @typedef {ReturnType<typeof import("./rustdoc-api.mjs").extractRustdocPublicApi>} RustInventory
+ * @typedef {Readonly<Record<string, unknown>>} Metadata
+ * @typedef {Readonly<{name: string, kind: string, file?: string | null, line?: number | null,
+ * originalName?: string, crateName?: string | null, fields?: ReadonlyArray<string>,
+ * unresolvedExternal?: boolean, externalPackage?: string, externalVersion?: string}>} PublicSymbol
+ * @typedef {Readonly<{symbols: ReadonlyArray<PublicSymbol>}>} Inventory
+ * @typedef {Readonly<{file: string, fullName: string}>} Owner
+ * @typedef {Readonly<{file: string, message: string, field: string, fixedLength: unknown, nativePrimitive: unknown}>} Annotation
+ */
+
+/** @param {unknown} value @returns {value is Metadata} */
 const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+/** @param {string} name */
 const normalizeSymbolKey = (name) => name.replaceAll("_", "").toLowerCase();
 
+/** @param {string | undefined} name */
+function descriptorName(name) {
+  if (!name) throw new PolicyError(POLICY_ERROR_CODES.INVALID_DESCRIPTOR_SET, "missing descriptor name");
+  return name;
+}
+
+/** @param {Field} field @param {string} fullName @param {string} fileName @param {Annotation[]} out */
 function collectFieldPrimitiveAnnotation(field, fullName, fileName, out) {
+  /** @type {unknown} */
   const options = field.options;
   if (!isPlainObject(options)) return;
   const fixedLength = options.fixedLength ?? options["[reallyme.fixed_length]"] ?? options.reallymeFixedLength;
@@ -19,93 +42,110 @@ function collectFieldPrimitiveAnnotation(field, fullName, fileName, out) {
     out.push({
       file: fileName,
       message: fullName,
-      field: field.name,
+      field: descriptorName(field.name),
       fixedLength: fixedLength ?? null,
       nativePrimitive: nativePrimitive ?? null,
     });
   }
 }
 
-function visitDescriptorMessage(msg, pkg, fileName, state, prefix = "") {
-  if (prefix.split(".").length > 100 || !msg?.name || (msg.field !== undefined && !Array.isArray(msg.field))) {
-    throw new PolicyError(POLICY_ERROR_CODES.INVALID_DESCRIPTOR_SET, "invalid or deeply nested descriptor");
-  }
-  const qualified = prefix ? `${prefix}.${msg.name}` : msg.name;
-  const fullName = pkg ? `${pkg}.${qualified}` : qualified;
-  const fields = msg.field ?? [];
-  if (state.messages.has(fullName) || fields.some(field => typeof field?.name !== "string")) {
-    throw new PolicyError(POLICY_ERROR_CODES.INVALID_DESCRIPTOR_SET, "duplicate message or invalid field");
-  }
-  const fieldNames = fields.map((field) => normalizeSymbolKey(field.name)).sort();
-  state.messages.set(fullName, {
-    name: msg.name,
-    qualified,
-    fullName,
-    file: fileName,
-    oneofs: (msg.oneofDecl ?? []).map((entry) => entry.name).filter((n) => typeof n === "string"),
-    fields: fields.map((field) => ({
-      name: field.name,
-      number: field.number,
-      type: field.type,
-      typeName: field.typeName ?? null,
-      label: field.label ?? null,
-      oneofIndex: field.oneofIndex ?? null,
-      options: field.options ?? null,
-    })),
+/** @param {Message} message @param {string} qualified @param {Owner} owner */
+function indexMessage(message, qualified, owner) {
+  const fields = (message.field ?? []).map(field => ({
+    name: descriptorName(field.name),
+    number: field.number,
+    type: field.type,
+    typeName: field.typeName ?? null,
+    label: field.label ?? null,
+    oneofIndex: field.oneofIndex ?? null,
+    options: field.options ?? null,
+  }));
+  const oneofs = (message.oneofDecl ?? []).map(entry => descriptorName(entry.name));
+  return { ...owner, name: descriptorName(message.name), qualified, fields, oneofs };
+}
+
+/** @param {EnumDescriptor} descriptor @param {string} prefix @param {string} file */
+function indexEnum(descriptor, prefix, file) {
+  const name = descriptorName(descriptor.name);
+  const fullName = prefix ? prefix + "." + name : name;
+  const values = (descriptor.value ?? []).map(entry => ({ name: descriptorName(entry.name), number: entry.number }));
+  return { name, fullName, file, values };
+}
+
+/** @param {import("@bufbuild/protobuf/wkt").ServiceDescriptorProtoJson} service
+ * @param {string} pkg @param {string} file @param {Set<string>} operations
+ */
+function indexService(service, pkg, file, operations) {
+  const name = descriptorName(service.name);
+  const fullName = pkg ? pkg + "." + name : name;
+  const methods = (service.method ?? []).map(method => {
+    const name = descriptorName(method.name);
+    operations.add(normalizeSymbolKey(name));
+    return { name, inputType: method.inputType ?? null, outputType: method.outputType ?? null };
   });
-  if (fieldNames.length > 1) {
-    state.fieldShapes.set(fieldNames.join(","), { fullName, file: fileName });
+  return { name, fullName, file, methods };
+}
+
+function contractIndex() {
+  /** @type {Map<string, ReturnType<typeof indexMessage>>} */
+  const messages = new Map();
+  /** @type {Map<string, ReturnType<typeof indexEnum>>} */
+  const enums = new Map();
+  /** @type {Map<string, ReturnType<typeof indexService>>} */
+  const services = new Map();
+  /** @type {Set<string>} */
+  const operations = new Set();
+  /** @type {Map<string, Owner>} */
+  const fieldShapes = new Map();
+  /** @type {Annotation[]} */
+  const primitiveAnnotations = [];
+  return { messages, enums, services, operations, fieldShapes, primitiveAnnotations };
+}
+
+/** @param {Message} msg @param {string} pkg @param {string} file
+ * @param {ReturnType<typeof contractIndex>} state @param {string} [prefix]
+ */
+function visitDescriptorMessage(msg, pkg, file, state, prefix = "") {
+  if (prefix.split(".").length > 100) {
+    throw new PolicyError(POLICY_ERROR_CODES.INVALID_DESCRIPTOR_SET, "deeply nested descriptor");
   }
-  for (const field of fields) {
-    collectFieldPrimitiveAnnotation(field, fullName, fileName, state.primitiveAnnotations);
+  const name = descriptorName(msg.name);
+  const qualified = prefix ? prefix + "." + name : name;
+  const fullName = pkg ? pkg + "." + qualified : qualified;
+  const owner = { fullName, file };
+  const item = indexMessage(msg, qualified, owner);
+  state.messages.set(fullName, item);
+  if (item.fields.length > 1) {
+    const shape = item.fields.map(field => normalizeSymbolKey(field.name)).sort().join(",");
+    state.fieldShapes.set(shape, owner);
+  }
+  for (const field of msg.field ?? []) {
+    collectFieldPrimitiveAnnotation(field, fullName, file, state.primitiveAnnotations);
   }
   for (const nested of msg.nestedType ?? []) {
-    if (nested.options?.mapEntry === true) continue;
-    visitDescriptorMessage(nested, pkg, fileName, state, qualified);
+    if (nested.options?.mapEntry !== true) visitDescriptorMessage(nested, pkg, file, state, qualified);
   }
-  for (const nestedEnum of msg.enumType ?? []) {
-    const enumFull = pkg ? `${pkg}.${qualified}.${nestedEnum.name}` : `${qualified}.${nestedEnum.name}`;
-    state.enums.set(enumFull, {
-      name: nestedEnum.name,
-      fullName: enumFull,
-      file: fileName,
-      values: (nestedEnum.value ?? []).map((entry) => ({ name: entry.name, number: entry.number })),
-    });
+  for (const nested of msg.enumType ?? []) {
+    const entry = indexEnum(nested, fullName, file);
+    state.enums.set(entry.fullName, entry);
   }
 }
 
+/** @param {unknown} input */
 export function extractProtoDescriptorContract(input) {
   const descriptorSet = checkedDescriptorSet(input);
-  const state = {
-    messages: new Map(),
-    enums: new Map(),
-    services: new Map(),
-    operations: new Set(),
-    fieldShapes: new Map(),
-    primitiveAnnotations: [],
-  };
-  for (const file of descriptorSet.file) {
-    if (!isPlainObject(file) || typeof file.name !== "string" || !file.name.endsWith(".proto")) {
-      throw new PolicyError(POLICY_ERROR_CODES.INVALID_DESCRIPTOR_SET, "invalid file descriptor");
-    }
-    const pkg = typeof file.package === "string" ? file.package : "";
-    for (const msg of file.messageType ?? []) visitDescriptorMessage(msg, pkg, file.name, state);
-    for (const enumType of file.enumType ?? []) {
-      const fullName = pkg ? `${pkg}.${enumType.name}` : enumType.name;
-      state.enums.set(fullName, {
-        name: enumType.name,
-        fullName,
-        file: file.name,
-        values: (enumType.value ?? []).map((entry) => ({ name: entry.name, number: entry.number })),
-      });
+  const state = contractIndex();
+  for (const file of descriptorSet.file ?? []) {
+    const path = descriptorName(file.name);
+    const pkg = file.package ?? "";
+    for (const msg of file.messageType ?? []) visitDescriptorMessage(msg, pkg, path, state);
+    for (const type of file.enumType ?? []) {
+      const entry = indexEnum(type, pkg, path);
+      state.enums.set(entry.fullName, entry);
     }
     for (const service of file.service ?? []) {
-      const fullName = pkg ? `${pkg}.${service.name}` : service.name;
-      const methods = (service.method ?? []).map((method) => {
-        state.operations.add(normalizeSymbolKey(method.name));
-        return { name: method.name, inputType: method.inputType ?? null, outputType: method.outputType ?? null };
-      });
-      state.services.set(fullName, { name: service.name, fullName, file: file.name, methods });
+      const entry = indexService(service, pkg, path, state.operations);
+      state.services.set(entry.fullName, entry);
     }
   }
   return state;
@@ -114,30 +154,53 @@ export function extractProtoDescriptorContract(input) {
 export { extractRustdocPublicApi } from "./rustdoc-api.mjs";
 export { extractTypeScriptPublishedApi } from "./typescript-api.mjs";
 
-export function extractSwiftSymbolGraphApi(symbolGraphJson) {
-  if (!isPlainObject(symbolGraphJson) || !Array.isArray(symbolGraphJson.symbols)) {
-    throw new PolicyError(
-      POLICY_ERROR_CODES.INVALID_COMPILER_INVENTORY,
-      "Swift symbol graph JSON must contain a symbols array",
-    );
-  }
-  const moduleName = symbolGraphJson.module?.name ?? null;
+/** @returns {never} */
+function invalidApi() {
+  throw new PolicyError(POLICY_ERROR_CODES.INVALID_COMPILER_INVENTORY, "invalid compiler declaration");
+}
+
+/** @param {unknown} value */
+function requiredText(value) {
+  if (typeof value !== "string" || !value.trim()) invalidApi();
+  return value;
+}
+
+/** @param {unknown} location */
+function swiftLocation(location) {
+  if (location === undefined) return { file: null, line: null };
+  if (!isPlainObject(location) || !isPlainObject(location.position)) invalidApi();
+  const { line } = location.position;
+  if (typeof line !== "number" || !Number.isSafeInteger(line) || line < 0 || line >= Number.MAX_SAFE_INTEGER) invalidApi();
+  return { file: requiredText(location.uri), line: line + 1 };
+}
+
+/** @param {unknown} input */
+export function extractSwiftSymbolGraphApi(input) {
+  if (!isPlainObject(input) || !Array.isArray(input.symbols)) invalidApi();
+  if (input.module !== undefined && !isPlainObject(input.module)) invalidApi();
+  const moduleName = input.module === undefined ? null : requiredText(input.module.name);
   const symbols = [];
-  for (const sym of symbolGraphJson.symbols) {
-    if (!isPlainObject(sym) || !["public", "open"].includes(sym.accessLevel)) continue;
+  for (const sym of input.symbols) {
+    if (!isPlainObject(sym)) invalidApi();
+    const access = requiredText(sym.accessLevel);
+    if (["private", "fileprivate", "internal", "package"].includes(access)) continue;
+    if (!["public", "open"].includes(access) || !isPlainObject(sym.kind)) invalidApi();
+    if (sym.pathComponents !== undefined && !Array.isArray(sym.pathComponents)) invalidApi();
+    if (sym.names !== undefined && !isPlainObject(sym.names)) invalidApi();
+    const components = sym.pathComponents?.map(requiredText);
+    const title = sym.names?.title;
     symbols.push({
-      moduleName,
-      name: sym.names?.title ?? sym.pathComponents?.at(-1) ?? null,
-      path: Array.isArray(sym.pathComponents) ? sym.pathComponents.join(".") : null,
-      kind: sym.kind?.identifier ?? "unknown",
-      file: sym.location?.uri ?? null,
-      line: sym.location?.position?.line !== undefined ? sym.location.position.line + 1 : null,
+      moduleName, name: requiredText(title ?? components?.at(-1)), path: components?.join(".") ?? null,
+      kind: requiredText(sym.kind.identifier), ...swiftLocation(sym.location),
     });
   }
   return { moduleName, symbols };
 }
 
+/** @param {unknown} apiText @param {string | null} [filePath] */
 export function extractKotlinApiInventory(apiText, filePath = null) {
+  if (typeof apiText !== "string") invalidApi();
+  if (filePath !== null) requiredText(filePath);
   const symbols = [];
   let currentClass = null;
   for (const [idx, rawLine] of apiText.split(/\r?\n/u).entries()) {
@@ -145,46 +208,56 @@ export function extractKotlinApiInventory(apiText, filePath = null) {
     if (!line || line.startsWith("//")) continue;
     const classMatch = /^public\s+(?:(?:final|abstract|sealed|open|data|value|annotation|static)\s+)*(class|interface|object|enum\s+class)\s+([^\s{:]+)/u.exec(line);
     if (classMatch !== null) {
-      currentClass = classMatch[2].replaceAll("/", ".");
+      if (currentClass !== null || !line.endsWith("{")) invalidApi();
+      currentClass = requiredText(classMatch[2]).replaceAll("/", ".");
       symbols.push({
-        name: currentClass.split(".").at(-1),
+        name: requiredText(currentClass.split(".").at(-1)),
         qualifiedName: currentClass,
-        kind: classMatch[1],
+        kind: requiredText(classMatch[1]),
         file: filePath,
         line: idx + 1,
       });
       continue;
     }
     if (line === "}") {
+      if (currentClass === null) invalidApi();
       currentClass = null;
       continue;
     }
     const memberMatch = /^public\s+(?:(?:static|final|abstract|synthetic|suspend|open|bridge)\s+)*(?:fun|val|var|field)\s+([^\s(]+)/u.exec(line);
     if (memberMatch !== null && currentClass !== null) {
       symbols.push({
-        name: memberMatch[1],
+        name: requiredText(memberMatch[1]),
         qualifiedName: `${currentClass}.${memberMatch[1]}`,
         kind: "member",
         file: filePath,
         line: idx + 1,
       });
-    } else if (/^(?:public|protected)\s/u.test(line)) {
+    } else {
       throw new PolicyError(POLICY_ERROR_CODES.INVALID_COMPILER_INVENTORY, "unsupported Kotlin API declaration");
     }
   }
+  if (currentClass !== null) invalidApi();
   return { symbols };
 }
 
 // A verified dependency is still a public platform decision. Bind its
 // approval to the package, version and original name, including aliases.
+/** @param {string} lang @param {PublicSymbol} symbol */
 function platformIdentity(lang, symbol) {
   const identity = [lang, symbol.file, symbol.kind, symbol.name];
   if (symbol.externalPackage) {
-    identity.push(symbol.externalPackage, symbol.externalVersion, symbol.originalName);
+    identity.push(symbol.externalPackage, requiredText(symbol.externalVersion), requiredText(symbol.originalName));
   }
   return identity.join("#");
 }
 
+/** @param {Readonly<{protoContract: ReturnType<typeof contractIndex>,
+ * rustApis?: ReadonlyArray<RustInventory>, typescriptApis?: ReadonlyArray<Inventory>,
+ * swiftApis?: ReadonlyArray<Inventory>, kotlinApis?: ReadonlyArray<Inventory>,
+ * generatedFiles?: ReadonlySet<string>, approvedPrimitives?: ReadonlySet<string>,
+ * approvedPlatformSymbols?: ReadonlySet<string>, collector?: {add: (entry: Metadata) => unknown} | null}>} input
+ */
 export function verifySemanticContracts({
   protoContract,
   rustApis = [],
@@ -196,7 +269,9 @@ export function verifySemanticContracts({
   approvedPlatformSymbols = new Set(),
   collector = null,
 }) {
+  /** @type {Metadata[]} */
   const diagnostics = [];
+  /** @param {string} rule @param {Metadata} details */
   const report = (rule, details) => {
     const entry = { rule, ...details };
     diagnostics.push(entry);
@@ -207,10 +282,12 @@ export function verifySemanticContracts({
     report("EVIDENCE-002", { classification: "insufficient-verification-evidence",
       message: "semantic verification requires non-empty compiler inventories" });
   }
+  /** @type {Map<string, string>} */
   const protoShortNames = new Map();
   for (const msg of protoContract.messages.values()) protoShortNames.set(normalizeSymbolKey(msg.name), msg.file);
   for (const en of protoContract.enums.values()) protoShortNames.set(normalizeSymbolKey(en.name), en.file);
 
+  /** @param {string} lang @param {PublicSymbol} sym */
   const checkSymbol = (lang, sym) => {
     if (!sym.name) {
       throw new PolicyError(POLICY_ERROR_CODES.INVALID_COMPILER_INVENTORY, "missing public symbol identity");
@@ -277,12 +354,14 @@ export function verifySemanticContracts({
   };
 
   const rustOrigins = resolveRustdocReexports(rustApis);
-  for (const [lang, apis] of [
+  /** @type {Array<[string, ReadonlyArray<Inventory>]>} */
+  const groups = [
     ["Rust", rustApis],
     ["TypeScript", typescriptApis],
     ["Swift", swiftApis],
     ["Kotlin", kotlinApis],
-  ]) {
+  ];
+  for (const [lang, apis] of groups) {
     for (const api of apis) {
       for (const sym of api.symbols) {
         const originalName = rustOrigins.get(sym);
