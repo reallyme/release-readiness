@@ -71,6 +71,11 @@ test("structured diagnostics emit stable rules, group by root cause, and render 
   assert.equal(json.version, "0.10.0");
   assert.equal(json.summary.total, 3);
   assert.equal(json.summary.rootCauses, 2);
+  const unbound = createDiagnosticCollector();
+  for (const [file, line] of [["a.rs", 1], ["a.rs", 2], ["b.rs", 1]]) {
+    unbound.add({ rule: "CONTRACT-003", file, line });
+  }
+  assert.deepEqual(unbound.grouped().map(group => group.relatedFindings), [2, 1]);
 
   const sarif = toSarifReport(collector.all(), "0.10.0");
   assert.equal(sarif.version, "2.1.0");

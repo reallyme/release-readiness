@@ -153,6 +153,11 @@ export function createDiagnostic(input) {
 
 /** @param {ReadonlyArray<ReturnType<typeof createDiagnostic>>} diagnostics */
 export function groupDiagnosticsByRootCause(diagnostics) {
+  /** @type {Map<string, {
+   * rule: string, category: string, severity: string, symbol: string | null, authoritativeSource: string | null,
+   * rootCause: string, classification: string, remediation: string, relatedFindings: number,
+   * locations: Array<{file: string, line: number | null}>, message: string
+   * }>} */
   const groups = new Map();
   for (const item of diagnostics) {
     const key = JSON.stringify([
@@ -160,10 +165,15 @@ export function groupDiagnosticsByRootCause(diagnostics) {
       item.rootCause,
       item.authoritativeSource ?? "",
       item.symbol ?? "",
+      // Without a contract identity, identical rules in unrelated files
+      // do not establish a shared architectural cause.
+      item.symbol || item.authoritativeSource ? null : item.file,
+      item.severity,
       item.classification,
     ]);
-    if (!groups.has(key)) {
-      groups.set(key, {
+    let group = groups.get(key);
+    if (!group) {
+      group = {
         rule: item.rule,
         category: item.category,
         severity: item.severity,
@@ -175,9 +185,9 @@ export function groupDiagnosticsByRootCause(diagnostics) {
         relatedFindings: 0,
         locations: [],
         message: item.message,
-      });
+      };
+      groups.set(key, group);
     }
-    const group = groups.get(key);
     group.relatedFindings += item.relatedFindings;
     if (item.file !== null) group.locations.push({ file: item.file, line: item.line });
   }

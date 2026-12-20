@@ -113,9 +113,9 @@ const repositoryPolicy = {
     forbidSubstantiveFacades: true,
     forbidPanickingProductionCode: true,
     forbidDynamicErrorSurfaces: true,
-    // Enforce action-verb implementation filenames and reject noun-bag names
-    // (utils, helpers, misc, common) alongside the 500/800 line ceilings.
-    verbBasedNaming: true,
+    // Reject vague catch-all names while allowing domain types and
+    // protocol terms. Set requireLeadingVerb for action-oriented modules.
+    verbBasedNaming: { requireLeadingVerb: false },
     // Optional structural complexity ceilings alongside the 500/800 line limits:
     // complexity: { maxFunctionComplexity: 20, maxNestingDepth: 6, maxImports: 25, maxPublicSymbols: 20 },
   },

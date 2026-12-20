@@ -8,7 +8,6 @@ scripts/codec-framing.mjs	codecEvidence	21	2
 scripts/codec-framing.mjs	index	23	3
 scripts/core-buffa.mjs	assertReallyMeBuffaRuntime	25	2
 scripts/core-cargo.mjs	assertCargoMetadataDocument	74	5
-scripts/core-consumer.mjs	assertReallyMeRustProtoRepositoryPolicy	64	2
 scripts/core-freshness.mjs	validateGeneratedArtifactsPolicy	21	2
 scripts/core-hardening.mjs	assertGeneratedProtoHardeningPolicy	73	5
 scripts/core-inventory.mjs	assertSpdxHeaders	32	3
@@ -20,7 +19,6 @@ scripts/core-provider.mjs	assertGranularProviderBoundary	80	3
 scripts/core-repository-shape.mjs	assertRepositoryShapePolicy	123	3
 scripts/core-rust-release.mjs	assertCargoDenyInstallStep	23	4
 scripts/core-rust-release.mjs	assertRustReleasePolicy	47	2
-scripts/core-rust-source.mjs	assertRustSourcePolicy	85	4
 scripts/core-schema.mjs	assertProtoContract	24	3
 scripts/core-schema.mjs	assertReallyMeOperationBoundaryContract	35	3
 scripts/core-scrub.mjs	scrubProtoCommentsAndStrings	24	4
@@ -92,7 +90,6 @@ scripts/protobuf-projections.mjs	verifiedProjections	29	2
 scripts/protobuf-runtime.mjs	hasRestrictedRustVisibility	35	4
 scripts/protobuf-rust.mjs	schemaNativeChecks	49	3
 scripts/protobuf-rust.mjs	joseRustBindings	30	2
-scripts/protobuf-source.mjs	assertProtobufSources	56	6
 scripts/protobuf-typescript.mjs	verificationLiteral	30	2
 scripts/protobuf-typescript.mjs	privateWriterExport	22	2
 scripts/protobuf-typescript.mjs	privateHelperExport	23	2

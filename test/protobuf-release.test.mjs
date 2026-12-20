@@ -641,3 +641,11 @@ test("aggregate Rust protobuf policy rejects duplicate freshness configuration",
     /generatedFreshnessMode must be configured once at the repository-policy level/u,
   );
 });
+
+test("aggregate policy rejects a skipped evidence gate caused by a misspelled section", () => {
+  const result = runFixtureScript(createFixture(), `context.assertReallyMeRustProtoRepositoryPolicy({
+    generatedFreshnessMode: false, protobufBoundary: {}, protobufRelease: {}, semanticContracts: {},
+  });`);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /unknown repository policy section semanticContracts/u);
+});

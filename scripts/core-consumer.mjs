@@ -151,200 +151,107 @@ export function createConsumer({
     assertContains(scriptPath, "RELEASE_READINESS_CORE_URL");
   };
 
-  const assertReallyMeRustProtoRepositoryPolicy = (policy) => {
-    if (policy === null || typeof policy !== "object" || Array.isArray(policy)) {
-      fail("ReallyMe Rust protobuf repository policy must be an object");
+  // Validate the complete policy before executing tools. A misspelled
+  // opt-in must not silently skip a requested source or evidence gate.
+  const additionalChecks = new Map([
+    ["nativePrimitiveMappings", assertNativePrimitiveMappingsPolicy],
+    ["semanticContract", assertSemanticContractPolicy],
+    ["architectureCapabilities", assertArchitectureCapabilitiesPolicy],
+    ["architectureGraph", assertArchitectureGraphPolicy],
+    ["capabilityOwnership", assertCapabilityOwnershipPolicy],
+    ["panicSafety", assertPanicSafetyPolicy],
+    ["resourceGuarantees", assertResourceGuaranteesPolicy],
+    ["verificationEvidence", assertVerificationEvidencePolicy],
+    ["dependencyResolution", assertDependencyResolutionPolicy],
+    ["publishedPackages", assertPublishedPackagePolicy],
+  ]);
+  const sections = new Set([
+    "releasePackage", "vendoredCore", "workflowActions", "nodeWorkflows", "cargoFuzz", "cargoWorkspace",
+    "rustRelease", "repositoryShape", "rustSource", "typescriptSource", "swiftSource", "kotlinSource",
+    "spdx", "protobufBoundary", "granularProviderBoundary", "protobufRelease", "cargoMetadata",
+    "text", "generatedProvenance", ...additionalChecks.keys(),
+  ]);
+  const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+  const validateRepositoryPolicy = policy => {
+    if (!isObject(policy)) fail("ReallyMe Rust protobuf repository policy must be an object");
+    for (const [name, value] of Object.entries(policy)) {
+      if (["generatedFreshnessMode", "workflows", "retiredPaths"].includes(name)) continue;
+      if (!sections.has(name)) fail(`unknown repository policy section ${name}`);
+      if (value !== undefined && !isObject(value)) {
+        fail(`ReallyMe Rust protobuf repository policy ${name} must be an object`);
+      }
     }
-    const {
-      generatedFreshnessMode,
-      releasePackage,
-      vendoredCore,
-      workflowActions = {},
-      nodeWorkflows = {},
-      cargoFuzz,
-      cargoWorkspace = {},
-      rustRelease,
-      repositoryShape,
-      rustSource,
-      typescriptSource,
-      swiftSource,
-      kotlinSource,
-      spdx = {},
-      protobufBoundary,
-      granularProviderBoundary,
-      protobufRelease,
-      cargoMetadata,
-      text,
-      workflows = [],
-      retiredPaths = [],
-      generatedProvenance,
-      semanticContract,
-      nativePrimitiveMappings,
-      architectureCapabilities,
-      architectureGraph,
-      capabilityOwnership,
-      panicSafety,
-      resourceGuarantees,
-      verificationEvidence,
-      dependencyResolution,
-      publishedPackages,
-    } = policy;
-    if (typeof generatedFreshnessMode !== "boolean") {
+    if (typeof policy.generatedFreshnessMode !== "boolean") {
       fail("ReallyMe Rust protobuf repository policy requires generatedFreshnessMode");
     }
-    if (releasePackage !== undefined && vendoredCore !== undefined) {
+    if (policy.releasePackage !== undefined && policy.vendoredCore !== undefined) {
       fail("ReallyMe Rust protobuf repository policy must select one release-readiness source");
     }
-    const selectedVendoredCore =
-      releasePackage === undefined && vendoredCore === undefined ? {} : vendoredCore;
-    for (const [name, value] of [
-      ["releasePackage", releasePackage],
-      ["vendoredCore", selectedVendoredCore],
-      ["workflowActions", workflowActions],
-      ["nodeWorkflows", nodeWorkflows],
-      ["cargoFuzz", cargoFuzz],
-      ["cargoWorkspace", cargoWorkspace],
-      ["rustRelease", rustRelease],
-      ["spdx", spdx],
-      ["protobufBoundary", protobufBoundary],
-      ["protobufRelease", protobufRelease],
-    ]) {
-      if (
-        value !== undefined &&
-        (value === null || typeof value !== "object" || Array.isArray(value))
-      ) {
-        fail(`ReallyMe Rust protobuf repository policy ${name} must be an object`);
-      }
-    }
-    if (
-      rustSource !== undefined &&
-      (rustSource === null || typeof rustSource !== "object" || Array.isArray(rustSource))
-    ) {
-      fail("ReallyMe Rust protobuf repository policy rustSource must be an object");
-    }
-    if (
-      repositoryShape !== undefined &&
-      (repositoryShape === null ||
-        typeof repositoryShape !== "object" ||
-        Array.isArray(repositoryShape))
-    ) {
-      fail("ReallyMe Rust protobuf repository policy repositoryShape must be an object");
-    }
-    for (const [name, value] of [
-      ["typescriptSource", typescriptSource],
-      ["swiftSource", swiftSource],
-      ["kotlinSource", kotlinSource],
-    ]) {
-      if (
-        value !== undefined &&
-        (value === null || typeof value !== "object" || Array.isArray(value))
-      ) {
-        fail(`ReallyMe Rust protobuf repository policy ${name} must be an object`);
-      }
-    }
-    if (
-      cargoMetadata !== undefined &&
-      (cargoMetadata === null ||
-        typeof cargoMetadata !== "object" ||
-        Array.isArray(cargoMetadata))
-    ) {
-      fail("ReallyMe Rust protobuf repository policy cargoMetadata must be an object");
-    }
-    if (
-      granularProviderBoundary !== undefined &&
-      (granularProviderBoundary === null ||
-        typeof granularProviderBoundary !== "object" ||
-        Array.isArray(granularProviderBoundary))
-    ) {
-      fail("ReallyMe Rust protobuf repository policy granularProviderBoundary must be an object");
-    }
-    if (
-      text !== undefined &&
-      (text === null || typeof text !== "object" || Array.isArray(text))
-    ) {
-      fail("ReallyMe Rust protobuf repository policy text must be an object");
-    }
-    if (
-      !Array.isArray(workflows) ||
-      workflows.some(
-        (workflow) =>
-          workflow === null ||
-          typeof workflow !== "object" ||
-          Array.isArray(workflow),
-      )
-    ) {
+    if (policy.workflows !== undefined &&
+        (!Array.isArray(policy.workflows) || !policy.workflows.every(isObject))) {
       fail("ReallyMe Rust protobuf repository workflows must be an array of objects");
     }
-    if (
-      Object.prototype.hasOwnProperty.call(
-        protobufRelease,
-        "generatedFreshnessMode",
-      )
-    ) {
-      fail(
-        "generatedFreshnessMode must be configured once at the repository-policy level",
-      );
+    if (!policy.protobufRelease || !policy.protobufBoundary) fail("missing required protobuf repository policies");
+    if (Object.hasOwn(policy.protobufRelease, "generatedFreshnessMode")) {
+      fail("generatedFreshnessMode must be configured once at the repository-policy level");
     }
+  };
 
-    if (releasePackage !== undefined) {
-      assertReallyMeReleasePackagePolicy(releasePackage);
+  const assertReallyMeRustProtoRepositoryPolicy = (policy) => {
+    validateRepositoryPolicy(policy);
+    const { generatedFreshnessMode, workflows = [], retiredPaths = [] } = policy;
+    if (policy.releasePackage !== undefined) {
+      assertReallyMeReleasePackagePolicy(policy.releasePackage);
     } else {
-      assertReallyMeVendoredCorePolicy(selectedVendoredCore);
+      assertReallyMeVendoredCorePolicy(policy.vendoredCore ?? {});
     }
-    assertWorkflowActionsPinned(workflowActions);
-    assertNodeWorkflowJobsPinNode(nodeWorkflows);
-    assertCargoFuzzWorkflowPolicy(cargoFuzz);
-    assertCargoWorkspacePolicy(cargoWorkspace);
-    if (rustRelease !== undefined) {
-      assertRustReleasePolicy(rustRelease, (releasePackage ?? selectedVendoredCore)?.scriptPath);
+    assertWorkflowActionsPinned(policy.workflowActions ?? {});
+    assertNodeWorkflowJobsPinNode(policy.nodeWorkflows ?? {});
+    assertCargoFuzzWorkflowPolicy(policy.cargoFuzz);
+    assertCargoWorkspacePolicy(policy.cargoWorkspace ?? {});
+    if (policy.rustRelease !== undefined) {
+      assertRustReleasePolicy(policy.rustRelease, (policy.releasePackage ?? policy.vendoredCore)?.scriptPath);
     }
-    if (repositoryShape !== undefined) {
-      assertRepositoryShapePolicy(repositoryShape);
+    if (policy.repositoryShape !== undefined) {
+      assertRepositoryShapePolicy(policy.repositoryShape);
     }
-    if (rustSource !== undefined) {
-      assertRustSourcePolicy(rustSource);
+    if (policy.rustSource !== undefined) {
+      assertRustSourcePolicy(policy.rustSource);
     }
-    if (typescriptSource !== undefined) {
-      assertTypeScriptSourcePolicy(typescriptSource);
+    if (policy.typescriptSource !== undefined) {
+      assertTypeScriptSourcePolicy(policy.typescriptSource);
     }
-    if (swiftSource !== undefined) {
-      assertSwiftSourcePolicy(swiftSource);
+    if (policy.swiftSource !== undefined) {
+      assertSwiftSourcePolicy(policy.swiftSource);
     }
-    if (kotlinSource !== undefined) {
-      assertKotlinSourcePolicy(kotlinSource);
+    if (policy.kotlinSource !== undefined) {
+      assertKotlinSourcePolicy(policy.kotlinSource);
     }
-    assertSpdxHeaders(spdx);
-    assertReallyMeOperationBoundaryContract(protobufBoundary);
-    if (granularProviderBoundary !== undefined) {
-      assertGranularProviderBoundary(granularProviderBoundary);
+    assertSpdxHeaders(policy.spdx ?? {});
+    assertReallyMeOperationBoundaryContract(policy.protobufBoundary);
+    if (policy.granularProviderBoundary !== undefined) {
+      assertGranularProviderBoundary(policy.granularProviderBoundary);
     }
     assertPathsAbsent(retiredPaths);
-    if (generatedProvenance !== undefined) assertGeneratedProvenancePolicy(generatedProvenance);
+    if (policy.generatedProvenance !== undefined) assertGeneratedProvenancePolicy(policy.generatedProvenance);
     assertReallyMeProtobufReleasePolicy({
-      ...protobufRelease,
-      protoCargo: protobufBoundary.protoCargo,
-      bufGen: protobufBoundary.bufGen,
+      ...policy.protobufRelease,
+      protoCargo: policy.protobufBoundary.protoCargo,
+      bufGen: policy.protobufBoundary.bufGen,
       generatedFreshnessMode,
     });
-    if (cargoMetadata !== undefined) {
-      assertCargoMetadataPolicy(cargoMetadata);
+    if (policy.cargoMetadata !== undefined) {
+      assertCargoMetadataPolicy(policy.cargoMetadata);
     }
-    if (text !== undefined) {
-      assertTextPolicy(text);
+    if (policy.text !== undefined) {
+      assertTextPolicy(policy.text);
     }
     for (const workflow of workflows) {
       assertWorkflowPolicy(workflow);
     }
-    if (nativePrimitiveMappings !== undefined) assertNativePrimitiveMappingsPolicy(nativePrimitiveMappings);
-    if (semanticContract !== undefined) assertSemanticContractPolicy(semanticContract);
-    if (architectureCapabilities !== undefined) assertArchitectureCapabilitiesPolicy(architectureCapabilities);
-    if (architectureGraph !== undefined) assertArchitectureGraphPolicy(architectureGraph);
-    if (capabilityOwnership !== undefined) assertCapabilityOwnershipPolicy(capabilityOwnership);
-    if (panicSafety !== undefined) assertPanicSafetyPolicy(panicSafety);
-    if (resourceGuarantees !== undefined) assertResourceGuaranteesPolicy(resourceGuarantees);
-    if (verificationEvidence !== undefined) assertVerificationEvidencePolicy(verificationEvidence);
-    if (dependencyResolution !== undefined) assertDependencyResolutionPolicy(dependencyResolution);
-    if (publishedPackages !== undefined) assertPublishedPackagePolicy(publishedPackages);
+    for (const [key, check] of additionalChecks) {
+      if (policy[key] !== undefined) check(policy[key]);
+    }
   };
 
   return {

@@ -45,6 +45,132 @@ import { checkSource } from "./protobuf-declarations.mjs";
 const SOURCE = /\.(?:rs|[cm]?[jt]sx?|swift|kt|java|cs|go|py)$/iu;
 const GENERATED_DIRECTORY = /(?:^|\/)(?:gen|generated)(?:[._-][\w.-]+)?\//iu;
 
+function bufOutputDirectories(trackedFiles, readText) {
+  const outputs = new Set();
+  for (const path of trackedFiles) {
+    if (!/(?:^|\/)buf\.gen\.ya?ml$/u.test(path)) continue;
+    for (const [, out] of readText(path).matchAll(/^ +out:\s*["']?([\w./-]+)["']?[ \t]*(?:#.*)?$/gmu)) {
+      if (!out.split("/").includes("..") && !posix.isAbsolute(out)) outputs.add(posix.join(posix.dirname(path), out));
+    }
+  }
+  return outputs;
+}
+
+function indexGeneratedSources({ trackedFiles, readText, schemas, contract, generated, authored, fail, collector }) {
+  const fingerprints = new Set();
+  const copies = new Map();
+  const outputs = bufOutputDirectories(trackedFiles, readText);
+  for (const path of trackedFiles) {
+    if (!SOURCE.test(path)) continue;
+    if (isVerificationSource(path)) continue;
+    authored.add(path);
+    if (!GENERATED_DIRECTORY.test(path)) continue;
+    const source = readText(path);
+    if (!hasGeneratorHeader(source)) continue;
+    if (source.includes("\uFFFD") || source.includes("\0")) reject(fail, path, 1, "invalid generated source", collector);
+    const fingerprint = posix.extname(path) + ":" + createHash("sha256").update(source).digest("hex");
+    if ([...outputs].some((out) => path.startsWith(out + "/"))) {
+      if (hasSchemaOrigin(source, schemas)) {
+        if (path === contract.codec?.output || (contract.codec?.outputDir && path.startsWith(contract.codec.outputDir))) {
+          contract.codec.index(source, path);
+        }
+        contract.references.index(path, source);
+        if (path.endsWith(".rs") && hasNativeChecks(source)) {
+          const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);
+          if (Buffer.byteLength(source) > MAX_SOURCE_BYTES) rejectAt(1, "oversized native declaration source");
+          const tokens = tokenize(source, "rs", rejectAt);
+          indexGeneratedRust(tokens, contract.native, rejectAt, MAX_DEPTH);
+          contract.checks.generated.set(path, indexFunctionChecks(tokens));
+        }
+      }
+      fingerprints.add(fingerprint);
+      generated.add(path);
+    } else {
+      copies.set(path, fingerprint);
+    }
+  }
+  // SDK packaging may rename a hardened Buf output. Only an identical file
+  // in the same language inherits its status, independent of Git path order.
+  for (const [path, fingerprint] of copies) {
+    if (fingerprints.has(fingerprint)) generated.add(path);
+  }
+  for (const path of generated) {
+    authored.delete(path);
+  }
+}
+
+function verifySourceEvidence({ trackedFiles, readText, contract, generated,
+  provenanceEvidence, provenanceManifestPath, architectureContractPath, fail, collector }) {
+  if (trackedFiles.has(provenanceManifestPath)) {
+    const provenance = recheckProvenance(provenanceEvidence, {
+      manifestPath: provenanceManifestPath,
+      trackedFiles,
+      readText,
+      collector,
+    });
+    for (const issue of provenance.diagnostics) {
+      reject(fail, issue.file ?? provenanceManifestPath, 1, issue.message);
+    }
+    for (const artifactPath of regeneratedPaths(provenanceEvidence, provenance)) {
+      generated.add(artifactPath);
+    }
+  }
+  contract.verifiedCapabilities = null;
+  if (trackedFiles.has(architectureContractPath)) {
+    try {
+      const parsedContract = JSON.parse(readText(architectureContractPath));
+      const capResult = verifyArchitectureCapabilities({
+        contract: parsedContract,
+        trackedFiles,
+        readText,
+        collector,
+      });
+      for (const issue of capResult.diagnostics) {
+        reject(fail, issue.file ?? architectureContractPath, 1, issue.message);
+      }
+      if (capResult.ok) contract.verifiedCapabilities = capResult.verifiedCapabilities;
+    } catch {
+      reject(fail, architectureContractPath, 1, "invalid architecture contract JSON", collector);
+    }
+  }
+}
+
+function indexSdkErrorCodes(path, schemaTokens, contract) {
+  if (path === "crates/proto/proto/reallyme/jose/v1/jose.proto") {
+    const start = schemaTokens.findIndex(({ value }, i) => value === "enum" &&
+      schemaTokens[i + 1]?.value === "JoseSdkErrorCode" && schemaTokens[i + 2]?.value === "{");
+    if (start >= 0) {
+      for (let i = start + 3; i < schemaTokens.length && schemaTokens[i].value !== "}"; i++) {
+        if (schemaTokens[i + 1]?.value === "=" && /^[1-9]$/u.test(schemaTokens[i + 2]?.value)) {
+          contract.joseSdkCodes.add(schemaTokens[i].value);
+        }
+      }
+    }
+  }
+}
+
+function indexNativeProjections({ trackedFiles, readText, contract, generated, fail, collector }) {
+  for (const path of coseProjections(trackedFiles, readText, message => reject(fail, coseInventory, 1, message, collector))) {
+    generated.add(path);
+  }
+  const abiInventory = trackedFiles.has(coseInventory) ? coseInventory : "gen/projections/jose.json";
+  const abiError = reason => reject(fail, abiInventory, 1, reason, collector);
+  contract.sdkBindings = coseSdkBindings(trackedFiles, generated, readText,
+    (code, language) => tokenize(code, language, (_line, reason) => abiError(reason)), abiError);
+  for (const [path, indices] of joseSdkBindings(trackedFiles, generated, readText,
+    (code, language) => tokenize(code, language, (_line, reason) => abiError(reason)))) {
+    contract.sdkBindings.set(path, indices);
+  }
+  contract.schemaNative = schemaNativeChecks(trackedFiles, generated, readText,
+    code => tokenize(code, "rs", (_line, reason) => abiError(reason)), abiError);
+  contract.rustProjections = joseRustBindings(trackedFiles, generated, contract.schemaNative, readText,
+    code => tokenize(code, "rs", (_line, reason) => abiError(reason)), abiError);
+  for (const [path, indices] of coseRustBindings(trackedFiles, generated, readText,
+    code => tokenize(code, "rs", (_line, reason) => abiError(reason)), abiError)) {
+    contract.rustProjections.set(path, indices);
+  }
+}
+
 export function assertProtobufSources({
   trackedFiles,
   readText,
@@ -83,103 +209,10 @@ export function assertProtobufSources({
   const generated = verifiedProjections(trackedFiles, readText,
     message => reject(fail, "gen/projections/jose.json", 1, message, collector));
   contract.projections = new Set(generated);
-  if (trackedFiles.has(provenanceManifestPath)) {
-    const provenance = recheckProvenance(provenanceEvidence, {
-      manifestPath: provenanceManifestPath,
-      trackedFiles,
-      readText,
-      collector,
-    });
-    for (const issue of provenance.diagnostics) {
-      reject(fail, issue.file ?? provenanceManifestPath, 1, issue.message);
-    }
-    for (const artifactPath of regeneratedPaths(provenanceEvidence, provenance)) {
-      generated.add(artifactPath);
-    }
-  }
-  contract.verifiedCapabilities = null;
-  if (trackedFiles.has(architectureContractPath)) {
-    try {
-      const parsedContract = JSON.parse(readText(architectureContractPath));
-      const capResult = verifyArchitectureCapabilities({
-        contract: parsedContract,
-        trackedFiles,
-        readText,
-        collector,
-      });
-      for (const issue of capResult.diagnostics) {
-        reject(fail, issue.file ?? architectureContractPath, 1, issue.message);
-      }
-      if (capResult.ok) contract.verifiedCapabilities = capResult.verifiedCapabilities;
-    } catch {
-      reject(fail, architectureContractPath, 1, "invalid architecture contract JSON", collector);
-    }
-  }
-  for (const path of coseProjections(trackedFiles, readText, message => reject(fail, coseInventory, 1, message, collector))) {
-    generated.add(path);
-  }
-  const abiInventory = trackedFiles.has(coseInventory) ? coseInventory : "gen/projections/jose.json";
-  const abiError = reason => reject(fail, abiInventory, 1, reason, collector);
-  contract.sdkBindings = coseSdkBindings(trackedFiles, generated, readText,
-    (code, language) => tokenize(code, language, (_line, reason) => abiError(reason)), abiError);
-  for (const [path, indices] of joseSdkBindings(trackedFiles, generated, readText,
-    (code, language) => tokenize(code, language, (_line, reason) => abiError(reason)))) {
-    contract.sdkBindings.set(path, indices);
-  }
-  contract.schemaNative = schemaNativeChecks(trackedFiles, generated, readText,
-    code => tokenize(code, "rs", (_line, reason) => abiError(reason)), abiError);
-  contract.rustProjections = joseRustBindings(trackedFiles, generated, contract.schemaNative, readText,
-    code => tokenize(code, "rs", (_line, reason) => abiError(reason)), abiError);
-  for (const [path, indices] of coseRustBindings(trackedFiles, generated, readText,
-    code => tokenize(code, "rs", (_line, reason) => abiError(reason)), abiError)) {
-    contract.rustProjections.set(path, indices);
-  }
-  const fingerprints = new Set();
-  const copies = new Map();
-  const outputs = new Set();
-  for (const path of trackedFiles) {
-    if (!/(?:^|\/)buf\.gen\.ya?ml$/u.test(path)) continue;
-    for (const [, out] of readText(path).matchAll(/^ +out:\s*["']?([\w./-]+)["']?[ \t]*(?:#.*)?$/gmu)) {
-      if (!out.split("/").includes("..") && !posix.isAbsolute(out)) outputs.add(posix.join(posix.dirname(path), out));
-    }
-  }
-  for (const path of trackedFiles) {
-    if (!SOURCE.test(path)) continue;
-    if (isVerificationSource(path)) continue;
-    authored.add(path);
-    if (!GENERATED_DIRECTORY.test(path)) continue;
-    const source = readText(path);
-    if (!hasGeneratorHeader(source)) continue;
-    if (source.includes("\uFFFD") || source.includes("\0")) reject(fail, path, 1, "invalid generated source", collector);
-    const fingerprint = posix.extname(path) + ":" + createHash("sha256").update(source).digest("hex");
-    if ([...outputs].some((out) => path.startsWith(out + "/"))) {
-      if (hasSchemaOrigin(source, schemas)) {
-        if (path === contract.codec?.output || (contract.codec?.outputDir && path.startsWith(contract.codec.outputDir))) {
-          contract.codec.index(source, path);
-        }
-        contract.references.index(path, source);
-        if (path.endsWith(".rs") && hasNativeChecks(source)) {
-          const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);
-          if (Buffer.byteLength(source) > MAX_SOURCE_BYTES) rejectAt(1, "oversized native declaration source");
-          const tokens = tokenize(source, "rs", rejectAt);
-          indexGeneratedRust(tokens, contract.native, rejectAt, MAX_DEPTH);
-          contract.checks.generated.set(path, indexFunctionChecks(tokens));
-        }
-      }
-      fingerprints.add(fingerprint);
-      generated.add(path);
-    } else {
-      copies.set(path, fingerprint);
-    }
-  }
-  // SDK packaging may rename a hardened Buf output. Only an identical file
-  // in the same language inherits its status, independent of Git path order.
-  for (const [path, fingerprint] of copies) {
-    if (fingerprints.has(fingerprint)) generated.add(path);
-  }
-  for (const path of generated) {
-    authored.delete(path);
-  }
+  verifySourceEvidence({ trackedFiles, readText, contract, generated,
+    provenanceEvidence, provenanceManifestPath, architectureContractPath, fail, collector });
+  indexNativeProjections({ trackedFiles, readText, contract, generated, fail, collector });
+  indexGeneratedSources({ trackedFiles, readText, schemas, contract, generated, authored, fail, collector });
   // Index inclusions before checking declarations so file iteration order
   // cannot change the result. Never accept a match in an unrelated crate.
   for (const path of authored) {
@@ -212,17 +245,7 @@ export function assertProtobufSources({
     if (path.endsWith(".proto")) {
       const schemaTokens = tokenize(source, "proto", rejectAt);
       addSchema(schemaTokens, contract);
-      if (path === "crates/proto/proto/reallyme/jose/v1/jose.proto") {
-        const start = schemaTokens.findIndex(({ value }, i) => value === "enum" &&
-          schemaTokens[i + 1]?.value === "JoseSdkErrorCode" && schemaTokens[i + 2]?.value === "{");
-        if (start >= 0) {
-          for (let i = start + 3; i < schemaTokens.length && schemaTokens[i].value !== "}"; i++) {
-            if (schemaTokens[i + 1]?.value === "=" && /^[1-9]$/u.test(schemaTokens[i + 2]?.value)) {
-              contract.joseSdkCodes.add(schemaTokens[i].value);
-            }
-          }
-        }
-      }
+      indexSdkErrorCodes(path, schemaTokens, contract);
       continue;
     }
     const language = posix.extname(path).slice(1).toLowerCase();

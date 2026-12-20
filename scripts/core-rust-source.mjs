@@ -22,78 +22,41 @@ export function createRustSource({
   readText,
   reportPolicy,
 }) {
-  const assertRustSourcePolicy = (policy = {}) => {
-    if (policy === null || typeof policy !== "object" || Array.isArray(policy)) {
-      fail("Rust source policy must be an object");
-    }
-    const {
-      roots = ["."],
-      generatedPrefixes = [],
-      baselinePath = null,
-      productionTargetLines = 500,
-      productionHardLines = 500,
-      testTargetLines = 800,
-      testHardLines = 800,
-      moduleHardLines = 100,
-      forbidWildcardImports = true,
-      forbidInlineTests = true,
-      forbidSubstantiveFacades = true,
-      forbidPanickingProductionCode = true,
-      forbidDynamicErrorSurfaces = true,
-      verbBasedNaming = null,
-      complexity = null,
-    } = policy;
-    if (
-      !Array.isArray(roots) ||
-      roots.length === 0 ||
-      roots.some((value) => typeof value !== "string" || value.length === 0)
-    ) {
-      fail("Rust source roots policy must be a non-empty array of non-empty strings");
-    }
-    if (
-      !Array.isArray(generatedPrefixes) ||
-      generatedPrefixes.some((value) => typeof value !== "string" || value.length === 0)
-    ) {
-      fail("Rust source generatedPrefixes policy must be an array of non-empty strings");
-    }
-    if (new Set(roots).size !== roots.length) {
-      fail("Rust source roots policy must not contain duplicates");
-    }
-    if (new Set(generatedPrefixes).size !== generatedPrefixes.length) {
-      fail("Rust source generatedPrefixes policy must not contain duplicates");
-    }
-    if (baselinePath !== null && (typeof baselinePath !== "string" || baselinePath.length === 0)) {
-      fail("Rust source baselinePath policy must be null or a non-empty string");
-    }
-    for (const [name, value] of Object.entries({
-      forbidWildcardImports,
-      forbidInlineTests,
-      forbidSubstantiveFacades,
-      forbidPanickingProductionCode,
-      forbidDynamicErrorSurfaces,
-    })) {
-      if (typeof value !== "boolean") {
-        fail(`Rust source ${name} policy must be a boolean`);
-      }
-      if (!value) {
-        fail(`Rust source ${name} policy is mandatory and cannot be disabled`);
+  const loadBaseline = (baselinePath, sourceFiles, normalizePolicyPath) => {
+    const baseline = new Map();
+    if (baselinePath !== null) {
+      const normalizedBaselinePath = normalizePolicyPath(
+        baselinePath,
+        "Rust source baseline path",
+      );
+      for (const [index, line] of readText(normalizedBaselinePath).split("\n").entries()) {
+        const trimmed = line.trim();
+        if (trimmed.length === 0 || trimmed.startsWith("#")) {
+          continue;
+        }
+        const fields = line.split("\t");
+        if (fields.length !== 2 || !/^[1-9][0-9]*$/u.test(fields[1])) {
+          fail(`Rust source baseline line ${index + 1} must be path<TAB>positive-lines`);
+        }
+        const path = normalizePolicyPath(fields[0], `Rust source baseline line ${index + 1} path`);
+        const allowedLines = Number(fields[1]);
+        if (!Number.isSafeInteger(allowedLines)) {
+          fail(`Rust source baseline line ${index + 1} exceeds the safe integer range`);
+        }
+        if (baseline.has(path)) {
+          fail(`Rust source baseline path ${path} is duplicated`);
+        }
+        if (!sourceFiles.has(path)) {
+          fail(`Rust source baseline path ${path} is not a governed Rust source file`);
+        }
+        baseline.set(path, allowedLines);
       }
     }
-    const limits = {
-      productionTargetLines,
-      productionHardLines,
-      testTargetLines,
-      testHardLines,
-      moduleHardLines,
-    };
-    const validatedVerbNaming = (() => {
-      try { return validateVerbNamingOptions(verbBasedNaming, "Rust"); }
-      catch (err) { fail(err.message); }
-    })();
-    const validatedComplexity = (() => {
-      try { return validateComplexityOptions(complexity, "Rust"); }
-      catch (err) { fail(err.message); }
-    })();
+    return baseline;
+  };
+
+  const checkLineLimits = (limits) => {
+    const { productionTargetLines, productionHardLines, testTargetLines, testHardLines, moduleHardLines } = limits;
     for (const [name, value] of Object.entries(limits)) {
       if (!Number.isSafeInteger(value) || value <= 0) {
         fail(`Rust source ${name} policy must be a positive safe integer`);
@@ -116,18 +79,45 @@ export function createRustSource({
         `Rust separate-test hard limit cannot exceed ${MAX_SEPARATE_TEST_SOURCE_LINES} lines`,
       );
     }
+  };
 
-    const normalizePolicyPath = (path, description, allowRepositoryRoot = false) => {
-      const absolute = resolveRepositoryPath(path, description);
-      const normalized = relative(root, absolute).replaceAll("\\", "/").replace(/\/+$/u, "");
-      if (normalized.length === 0) {
-        if (allowRepositoryRoot) {
-          return ".";
-        }
-        fail(`${description} must not be the repository root`);
+  const checkPaths = (roots, generatedPrefixes, baselinePath) => {
+    if (
+      !Array.isArray(roots) ||
+      roots.length === 0 ||
+      roots.some((value) => typeof value !== "string" || value.length === 0)
+    ) {
+      fail("Rust source roots policy must be a non-empty array of non-empty strings");
+    }
+    if (
+      !Array.isArray(generatedPrefixes) ||
+      generatedPrefixes.some((value) => typeof value !== "string" || value.length === 0)
+    ) {
+      fail("Rust source generatedPrefixes policy must be an array of non-empty strings");
+    }
+    if (new Set(roots).size !== roots.length) {
+      fail("Rust source roots policy must not contain duplicates");
+    }
+    if (new Set(generatedPrefixes).size !== generatedPrefixes.length) {
+      fail("Rust source generatedPrefixes policy must not contain duplicates");
+    }
+    if (baselinePath !== null && (typeof baselinePath !== "string" || baselinePath.length === 0)) {
+      fail("Rust source baselinePath policy must be null or a non-empty string");
+    }
+  };
+
+  const normalizePolicyPath = (path, description, allowRepositoryRoot = false) => {
+    const absolute = resolveRepositoryPath(path, description);
+    const normalized = relative(root, absolute).replaceAll("\\", "/").replace(/\/+$/u, "");
+    if (normalized.length === 0) {
+      if (allowRepositoryRoot) {
+        return ".";
       }
-      return normalized;
-    };
+      fail(`${description} must not be the repository root`);
+    }
+    return normalized;
+  };
+  const governedSources = (roots, generatedPrefixes) => {
     const normalizedRoots = roots.map((path) =>
       normalizePolicyPath(path, "Rust source root", true),
     );
@@ -170,36 +160,65 @@ export function createRustSource({
     if (sourceFiles.size === 0) {
       fail("Rust source policy found no Rust source files");
     }
+    return sourceFiles;
+  };
 
-    const baseline = new Map();
-    if (baselinePath !== null) {
-      const normalizedBaselinePath = normalizePolicyPath(
-        baselinePath,
-        "Rust source baseline path",
-      );
-      for (const [index, line] of readText(normalizedBaselinePath).split("\n").entries()) {
-        const trimmed = line.trim();
-        if (trimmed.length === 0 || trimmed.startsWith("#")) {
-          continue;
-        }
-        const fields = line.split("\t");
-        if (fields.length !== 2 || !/^[1-9][0-9]*$/u.test(fields[1])) {
-          fail(`Rust source baseline line ${index + 1} must be path<TAB>positive-lines`);
-        }
-        const path = normalizePolicyPath(fields[0], `Rust source baseline line ${index + 1} path`);
-        const allowedLines = Number(fields[1]);
-        if (!Number.isSafeInteger(allowedLines)) {
-          fail(`Rust source baseline line ${index + 1} exceeds the safe integer range`);
-        }
-        if (baseline.has(path)) {
-          fail(`Rust source baseline path ${path} is duplicated`);
-        }
-        if (!sourceFiles.has(path)) {
-          fail(`Rust source baseline path ${path} is not a governed Rust source file`);
-        }
-        baseline.set(path, allowedLines);
+  const assertRustSourcePolicy = (policy = {}) => {
+    if (policy === null || typeof policy !== "object" || Array.isArray(policy)) {
+      fail("Rust source policy must be an object");
+    }
+    const {
+      roots = ["."],
+      generatedPrefixes = [],
+      baselinePath = null,
+      productionTargetLines = 500,
+      productionHardLines = 500,
+      testTargetLines = 800,
+      testHardLines = 800,
+      moduleHardLines = 100,
+      forbidWildcardImports = true,
+      forbidInlineTests = true,
+      forbidSubstantiveFacades = true,
+      forbidPanickingProductionCode = true,
+      forbidDynamicErrorSurfaces = true,
+      verbBasedNaming = null,
+      complexity = null,
+    } = policy;
+    checkPaths(roots, generatedPrefixes, baselinePath);
+
+    for (const [name, value] of Object.entries({
+      forbidWildcardImports,
+      forbidInlineTests,
+      forbidSubstantiveFacades,
+      forbidPanickingProductionCode,
+      forbidDynamicErrorSurfaces,
+    })) {
+      if (typeof value !== "boolean") {
+        fail(`Rust source ${name} policy must be a boolean`);
+      }
+      if (!value) {
+        fail(`Rust source ${name} policy is mandatory and cannot be disabled`);
       }
     }
+    const limits = {
+      productionTargetLines,
+      productionHardLines,
+      testTargetLines,
+      testHardLines,
+      moduleHardLines,
+    };
+    const validatedVerbNaming = (() => {
+      try { return validateVerbNamingOptions(verbBasedNaming, "Rust"); }
+      catch (err) { fail(err.message); }
+    })();
+    const validatedComplexity = (() => {
+      try { return validateComplexityOptions(complexity, "Rust"); }
+      catch (err) { fail(err.message); }
+    })();
+    checkLineLimits(limits);
+
+    const sourceFiles = governedSources(roots, generatedPrefixes);
+    const baseline = loadBaseline(baselinePath, sourceFiles, normalizePolicyPath);
 
     const wildcardImport = /^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?use\b[^;]*\*[^;]*;/mu;
     const externalTestModule = /#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:#\s*\[[^\]]+\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*;/gu;
@@ -269,66 +288,24 @@ export function createRustSource({
       const lines = text.split("\n").length;
       return text.endsWith("\n") ? lines - 1 : lines;
     };
-    for (const path of [...sourceFiles].sort()) {
-      const text = readText(path);
-      const executableSource = scrubRustCommentsAndStrings(text);
-      if (forbidWildcardImports && wildcardImport.test(executableSource)) {
-        fail(`${path} must not use a wildcard import or re-export`);
+    const checkProduction = (path, executableSource, isFacade) => {
+      const withoutExternalTestModules = executableSource.replace(externalTestModule, "");
+      if (testConfiguration.test(withoutExternalTestModules) || testAttribute.test(withoutExternalTestModules)) {
+        fail(`${path} must keep test implementations in a separate test file`);
       }
-      const lines = lineCount(text);
-      const fileName = path.slice(path.lastIndexOf("/") + 1);
-      const isFacade = fileName === "lib.rs" || fileName === "mod.rs";
-      const isTest =
-        path.includes("/tests/") ||
-        fileName === "test.rs" ||
-        fileName === "tests.rs" ||
-        fileName.endsWith("_test.rs") ||
-        fileName.endsWith("_tests.rs");
-      if (validatedVerbNaming !== null) {
-        const namingIssue = checkVerbBasedFilename(path, { isTest, isFacade, ...validatedVerbNaming });
-        if (namingIssue !== null) fail(`[${namingIssue.rule}] ${namingIssue.message}`);
-      }
-      if (!isTest && validatedComplexity !== null) {
-        const { diagnostics: complexityIssues } = checkSourceComplexityLimits(path, executableSource, "rust", validatedComplexity);
-        if (complexityIssues.length > 0) fail(`[${complexityIssues[0].rule}] ${complexityIssues[0].message}`);
-      }
-      if (!isTest && forbidInlineTests) {
-        const withoutExternalTestModules = executableSource.replace(externalTestModule, "");
-        if (
-          testConfiguration.test(withoutExternalTestModules) ||
-          testAttribute.test(withoutExternalTestModules)
-        ) {
-          fail(`${path} must keep test implementations in a separate test file`);
-        }
-      }
-      if (
-        !isTest &&
-        forbidSubstantiveFacades &&
-        (fileName === "lib.rs" || fileName === "mod.rs") &&
-        substantiveFacade.test(executableSource)
-      ) {
+      if (isFacade && substantiveFacade.test(executableSource)) {
         fail(`${path} must remain a declaration-and-re-export-only facade`);
       }
-      if (!isTest && forbidPanickingProductionCode) {
-        for (const [description, pattern] of panickingProductionPatterns) {
-          if (pattern.test(executableSource)) {
-            fail(`${path} contains forbidden production ${description}`);
-          }
-        }
+      for (const [description, pattern] of panickingProductionPatterns) {
+        if (pattern.test(executableSource)) fail(`${path} contains forbidden production ${description}`);
       }
-      if (!isTest && forbidDynamicErrorSurfaces) {
-        assertTypedErrorDefinitions(path, executableSource);
-        for (const [description, pattern] of dynamicErrorPatterns) {
-          if (pattern.test(executableSource)) {
-            fail(`${path} contains forbidden ${description}`);
-          }
-        }
+      assertTypedErrorDefinitions(path, executableSource);
+      for (const [description, pattern] of dynamicErrorPatterns) {
+        if (pattern.test(executableSource)) fail(`${path} contains forbidden ${description}`);
       }
-      if (
-        !isTest &&
-        (fileName === "lib.rs" || fileName === "mod.rs") &&
-        lines > moduleHardLines
-      ) {
+    };
+    const checkSize = (path, lines, isTest, isFacade) => {
+      if (!isTest && isFacade && lines > moduleHardLines) {
         fail(`${path} has ${lines} lines, exceeding the module hard limit ${moduleHardLines}`);
       }
       const target = isTest ? testTargetLines : productionTargetLines;
@@ -349,6 +326,32 @@ export function createRustSource({
       if (allowedLines !== undefined && lines <= target) {
         fail(`${path} baseline is stale because the file is now within target ${target}`);
       }
+    };
+    for (const path of [...sourceFiles].sort()) {
+      const text = readText(path);
+      const executableSource = scrubRustCommentsAndStrings(text);
+      if (wildcardImport.test(executableSource)) {
+        fail(`${path} must not use a wildcard import or re-export`);
+      }
+      const lines = lineCount(text);
+      const fileName = path.slice(path.lastIndexOf("/") + 1);
+      const isFacade = fileName === "lib.rs" || fileName === "mod.rs";
+      const isTest =
+        /(?:^|\/)tests\//u.test(path) ||
+        fileName === "test.rs" ||
+        fileName === "tests.rs" ||
+        fileName.endsWith("_test.rs") ||
+        fileName.endsWith("_tests.rs");
+      if (validatedVerbNaming !== null) {
+        const namingIssue = checkVerbBasedFilename(path, { isTest, isFacade, ...validatedVerbNaming });
+        if (namingIssue !== null) fail(`[${namingIssue.rule}] ${namingIssue.message}`);
+      }
+      if (!isTest && validatedComplexity !== null) {
+        const { diagnostics: complexityIssues } = checkSourceComplexityLimits(path, executableSource, "rust", validatedComplexity);
+        if (complexityIssues.length > 0) fail(`[${complexityIssues[0].rule}] ${complexityIssues[0].message}`);
+      }
+      if (!isTest) checkProduction(path, executableSource, isFacade);
+      checkSize(path, lines, isTest, isFacade);
     }
     reportPolicy("rust");
   };
