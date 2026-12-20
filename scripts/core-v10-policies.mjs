@@ -127,7 +127,8 @@ export function createV10Policies({
     ]);
     let descriptorSet = policy.descriptorSet ?? null;
     if (descriptorSet === null && typeof policy.descriptorSetPath === "string") {
-      descriptorSet = readJson(policy.descriptorSetPath);
+      descriptorSet = policy.descriptorSetPath.endsWith(".json")
+        ? readText(policy.descriptorSetPath) : readBytes(policy.descriptorSetPath);
     }
     if (descriptorSet === null && policy.compileWithBuf === true) {
       const compiled = compileProtoDescriptorSet({ cwd: root, target: policy.bufTarget ?? "." });

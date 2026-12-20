@@ -106,7 +106,10 @@ test("semantic analysis ignores private RetryPolicy and catches public un-suffix
           },
         ],
         enumType: [{ name: "VerifyStatus", value: [{ name: "OK", number: 1 }] }],
-        service: [{ name: "VerifyService", method: [{ name: "VerifyCredential" }] }],
+        service: [{ name: "VerifyService", method: [{
+          name: "VerifyCredential", inputType: ".reallyme.ssi.v1.VerificationContext",
+          outputType: ".reallyme.ssi.v1.VerificationContext",
+        }] }],
       },
     ],
   };

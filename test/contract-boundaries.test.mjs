@@ -4,6 +4,8 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fromJson, toBinary, toJsonString } from "@bufbuild/protobuf";
+import { FileDescriptorSetSchema } from "@bufbuild/protobuf/wkt";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createTempRepo, initGit, runCoreSnippet } from "./core-improvement-fixtures.mjs";
@@ -13,7 +15,10 @@ import {
 } from "../scripts/architecture-graph.mjs";
 import { extractProtoPrimitiveAnnotations, verifyNativePrimitiveMappings } from "../scripts/contract-primitives.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
-import { extractTypeScriptPublishedApi, extractKotlinApiInventory, extractProtoDescriptorContract, verifySemanticContracts } from "../scripts/semantic-analysis.mjs";
+import {
+  compileProtoDescriptorSet, extractKotlinApiInventory, extractProtoDescriptorContract,
+  extractTypeScriptPublishedApi, verifySemanticContracts,
+} from "../scripts/semantic-analysis.mjs";
 
 const schema = `syntax = "proto3"; package sample;
 message Outer { message Key { bytes k = 1 [
@@ -155,7 +160,7 @@ test("TypeScript shape matching resolves inherited properties before allowing a 
   assert.deepEqual(api.symbols.find(s => s.name === "Handle").fields, ["token"]);
   const protoContract = extractProtoDescriptorContract({ file: [{
     name: "credential.proto",
-    messageType: [{ name: "Credential", field: [{ name: "issuer_id" }, { name: "status" }] }],
+    messageType: [{ name: "Credential", field: [{ name: "issuer_id", number: 1, type: "TYPE_STRING" }, { name: "status", number: 2, type: "TYPE_INT32" }] }],
   }] });
   const result = verifySemanticContracts({
     protoContract, typescriptApis: [api],
@@ -233,4 +238,59 @@ test("forwarding checks distinguish pass-through calls from conversions and reor
     export function execute(request: Request) { return api.execute(request); }
   `);
   assert.deepEqual(stats, { totalFunctions: 5, forwardingFunctions: 2, ratio: 0.4 });
+});
+
+test("descriptor inventories agree on binary, ProtoJSON and compiled in-memory input", () => {
+  const file = {
+    name: "request.proto", package: "example",
+    messageType: [{ name: "Request", field: [
+      { name: "id", type: "TYPE_STRING", number: 1 }, { name: "bytes", type: "TYPE_BYTES", number: 2 },
+    ] }],
+    service: [{ name: "Reader", method: [
+      { name: "Read", inputType: ".example.Request", outputType: ".example.Request" },
+    ] }],
+  };
+  const input = { file: [file] };
+  const compiled = fromJson(FileDescriptorSetSchema, input);
+  const result = extractProtoDescriptorContract(input);
+  assert.equal(result.services.get("example.Reader").methods[0].inputType, ".example.Request");
+  assert.deepEqual(extractProtoDescriptorContract(toBinary(FileDescriptorSetSchema, compiled)), result);
+  assert.deepEqual(extractProtoDescriptorContract(toJsonString(FileDescriptorSetSchema, compiled)), result);
+});
+
+test("invalid compiler output never yields a partial descriptor inventory", () => {
+  const field = { name: "id", type: "TYPE_INT32", number: 1 };
+  const file = { name: "request.proto", messageType: [{ name: "Request", field: [field] }] };
+  const recursive = { name: "Recursive" };
+  recursive.nestedType = [recursive];
+  const malformed = [
+    { file: [file, structuredClone(file)] },
+    { file: [{ ...file, name: "../unexpected.proto" }] },
+    { file: [{ ...file, unknownDefinition: true }] },
+    { file: [{ ...file, dependency: ["missing.proto"] }] },
+    { file: [{ ...file, messageType: [recursive] }] },
+    { file: [{ ...file, messageType: [{ name: "A", field: "invalid" }] }] },
+    { file: [{ ...file, enumType: [{ name: "Request", value: [{ name: "OK", number: 0 }] }] }] },
+    { file: [{ ...file, service: [{ name: "Reader", method: [{ name: "Read", inputType: ".Missing" }] }] }] },
+    Uint8Array.of(0x0a, 0xff), "{",
+  ];
+  for (const invalid of [
+    { name: "second", number: 1 }, { name: "id", number: 2 }, { name: "second", number: 0 },
+    { name: "second", number: 19_000 }, { name: "second", number: 2, oneofIndex: 9 },
+  ]) {
+    malformed.push({ file: [{ ...file, messageType: [{ name: "Test", field: [field, { ...field, ...invalid }] }] }] });
+  }
+  for (const input of malformed) {
+    assert.throws(() => extractProtoDescriptorContract(input), { code: "INVALID_DESCRIPTOR_SET" });
+  }
+});
+
+test("Buf targets must be local to the checked repository", t => {
+  const root = createTempRepo(t);
+  symlinkSync(join(root, ".."), join(root, "outside"));
+  for (const target of ["../", "outside", "https://example.invalid/module", "--help", "/tmp", "missing"]) {
+    const result = compileProtoDescriptorSet({ cwd: root, target });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /within the repository/u);
+  }
 });

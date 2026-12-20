@@ -155,6 +155,7 @@ if (
     "scripts/resource-guarantees.mjs",
     "scripts/verification-evidence.mjs",
     "scripts/dependency-stages.mjs",
+    "scripts/descriptor-set.mjs",
     "scripts/package-verification.mjs",
     "scripts/ecosystem-regression.mjs",
     "scripts/self-compliance.mjs",

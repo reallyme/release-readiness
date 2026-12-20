@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { spawnSync } from "node:child_process";
+import { checkedDescriptorSet } from "./descriptor-set.mjs";
+export { compileProtoDescriptorSet } from "./descriptor-set.mjs";
 import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
 
 const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -72,15 +73,8 @@ function visitDescriptorMessage(msg, pkg, fileName, state, prefix = "") {
   }
 }
 
-// Parse a compiled Protobuf FileDescriptorSet (JSON format from `buf build --as-file-descriptor-set -o -#format=json`
-// or `protoc`) into authoritative contract facts.
-export function extractProtoDescriptorContract(descriptorSet) {
-  if (!isPlainObject(descriptorSet) || !Array.isArray(descriptorSet.file) || !descriptorSet.file.length) {
-    throw new PolicyError(
-      POLICY_ERROR_CODES.INVALID_DESCRIPTOR_SET,
-      "protobuf descriptor set must contain a file array",
-    );
-  }
+export function extractProtoDescriptorContract(input) {
+  const descriptorSet = checkedDescriptorSet(input);
   const state = {
     messages: new Map(),
     enums: new Map(),
@@ -114,25 +108,6 @@ export function extractProtoDescriptorContract(descriptorSet) {
     }
   }
   return state;
-}
-
-export function compileProtoDescriptorSet({ cwd, target = "." }) {
-  const result = spawnSync(
-    "buf",
-    ["build", target, "--as-file-descriptor-set", "-o", "-#format=json"],
-    { cwd, encoding: "utf8", maxBuffer: 32 * 1024 * 1024, timeout: 60_000 },
-  );
-  if (result.error || result.status !== 0) {
-    return {
-      ok: false,
-      error: result.error?.message ?? (result.stderr || `buf build exited with ${result.status}`).trim(),
-    };
-  }
-  try {
-    return { ok: true, descriptorSet: JSON.parse(result.stdout) };
-  } catch {
-    return { ok: false, error: "buf build did not return valid FileDescriptorSet JSON" };
-  }
 }
 
 const RUST_PUBLIC_KINDS = Object.freeze(new Set([
