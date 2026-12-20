@@ -2,11 +2,11 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { hasRustWipe } from "./resource-guarantees.mjs";
 import { posix } from "node:path";
 import { extractTypeScriptPublishedApi } from "./typescript-api.mjs";
 import {
   escapeRegExpLiteral,
-  scrubCommentsForAssertion,
   scrubJavaScriptCommentsAndStrings,
   scrubProtoCommentsAndStrings,
   scrubRustCommentsAndStrings,
@@ -52,29 +52,48 @@ function verifyGuardedStorageCapability(entry, { trackedFiles, readText }) {
   if (!new RegExp(`\\b(?:struct|class|enum)\\s+${escapedType}\\b`, "u").test(source)) {
     issues.push(`${entry.path} does not declare guarded storage type ${entry.typeName}`);
   }
-  if (!/\bZeroizeOnDrop\b|\bZeroizing\b|\bzeroize\s*\(|\bclearOwned\b|\.fill\(\s*0\s*\)/u.test(source)) {
-    issues.push(`${entry.path} guarded storage ${entry.typeName} lacks unconditional zeroization`);
-  }
-  if (entry.forbidRawSerialize === true || entry.requireDenySerializeImpl === true) {
-    if (/#\[derive\([^)]*\bSerialize\b[^)]*\)\]/u.test(source)) {
-      issues.push(`${entry.path} guarded storage ${entry.typeName} must not derive Serialize`);
+  if (entry.path.endsWith(".rs")) {
+    if (!hasRustWipe(source, escapedType)) {
+      issues.push(`${entry.path} guarded storage ${entry.typeName} lacks type-specific zeroization`);
     }
-    const deniesSerialize =
-      new RegExp(`\\bimpl(?:<[^>]+>)?\\s+(?:serde::)?Serialize\\s+for\\s+${escapedType}\\b`, "u").test(source) &&
-      /\bErr\s*\(\s*(?:serde::ser::Error::custom|.*ACCESS_DENIED)/u.test(source);
-    if (entry.requireDenySerializeImpl === true && !deniesSerialize) {
-      issues.push(`${entry.path} guarded storage ${entry.typeName} must unconditionally deny serde::Serialize`);
-    }
-  }
-  if (entry.requireRedactedDebug === true) {
-    if (/#\[derive\([^)]*\bDebug\b[^)]*\)\]/u.test(source)) {
-      issues.push(`${entry.path} guarded storage ${entry.typeName} must redact Debug instead of deriving it`);
-    }
-    if (!new RegExp(`\\bimpl(?:<[^>]+>)?\\s+(?:(?:core|std)::fmt::)?Debug\\s+for\\s+${escapedType}\\b`, "u").test(source)) {
-      issues.push(`${entry.path} guarded storage ${entry.typeName} requires an explicit redacted Debug implementation`);
-    }
+    verifyGuardedTraits(entry, escapedType, source, issues);
+  } else if (entry.requireDenySerializeImpl || entry.requireRedactedDebug || entry.forbidRawSerialize ||
+      !/\bclearOwned\s*\(|\.fill\(\s*0\s*\)/u.test(source)) {
+    issues.push("unsupported or missing guarded storage evidence");
   }
   return issues;
+}
+
+// Accept only the small denial and redaction bodies whose behavior can be
+// established locally. Unrelated calls and conditional fallbacks prove nothing.
+function traitMethods(source, type, trait, method) {
+  const pattern = new RegExp(
+    `\\bimpl(?:<[^>]+>)?\\s+(?:\\w+::)*${trait}\\s+for\\s+${type}\\s*\\{\\s*fn\\s+${method}\\b[^{}]*\\{([^{}]*)\\}\\s*\\}`,
+    "gu",
+  );
+  return [...source.matchAll(pattern)].map(match => match[1].trim());
+}
+
+function verifyGuardedTraits(entry, type, source, issues) {
+  const derived = trait => new RegExp(
+    `#\\[derive\\([^)]*\\b${trait}\\b[^)]*\\)\\]\\s*(?:#\\[[^\\]]+\\]\\s*)*(?:pub\\s+)?(?:struct|enum)\\s+${type}\\b`, "u",
+  ).test(source);
+  if (entry.forbidRawSerialize || entry.requireDenySerializeImpl) {
+    const hasImpl = new RegExp(`\\bimpl(?:<[^>]+>)?\\s+(?:\\w+::)*Serialize\\s+for\\s+${type}\\b`, "u").test(source);
+    const bodies = traitMethods(source, type, "Serialize", "serialize");
+    const denies = bodies.length === 1 &&
+      /^Err\s*\(\s*(?:serde::ser::)?Error::custom\(\s*(?:\w+::)*[A-Z_]*ACCESS_DENIED\s*\)\s*\)$/u.test(bodies[0]);
+    if (derived("Serialize") || ((hasImpl || entry.requireDenySerializeImpl) && !denies)) {
+      issues.push("guarded storage must deny raw serialization for the declared type");
+    }
+  }
+  if (entry.requireRedactedDebug) {
+    const bodies = traitMethods(source, type, "Debug", "fmt");
+    // The Rust scrubber blanks strings. No data expression may reach the formatter.
+    if (derived("Debug") || bodies.length !== 1 || !/^\w+\.write_str\(\s*\)$/u.test(bodies[0])) {
+      issues.push("guarded storage must provide a redacted Debug implementation");
+    }
+  }
 }
 
 function verifyCanonicalSerializationCapability(entry, { trackedFiles, readText }) {
@@ -226,7 +245,7 @@ function verifySemanticRoleCapability(entry, { trackedFiles, readText }) {
   if (!Array.isArray(entry.evidenceNeedles) || entry.evidenceNeedles.length === 0) {
     issues.push(`semantic-role ${entry.role} on ${entry.path} requires verifiable structural evidenceNeedles`);
   } else {
-    const scrubbed = scrubCommentsForAssertion(entry.path, readText(entry.path));
+    const scrubbed = scrubExecutableSource(entry.path, readText(entry.path));
     for (const needle of entry.evidenceNeedles) {
       if (typeof needle !== "string" || needle.length === 0 || !scrubbed.includes(needle)) {
         issues.push(`${entry.path} failed semantic-role ${entry.role} structural evidence check: missing ${JSON.stringify(needle)}`);
@@ -286,11 +305,13 @@ export function verifyArchitectureCapabilities({
     }
     const [verifyFn, bucket] = handler;
     const issues = verifyFn(entry, { trackedFiles, readText });
+    if (verifiedCapabilities[bucket].has(entry.path)) issues.push("duplicate capability declaration for path");
     if (issues.length === 0) verifiedCapabilities[bucket].set(entry.path, entry);
     for (const issue of issues) {
       report(issue, { file: typeof entry.path === "string" ? entry.path : null });
     }
   }
+  if (diagnostics.length) for (const bucket of Object.values(verifiedCapabilities)) bucket.clear();
   return { ok: diagnostics.length === 0, verifiedCapabilities, diagnostics };
 }
 

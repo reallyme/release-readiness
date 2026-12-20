@@ -17,7 +17,7 @@ import {
   MAX_DEPTH,
   addSchema,
 } from "./protobuf-lex.mjs";
-import { regeneratedPaths, verifyProvenanceManifest } from "./provenance.mjs";
+import { regeneratedPaths, recheckProvenance } from "./provenance.mjs";
 import { coseInventory, coseProjections, coseRustBindings } from "./protobuf-cose.mjs";
 export { coseInventory, projectionInventory };
 import { coseSdkBindings } from "./protobuf-cose-sdk.mjs";
@@ -84,7 +84,7 @@ export function assertProtobufSources({
     message => reject(fail, "gen/projections/jose.json", 1, message, collector));
   contract.projections = new Set(generated);
   if (trackedFiles.has(provenanceManifestPath)) {
-    const provenance = verifyProvenanceManifest({
+    const provenance = recheckProvenance(provenanceEvidence, {
       manifestPath: provenanceManifestPath,
       trackedFiles,
       readText,

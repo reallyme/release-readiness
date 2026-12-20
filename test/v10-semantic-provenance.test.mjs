@@ -315,6 +315,27 @@ test("provenance manifest verifies digests, rejects tampering, and validates iso
   });
   assert.deepEqual(errors, []);
 
+  const untrusted = verifyProvenanceManifest({ trackedFiles: new Set(files.keys()), readText: path => files.get(path) });
+  assert.equal(untrusted.diagnostics.length, 0);
+  assert.equal(untrusted.verifiedArtifacts.size, 0);
+  untrusted.verifiedArtifacts.add("gen/rust/ping.rs");
+  const forged = [];
+  assertProtobufSources({
+    trackedFiles: new Set(files.keys()),
+    readText: path => files.get(path), fail: message => forged.push(message), provenanceEvidence: untrusted,
+  });
+  assert.ok(forged.length > 0);
+  const decoy = new Map(files);
+  const replacement = 'pub struct PingOther; const NOTE: &str = "Ping";';
+  decoy.set("gen/rust/ping.rs", replacement);
+  const renamed = structuredClone(manifest);
+  renamed.artifacts[0].sha256 = createHash("sha256").update(replacement).digest("hex");
+  decoy.set("gen/provenance.json", JSON.stringify(renamed));
+  const undeclared = verifyProvenanceManifest({
+    trackedFiles: new Set(decoy.keys()), readText: path => decoy.get(path),
+  });
+  assert.ok(undeclared.diagnostics.some(d => d.rule === "PROVENANCE-004" && d.symbol === "Ping"));
+
   // Tampering with tracked artifact fails closed!
   const tampered = new Map(files);
   tampered.set("gen/rust/ping.rs", `${genContent}pub fn backdoor() {}\n`);

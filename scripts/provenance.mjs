@@ -6,7 +6,8 @@ import { createHash } from "node:crypto";
 import { isSafeRepoPath, verifyIsolatedRegeneration } from "./isolated-regeneration.mjs";
 
 export { verifyIsolatedRegeneration };
-import { scrubCommentsForAssertion } from "./core-scrub.mjs";
+import { tokenize, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
+import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
 
 const SHA256_HEX = /^[0-9a-f]{64}$/u;
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_.:/-]*$/u;
@@ -204,6 +205,27 @@ function verifyManifestSchemaEntries(manifest, { trackedFiles, readBytes, descri
   return manifestSchemas;
 }
 
+// This inventory only checks the declarations listed on the receipt. Public
+// reachability and omissions still require the corresponding compiler inventory.
+function declaredSymbols(path, text) {
+  if (Buffer.byteLength(text) > MAX_SOURCE_BYTES) return new Set();
+  const lang = path.split(".").at(-1);
+  const modifiers = new Set(["declare", "default", "abstract", "async", "final", "open", "static", "unsafe"]);
+  const declarations = new Set(["struct", "enum", "interface", "class", "fn", "func", "fun", "function",
+    "trait", "const", "object", "val", "type", "typealias", "protocol", "union", "mod"]);
+  const symbols = new Set();
+  const tokens = tokenize(text, lang, () => {
+    throw new PolicyError(POLICY_ERROR_CODES.INVALID_COMPILER_INVENTORY, "invalid generated declaration");
+  });
+  for (let i = 0; i < tokens.length; i++) {
+    if (!["pub", "export", "public", "open"].includes(tokens[i].value)) continue;
+    let declaration = i + 1;
+    while (modifiers.has(tokens[declaration]?.value)) declaration++;
+    if (declarations.has(tokens[declaration]?.value)) symbols.add(tokens[declaration + 1]?.value);
+  }
+  return symbols;
+}
+
 function verifyManifestArtifactsEntries(manifest, { trackedFiles, readText, readBytes, report }) {
   const verifiedArtifacts = new Set();
   for (const artifact of manifest.artifacts) {
@@ -216,9 +238,15 @@ function verifyManifestArtifactsEntries(manifest, { trackedFiles, readText, read
       continue;
     }
     if (Array.isArray(artifact.publicSymbols) && artifact.publicSymbols.length > 0) {
-      const scrubbed = scrubCommentsForAssertion(artifact.path, readText(artifact.path));
+      let symbols;
+      try {
+        symbols = declaredSymbols(artifact.path, readText(artifact.path));
+      } catch {
+        report("PROVENANCE-004", "cannot verify generated symbol declarations", { file: artifact.path });
+        continue;
+      }
       for (const sym of artifact.publicSymbols) {
-        if (!scrubbed.includes(sym)) {
+        if (!symbols.has(sym)) {
           report("PROVENANCE-004", `provenance artifact ${artifact.path} does not declare listed public symbol ${sym}`, {
             file: artifact.path,
             symbol: sym,
@@ -325,13 +353,25 @@ export function verifyProvenanceManifest({
   const result = { verifiedArtifacts: new Set(), manifest, diagnostics, manifestDigest };
   if (isolatedRegeneration !== null) {
     result.verifiedArtifacts = new Set(verifiedArtifacts);
-    receipts.set(result, { manifestDigest, verifiedArtifacts });
+    receipts.set(result, {
+      manifestDigest, verifiedArtifacts, manifestPath,
+      descriptorBytes: descriptorBytes === null ? null : Buffer.from(descriptorBytes),
+    });
   }
   return result;
 }
 
 // Bind a successful clean rebuild to the manifest and bytes read by the source gate.
 const receipts = new WeakMap();
+export function recheckProvenance(evidence, inputs) {
+  const proof = receipts.get(evidence);
+  return verifyProvenanceManifest({
+    ...inputs,
+    manifestPath: proof?.manifestPath ?? inputs.manifestPath,
+    descriptorBytes: proof?.descriptorBytes ?? null,
+  });
+}
+
 export function regeneratedPaths(evidence, current) {
   const proof = receipts.get(evidence);
   if (!proof || proof.manifestDigest !== current.manifestDigest || current.diagnostics.length !== 0) return new Set();

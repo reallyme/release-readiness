@@ -4,6 +4,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { verifyArchitectureCapabilities } from "../scripts/architecture-capabilities.mjs";
 import { detectDependencyCycles } from "../scripts/architecture-graph.mjs";
 import { extractProtoPrimitiveAnnotations, verifyNativePrimitiveMappings } from "../scripts/contract-primitives.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
@@ -106,4 +107,24 @@ test("the TypeScript compiler evaluates both runtime and declaration exports", (
   assert.equal(inventory.symbols.find(s => s.name === "hidden")?.file, "dist/runtime.js");
   files.delete("dist/runtime.js");
   assert.throws(inspect, { code: "INVALID_COMPILER_INVENTORY" });
+});
+
+test("guarded storage cannot borrow another type's wiping or serialization denial", () => {
+  const path = "secret.rs";
+  const contract = { schema: 1, capabilities: [{
+    kind: "guarded-storage", path, typeName: "Secret",
+    requireRedactedDebug: true, requireDenySerializeImpl: true,
+  }] };
+  const result = verifyArchitectureCapabilities({
+    contract, trackedFiles: new Set([path]),
+    readText: () => `
+      struct Secret(Vec<u8>);
+      struct Other(Zeroizing<Vec<u8>>);
+      impl Debug for Secret { fn fmt(&self, f: &mut Formatter) -> Result { f.write_str(self.raw()) } }
+      impl Serialize for Secret { fn serialize(&self) -> Result { Ok(self.raw()) } }
+      impl Serialize for Other { fn serialize(&self) -> Result { Err(serde::ser::Error::custom(ACCESS_DENIED)) } }
+    `,
+  });
+  assert.equal(result.diagnostics.length, 3);
+  assert.equal(result.verifiedCapabilities.guardedStorage.size, 0);
 });

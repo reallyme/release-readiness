@@ -12,7 +12,7 @@ import { createDiagnosticCollector } from "./diagnostics.mjs";
 import { buildEcosystemDifferentialReport } from "./ecosystem-regression.mjs";
 import { verifyPublishedPackagePolicy } from "./package-verification.mjs";
 import { verifyPanicSafetyPolicy } from "./panic-safety.mjs";
-import { regeneratedPaths, verifyProvenanceManifest } from "./provenance.mjs";
+import { recheckProvenance, regeneratedPaths, verifyProvenanceManifest } from "./provenance.mjs";
 import { verifyResourceGuaranteesPolicy } from "./resource-guarantees.mjs";
 import { verifySelfCompliance } from "./self-compliance.mjs";
 import {
@@ -62,8 +62,16 @@ export function createV10Policies({
 
   let generationEvidence = null;
   let primitiveBindings = new Set();
-  const generatedPaths = () => generationEvidence === null
-    ? new Set() : regeneratedPaths(generationEvidence, generationEvidence);
+  const generatedPaths = () => {
+    if (generationEvidence === null) return new Set();
+    const current = recheckProvenance(generationEvidence, {
+      trackedFiles: loadTrackedFiles(), readText, readBytes, collector: diagnosticCollector,
+    });
+    failOnDiagnostics("generated provenance check failed", current.diagnostics);
+    const paths = regeneratedPaths(generationEvidence, current);
+    if (!paths.size) fail("[PROVENANCE-005] generated evidence changed after regeneration");
+    return paths;
+  };
   const assertGeneratedProvenancePolicy = (policy = {}) => {
     assertPolicyObject("generated provenance", policy, [
       "manifestPath", "descriptorBytes", "expectedGenerators", "isolatedRegeneration", "requireAllTrackedSchemas",

@@ -102,7 +102,7 @@ export function verifyResourceBounds({ bounds = [], trackedFiles, readText, coll
   return { ok: diagnostics.length === 0, diagnostics };
 }
 
-function hasRustWipe(text, type) {
+export function hasRustWipe(text, type) {
   const declaration = new RegExp(`\\b(?:struct|enum)\\s+${type}\\b([^{}]*?)(?:;|\\{([^{}]*)\\})`, "u").exec(text);
   if (!declaration) return false;
   if (/\bZeroizing\s*</u.test(declaration[0])) return true;
