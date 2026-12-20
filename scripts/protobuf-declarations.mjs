@@ -36,6 +36,34 @@ import {
   writerPath,
 } from "./protobuf-typescript.mjs";
 
+/** @typedef {Readonly<{value: string, line: number, literal?: string, quote?: string}>} Token
+ * @typedef {readonly Token[]} Tokens
+ * @typedef {(line: number, reason: string) => void} Reject
+ * @typedef {ReadonlySet<number>} Indices
+ * @typedef {ReadonlyMap<string, Indices>} FileIndices
+ * @typedef {Readonly<{
+ *   names: ReadonlySet<string>, operations: ReadonlySet<string>, shapes: ReadonlySet<string>,
+ *   nextApplications: unknown, joseSdkCodes: ReadonlySet<string>, rustProjections: FileIndices,
+ *   sdkBindings: FileIndices, verifiedCapabilities?: unknown, packagePrivate: ReadonlyMap<string, ReadonlySet<string>>,
+ *   fuzzManifest?: string, schemaNative: ReadonlyMap<string, unknown>, native: unknown,
+ *   checks: {sources: ReadonlyMap<string, unknown>, methods?: ReadonlyMap<string, unknown>},
+ *   references: ReturnType<typeof import("./protobuf-bindings.mjs").generatedBindings>,
+ *   helpers: ReadonlyMap<string, unknown>, cryptoHelpers?: ReadonlyMap<string, unknown>,
+ *   scriptHelpers?: ReadonlySet<string>, privateRustUnitStructs?: FileIndices,
+ *   writerExport?: number, launcher: boolean, joseFixture: boolean
+ * }>} Contract
+ * @typedef {Readonly<{path: string, tokens: Tokens, language: string, contract: Contract,
+ *   rejectAt: Reject, generatedModule: (specifier?: string) => boolean}>} Source
+ * @typedef {{scopes: string[], parens: number, restricted: boolean, override: boolean, pending?: string}} Scope
+ * @typedef {Readonly<{i: number, token: Token, value: string, before?: string, after?: string, authorized: boolean}>} Site
+ */
+
+const KOTLIN_DECLARATIONS = new Set(["fun", "val", "var", "class", "interface", "typealias", "object", "constructor"]);
+const FUNCTION_KEYWORDS = new Set(["fn", "func", "fun", "function"]);
+const IDENTIFIER = /^[A-Za-z_]\w*$/u;
+const PUBLIC_API = "handwritten public API";
+
+/** @param {ReadonlySet<string>} names @param {string} name @param {boolean} privateStruct @param {boolean} internalObject */
 function isContractType(names, name, privateStruct, internalObject) {
   const key = nameKey(name);
   if (names.has(key) || names.has(key.replace(/(?:dto|model|wire|record|data)$/u, ""))) return true;
@@ -45,165 +73,270 @@ function isContractType(names, name, privateStruct, internalObject) {
   return CONTRACT_SUFFIX.test(name) && !internalObject;
 }
 
-function checkSource(path, tokens, language, contract, rejectAt, generatedModule) {
-  const { names, operations, shapes } = contract;
-  checkRecordShapes(tokens, shapes, rejectAt);
-  const rust = language === "rs";
-  const kotlin = language === "kt";
-  const swift = language === "swift";
+/** @param {Source} source */
+function rustEvidence({ path, tokens, contract, rejectAt }) {
+  /** @param {string} code */
+  const lex = code => tokenize(code, "rs", rejectAt);
+  const primitives = codecPrimitives(path, tokens, contract, lex, rejectAt);
+  // Calling convention alone cannot establish visibility. A linkage attribute
+  // on a private function may still expose an ABI symbol.
+  const bindings = nativeDeclarations(tokens, rejectAt, MAX_DEPTH, contract.schemaNative.get(path) ?? contract.native);
+  contract.references.constants(path, tokens, bindings);
+  bindFunctions(tokens, contract.checks.sources.get(path), bindings, contract.checks.methods?.get(path));
+  storageBindings(path, tokens, contract, lex, bindings);
+  return { primitives, bindings, literals: rustTestLiteralIndices(tokens), fuzz: fuzzJsonUse(path, tokens, contract.fuzzManifest) };
+}
+
+/** @param {Source} source */
+function declarationEvidence(source) {
+  const { path, tokens, language, contract, rejectAt } = source;
   const javascript = /^[cm]?[jt]sx?$/u.test(language);
   const nextFile = javascript ? nextApplicationFile(path, contract.nextApplications) : undefined;
-  const staticRoute = nextFile && nextStaticRoute(nextFile.file, tokens);
-  const linkage = swift ? contract.references.swift(tokens) : undefined;
-  const kotlinAllowed = kotlin ? contract.references.kotlin(tokens) : undefined;
-  const scopes = [];
-  let restricted = false;
-  let override = false;
-  let pendingScope;
-  let parens = 0;
-  const projected = kotlin && path === "packages/kotlin/src/main/kotlin/me/really/jose/Errors.kt"
+  const projected = language === "kt" && path === "packages/kotlin/src/main/kotlin/me/really/jose/Errors.kt"
     ? kotlinJoseExceptions(tokens, contract.joseSdkCodes, rejectAt)
-    : rust ? contract.rustProjections.get(path) : contract.sdkBindings.get(path);
-  const capabilityAllowed = authorizeCapabilityTokens(path, tokens, language, contract.verifiedCapabilities);
-  const isAuthorized = (index) => projected?.has(index) || capabilityAllowed.has(index) ||
-    (javascript && scopes.length === 0 && tokens[index]?.value === "export" &&
-      privatePackageDeclaration(tokens, index, contract.packagePrivate.get(path)));
-  const testLiterals = rust ? rustTestLiteralIndices(tokens) : undefined;
-  const fuzzUse = rust ? fuzzJsonUse(path, tokens, contract.fuzzManifest) : undefined;
-  const primitives = rust ? codecPrimitives(path, tokens, contract, (code) => tokenize(code, "rs", rejectAt), rejectAt) : undefined;
-  // An extern ABI determines calling convention, not visibility. A private
-  // function can still export a symbol through linkage attributes, so check
-  // those independently of the ordinary Rust pub check below.
-  const bindings = rust ? nativeDeclarations(tokens, rejectAt, MAX_DEPTH, contract.schemaNative.get(path) ?? contract.native) : undefined;
-  if (rust) {
-    contract.references.constants(path, tokens, bindings);
-    bindFunctions(tokens, contract.checks.sources.get(path), bindings, contract.checks.methods?.get(path));
-    const lex = (code) => tokenize(code, "rs", rejectAt);
-    storageBindings(path, tokens, contract, lex, bindings);
-  }
-  const unreboundTomllib = language === "py" ? hasUnreboundTomllib(tokens) : false;
-  for (let i = 0; i < tokens.length; i++) {
-    const token = tokens[i];
-    const { value, line } = token;
-    const before = tokens[i - 1]?.value;
-    const next = tokens[i + 1];
-    const after = next?.value;
-    if (!primitives?.has(i) && !isAuthorized(i) && !testLiterals?.has(i) && !(value === "serde_json" && fuzzUse?.(i)) &&
-        !(contract.joseFixture && fixtureJson(path, tokens, i))) {
-      checkJson(token, before, after, language, rejectAt, { tokens, index: i, unreboundTomllib });
-    }
-    if (value === "(") parens++;
-    if (value === ")") parens--;
-    if (value === "{") {
-      if (scopes.length >= MAX_DEPTH) rejectAt(line, "source nesting limit exceeded");
-      scopes.push(pendingScope ?? "block");
-    } else if (value === "}") scopes.pop();
-    if (["{", "}", ";", "="].includes(value)) {
-      pendingScope = undefined;
-      restricted = false;
-      override = false;
-      continue;
-    }
-    if (["internal", "private", "fileprivate"].includes(value)) restricted = true;
-    if (value === "override" || (language === "java" && value === "Override" && before === "@")) override = true;
-    if (rust && value === "type" && scopes.at(-1) === "implementation" && tokens[i + 2]?.value === "=") continue;
-    if (rust && value === "impl") pendingScope = "implementation";
-    if (rust && value === "mod" && after && /^[A-Za-z_]\w*$/u.test(after) && scopes.every((s) => s === "mod")) {
-      pendingScope = "mod";
-    }
-    if (rust && value === "struct" && after && /^[A-Za-z_]\w*$/u.test(after) && parens === 0 &&
-        scopes.every((s) => s === "mod") &&
-        hasRestrictedRustVisibility(tokens, i, { allowQualifiers: false, allowOpenBrace: scopes.length > 0 })) {
-      pendingScope = "privateStruct";
-    }
-    if (!isAuthorized(i) && TYPE_KEYWORDS.has(value) && after && before !== "." && before !== "import" &&
-        !(value === "type" && javascript && tokens[i + 2]?.value !== "=" && tokens[i + 2]?.value !== "<")) {
-      const privatePolicy = rust && value === "struct" && pendingScope === "privateStruct";
-      const internalObject = kotlin && scopes.length === 0 && internalPolicyObject(tokens, i);
-      if (isContractType(names, after, privatePolicy, internalObject)) {
-        rejectAt(line, "duplicate or handwritten contract type");
-      }
-      if (kotlin || swift) pendingScope = restricted ? "private" : "type";
-    }
+    : language === "rs" ? contract.rustProjections.get(path) : contract.sdkBindings.get(path);
+  const capabilities = authorizeCapabilityTokens(path, tokens, language, contract.verifiedCapabilities);
+  return {
+    javascript, nextFile, staticRoute: nextFile && nextStaticRoute(nextFile.file, tokens),
+    swift: language === "swift" ? contract.references.swift(tokens) : undefined,
+    kotlin: language === "kt" ? contract.references.kotlin(tokens) : undefined,
+    rust: language === "rs" ? rustEvidence(source) : undefined,
+    unreboundTomllib: language === "py" && hasUnreboundTomllib(tokens),
+    projected, capabilities,
+  };
+}
 
-    if (rust && !isAuthorized(i) && value === "pub" && after === "use") {
-      // An unchanged re-export preserves the original declaration. Check the
-      // declaration at its source and forbid aliases that mint a new API name.
-      for (let j = i + 2; j < tokens.length && tokens[j].value !== ";"; j++) {
-        const part = tokens[j].value;
-        if (part === "as" || part === "pub") rejectAt(line, "handwritten public API");
-      }
+/** @typedef {ReturnType<typeof declarationEvidence>} Evidence */
+
+/** @param {Source} source @param {Evidence} evidence @param {Site} site */
+function inspectSerialization({ path, contract, language, tokens, rejectAt }, evidence, site) {
+  const { i, token, value, before, after, authorized } = site;
+  const { rust, unreboundTomllib } = evidence;
+  if (authorized || rust?.primitives?.has(i) || rust?.literals?.has(i)) return;
+  if (value === "serde_json" && rust?.fuzz?.(i)) return;
+  if (contract.joseFixture && fixtureJson(path, tokens, i)) return;
+  checkJson(token, before, after, language, rejectAt, { tokens, index: i, unreboundTomllib });
+}
+
+/** @param {Source} source @param {Scope} state @param {Site} site */
+function advanceScope({ language, rejectAt }, state, { value, token, before }) {
+  if (value === "(") state.parens++;
+  if (value === ")") state.parens--;
+  if (value === "{") {
+    if (state.scopes.length >= MAX_DEPTH) rejectAt(token.line, "source nesting limit exceeded");
+    state.scopes.push(state.pending ?? "block");
+  } else if (value === "}") state.scopes.pop();
+  if (["{", "}", ";", "="].includes(value)) {
+    state.pending = undefined;
+    state.restricted = false;
+    state.override = false;
+    return false;
+  }
+  if (["internal", "private", "fileprivate"].includes(value)) state.restricted = true;
+  if (value === "override" || (language === "java" && value === "Override" && before === "@")) state.override = true;
+  return true;
+}
+
+/** @param {Tokens} tokens @param {Scope} state @param {Site} site */
+function rustScope(tokens, state, { value, i, after }) {
+  if (value === "type" && state.scopes.at(-1) === "implementation" && tokens[i + 2]?.value === "=") return false;
+  if (value === "impl") state.pending = "implementation";
+  if (!after || !IDENTIFIER.test(after) || !state.scopes.every(scope => scope === "mod")) return true;
+  if (value === "mod") state.pending = "mod";
+  if (value === "struct" && state.parens === 0 &&
+      hasRestrictedRustVisibility(tokens, i, { allowQualifiers: false, allowOpenBrace: state.scopes.length > 0 })) {
+    state.pending = "privateStruct";
+  }
+  return true;
+}
+
+/** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
+function inspectType({ tokens, language, contract, rejectAt }, evidence, state, site) {
+  const { i, value, after, before, token } = site;
+  if (site.authorized || !TYPE_KEYWORDS.has(value) || !after || before === "." || before === "import") return;
+  const suffix = tokens[i + 2]?.value;
+  if (value === "type" && evidence.javascript && suffix !== "=" && suffix !== "<") return;
+  const privatePolicy = language === "rs" && value === "struct" && state.pending === "privateStruct";
+  const internal = language === "kt" && state.scopes.length === 0 && internalPolicyObject(tokens, i);
+  if (isContractType(contract.names, after, privatePolicy, internal)) {
+    rejectAt(token.line, "duplicate or handwritten contract type");
+  }
+  if (language === "kt" || language === "swift") state.pending = state.restricted ? "private" : "type";
+}
+
+/** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
+function rustApi({ path, tokens, contract }, { rust }, { scopes, parens }, { i, value, authorized, after }) {
+  if (authorized || value !== "pub") return false;
+  if (after === "use") {
+    // An unchanged re-export preserves the original declaration. Aliases
+    // introduce a second interface and require their own schema authority.
+    for (let j = i + 2; j < tokens.length; j++) {
+      const part = tokens[j]?.value;
+      if (part === ";") return false;
+      if (part === "as" || part === "pub") return true;
     }
-    if (rust && value === "pub" && !["(", "mod", "use"].includes(after)) {
-      if (!bindings.has(i) && !isAuthorized(i) && !isPrivateRustStructField(tokens, i, scopes, parens) &&
-          !contract.privateRustUnitStructs?.get(path)?.has(i)) {
-        rejectAt(line, "handwritten public API");
-      }
+    return true;
+  }
+  return after !== "(" && after !== "mod" && !rust?.bindings.has(i) &&
+    !isPrivateRustStructField(tokens, i, scopes, parens) && !contract.privateRustUnitStructs?.get(path)?.has(i);
+}
+
+/** @param {Source} source @param {number} index */
+function directReExport({ tokens, generatedModule }, index) {
+  let j = index + 1;
+  if (tokens[j]?.value === "type") j++;
+  if (tokens[j]?.value === "{") {
+    while (j < tokens.length && !["}", "as", "export", ";"].includes(tokens[j]?.value ?? "")) j++;
+    if (tokens[j]?.value !== "}") return false;
+  } else if (tokens[j]?.value !== "*") return false;
+  return tokens[j + 1]?.value === "from" && generatedModule(tokens[j + 2]?.literal);
+}
+
+/** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {number} i */
+function approvedExport(source, { nextFile, staticRoute }, state, i) {
+  const { path, tokens, contract } = source;
+  if (path === writerPath && contract.writerExport === i) return true;
+  if (state.scopes.length) return false;
+  return (nextFile && nextFrameworkExport(nextFile, staticRoute, tokens, i)) ||
+    privateHelperExport(tokens, i, contract.helpers.get(path), contract.operations) ||
+    privateCryptoHelperExport(tokens, i, contract.cryptoHelpers?.get(path), contract.operations) ||
+    (contract.scriptHelpers?.has(path) && privateScriptHelperExport(tokens, i));
+}
+
+/** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
+function javascriptApi(source, evidence, state, { i, token, before, after, value, authorized }) {
+  if (value === "export" && before !== "." && !authorized) {
+    return !approvedExport(source, evidence, state, i) && !directReExport(source, i);
+  }
+  if (value === "declare") return ["global", "module", "function", "class", "namespace"].includes(after ?? "");
+  return value === "exports" || (before === "[" && token.literal === "exports") ||
+    (value === "module" && after === "[") || (value === "public" && before !== "." && after !== ":");
+}
+
+/** @param {Scope} state @param {Site} site @param {Evidence} evidence */
+function kotlinApi(state, { i, value, after, authorized }, evidence) {
+  const local = state.scopes.includes("block") || state.scopes.includes("private");
+  if (value === "fun") state.pending = "block";
+  return !local && !state.restricted && !state.override && state.parens === 0 &&
+    !(value === "object" && after === ":") && !authorized && !evidence.kotlin?.has(i);
+}
+
+/** @param {Source} source @param {Scope} state @param {Site} site */
+function managedApi({ path, tokens, contract }, state, { value, i }) {
+  if (state.override || (value !== "public" && value !== "protected")) return false;
+  if (state.scopes.length) return true;
+  if (path === smokePath && contract.launcher && launcher(tokens, i, "codec")) return false;
+  return !(path === joseActivity && contract.joseFixture && launcher(tokens, i, "jose"));
+}
+
+/** @param {Tokens} tokens @param {number} start */
+function goExportedNames(tokens, start) {
+  for (let j = start; j < tokens.length; j += 2) {
+    if (/^\p{Lu}/u.test(tokens[j]?.value ?? "")) return true;
+    if (tokens[j + 1]?.value !== ",") break;
+  }
+  return false;
+}
+
+// A group can contain several specs separated by explicit or implicit
+// semicolons. Nested type members and initializer expressions are not specs.
+/** @param {Tokens} tokens @param {number} start */
+function goDeclarationGroup(tokens, start) {
+  let depth = 0;
+  let begins = true;
+  for (let j = start; j < tokens.length; j++) {
+    const token = tokens[j];
+    if (!token) break;
+    const { value, line } = token;
+    if (depth === 0) {
+      if (value === ")") return false;
+      const last = tokens[j - 1];
+      const newline = last && last.line < line && /(?:[\p{L}\p{N}_)\]}]|<literal>)$/u.test(last.value);
+      if ((begins || newline) && goExportedNames(tokens, j)) return true;
+      begins = value === ";";
     }
-    if (javascript && value === "export" && before !== "." && !isAuthorized(i) &&
-        !(nextFile && scopes.length === 0 && nextFrameworkExport(nextFile, staticRoute, tokens, i)) &&
-        !(path === writerPath && contract.writerExport === i) &&
-        !(scopes.length === 0 && privateHelperExport(tokens, i, contract.helpers.get(path), operations)) &&
-        !(scopes.length === 0 && privateCryptoHelperExport(tokens, i, contract.cryptoHelpers?.get(path), operations)) &&
-        !(scopes.length === 0 && contract.scriptHelpers?.has(path) && privateScriptHelperExport(tokens, i))) {
-      // A direct re-export of a generated module introduces no declaration.
-      let j = i + 1;
-      if (tokens[j]?.value === "type") j++;
-      if (tokens[j]?.value === "{") {
-        while (j < tokens.length && !["}", "as", "export", ";"].includes(tokens[j].value)) j++;
-        if (tokens[j]?.value !== "}") rejectAt(line, "handwritten public API");
-      } else if (tokens[j]?.value !== "*") rejectAt(line, "handwritten public API");
-      if (tokens[j + 1]?.value !== "from" || !generatedModule(tokens[j + 2]?.literal)) {
-        rejectAt(line, "handwritten public API");
-      }
+    if (["(", "[", "{"].includes(value)) depth++;
+    if ([")", "]", "}"].includes(value)) depth--;
+  }
+  return false;
+}
+
+/** @param {Tokens} tokens @param {Site} site */
+function goApi(tokens, { i, value, after }) {
+  if (!["func", "type", "var", "const"].includes(value)) return false;
+  if (after !== "(") return goExportedNames(tokens, i + 1);
+  if (value !== "func") return goDeclarationGroup(tokens, i + 2);
+  // An exported method can be reached through an interface even when the
+  // concrete receiver is private. Balance the receiver before reading its name.
+  let depth = 0;
+  for (let j = i + 1; j < tokens.length; j++) {
+    const part = tokens[j]?.value;
+    if (part === "(") depth++;
+    if (part === ")" && --depth === 0) {
+      return tokens[j + 2]?.value === "(" && /^\p{Lu}/u.test(tokens[j + 1]?.value ?? "");
     }
-    if (javascript && (value === "exports" || (before === "[" && token.literal === "exports") ||
-        (value === "module" && after === "[") ||
-        (value === "declare" && ["global", "module", "function", "class", "namespace"].includes(after)) ||
-        (value === "public" && before !== "." && after !== ":"))) {
-      rejectAt(line, "handwritten public API");
-    }
-    if (swift && !linkage.has(i) && !isAuthorized(i) && (["public", "_cdecl", "_silgen_name"].includes(value) ||
-        (["package", "open"].includes(value) && before !== "." && /^[a-zA-Z_]/u.test(after ?? "")))) {
-      rejectAt(line, "handwritten public API");
-    }
-    if ((language === "java" || language === "cs") && ["public", "protected"].includes(value) && !override &&
-        !(path === smokePath && contract.launcher && scopes.length === 0 && launcher(tokens, i, "codec")) &&
-        !(path === joseActivity && contract.joseFixture && scopes.length === 0 && launcher(tokens, i, "jose"))) {
-      rejectAt(line, "handwritten public API");
-    }
-    if (language === "go" && value === "func" && after && /^[A-Z]/u.test(after) && scopes.length === 0) {
-      rejectAt(line, "handwritten public API");
-    }
-    if (language === "py" && value === "def" && after && !after.startsWith("_") && scopes.length === 0) {
-      rejectAt(line, "handwritten public API");
-    }
-    // Kotlin declarations are public by default. Local variables and members
-    // confined to an internal implementation class have no external surface.
-    const kotlinDeclaration = kotlin &&
-      ["fun", "val", "var", "class", "interface", "typealias", "object", "constructor"].includes(value);
-    if (kotlinDeclaration) {
-      const local = scopes.includes("block") || scopes.includes("private");
-      if (!local && !restricted && !override && parens === 0 && !(value === "object" && after === ":") &&
-          !isAuthorized(i) && !kotlinAllowed?.has(i)) {
-        rejectAt(line, "handwritten public API");
-      }
-      if (value === "fun") pendingScope = "block";
-    }
-    if (["fn", "func", "fun", "function"].includes(value) && after &&
-        !primitives?.has(i) && !isAuthorized(i) && /^(?:to|from|parse|decode|encode|serialize|deserialize|build)_?json$/iu.test(after)) {
-      rejectAt(line, "handwritten JSON codec");
-    }
-    if (["fn", "func", "fun", "function"].includes(value) && after &&
-        !bindings?.has(i) && !isAuthorized(i) && operations.has(nameKey(after)) && !override && !scopes.length && !restricted &&
-        !(rust && hasRestrictedRustVisibility(tokens, i))) {
-      rejectAt(line, "parallel protobuf operation");
-    }
-    if (kotlinDeclaration) {
-      restricted = false;
-      override = false;
-    }
+    if (part === "{" || part === ";") break;
+  }
+  return false;
+}
+
+/** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
+function publicApi(source, evidence, state, site) {
+  if (evidence.javascript) return javascriptApi(source, evidence, state, site);
+  const { value, before, after } = site;
+  switch (source.language) {
+    case "rs": return rustApi(source, evidence, state, site);
+    case "java": case "cs": return managedApi(source, state, site);
+    case "kt": return KOTLIN_DECLARATIONS.has(value) && kotlinApi(state, site, evidence);
+    case "swift":
+      return !evidence.swift?.has(site.i) && !site.authorized &&
+        (["public", "_cdecl", "_silgen_name"].includes(value) ||
+          (["package", "open"].includes(value) && before !== "." && /^[a-zA-Z_]/u.test(after ?? "")));
+    case "go": return !state.scopes.length && goApi(source.tokens, site);
+    case "py": return value === "def" && after && !after.startsWith("_") && !state.scopes.length;
+    default: return false;
   }
 }
 
-export { checkSource };
+/** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
+function inspectOperation({ tokens, rejectAt, language, contract }, evidence, state, site) {
+  const { value, i, after, authorized, token } = site;
+  if (!FUNCTION_KEYWORDS.has(value) || !after || authorized) return;
+  if (!evidence.rust?.primitives?.has(i) &&
+      /^(?:to|from|parse|decode|encode|serialize|deserialize|build)_?json$/iu.test(after)) {
+    rejectAt(token.line, "handwritten JSON codec");
+  }
+  if (!evidence.rust?.bindings.has(i) && contract.operations.has(nameKey(after)) &&
+      !state.override && !state.scopes.length && !state.restricted &&
+      !(language === "rs" && hasRestrictedRustVisibility(tokens, i))) {
+    rejectAt(token.line, "parallel protobuf operation");
+  }
+}
+
+/** @param {string} path @param {Tokens} tokens @param {string} language @param {Contract} contract
+ * @param {Reject} rejectAt @param {(specifier?: string) => boolean} generatedModule
+ */
+export function checkSource(path, tokens, language, contract, rejectAt, generatedModule) {
+  const source = { path, tokens, language, contract, rejectAt, generatedModule };
+  checkRecordShapes(tokens, contract.shapes, rejectAt);
+  const evidence = declarationEvidence(source);
+  /** @type {Scope} */
+  const state = { scopes: [], parens: 0, restricted: false, override: false };
+  for (const [i, token] of tokens.entries()) {
+    const { value } = token;
+    const authorized = evidence.projected?.has(i) || evidence.capabilities.has(i) ||
+      (evidence.javascript && !state.scopes.length && value === "export" &&
+        privatePackageDeclaration(tokens, i, contract.packagePrivate.get(path)));
+    const site = { i, token, value, before: tokens[i - 1]?.value, after: tokens[i + 1]?.value, authorized };
+    inspectSerialization(source, evidence, site);
+    if (!advanceScope(source, state, site)) continue;
+    if (language === "rs" && !rustScope(tokens, state, site)) continue;
+    inspectType(source, evidence, state, site);
+    if (publicApi(source, evidence, state, site)) rejectAt(token.line, PUBLIC_API);
+    inspectOperation(source, evidence, state, site);
+    if (language === "kt" && KOTLIN_DECLARATIONS.has(value)) {
+      state.restricted = false;
+      state.override = false;
+    }
+  }
+}

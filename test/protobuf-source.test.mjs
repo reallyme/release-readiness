@@ -550,3 +550,25 @@ test("independent examples must belong to closed executable-only packages", () =
       ["examples/browser/run.test.mjs", ""], script],
   ]) assert.throws(() => check(sources), /handwritten/u);
 });
+
+test("Go exports include named and parameterized receivers and Unicode uppercase identifiers", () => {
+  for (const declaration of [
+    "func (r *internal) Execute() {}", "func (r *store[T]) Find() {}", "func Écrire() {}",
+    "type Result struct {}", "type Client = internal", "var Counter int", "const Limit = 10",
+    "var first, Second int", "type ( local int; Result string )", "const (first = 1\nSecond = 2)",
+    "var (first = nested(1, 2)\nSecond = 3)",
+  ]) assert.throws(() => check([["src/main.go", "package main\n" + declaration]]), /handwritten public API/u);
+  check([["src/main.go", `package main
+    type store[T any] struct {}
+    func (r *store[T]) find() {}
+    func local() { type Nested struct {} }
+    var callback func(input string) (string, error)
+    var read func() Result
+    var ( local = pkg.New(
+      ExportedArgument,
+    ); next = Result{} )
+    type ( entry struct {
+       ExportedField string
+    } )
+  `]]);
+});

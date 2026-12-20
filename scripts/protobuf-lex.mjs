@@ -343,7 +343,7 @@ function hasUnreboundTomllib(tokens) {
   return imported;
 }
 
-function checkJson(token, before, after, language, rejectAt, { tokens, index, unreboundTomllib = false } = {}) {
+function checkJson(token, before, after, language, rejectAt, { tokens, index, unreboundTomllib = false }) {
   const { value, literal, line } = token;
   if (literal !== undefined) {
     const decoded = literal.replace(/\\(?:u00(22|7[bBdD])|x(22|7[bBdD])|("))/gu,
