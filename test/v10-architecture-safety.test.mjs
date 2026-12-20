@@ -127,7 +127,7 @@ test("capability ownership catches competing direct and transitive Cargo and npm
       {
         capability: "cryptographic-primitives",
         dependency: "ring",
-        ownerBoundary: "crates/tls-adapter",
+        ownerBoundary: "some-helper",
         justification: "Required solely by rustls TLS transport until crypto provider hook lands.",
         expires: "2099-01-01",
       },

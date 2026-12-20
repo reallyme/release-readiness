@@ -24,7 +24,10 @@ export const DEFAULT_CAPABILITY_OWNERSHIP_REGISTRY = Object.freeze({
     owner: "reallyme-codec",
     // ProtoJSON runtime (reallyme-buffa) and PEM/DER crypto primitives (reallyme-crypto)
     // may transitively depend on base64 codecs without consumers introducing competing encodings.
-    allowedTransitiveOwners: Object.freeze(["reallyme-buffa", "reallyme-crypto"]),
+    allowedTransitiveOwners: Object.freeze({
+      base64: Object.freeze(["reallyme-buffa", "reallyme-crypto"]),
+      base64ct: Object.freeze(["reallyme-buffa", "reallyme-crypto"]),
+    }),
     competingCargoCrates: Object.freeze([
       "ciborium", "serde_cbor", "minicbor", "base64", "base64ct", "bs58", "multibase", "serde_jcs",
     ]),
@@ -60,17 +63,20 @@ const isPlainObject = (value) => value !== null && typeof value === "object" && 
 function buildResolveEdges(nodes) {
   const edges = new Map();
   for (const node of nodes) {
-    if (!isPlainObject(node) || typeof node.id !== "string") continue;
+    if (!isPlainObject(node) || typeof node.id !== "string" ||
+        !(Array.isArray(node.deps) || Array.isArray(node.dependencies))) invalidGraph();
     const deps = [];
     if (Array.isArray(node.deps) && node.deps.length > 0) {
       for (const dep of node.deps) {
+        if (typeof dep?.pkg !== "string") invalidGraph();
         const kinds = Array.isArray(dep.dep_kinds) ? dep.dep_kinds : [];
         const allDev = kinds.length > 0 && kinds.every((entry) => entry.kind === "dev");
-        if (!allDev && typeof dep.pkg === "string") deps.push(dep.pkg);
+        if (!allDev) deps.push(dep.pkg);
       }
     } else if (Array.isArray(node.dependencies)) {
       for (const depId of node.dependencies) {
-        if (typeof depId === "string") deps.push(depId);
+        if (typeof depId !== "string") invalidGraph();
+        deps.push(depId);
       }
     }
     edges.set(node.id, deps);
@@ -78,98 +84,110 @@ function buildResolveEdges(nodes) {
   return edges;
 }
 
-function buildFallbackEdges(packages) {
-  const byName = new Map();
-  for (const pkg of packages) {
-    if (isPlainObject(pkg) && typeof pkg.name === "string") byName.set(pkg.name, pkg.id);
-  }
-  const edges = new Map();
-  for (const pkg of packages) {
-    if (!isPlainObject(pkg) || typeof pkg.id !== "string") continue;
-    const deps = [];
-    for (const dep of pkg.dependencies ?? []) {
-      if (dep.kind === "dev") continue;
-      deps.push(byName.get(dep.name) ?? `external:${dep.name}`);
-    }
-    edges.set(pkg.id, deps);
-  }
-  return edges;
+function invalidGraph() {
+  throw new PolicyError(POLICY_ERROR_CODES.INVALID_GRAPH_INPUT, "expected a complete resolved dependency graph");
 }
 
-function bfsReachableCrates(workspaceIds, byId, edges) {
+function cargoGraph(metadata) {
+  if (!Array.isArray(metadata?.packages) || !Array.isArray(metadata.resolve?.nodes) ||
+      !Array.isArray(metadata.workspace_members) || !metadata.workspace_members.length) invalidGraph();
+  const packages = new Map();
+  for (const pkg of metadata.packages) {
+    if (!pkg?.id || !pkg.name || packages.has(pkg.id)) invalidGraph();
+    packages.set(pkg.id, pkg);
+  }
+  const edges = buildResolveEdges(metadata.resolve.nodes);
+  if (edges.size !== metadata.resolve.nodes.length ||
+      metadata.workspace_members.some(id => !edges.has(id))) invalidGraph();
+  for (const [id, deps] of edges) {
+    if (!packages.has(id) || deps.some(dep => !edges.has(dep))) invalidGraph();
+  }
+  return { roots: metadata.workspace_members, packages, edges };
+}
+
+// Prune authorized routes before recording visits. A second route to the same
+// package through an unrelated adapter must still be examined. Check every
+// incoming edge before deduplication so an exception stays local to its parent.
+function reachableCrates({ roots, packages, edges }, owns = () => false, approved = () => false) {
   const reachable = new Map();
-  for (const rootId of workspaceIds) {
-    const rootPkg = byId.get(rootId);
-    if (!rootPkg) continue;
-    const queue = [[rootId, [rootPkg.name]]];
-    const seen = new Set([rootId]);
-    while (queue.length > 0) {
-      const [current, chain] = queue.shift();
-      for (const depId of edges.get(current) ?? []) {
-        const depName = byId.get(depId)?.name ?? depId.replace(/^external:/u, "");
-        const nextChain = [...chain, depName];
-        if (!reachable.has(depName)) reachable.set(depName, nextChain);
-        if (!seen.has(depId)) {
-          seen.add(depId);
-          queue.push([depId, nextChain]);
-        }
-      }
+  const queue = [];
+  const seen = new Set();
+  for (const id of roots) {
+    if (owns(packages.get(id))) continue;
+    seen.add(id);
+    queue.push([id, [packages.get(id).name]]);
+  }
+  for (const [id, chain] of queue) {
+    for (const next of edges.get(id)) {
+      const pkg = packages.get(next);
+      if (owns(pkg) || approved(pkg.name, packages.get(id).name)) continue;
+      const path = [...chain, pkg.name];
+      if (!reachable.has(pkg.name)) reachable.set(pkg.name, path);
+      if (seen.has(next)) continue;
+      seen.add(next);
+      queue.push([next, path]);
     }
   }
   return reachable;
 }
 
 export function extractCargoDependencyClosure(metadata) {
-  if (!isPlainObject(metadata) || !Array.isArray(metadata.packages)) {
-    throw new PolicyError(
-      POLICY_ERROR_CODES.INVALID_GRAPH_INPUT,
-      "cargo metadata must include a packages array",
-    );
-  }
-  const byId = new Map();
-  for (const pkg of metadata.packages) {
-    if (isPlainObject(pkg) && typeof pkg.id === "string" && typeof pkg.name === "string") {
-      byId.set(pkg.id, pkg);
-    }
-  }
-  const workspaceIds = Array.isArray(metadata.workspace_members) ? metadata.workspace_members : [...byId.keys()];
-  const edges = isPlainObject(metadata.resolve) && Array.isArray(metadata.resolve.nodes)
-    ? buildResolveEdges(metadata.resolve.nodes)
-    : buildFallbackEdges(metadata.packages);
-  return bfsReachableCrates(workspaceIds, byId, edges);
+  return reachableCrates(cargoGraph(metadata));
 }
 
 export function extractNpmDependencyClosure({ packageJson = null, packageLockJson = null }) {
   const reachable = new Map();
-  if (isPlainObject(packageJson)) {
-    for (const depName of Object.keys(packageJson.dependencies ?? {})) {
-      reachable.set(depName, [packageJson.name ?? "root", depName]);
+  const root = packageJson?.name ?? packageLockJson?.name ?? "root";
+  for (const group of ["dependencies", "optionalDependencies", "peerDependencies"]) {
+    for (const [alias, spec] of Object.entries(packageJson?.[group] ?? {})) {
+      const name = /^npm:((?:@[^/]+\/)?[^@]+)/u.exec(spec)?.[1] ?? alias;
+      reachable.set(name, [root, name]);
     }
   }
-  if (isPlainObject(packageLockJson) && isPlainObject(packageLockJson.packages)) {
-    for (const [pkgPath, entry] of Object.entries(packageLockJson.packages)) {
-      if (!pkgPath || entry?.dev === true) continue;
-      const match = /(?:^|\/)node_modules\/((?:@[^/]+\/)?[^/]+)$/u.exec(pkgPath);
-      if (match !== null && !reachable.has(match[1])) {
-        reachable.set(match[1], [packageLockJson.name ?? "root", pkgPath]);
-      }
-    }
+  if (packageLockJson && !isPlainObject(packageLockJson.packages)) invalidGraph();
+  for (const [path, pkg] of Object.entries(packageLockJson?.packages ?? {})) {
+    if (!path || pkg?.dev === true) continue;
+    const name = pkg?.name ?? /(?:^|\/)node_modules\/((?:@[^/]+\/)?[^/]+)$/u.exec(path)?.[1];
+    // Flattening can move a transitive package to the root. Its install
+    // directory is not evidence that an authorized owner introduced it.
+    if (name && !reachable.has(name)) reachable.set(name, [root, path, name]);
   }
   return reachable;
 }
 
-function isApprovedBoundary(approvedBoundaries, capability, dependencyName, todayIso) {
-  for (const boundary of approvedBoundaries) {
-    if (boundary.capability !== capability || boundary.dependency !== dependencyName) continue;
-    if (typeof boundary.justification !== "string" || boundary.justification.trim().length < 20) continue;
-    if (typeof boundary.ownerBoundary !== "string" || boundary.ownerBoundary.length === 0) continue;
-    if (boundary.expires !== undefined) {
-      if (typeof boundary.expires !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(boundary.expires)) continue;
-      if (boundary.expires < todayIso) continue;
+function validDate(value) {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/u.test(value) &&
+    Number.isFinite(Date.parse(value)) && new Date(value).toISOString().startsWith(value);
+}
+
+function isApprovedBoundary(boundaries, capability, dependency, parent, today) {
+  return boundaries.some(entry => entry?.capability === capability &&
+    entry.dependency === dependency && parent === entry.ownerBoundary &&
+    typeof entry.justification === "string" && entry.justification.trim().length >= 20 &&
+    validDate(today) && validDate(entry.expires) && entry.expires >= today);
+}
+
+function matchesOwner(pkg, owner) {
+  const repository = "https://github.com/reallyme/" + owner.replace(/^reallyme-/u, "");
+  if (pkg.repository && pkg.repository.replace(/\.git$/u, "") !== repository) return false;
+  return pkg.name === owner || (pkg.name.startsWith(owner + "-") && pkg.repository === repository);
+}
+
+function competingCargoPaths(graph, spec, approved) {
+  if (!graph) return new Map();
+  const results = new Map();
+  const closures = new Map();
+  for (const name of spec.competingCargoCrates ?? []) {
+    const owners = [spec.owner, ...(spec.allowedTransitiveOwners?.[name] ?? [])];
+    const key = owners.join(",");
+    if (!closures.has(key)) {
+      const owns = pkg => owners.some(owner => matchesOwner(pkg, owner));
+      closures.set(key, reachableCrates(graph, owns, approved));
     }
-    return true;
+    const chain = closures.get(key).get(name);
+    if (chain) results.set(name, chain);
   }
-  return false;
+  return results;
 }
 
 export function verifyCapabilityOwnership({
@@ -194,32 +212,32 @@ export function verifyCapabilityOwnership({
     diagnostics.push(entry);
     collector?.add(entry);
   };
-  const cargoClosure = cargoMetadata !== null ? extractCargoDependencyClosure(cargoMetadata) : new Map();
-  const npmClosure = (npmPackageJson !== null || npmPackageLockJson !== null)
-    ? extractNpmDependencyClosure({ packageJson: npmPackageJson, packageLockJson: npmPackageLockJson })
-    : new Map();
+  const graph = cargoMetadata === null ? null : cargoGraph(cargoMetadata);
+  const npmClosure = extractNpmDependencyClosure({ packageJson: npmPackageJson, packageLockJson: npmPackageLockJson });
+  if (!graph && !npmPackageJson && !npmPackageLockJson) invalidGraph();
 
-  const isThroughAuthorizedOwner = (chain, owners) =>
-    chain.slice(0, -1).some((node) => owners.some((owner) => node === owner || node.startsWith(`${owner}-`)));
-
-  for (const [capability, spec] of Object.entries(registry)) {
-    if (owned.has(capability)) continue;
-    const cargoOwners = [spec.owner, ...(spec.allowedTransitiveOwners ?? [])];
-    for (const crateName of spec.competingCargoCrates ?? []) {
-      const chain = cargoClosure.get(crateName);
-      if (chain === undefined || isThroughAuthorizedOwner(chain, cargoOwners)) continue;
-      if (isApprovedBoundary(approvedBoundaries, capability, crateName, todayIso)) continue;
+  // Extensions may register new capabilities, never remove a built-in owner.
+  const capabilities = { ...registry, ...DEFAULT_CAPABILITY_OWNERSHIP_REGISTRY };
+  for (const capability of owned) {
+    if (!Object.hasOwn(capabilities, capability)) invalidGraph();
+  }
+  for (const [capability, spec] of Object.entries(capabilities)) {
+    const approved = (name, parent) => isApprovedBoundary(approvedBoundaries, capability, name, parent, todayIso);
+    const npmOwner = "@reallyme/" + spec.owner.replace(/^reallyme-/u, "");
+    if (owned.has(capability) && npmPackageJson?.name !== npmOwner &&
+        !graph?.roots.some(id => matchesOwner(graph.packages.get(id), spec.owner))) {
+      report({ symbol: capability, message: "declared ownership is inconsistent with package identity" });
+    }
+    for (const [crateName, chain] of competingCargoPaths(graph, spec, approved)) {
       report({
         symbol: crateName,
         authoritativeSource: spec.owner,
         message: `Cargo dependency graph introduces competing ${capability} crate ${crateName} (${chain.join(" -> ")}); delegate to authoritative owner ${spec.owner}`,
       });
     }
-    const npmOwners = cargoOwners.map((owner) => `@reallyme/${owner.replace(/^reallyme-/u, "")}`);
     for (const pkgName of spec.competingNpmPackages ?? []) {
       const chain = npmClosure.get(pkgName);
-      if (chain === undefined || isThroughAuthorizedOwner(chain, npmOwners)) continue;
-      if (isApprovedBoundary(approvedBoundaries, capability, pkgName, todayIso)) continue;
+      if (!chain || chain[0] === npmOwner || approved(pkgName, chain.at(-2))) continue;
       report({
         symbol: pkgName,
         authoritativeSource: spec.owner,
