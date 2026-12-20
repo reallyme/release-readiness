@@ -417,3 +417,42 @@ test("Rust aliases preserve the original declaration and enum globs expose the v
   });
   assert.deepEqual(result.diagnostics.map(d => d.symbol), ["State"]);
 });
+
+test("rustdoc resolves re-exports only through the checked owner and canonical public declaration", () => {
+  const compiler = { target: { triple: "aarch64-apple-darwin" }, format_version: 61, includes_private: false };
+  const path = ["owner", "internal", "Value"];
+  const client = {
+    ...compiler, root: 0,
+    index: {
+      0: { name: "client", inner: { module: { items: [1] } } },
+      1: { visibility: "public", span: { filename: "client.rs" }, inner: { use: { name: "Value", id: 42 } } },
+    },
+    external_crates: { 4: { name: "owner" } },
+    paths: { 42: { crate_id: 4, path, kind: "struct" } },
+  };
+  const owner = {
+    ...compiler, root: 0,
+    index: {
+      0: { name: "owner", inner: { module: { items: [2] } } },
+      2: { visibility: "public", inner: { use: { name: "Value", id: 3 } } },
+      3: { name: "Value", visibility: "public", span: { filename: "owner.rs" }, inner: { struct: { kind: "unit" } } },
+    },
+    paths: { 3: { crate_id: 0, path, kind: "struct" } },
+  };
+  const inspect = (inventories, generated = ["owner.rs", "client.rs"]) => verifySemanticContracts({
+    protoContract: extractProtoDescriptorContract({ file: [{ name: "types.proto" }] }),
+    rustApis: inventories.map(extractRustdocPublicApi), generatedFiles: new Set(generated),
+  });
+  assert.equal(inspect([client, owner]).ok, true);
+  assert.deepEqual(inspect([client, owner], ["client.rs"]).diagnostics.map(d => d.file), ["owner.rs"]);
+  for (const inventories of [
+    [client], [client, owner, structuredClone(owner)], [client, { ...owner, includes_private: true }],
+    [client, { ...owner, target: { triple: "wasm32-unknown-unknown" } }],
+    [client, { ...owner, format_version: 57 }],
+    [client, { ...owner, paths: { 3: { crate_id: 0, path: ["owner", "Value"], kind: "struct" } } }],
+    [client, { ...owner, paths: { 3: { crate_id: 0, path, kind: "enum" } } }],
+    [{ ...client, external_crates: { 4: { name: "owner" }, 5: { name: "owner" } } }, owner],
+  ]) assert.equal(inspect(inventories).diagnostics[0].rule, "EVIDENCE-002");
+  client.index[1].inner.use.name = "Alias";
+  assert.deepEqual(inspect([client, owner]).diagnostics.map(d => [d.rule, d.symbol]), [["CONTRACT-002", "Alias"]]);
+});

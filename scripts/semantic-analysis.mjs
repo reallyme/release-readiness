@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { resolveRustdocReexports } from "./rustdoc-api.mjs";
 import { checkedDescriptorSet } from "./descriptor-set.mjs";
 export { compileProtoDescriptorSet } from "./descriptor-set.mjs";
 import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
@@ -264,6 +265,7 @@ export function verifySemanticContracts({
     }
   };
 
+  const rustOrigins = resolveRustdocReexports(rustApis);
   for (const [lang, apis] of [
     ["Rust", rustApis],
     ["TypeScript", typescriptApis],
@@ -271,7 +273,16 @@ export function verifySemanticContracts({
     ["Kotlin", kotlinApis],
   ]) {
     for (const api of apis) {
-      for (const sym of api.symbols) checkSymbol(lang, sym);
+      for (const sym of api.symbols) {
+        const originalName = rustOrigins.get(sym);
+        if (!originalName) {
+          checkSymbol(lang, sym);
+        } else if (originalName !== sym.name) {
+          // The defining inventory is checked separately. A different
+          // exported name introduces a public alias of its own.
+          checkSymbol(lang, { ...sym, originalName, unresolvedExternal: false });
+        }
+      }
     }
   }
   return { ok: diagnostics.length === 0, diagnostics };

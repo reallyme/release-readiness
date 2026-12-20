@@ -134,7 +134,7 @@ function followBinding(work, index, paths, item, binding, crateId) {
     if (binding.is_glob) invalid();
     return {
       name: identifier(binding.name), kind: identifier(path.kind), ...location(item),
-      reexport: true, unresolvedExternal: true,
+      reexport: true, unresolvedExternal: true, origin: canonicalPath(path), externalCrate: path.crate_id,
     };
   }
   const { kind, body } = declaration(index, id);
@@ -216,5 +216,82 @@ export function extractRustdocPublicApi(input) {
       fields: kind === "struct" ? publicFields(index, body) : [],
     });
   }
-  return { crateName, symbols };
+  return { crateName, symbols, linkage: indexPublicPaths(input, crateId, crateName, expanded) };
+}
+
+// A rustdoc item id is meaningful only within one invocation. Across
+// crates the compiler provides the original path, including private modules
+// whose public types are exposed under a different name at the crate root.
+/** @param {NodeRecord} path */
+function canonicalPath(path) {
+  if (!Array.isArray(path.path) || !path.path.length) return null;
+  const parts = path.path.map(identifier);
+  if (parts.some(part => part.includes("::"))) return null;
+  return { crate: identifier(parts[0]), name: identifier(parts.at(-1)), qualified: parts.join("::") };
+}
+
+/** @param {unknown} crates */
+function uniqueOwners(crates) {
+  /** @type {Map<string, string | null>} */
+  const owners = new Map();
+  if (!record(crates)) return owners;
+  for (const [id, meta] of Object.entries(crates)) {
+    if (!record(meta)) invalid();
+    const name = identifier(meta.name);
+    owners.set(name, owners.has(name) ? null : id);
+  }
+  return owners;
+}
+
+/** @param {NodeRecord} input @param {number} crateId @param {string} crateName
+ * @param {ReadonlySet<string>} reachable
+ */
+function indexPublicPaths(input, crateId, crateName, reachable) {
+  const format = input.format_version;
+  if (typeof format !== "number" || !Number.isSafeInteger(format) || format < 1 ||
+      !record(input.index) || !record(input.paths) || !record(input.target) ||
+      typeof input.target.triple !== "string" || !input.target.triple || input.includes_private !== false) return null;
+  /** @type {Map<string, string | null>} */
+  const declarations = new Map();
+  for (const id of reachable) {
+    const path = input.paths[id];
+    if (!record(path) || path.crate_id !== crateId) continue;
+    const { item, kind } = declaration(input.index, id);
+    const origin = canonicalPath(path);
+    if (!origin || origin.crate !== crateName || origin.name !== item.name || path.kind !== kind) continue;
+    const key = kind + "#" + origin.qualified;
+    declarations.set(key, declarations.has(key) ? null : origin.name);
+  }
+  return { declarations, owners: uniqueOwners(input.external_crates), format, target: input.target.triple };
+}
+
+/** @typedef {ReturnType<typeof extractRustdocPublicApi>} RustApi */
+
+/**
+ * The owner inventory must participate in the same policy check. A match
+ * identifies the defining item. Its caller still checks that declaration
+ * and any aliases. Two versions of a crate cannot be guessed apart.
+ * @param {ReadonlyArray<RustApi>} inventories
+ */
+export function resolveRustdocReexports(inventories) {
+  /** @type {Map<string, RustApi["linkage"]>} */
+  const owners = new Map();
+  for (const api of inventories) {
+    owners.set(api.crateName, owners.has(api.crateName) ? null : api.linkage);
+  }
+  /** @type {Map<object, string>} */
+  const resolved = new Map();
+  for (const { linkage, symbols } of inventories) {
+    if (!linkage) continue;
+    for (const symbol of symbols) {
+      if (!("origin" in symbol) || !symbol.origin?.crate) continue;
+      const { crate, qualified } = symbol.origin;
+      const owner = owners.get(crate);
+      if (!owner || owner === linkage || owner.target !== linkage.target || owner.format !== linkage.format) continue;
+      if (linkage.owners.get(crate) !== String(symbol.externalCrate)) continue;
+      const declaration = owner.declarations.get(symbol.kind + "#" + qualified);
+      if (declaration) resolved.set(symbol, declaration);
+    }
+  }
+  return resolved;
 }
