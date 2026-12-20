@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -53,4 +53,35 @@ test("the offline npm artifact loads in an independent consumer and runs the sou
   const cli = join(installation, manifest.bin["reallyme-release-readiness"]);
   const report = run(process.execPath, [cli, "--check-protobuf-sources", "--stage=ci", "--format=json"]);
   assert.match(report, /"errors": 0\b/u);
+
+  // The bundled checker must only classify helpers as private when the
+  // compiler can establish both the source and distribution export surfaces.
+  const consumer = join(scratch, "sdk");
+  mkdirSync(join(consumer, "src"), { recursive: true });
+  mkdirSync(join(consumer, "dist"), { recursive: true });
+  for (const [name, contents] of [
+    ["package.json", JSON.stringify({
+      type: "module", files: ["dist"],
+      exports: { ".": { types: "./dist/index.d.ts", import: "./dist/index.js" } },
+    })],
+    ["sdk.proto", 'syntax = "proto3"; message Request {}'],
+    ["src/index.ts", "export const publicCall = 1;"],
+    ["src/helpers.ts", "export const internal = 1;"],
+    ["dist/index.js", "export const publicCall = 1;"],
+    ["dist/index.d.ts", "export declare const publicCall: number;"],
+    ["dist/helpers.js", "export const internal = 1;"],
+    ["dist/helpers.d.ts", "export declare const internal: number;"],
+  ]) writeFileSync(join(consumer, name), contents);
+  run("git", ["init", "-q"], consumer);
+  run("git", ["add", "--", "src", "package.json", "sdk.proto"], consumer);
+  const checkConsumer = () => {
+    const result = spawnSync(process.execPath, [cli, "--check-protobuf-sources", "--stage=ci", "--format=json"], {
+      cwd: consumer, encoding: "utf8", timeout: 60_000,
+    });
+    assert.equal(result.status, 1, result.stderr);
+    return new Set(JSON.parse(result.stdout).diagnostics.map(item => item.file));
+  };
+  assert.deepEqual(checkConsumer(), new Set(["src/helpers.ts", "src/index.ts"]));
+  symlinkSync(join(root, "node_modules", "typescript"), join(scratch, "node_modules", "typescript"), "junction");
+  assert.deepEqual(checkConsumer(), new Set(["src/index.ts"]));
 });

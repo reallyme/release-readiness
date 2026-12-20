@@ -13,7 +13,7 @@ function invalidInventory(message = "TypeScript inventory requires a resolvable,
 
 /** @returns {typeof import("typescript")} */
 function compiler() {
-  // Consumers running only the source gate do not need a compiler installed.
+  // Load the pinned compiler only when a check requires semantic inventory.
   try {
     const require = createRequire(import.meta.url);
     if (require("typescript/package.json").version !== "6.0.3") return invalidInventory();
