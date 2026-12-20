@@ -7,9 +7,8 @@ import { posix } from "node:path";
 import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
 
 /** @returns {never} */
-function invalidInventory() {
-  throw new PolicyError(POLICY_ERROR_CODES.INVALID_COMPILER_INVENTORY,
-    "TypeScript inventory requires a resolvable, closed package surface and the pinned compiler");
+function invalidInventory(message = "TypeScript inventory requires a resolvable, closed package surface and the pinned compiler") {
+  throw new PolicyError(POLICY_ERROR_CODES.INVALID_COMPILER_INVENTORY, message);
 }
 
 /** @returns {typeof import("typescript")} */
@@ -81,16 +80,21 @@ function entrypoints(manifest) {
 function packageHost(ts, readText, packageDir, tracked, runtime) {
   /** @type {Map<string, string | undefined>} */
   const sources = new Map();
+  let totalBytes = 0;
   /** @param {string} file */
   function read(file) {
     const path = posix.normalize(file);
     if (!path.startsWith("/pkg/") || (runtime && /\.[cm]?tsx?$/u.test(path))) return undefined;
+    if (path.split("/").includes("node_modules")) return undefined;
     if (sources.has(path)) return sources.get(path);
     const relative = posix.join(packageDir, path.slice(5));
     if (tracked && !tracked.has(relative)) return undefined;
     const text = readText(relative);
-    if (text !== undefined && (typeof text !== "string" || Buffer.byteLength(text) > 8 * 1024 * 1024)) {
-      invalidInventory();
+    if (text !== undefined) {
+      if (typeof text !== "string") invalidInventory();
+      const bytes = Buffer.byteLength(text);
+      totalBytes += bytes;
+      if (bytes > 8 * 1024 * 1024 || totalBytes > 64 * 1024 * 1024) invalidInventory();
     }
     sources.set(path, text);
     return text;
@@ -150,7 +154,9 @@ function publishedSymbols(ts, roots, host, packageDir) {
   for (const source of program.getSourceFiles()) {
     for (const statement of source.statements) {
       if (!ts.isExportDeclaration(statement) || !statement.moduleSpecifier) continue;
-      if (!checker.getSymbolAtLocation(statement.moduleSpecifier)) invalidInventory();
+      if (!checker.getSymbolAtLocation(statement.moduleSpecifier)) {
+        invalidInventory("TypeScript package contains a re-export outside the verified module inventory");
+      }
     }
   }
   for (const root of roots) {
@@ -165,15 +171,44 @@ function publishedSymbols(ts, roots, host, packageDir) {
       const declaration = target.declarations?.[0];
       if (!declaration) invalidInventory();
       const origin = declaration.getSourceFile();
+      // Merging an authored declaration into a generated one must not
+      // inherit the first file's provenance for the whole symbol.
+      if (target.declarations?.some(part => part.getSourceFile() !== origin)) {
+        invalidInventory("TypeScript public declaration spans multiple source files");
+      }
       symbols.push({
         name: item.getName(), kind: ts.SyntaxKind[declaration.kind],
         file: posix.join(packageDir, origin.fileName.slice(5)),
         line: origin.getLineAndCharacterOfPosition(declaration.getStart()).line + 1,
         reexport: source !== origin, originalName: target.getName(),
+        fields: publicDataFields(ts, checker, target),
       });
     }
   }
   return symbols;
+}
+
+/**
+ * Type aliases and inherited properties can expose the same contract under
+ * unrelated names. Use the compiler's resolved type, excluding behavior and
+ * private state from the shape compared with descriptor fields.
+ * @param {typeof import("typescript")} ts
+ * @param {import("typescript").TypeChecker} checker
+ * @param {import("typescript").Symbol} symbol
+ */
+function publicDataFields(ts, checker, symbol) {
+  if (!(symbol.flags & (ts.SymbolFlags.Interface | ts.SymbolFlags.TypeAlias | ts.SymbolFlags.Class))) return [];
+  const type = checker.getDeclaredTypeOfSymbol(symbol);
+  const fields = [];
+  for (const property of checker.getPropertiesOfType(type)) {
+    if (!(property.flags & ts.SymbolFlags.Property)) continue;
+    const member = property.valueDeclaration ?? property.declarations?.[0];
+    if (!member || (ts.isPropertyDeclaration(member) && ts.isPrivateIdentifier(member.name))) continue;
+    const access = ts.getCombinedModifierFlags(member);
+    if (access & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected)) continue;
+    fields.push(property.getName());
+  }
+  return fields;
 }
 
 /**

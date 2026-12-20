@@ -4,6 +4,9 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createTempRepo, initGit, runCoreSnippet } from "./core-improvement-fixtures.mjs";
 import { verifyArchitectureCapabilities } from "../scripts/architecture-capabilities.mjs";
 import { detectDependencyCycles } from "../scripts/architecture-graph.mjs";
 import { extractProtoPrimitiveAnnotations, verifyNativePrimitiveMappings } from "../scripts/contract-primitives.mjs";
@@ -127,4 +130,62 @@ test("guarded storage cannot borrow another type's wiping or serialization denia
   });
   assert.equal(result.diagnostics.length, 3);
   assert.equal(result.verifiedCapabilities.guardedStorage.size, 0);
+});
+
+test("TypeScript shape matching resolves inherited properties before allowing a platform binding", () => {
+  const api = extractTypeScriptPublishedApi({
+    packageJson: { types: "./api.d.ts" },
+    readText: path => path === "api.d.ts" ? `
+      interface Parent { issuerId: string; }
+      export interface RecordFields extends Parent { readonly status: number; verify(): boolean; }
+      export type LocalResult = RecordFields;
+      export declare class Handle {
+        private cache;
+        protected source: string;
+        readonly token: string;
+      }
+    ` : undefined,
+  });
+  assert.deepEqual(api.symbols.find(s => s.name === "Handle").fields, ["token"]);
+  const protoContract = extractProtoDescriptorContract({ file: [{
+    name: "credential.proto",
+    messageType: [{ name: "Credential", field: [{ name: "issuer_id" }, { name: "status" }] }],
+  }] });
+  const result = verifySemanticContracts({
+    protoContract, typescriptApis: [api],
+    approvedPlatformSymbols: new Set(api.symbols.map(s => ["TypeScript", s.file, s.kind, s.name].join("#"))),
+  });
+  assert.deepEqual(result.diagnostics.map(d => [d.rule, d.symbol]), [
+    ["CONTRACT-001", "RecordFields"], ["CONTRACT-001", "LocalResult"],
+  ]);
+});
+
+test("published modules stay within the package even when build outputs are ignored", t => {
+  const root = createTempRepo(t);
+  const dir = join(root, "sdk");
+  mkdirSync(dir);
+  writeFileSync(join(dir, "package.json"), '{"files":["dist"],"main":"./dist/index.js"}');
+  writeFileSync(join(dir, ".gitignore"), "/dist/\n");
+  initGit(root);
+  const module = join(dir, "dist/index.js");
+  mkdirSync(join(dir, "dist"));
+  writeFileSync(module, "export function init() {}");
+  const check = (packageDir = "sdk") => runCoreSnippet(root, `
+    context.assertSemanticContractPolicy({
+      descriptorSet: { file: [{ name: "sample.proto" }] },
+      typescriptPackages: [{ packageJsonPath: "sdk/package.json", packageDir: "${packageDir}" }],
+      approvedPlatformSymbols: ["TypeScript#sdk/dist/index.js#FunctionDeclaration#init"],
+    });
+  `, { requireTrackedFiles: true });
+  const ok = check();
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(check("other").stderr, /directory must match/u);
+  writeFileSync(module, "export function init() {} export function extra() {}");
+  assert.match(check().stderr, /CONTRACT-002/u);
+  writeFileSync(join(dir, "local.js"), "export function init() {}");
+  writeFileSync(module, 'export { init } from "../local.js";');
+  assert.match(check().stderr, /outside the verified module inventory/u);
+  symlinkSync(join(dir, "local.js"), join(dir, "dist/linked.js"));
+  writeFileSync(module, 'export { init } from "./linked.js";');
+  assert.match(check().stderr, /symbolic links/u);
 });

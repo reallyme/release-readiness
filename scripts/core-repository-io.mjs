@@ -236,6 +236,35 @@ export function createRepositoryIo({
     return readFileSync(assertRegularFile(path), "utf8");
   };
 
+  // A package may publish ignored build output. Only probe literal paths
+  // covered by its tracked manifest. This reader never adds those files to
+  // the tracked inventory or grants them generated-source provenance.
+  const readPackageModule = (path, packageDir, files) => {
+    const base = packageDir === "." ? "" : packageDir + "/";
+    if (!path.startsWith(base)) return undefined;
+    const local = path.slice(base.length);
+    if (!/\.(?:[cm]?[jt]sx?|json)$/u.test(local) || /[\\:\x00-\x1f]/u.test(path) ||
+        path.split("/").some(part => !part || part.startsWith(".") || part === "node_modules")) return undefined;
+    if (!loadTrackedFiles().has(path)) {
+      if (!Array.isArray(files) || !files.some(entry => {
+        if (typeof entry !== "string") return false;
+        const prefix = entry.replace(/^\.\//u, "").replace(/\/$/u, "");
+        return prefix && (local === prefix || local.startsWith(prefix + "/"));
+      })) return undefined;
+    }
+    let current = root;
+    let status;
+    for (const segment of path.split("/")) {
+      current = resolve(current, segment);
+      status = lstatSync(current, { throwIfNoEntry: false });
+      if (!status) return undefined;
+      if (status.isSymbolicLink()) fail("published module paths cannot traverse symbolic links");
+    }
+    if (!status?.isFile()) return undefined;
+    if (status.nlink !== 1 || status.size > 8 * 1024 * 1024) fail("invalid published module file");
+    return readFileSync(assertRegularFile(path), "utf8");
+  };
+
   const readJson = (path) => {
     try {
       return JSON.parse(readText(path));
@@ -315,6 +344,7 @@ export function createRepositoryIo({
     assertRegularFile,
     assertPathsAbsent,
     readJson,
+    readPackageModule,
     reportPolicy,
   };
 }

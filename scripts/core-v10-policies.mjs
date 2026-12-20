@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { readFileSync } from "node:fs";
+import { posix } from "node:path";
 import { verifyArchitectureCapabilities } from "./architecture-capabilities.mjs";
 import { buildCargoDependencyGraph, verifyArchitectureGraph } from "./architecture-graph.mjs";
 import { verifyCapabilityOwnership } from "./capability-ownership.mjs";
@@ -38,6 +39,7 @@ export function createV10Policies({
   readJson,
   loadTrackedFiles,
   readCargoMetadata,
+  readPackageModule,
   reportPolicy,
 }) {
   const diagnosticCollector = createDiagnosticCollector({ version: releaseReadinessVersion });
@@ -98,6 +100,24 @@ export function createV10Policies({
     return result;
   };
 
+  const inspectTypeScriptPackage = (spec) => {
+    assertPolicyObject("TypeScript package", spec, ["packageJsonPath", "packageDir"]);
+    const { packageJsonPath } = spec;
+    const tracked = loadTrackedFiles();
+    if (!tracked.has(packageJsonPath) || posix.basename(packageJsonPath) !== "package.json") {
+      fail("TypeScript package must identify a tracked package.json");
+    }
+    const packageDir = posix.dirname(packageJsonPath);
+    if (spec.packageDir !== undefined && spec.packageDir !== packageDir) {
+      fail("TypeScript package directory must match its manifest");
+    }
+    const packageJson = readJson(packageJsonPath);
+    return extractTypeScriptPublishedApi({
+      packageJson, packageDir,
+      readText: path => readPackageModule(path, packageDir, packageJson.files),
+    });
+  };
+
   const assertSemanticContractPolicy = (policy = {}) => {
     assertPolicyObject("semantic contract", policy, [
       "descriptorSet", "descriptorSetPath", "compileWithBuf", "bufTarget",
@@ -122,9 +142,7 @@ export function createV10Policies({
       fail("[PROVENANCE-005] semantic generated files must have clean rebuild evidence");
     }
     const rustApis = (policy.rustdocPaths ?? []).map((path) => extractRustdocPublicApi(readJson(path)));
-    const typescriptApis = (policy.typescriptPackages ?? []).map(({ packageJsonPath, packageDir }) =>
-      extractTypeScriptPublishedApi({ packageJson: readJson(packageJsonPath), readText, packageDir, trackedFiles: loadTrackedFiles() }),
-    );
+    const typescriptApis = (policy.typescriptPackages ?? []).map(inspectTypeScriptPackage);
     const swiftApis = (policy.swiftSymbolGraphPaths ?? []).map((path) => extractSwiftSymbolGraphApi(readJson(path)));
     const kotlinApis = (policy.kotlinApiPaths ?? []).map((path) => extractKotlinApiInventory(readText(path), path));
 

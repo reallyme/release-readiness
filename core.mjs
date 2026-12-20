@@ -67,6 +67,7 @@ export function createReleaseReadinessContext(options) {
     assertRegularFile,
     assertPathsAbsent,
     readJson,
+    readPackageModule,
     reportPolicy,
   } = createRepositoryIo({
     failurePrefix,
@@ -273,6 +274,7 @@ export function createReleaseReadinessContext(options) {
     readJson,
     loadTrackedFiles,
     readCargoMetadata,
+    readPackageModule,
   });
   const {
     diagnosticCollector,
