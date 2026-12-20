@@ -3,19 +3,55 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createHash } from "node:crypto";
-import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  closeSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, openSync,
+  readdirSync, readSync, rmSync, statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
 
-const sha256Buffer = (buffer) => createHash("sha256").update(buffer).digest("hex");
+/**
+ * @typedef {Readonly<{path: string, sha256: string}>} Artifact
+ * @typedef {Readonly<{executablePath: string, executableDigest: string}>} Pin
+ * @typedef {readonly [string, readonly string[], Readonly<{cwd?: string, timeoutMs?: number}>?]} Command
+ */
 
+/** @param {unknown} value
+ * @returns {value is Record<string, unknown>}
+ */
+function record(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// Hash the opened file incrementally. Compiler binaries and WASM outputs
+// can exceed the memory budget for a single source file.
+/** @param {string} path */
+function digest(path) {
+  const fd = openSync(path, "r");
+  try {
+    const hash = createHash("sha256");
+    const chunk = Buffer.alloc(64 * 1024);
+    for (;;) {
+      const length = readSync(fd, chunk, 0, chunk.length, null);
+      if (!length) return hash.digest("hex");
+      hash.update(chunk.subarray(0, length));
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** @param {unknown} path
+ * @returns {path is string}
+ */
 export function isSafeRepoPath(path) {
   return typeof path === "string" && !/[\\:\x00-\x1f\x7f]/u.test(path) &&
     path.split("/").every(part => part && part !== "." && part !== "..");
 }
 
+/** @param {string} root @param {string} path */
 function checkedPath(root, path) {
   let current = root;
   for (const part of path.split("/")) {
@@ -27,6 +63,10 @@ function checkedPath(root, path) {
   return current;
 }
 
+/** @param {string} rootDir
+ * @param {string} [currentDir]
+ * @param {Map<string, string>} [result]
+ */
 function collectDirectoryFiles(rootDir, currentDir = rootDir, result = new Map()) {
   for (const entry of readdirSync(currentDir).sort()) {
     const abs = resolve(currentDir, entry);
@@ -40,7 +80,7 @@ function collectDirectoryFiles(rootDir, currentDir = rootDir, result = new Map()
     if (stat.isDirectory()) {
       collectDirectoryFiles(rootDir, abs, result);
     } else if (stat.isFile() && stat.nlink === 1 && isSafeRepoPath(entry)) {
-      result.set(relative(rootDir, abs).split(sep).join("/"), sha256Buffer(readFileSync(abs)));
+      result.set(relative(rootDir, abs).split(sep).join("/"), digest(abs));
     } else {
       throw new PolicyError(POLICY_ERROR_CODES.ISOLATED_REGENERATION_UNSAFE, "invalid generated file");
     }
@@ -48,7 +88,11 @@ function collectDirectoryFiles(rootDir, currentDir = rootDir, result = new Map()
   return result;
 }
 
-function stageIsolatedInputs(root, scratch, inputPaths, failures) {
+/** @param {string} root @param {string} scratch
+ * @param {ReadonlyArray<string>} inputPaths @param {Map<string, string>} inputs
+ * @param {string[]} failures
+ */
+function stageIsolatedInputs(root, scratch, inputPaths, inputs, failures) {
   for (const relPath of inputPaths) {
     if (!isSafeRepoPath(relPath)) {
       failures.push(`unsafe input path for isolated regeneration: ${relPath}`);
@@ -62,44 +106,58 @@ function stageIsolatedInputs(root, scratch, inputPaths, failures) {
     const dst = resolve(scratch, relPath);
     mkdirSync(dirname(dst), { recursive: true });
     copyFileSync(src, dst);
+    const staged = digest(dst);
+    if (inputs.has(relPath) && inputs.get(relPath) !== staged) {
+      failures.push("regeneration input changed before staging");
+      return;
+    }
+    inputs.set(relPath, staged);
   }
 }
 
+/** @param {unknown} tuple
+ * @returns {tuple is Command}
+ */
+function validCommand(tuple) {
+  if (!Array.isArray(tuple) || tuple.length < 2 || tuple.length > 3) return false;
+  const [command, args, options = {}] = tuple;
+  if (typeof command !== "string" || !Array.isArray(args) ||
+      !args.every(arg => typeof arg === "string" && !arg.includes("\0"))) return false;
+  if (!record(options) || Object.keys(options).some(key => !["cwd", "timeoutMs"].includes(key))) return false;
+  const { timeoutMs, cwd } = options;
+  return (cwd === undefined || isSafeRepoPath(cwd)) &&
+    (timeoutMs === undefined || (typeof timeoutMs === "number" && Number.isSafeInteger(timeoutMs) &&
+      timeoutMs > 0 && timeoutMs <= 600_000));
+}
+
+/** @param {unknown} commands @param {ReadonlyMap<string, Pin>} pins
+ * @returns {commands is Command[]}
+ */
 function pinnedCommands(commands, pins) {
   if (!Array.isArray(commands) || commands.length === 0 || !(pins instanceof Map) || pins.size === 0) return false;
-  const binaries = new Map();
+  const unused = new Set();
   for (const pin of pins.values()) {
-    if (!isAbsolute(pin.executablePath)) return false;
-    try {
-      // Allow symlinked system toolchain binaries (e.g. Homebrew/nvm) while
-      // strictly pinning the SHA-256 digest of the executed binary bytes.
-      if (!statSync(pin.executablePath).isFile()) return false;
-      if (sha256Buffer(readFileSync(pin.executablePath)) !== pin.executableDigest) return false;
-    } catch {
-      return false;
-    }
-    binaries.set(pin.executablePath, false);
+    if (!record(pin) || typeof pin.executablePath !== "string" || !isAbsolute(pin.executablePath)) return false;
+    if (unused.has(pin.executablePath) || !statSync(pin.executablePath).isFile() ||
+        digest(pin.executablePath) !== pin.executableDigest) return false;
+    unused.add(pin.executablePath);
   }
+  const allowed = new Set(unused);
   for (const tuple of commands) {
-    if (!Array.isArray(tuple) || tuple.length < 2 || tuple.length > 3) return false;
-    const [command, args, options = {}] = tuple;
-    if (!binaries.has(command) || !Array.isArray(args) || args.some(arg => typeof arg !== "string")) return false;
-    if (!options || typeof options !== "object" || Object.keys(options).some(key => !["cwd", "timeoutMs"].includes(key))) return false;
-    binaries.set(command, true);
+    if (!validCommand(tuple) || !allowed.has(tuple[0])) return false;
+    unused.delete(tuple[0]);
   }
-  return [...binaries.values()].every(Boolean);
+  return unused.size === 0;
 }
 
 // A fresh working directory separates inputs from outputs. These commands
 // still run with the caller's privileges and must come from reviewed policy.
+/** @param {string} scratch @param {Command[]} commands
+ * @param {Readonly<Record<string, string>>} env @param {string[]} failures
+ */
 function runIsolatedCommands(scratch, commands, env, failures) {
   for (const [command, args, options = {}] of commands) {
     const timeout = options.timeoutMs ?? 120_000;
-    if (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > 600_000 ||
-        (options.cwd !== undefined && !isSafeRepoPath(options.cwd))) {
-      failures.push("invalid regeneration timeout or working directory");
-      return false;
-    }
     const cwd = options.cwd === undefined ? scratch : checkedPath(scratch, options.cwd);
     const result = spawnSync(command, args, {
       cwd,
@@ -116,6 +174,45 @@ function runIsolatedCommands(scratch, commands, env, failures) {
   return true;
 }
 
+/** @param {ReadonlyArray<string>} inputPaths @param {ReadonlyArray<string>} outputDirectories
+ * @param {ReadonlyArray<Artifact>} expectedArtifacts @param {ReadonlySet<string>} trackedFiles
+ * @param {ReadonlyMap<string, string>} inputDigests
+ */
+function invalidInventory(inputPaths, outputDirectories, expectedArtifacts, trackedFiles, inputDigests) {
+  if (!Array.isArray(outputDirectories) || outputDirectories.length === 0 ||
+      outputDirectories.some((dir) => !isSafeRepoPath(dir))) {
+    return "isolated regeneration requires non-empty repository-relative outputDirectories";
+  }
+  /** @param {string} path */
+  const insideOutput = path => outputDirectories.some(dir => path === dir || path.startsWith(dir + "/"));
+  if (!Array.isArray(inputPaths) || !inputPaths.length ||
+      inputPaths.some(path => !isSafeRepoPath(path) || !trackedFiles.has(path) || insideOutput(path))) {
+    return "regeneration inputs must be tracked and outside all output directories";
+  }
+  if (!Array.isArray(expectedArtifacts) || expectedArtifacts.some(entry =>
+    !record(entry) || !isSafeRepoPath(entry.path) || typeof entry.sha256 !== "string" ||
+    !/^[0-9a-f]{64}$/u.test(entry.sha256))) return "invalid generated artifact inventory";
+  const declared = new Set(expectedArtifacts.map(entry => entry.path));
+  if (!declared.size || declared.size !== expectedArtifacts.length ||
+      [...declared].some(path => !isSafeRepoPath(path) || !trackedFiles.has(path) || !insideOutput(path))) {
+    return "regeneration requires unique tracked artifacts inside output directories";
+  }
+  for (const path of trackedFiles) {
+    if (insideOutput(path) && !declared.has(path)) return "tracked output is missing from the manifest";
+  }
+  if (!(inputDigests instanceof Map) || [...inputDigests.keys()].some(path => !inputPaths.includes(path))) {
+    return "regeneration digest supplied for an undeclared input";
+  }
+  return null;
+}
+
+/** @param {Readonly<{
+ * root: string, inputPaths: ReadonlyArray<string>, outputDirectories: ReadonlyArray<string>,
+ * commands: unknown, expectedArtifacts: ReadonlyArray<Artifact>, trackedFiles: ReadonlySet<string>,
+ * expectedGenerators: ReadonlyMap<string, Pin>, env?: Readonly<Record<string, string>>,
+ * inputDigests?: ReadonlyMap<string, string>
+ * }>} input
+ */
 export function verifyIsolatedRegeneration({
   root,
   inputPaths,
@@ -125,25 +222,25 @@ export function verifyIsolatedRegeneration({
   trackedFiles,
   expectedGenerators,
   env = {},
+  inputDigests = new Map(),
 }) {
+  /** @type {string[]} */
   const failures = [];
-  if (!Array.isArray(outputDirectories) || outputDirectories.length === 0 ||
-      outputDirectories.some((dir) => !isSafeRepoPath(dir))) {
-    return ["isolated regeneration requires non-empty repository-relative outputDirectories"];
-  }
-  const insideOutput = path => outputDirectories.some(dir => path === dir || path.startsWith(dir + "/"));
-  if (inputPaths.some(path => !trackedFiles.has(path) || insideOutput(path))) {
-    return ["regeneration inputs must be tracked and outside all output directories"];
-  }
-  const declared = new Set(expectedArtifacts.map(entry => entry.path));
-  for (const path of trackedFiles) {
-    if (insideOutput(path) && !declared.has(path)) return ["tracked output is missing from the manifest"];
-  }
+  const invalid = invalidInventory(inputPaths, outputDirectories, expectedArtifacts, trackedFiles, inputDigests);
+  if (invalid) return [invalid];
   const scratch = mkdtempSync(join(tmpdir(), "reallyme-provenance-"));
   try {
     if (!pinnedCommands(commands, expectedGenerators)) return ["unverified regeneration executable or command"];
-    stageIsolatedInputs(root, scratch, inputPaths, failures);
+    const inputs = new Map(inputDigests);
+    stageIsolatedInputs(root, scratch, inputPaths, inputs, failures);
     if (failures.length > 0 || !runIsolatedCommands(scratch, commands, env, failures)) return failures;
+    for (const [path, expected] of inputs) {
+      const staged = checkedPath(scratch, path);
+      if (!lstatSync(staged).isFile() || digest(staged) !== expected) {
+        failures.push("regeneration modified a staged input");
+        return failures;
+      }
+    }
     compareOutputs(scratch, outputDirectories, expectedArtifacts, failures);
   } catch (error) {
     failures.push(error instanceof PolicyError ? error.message : "isolated regeneration failed unexpectedly");
@@ -154,6 +251,9 @@ export function verifyIsolatedRegeneration({
 }
 
 
+/** @param {string} scratch @param {ReadonlyArray<string>} outputDirectories
+ * @param {ReadonlyArray<Artifact>} expectedArtifacts @param {string[]} failures
+ */
 function compareOutputs(scratch, outputDirectories, expectedArtifacts, failures) {
   const produced = new Map();
   for (const outputDir of outputDirectories) {

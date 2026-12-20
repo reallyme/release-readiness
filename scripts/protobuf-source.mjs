@@ -56,6 +56,20 @@ function bufOutputDirectories(trackedFiles, readText) {
   return outputs;
 }
 
+function indexContractSource(path, source, contract, fail, collector) {
+  if (path === contract.codec?.output || (contract.codec?.outputDir && path.startsWith(contract.codec.outputDir))) {
+    contract.codec.index(source, path);
+  }
+  contract.references.index(path, source);
+  if (path.endsWith(".rs") && hasNativeChecks(source)) {
+    const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);
+    if (Buffer.byteLength(source) > MAX_SOURCE_BYTES) return rejectAt(1, "oversized native declaration source");
+    const tokens = tokenize(source, "rs", rejectAt);
+    indexGeneratedRust(tokens, contract.native, rejectAt, MAX_DEPTH);
+    contract.checks.generated.set(path, indexFunctionChecks(tokens));
+  }
+}
+
 function indexGeneratedSources({ trackedFiles, readText, schemas, contract, generated, authored, fail, collector }) {
   const fingerprints = new Set();
   const copies = new Map();
@@ -64,25 +78,17 @@ function indexGeneratedSources({ trackedFiles, readText, schemas, contract, gene
     if (!SOURCE.test(path)) continue;
     if (isVerificationSource(path)) continue;
     authored.add(path);
-    if (!GENERATED_DIRECTORY.test(path)) continue;
+    // A clean rebuild establishes an exact inventory. A header in another
+    // file, even under a declared output directory, cannot extend that proof.
+    const verified = contract.regenerated?.has(path);
+    if (contract.regenerated?.size && !verified) continue;
+    if (!verified && !GENERATED_DIRECTORY.test(path)) continue;
     const source = readText(path);
-    if (!hasGeneratorHeader(source)) continue;
+    if (!verified && !hasGeneratorHeader(source)) continue;
     if (source.includes("\uFFFD") || source.includes("\0")) reject(fail, path, 1, "invalid generated source", collector);
     const fingerprint = posix.extname(path) + ":" + createHash("sha256").update(source).digest("hex");
-    if ([...outputs].some((out) => path.startsWith(out + "/"))) {
-      if (hasSchemaOrigin(source, schemas)) {
-        if (path === contract.codec?.output || (contract.codec?.outputDir && path.startsWith(contract.codec.outputDir))) {
-          contract.codec.index(source, path);
-        }
-        contract.references.index(path, source);
-        if (path.endsWith(".rs") && hasNativeChecks(source)) {
-          const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);
-          if (Buffer.byteLength(source) > MAX_SOURCE_BYTES) rejectAt(1, "oversized native declaration source");
-          const tokens = tokenize(source, "rs", rejectAt);
-          indexGeneratedRust(tokens, contract.native, rejectAt, MAX_DEPTH);
-          contract.checks.generated.set(path, indexFunctionChecks(tokens));
-        }
-      }
+    if (verified || [...outputs].some((out) => path.startsWith(out + "/"))) {
+      if (verified || hasSchemaOrigin(source, schemas)) indexContractSource(path, source, contract, fail, collector);
       fingerprints.add(fingerprint);
       generated.add(path);
     } else {
@@ -99,21 +105,21 @@ function indexGeneratedSources({ trackedFiles, readText, schemas, contract, gene
   }
 }
 
-function verifySourceEvidence({ trackedFiles, readText, contract, generated,
+function verifySourceEvidence({ trackedFiles, readText, readBytes, contract, generated,
   provenanceEvidence, provenanceManifestPath, architectureContractPath, fail, collector }) {
   if (provenanceEvidence !== null || trackedFiles.has(provenanceManifestPath)) {
     const provenance = recheckProvenance(provenanceEvidence, {
       manifestPath: provenanceManifestPath,
       trackedFiles,
       readText,
+      readBytes,
       collector,
     });
     for (const issue of provenance.diagnostics) {
       reject(fail, issue.file ?? provenanceManifestPath, 1, issue.message);
     }
-    for (const artifactPath of regeneratedPaths(provenanceEvidence, provenance)) {
-      generated.add(artifactPath);
-    }
+    contract.regenerated = regeneratedPaths(provenanceEvidence, provenance);
+    for (const artifactPath of contract.regenerated) generated.add(artifactPath);
   }
   contract.verifiedCapabilities = null;
   if (trackedFiles.has(architectureContractPath)) {
@@ -174,6 +180,7 @@ function indexNativeProjections({ trackedFiles, readText, contract, generated, f
 export function assertProtobufSources({
   trackedFiles,
   readText,
+  readBytes,
   fail: report,
   collector = null,
   provenanceEvidence = null,
@@ -209,7 +216,7 @@ export function assertProtobufSources({
   const generated = verifiedProjections(trackedFiles, readText,
     message => reject(fail, "gen/projections/jose.json", 1, message, collector));
   contract.projections = new Set(generated);
-  verifySourceEvidence({ trackedFiles, readText, contract, generated,
+  verifySourceEvidence({ trackedFiles, readText, readBytes, contract, generated,
     provenanceEvidence, provenanceManifestPath, architectureContractPath, fail, collector });
   indexNativeProjections({ trackedFiles, readText, contract, generated, fail, collector });
   indexGeneratedSources({ trackedFiles, readText, schemas, contract, generated, authored, fail, collector });

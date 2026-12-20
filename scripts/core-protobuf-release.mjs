@@ -6,6 +6,7 @@ import { BUFFA_REQUIREMENT, supportedBuffaVersion } from "./protobuf-buffa.mjs";
 import { assertProtobufSources } from "./protobuf-source.mjs";
 import { REALLYME_BUFFA_GENERATORS } from "./core-buffa.mjs";
 import { relative } from "node:path";
+import { readFileSync } from "node:fs";
 import { scrubSlashCommentsPreservingStrings } from "./core-scrub.mjs";
 
 const REALLYME_ENGINEERING_REFERENCES = [
@@ -40,6 +41,12 @@ export function createProtobufRelease({
   assertProtoContract,
   extractProtoBlocks,
 }) {
+  const checkProtobufSources = () => assertProtobufSources({
+    trackedFiles: loadTrackedFiles(), readText, fail,
+    readBytes: path => readFileSync(assertRegularFile(path)),
+    provenanceEvidence: getGenerationEvidence(),
+  });
+
   const assertReallyMeProtobufReleasePolicy = (policy) => {
     const assertBufBreakingStep = (breaking, label, inputs) => {
       if (breaking === null || typeof breaking !== "object" || Array.isArray(breaking)) {
@@ -105,7 +112,7 @@ export function createProtobufRelease({
     if (protobufFirst !== undefined) {
       assertProtobufFirstPolicy(protobufFirst, checkerPath);
     } else if (requireTrackedFiles) {
-      assertProtobufSources({ trackedFiles: loadTrackedFiles(), readText, fail, provenanceEvidence: getGenerationEvidence() });
+      checkProtobufSources();
     }
     if (breaking !== undefined) {
       assertBufBreakingStep(
@@ -211,7 +218,7 @@ export function createProtobufRelease({
       }
       assertProtoContract(path);
     }
-    assertProtobufSources({ trackedFiles: loadTrackedFiles(), readText, fail, provenanceEvidence: getGenerationEvidence() });
+    checkProtobufSources();
     const contractInputs = [contractPath, checkerPath, ...schemaPaths];
     assertRequiredVerificationStep(verification, "protobuf-first verification", contractInputs);
     if (breaking !== undefined) {

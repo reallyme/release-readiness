@@ -9,5 +9,9 @@
     "noEmit": true,
     "noUncheckedIndexedAccess": true
   },
-  "include": ["scripts/typescript-api.mjs"]
+  "include": [
+    "scripts/diagnostics.mjs",
+    "scripts/isolated-regeneration.mjs",
+    "scripts/typescript-api.mjs"
+  ]
 }

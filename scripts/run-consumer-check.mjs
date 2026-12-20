@@ -3,13 +3,14 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { createReleaseReadinessContext, RELEASE_READINESS_VERSION } from "../core.mjs";
+import { createRepositoryIo } from "./core-repository-io.mjs";
 import { assertProtobufSources, coseInventory, projectionInventory } from "./protobuf-source.mjs";
 import { readPublicCiConfig, renderPublicCi } from "./public-ci.mjs";
 import {
@@ -25,8 +26,7 @@ import { checkDependencySources, checkPackageDependencies } from "./dependency-c
 import { assertDependencyUpdates, renderDependencyUpdates } from "./dependency-updates.mjs";
 import { assertDocumentationPolicy, DocumentationPolicyError } from "./documentation-policy.mjs";
 import { resolveEnforcementStage, stageAllowsLiveRegistryLookup } from "./dependency-stages.mjs";
-import { buildEcosystemDifferentialReport, formatEcosystemDifferentialSummary } from "./ecosystem-regression.mjs";
-import { createDiagnosticCollector, verifySelfCompliance } from "./self-compliance.mjs";
+import { runConsumerReport } from "./consumer-reports.mjs";
 
 const MAX_CHECKER_BYTES = 524_288;
 const MAX_SHARED_CORE_BYTES = 262_144;
@@ -121,6 +121,14 @@ const repositoryContext = createReleaseReadinessContext({
   scriptUrl: pathToFileURL(checkerPath).href,
   failurePrefix: "release readiness runner failed",
 });
+// A manifest can cover binary descriptors and WASM. Hash their original
+// bytes through the same repository containment checks as the source reader.
+const { assertRegularFile } = createRepositoryIo({ root: repositoryRoot, failurePrefix: "release readiness runner failed" });
+const sourceInputs = {
+  trackedFiles,
+  readText: repositoryContext.readText,
+  readBytes: path => readFileSync(assertRegularFile(path)),
+};
 let toolingWorkflows;
 try {
   toolingWorkflows = assertToolingCompatibility(repositoryRoot, repositoryContext, trackedFiles);
@@ -159,7 +167,7 @@ try {
 if ([undefined, "--review-holds", "--check-dependencies", "--check-release", "--check-workflows", "--check-package-dependencies"].includes(workflowCommand)) {
   // Check the tracked tree before executing consumer code. A checker that
   // omits its optional protobuf configuration must not disable this gate.
-  assertProtobufSources({ trackedFiles, readText: repositoryContext.readText, fail: failure });
+  assertProtobufSources({ ...sourceInputs, fail: failure });
   enforceCargoCarets();
   enforceDependencyRanges(() => checkDependencySources(repositoryContext, trackedFiles, dependencyCommand(repositoryRoot)));
 }
@@ -205,51 +213,8 @@ if (["--check-dependency-updates", "--render-dependency-updates"].includes(workf
     if (publishWorkflow === undefined) failure("choose a release ecosystem declared in .github/release-readiness.json");
   }
   process.stdout.write(renderPreflightSummaryStep(publishWorkflow));
-} else if (["--check-self-compliance", "--check-protobuf-sources"].includes(workflowCommand)) {
-  const options = args.slice(1).filter(arg => arg.startsWith("--"));
-  const paths = args.slice(1).filter(arg => !arg.startsWith("--"));
-  const self = workflowCommand === "--check-self-compliance";
-  if (paths.length > (self ? 1 : 0) || options.length > 1 ||
-      options.some(arg => !/^--format=(?:json|sarif|human)$/u.test(arg))) {
-    failure("expected an optional report format of json, sarif or human");
-  }
-  const collector = createDiagnosticCollector({ version: RELEASE_READINESS_VERSION });
-  const inputs = { trackedFiles, readText: repositoryContext.readText, collector };
-  if (self) {
-    const result = verifySelfCompliance({
-      ...inputs,
-      baselinePath: paths[0] ?? null,
-      complexity: { maxFunctionComplexity: 20, maxNestingDepth: 5, maxImports: 20 },
-    });
-    if (!result.ok) process.exitCode = 1;
-  } else {
-    assertProtobufSources({ ...inputs, fail: () => { process.exitCode = 1; } });
-  }
-  if (options[0] === "--format=json") process.stdout.write(`${JSON.stringify(collector.toJsonReport(), null, 2)}\n`);
-  else if (options[0] === "--format=sarif") process.stdout.write(`${JSON.stringify(collector.toSarifReport(), null, 2)}\n`);
-  else console.log(collector.formatHuman());
-} else if (workflowCommand === "--ecosystem-diff") {
-  const [, baselinePath, candidatePath, formatFlag] = args;
-  if (formatFlag !== undefined && formatFlag !== "--format=json") failure("unsupported ecosystem diff format");
-  const baseline = repositoryContext.readJson(baselinePath);
-  const candidate = repositoryContext.readJson(candidatePath);
-  let report;
-  try {
-    const repoNames = [...new Set([...Object.keys(baseline.repositories), ...Object.keys(candidate.repositories)])].sort();
-    report = buildEcosystemDifferentialReport({
-      baselineVersion: baseline.version,
-      candidateVersion: candidate.version,
-      baselineRuleCatalog: baseline.ruleCatalog ?? null,
-      repositories: repoNames.map(name => ({
-        name, baselineDiagnostics: baseline.repositories[name], candidateDiagnostics: candidate.repositories[name],
-      })),
-    });
-  } catch {
-    failure("invalid ecosystem inventories or missing repository comparison");
-  }
-  if (formatFlag === "--format=json") process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-  else console.log(formatEcosystemDifferentialSummary(report));
-  if (!report.readyForRelease) process.exitCode = 1;
+} else if (["--check-self-compliance", "--check-protobuf-sources", "--ecosystem-diff"].includes(workflowCommand)) {
+  runConsumerReport(args, repositoryContext, sourceInputs, failure);
 } else if (workflowCommand === "--render-ci") {
   // Let stdout flush when a caller pipes the rendered file.
   const { lanes, mergeQueue } = readPublicCiConfig(repositoryContext, trackedFiles, { selfCheck });

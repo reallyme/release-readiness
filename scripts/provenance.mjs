@@ -202,7 +202,6 @@ function verifyManifestSchemaEntries(manifest, { trackedFiles, readBytes, descri
       report("PROVENANCE-002", "provenance schemaDescriptorDigest does not match recomputed schema descriptor");
     }
   }
-  return manifestSchemas;
 }
 
 // This inventory only checks the declarations listed on the receipt. Public
@@ -321,22 +320,25 @@ export function verifyProvenanceManifest({
     for (const error of shapeErrors) report("PROVENANCE-001", error);
     return { verifiedArtifacts: new Set(), manifest: null, diagnostics };
   }
-  const manifestSchemas = verifyManifestSchemaEntries(manifest, {
+  verifyManifestSchemaEntries(manifest, {
     trackedFiles, readBytes, descriptorBytes, requireAllTrackedSchemas, report,
   });
   verifyGenerators(manifest, { isolatedRegeneration, expectedGenerators, readBytes, trackedFiles, report });
   const verifiedArtifacts = verifyManifestArtifactsEntries(manifest, { trackedFiles, readText, readBytes, report });
+  const extraDigests = new Map();
   if (isolatedRegeneration !== null && diagnostics.length === 0) {
+    const extras = isolatedRegeneration.extraInputs ?? [];
     if (typeof root !== "string" || root.length === 0) {
       report("PROVENANCE-005", "isolated regeneration requires repository root");
+    } else if (!Array.isArray(extras) || extras.some(path => !isSafeRepoPath(path) || !trackedFiles.has(path))) {
+      report("PROVENANCE-005", "invalid or untracked extra regeneration input");
     } else {
-      const inputPaths = [...new Set([
-        ...manifestSchemas,
-        ...manifest.generators.map((gen) => gen.configPath),
-        ...(isolatedRegeneration.extraInputs ?? []),
-      ])];
+      for (const path of extras) extraDigests.set(path, sha256Buffer(readBytes(path)));
+      const inputDigests = new Map(extraDigests);
+      for (const schema of manifest.schemas) inputDigests.set(schema.path, schema.sha256);
+      for (const gen of manifest.generators) inputDigests.set(gen.configPath, gen.configDigest);
       for (const msg of verifyIsolatedRegeneration({
-        root, inputPaths, trackedFiles, expectedGenerators,
+        root, inputPaths: [...inputDigests.keys()], inputDigests, trackedFiles, expectedGenerators,
         outputDirectories: isolatedRegeneration.outputDirectories,
         commands: isolatedRegeneration.commands,
         expectedArtifacts: manifest.artifacts,
@@ -354,7 +356,7 @@ export function verifyProvenanceManifest({
   if (isolatedRegeneration !== null) {
     result.verifiedArtifacts = new Set(verifiedArtifacts);
     receipts.set(result, {
-      manifestDigest, verifiedArtifacts, manifestPath,
+      manifestDigest, verifiedArtifacts, manifestPath, extraDigests,
       descriptorBytes: descriptorBytes === null ? null : Buffer.from(descriptorBytes),
     });
   }
@@ -375,11 +377,21 @@ export function recheckProvenance(evidence, inputs) {
   // over a different tracked manifest selected by the release gate.
   const conflicting = inputs.manifestPath !== undefined && inputs.manifestPath !== manifestPath &&
     inputs.trackedFiles.has(inputs.manifestPath);
-  if (!conflicting && proof.manifestDigest === current.manifestDigest) return current;
-  const issue = {
-    rule: "PROVENANCE-005", file: manifestPath,
-    message: conflicting ? "conflicting tracked provenance manifests" : "manifest changed after regeneration",
-  };
+  const readBytes = inputs.readBytes ?? (path => Buffer.from(inputs.readText(path), "utf8"));
+  let issue;
+  if (conflicting || proof.manifestDigest !== current.manifestDigest) {
+    issue = {
+      rule: "PROVENANCE-005", file: manifestPath,
+      message: conflicting ? "conflicting tracked provenance manifests" : "manifest changed after regeneration",
+    };
+  }
+  for (const [file, expected] of proof.extraDigests) {
+    if (!inputs.trackedFiles.has(file) || sha256Buffer(readBytes(file)) !== expected) {
+      issue = { rule: "PROVENANCE-005", file, message: "extra input changed after regeneration" };
+      break;
+    }
+  }
+  if (!issue) return current;
   inputs.collector?.add(issue);
   return { ...current, diagnostics: [issue] };
 }

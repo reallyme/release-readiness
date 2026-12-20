@@ -82,6 +82,7 @@ if (
     "core.mjs",
     "docs/",
     "scripts/codec-framing.mjs",
+    "scripts/consumer-reports.mjs",
     "scripts/core-archetypes.mjs",
     "scripts/core-assertions.mjs",
     "scripts/core-buffa.mjs",
