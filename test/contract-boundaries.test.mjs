@@ -8,7 +8,9 @@ import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createTempRepo, initGit, runCoreSnippet } from "./core-improvement-fixtures.mjs";
 import { verifyArchitectureCapabilities } from "../scripts/architecture-capabilities.mjs";
-import { detectDependencyCycles } from "../scripts/architecture-graph.mjs";
+import {
+  buildCargoDependencyGraph, detectDependencyCycles, measureForwardingLayer, verifyArchitectureGraph,
+} from "../scripts/architecture-graph.mjs";
 import { extractProtoPrimitiveAnnotations, verifyNativePrimitiveMappings } from "../scripts/contract-primitives.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 import { extractTypeScriptPublishedApi, extractKotlinApiInventory, extractProtoDescriptorContract, verifySemanticContracts } from "../scripts/semantic-analysis.mjs";
@@ -192,4 +194,43 @@ test("published modules stay within the package even when build outputs are igno
   symlinkSync(join(dir, "local.js"), join(dir, "dist/linked.js"));
   writeFileSync(module, 'export { init } from "./linked.js";');
   assert.match(check().stderr, /symbolic links/u);
+});
+
+test("architecture checks reject incomplete Cargo inventories and invalid ceilings", () => {
+  const client = { id: "client", name: "client", dependencies: [
+    { name: "transport", rename: "network" }, { name: "testing", kind: "dev" },
+  ] };
+  const transport = { id: "transport", name: "transport", dependencies: [] };
+  const metadata = { workspace_members: ["client", "transport"], packages: [client, transport] };
+  const invalid = { code: "INVALID_GRAPH_INPUT" };
+  for (const changes of [
+    { packages: [] }, { workspace_members: [] }, { workspace_members: ["client", "client"] },
+    { packages: [client, client, transport] }, { packages: [client, { ...transport, name: client.name }] },
+    { packages: [transport, { ...client, dependencies: [null] }] },
+    { packages: [transport, { ...client, dependencies: [{ name: "transport", kind: "unknown" }] }] },
+  ]) assert.throws(() => buildCargoDependencyGraph({ ...metadata, ...changes }), invalid);
+
+  const graph = buildCargoDependencyGraph(metadata);
+  const componentLayers = { client: "domain", transport: "transport" };
+  const verify = policy => verifyArchitectureGraph({ graph, componentLayers, ...policy });
+  assert.deepEqual([...graph.directDeps.get("client")], ["transport"]);
+  assert.deepEqual(verify({ maxFanOut: 0 }).diagnostics.map(d => d.rule), ["ARCH-001", "ARCH-004"]);
+  for (const policy of [
+    { maxFanOut: -1 }, { maxFanOut: "1" }, { maxPublicSymbolsByComponent: NaN },
+    { forwardingChecks: [{ file: "lib.rs", sourceText: "", maxForwardingRatio: 2 }] },
+    { forbiddenFrameworksByLayer: { domain: "axum" } },
+  ]) assert.throws(() => verify(policy), invalid);
+  graph.workspaceDeps.get("client").clear();
+  assert.throws(() => verify({}), invalid);
+});
+
+test("forwarding checks distinguish pass-through calls from conversions and reordered arguments", () => {
+  const stats = measureForwardingLayer(`
+    pub fn send(x: T, y: T) -> R { inner::send(x, y) }
+    pub fn reverse(x: T, y: T) -> R { send(y, x) }
+    pub fn checked(x: T) -> R { send(validate(x)?) }
+    pub fn bounded(x: T) -> R { send(x, LIMIT) }
+    export function execute(request: Request) { return api.execute(request); }
+  `);
+  assert.deepEqual(stats, { totalFunctions: 5, forwardingFunctions: 2, ratio: 0.4 });
 });

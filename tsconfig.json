@@ -10,6 +10,7 @@
     "noUncheckedIndexedAccess": true
   },
   "include": [
+    "scripts/architecture-graph.mjs",
     "scripts/diagnostics.mjs",
     "scripts/isolated-regeneration.mjs",
     "scripts/typescript-api.mjs"

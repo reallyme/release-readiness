@@ -7,6 +7,7 @@ import { posix } from "node:path";
 import { verifyArchitectureCapabilities } from "./architecture-capabilities.mjs";
 import { buildCargoDependencyGraph, verifyArchitectureGraph } from "./architecture-graph.mjs";
 import { verifyCapabilityOwnership } from "./capability-ownership.mjs";
+import { scrubCommentsForAssertion } from "./core-scrub.mjs";
 import { verifyNativePrimitiveMappings } from "./contract-primitives.mjs";
 import { resolveEnforcementStage, verifyDependencyResolutionSnapshot } from "./dependency-stages.mjs";
 import { createDiagnosticCollector } from "./diagnostics.mjs";
@@ -209,7 +210,7 @@ export function createV10Policies({
     const graph = buildCargoDependencyGraph(metadata);
     const forwardingChecks = (policy.forwardingFiles ?? []).map((file) => ({
       file,
-      sourceText: readText(file),
+      sourceText: scrubCommentsForAssertion(file, readText(file)),
       minFunctions: policy.minForwardingFunctions ?? 4,
       maxForwardingRatio: policy.maxForwardingRatio ?? 0.8,
     }));
