@@ -65,3 +65,22 @@ test("unverified ownership and aliases cannot suppress findings", () => {
   assert.deepEqual(diagnostics.map(d => d.symbol).sort(), ["cbor", "jose", "jose-processing"]);
   assert.throws(() => verifyCapabilityOwnership({ cargoMetadata: { packages: [] } }), { code: "INVALID_GRAPH_INPUT" });
 });
+
+test("standalone oracle tooling cannot shelter production or publishable dependency paths", () => {
+  const metadata = graph({ client: [], oracle: ["ring"], ring: [] });
+  metadata.workspace_members.push("oracle");
+  metadata.workspace_root = "/project";
+  metadata.workspace_default_members = ["client"];
+  const oracle = metadata.packages.find(pkg => pkg.name === "oracle");
+  Object.assign(oracle, {
+    publish: [], manifest_path: "/project/crates/conformance/Cargo.toml",
+    targets: [{ kind: ["bin"] }, { kind: ["test"] }],
+  });
+  const check = () => verifyCapabilityOwnership({ cargoMetadata: metadata }).ok;
+  assert.equal(check(), true);
+  oracle.publish = null;
+  assert.equal(check(), false);
+  oracle.publish = [];
+  metadata.resolve.nodes[0].dependencies.push("oracle");
+  assert.equal(check(), false);
+});

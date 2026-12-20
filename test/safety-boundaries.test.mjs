@@ -15,6 +15,9 @@ import {
 test("Rust fallible reserve must dominate resize of the same local and exact length", () => {
   const check = source => detectUnboundedRustAllocations("lib.rs", source + "\nb.resize(n, 0);");
   assert.deepEqual(check("b\n.try_reserve_exact(n)\n.map_err(|_| Fault::Allocation)?;"), []);
+  const measured = "b.try_reserve_exact(data.len()).map_err(|_| Fault::Allocation)?; b.resize(data.len(), 0);";
+  assert.deepEqual(detectUnboundedRustAllocations("lib.rs", measured), []);
+  assert.equal(detectUnboundedRustAllocations("lib.rs", measured.replace("data.len()", "other.len()")).length, 1);
   for (const prefix of [
     "b.try_reserve(n_plus_one)?;", "b.try_reserve(n);", "ab.try_reserve_exact(n)?;",
     "if ok { b.try_reserve(n)?; }", "b.try_reserve(n)?; n = new_len;",

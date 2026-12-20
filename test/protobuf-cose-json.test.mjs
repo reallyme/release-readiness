@@ -4,6 +4,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { verifyCapabilityOwnership } from "../scripts/capability-ownership.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 
 const generated = "crates/proto/src/generated/buffa/reallyme.cose.v1.cose.rs";
@@ -46,6 +47,7 @@ function check(path, source, output = header, options = config) {
     ["buf.gen.yaml", options], [generated, output], [path, source],
   ]);
   assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: file => files.get(file), fail: assert.fail });
+  return files;
 }
 
 test("COSE JSON admission requires generated deserialization, escape rejection and both size checks", () => {
@@ -149,7 +151,8 @@ test("scalar visitors require bounded wiping storage and a single JSON dispatch"
         let output = core::str::from_utf8(output)?;
         serializer.serialize_str(output)
       }` : ""}`;
-    check(path, source);
+    const files = check(path, source);
+    if (bytes) checkVisitorOwnership(files, path);
     for (const change of [source.replace("Zeroizing::new(value)", "copy(value)"),
       source.replace("MAX_JSON_FIELD_BYTES", "UNBOUNDED"),
       source.replace(bytes ? "encoded.try_reserve_exact" : "copy_with_limit", "skip"),
@@ -158,3 +161,32 @@ test("scalar visitors require bounded wiping storage and a single JSON dispatch"
     }
   }
 });
+
+function checkVisitorOwnership(files, path) {
+  const cargoMetadata = {
+    workspace_members: ["proto"],
+    workspace_root: "/root",
+    packages: [
+      { id: "proto", name: "client-proto", manifest_path: "/root/crates/proto/Cargo.toml",
+        dependencies: [{ name: "base64", optional: true }, { name: "reallyme-buffa", rename: "buffa" }] },
+      { id: "base64", name: "base64" },
+      { id: "runtime", name: "reallyme-buffa" },
+    ],
+    resolve: { nodes: [
+      { id: "proto", dependencies: ["base64", "runtime"] },
+      { id: "base64", dependencies: [] }, { id: "runtime", dependencies: [] },
+    ] },
+  };
+  const verify = changes => {
+    const tracked = new Map([...files, ...changes]);
+    return verifyCapabilityOwnership({
+      cargoMetadata, trackedFiles: new Set(tracked.keys()), readText: file => tracked.get(file),
+    }).ok;
+  };
+  assert.equal(verify([]), true);
+  assert.equal(verify([[path, files.get(path).replace("encoded.try_reserve_exact", "skip")]]), false);
+  assert.equal(verify([[path, files.get(path) + " use base64::prelude::*;"]]), false);
+  assert.equal(verify([[path, files.get(path) + " fn leak() { STANDARD.encode(data); }"]]), false);
+  assert.equal(verify([["crates/proto/src/other.rs", "use base64::Engine;"]]), false);
+  assert.equal(verify([[generated, header.replace("__requires_wipe_owner::<crate::SecretBytes>", "other")]]), false);
+}

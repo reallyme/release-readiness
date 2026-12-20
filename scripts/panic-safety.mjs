@@ -151,10 +151,10 @@ export function detectUnguardedFfiBoundaries(filePath, scrubbedSource) {
 }
 
 function hasPrecedingTryReserve(prefix, buffer, length) {
-  if (!buffer || !/^[A-Za-z_]\w*$/u.test(length)) return false;
+  if (!buffer || !/^[A-Za-z_]\w*(?:\.len\(\))?$/u.test(length)) return false;
   // Require propagation of the fallible reservation on the same local and
   // length. A different branch or intervening reassignment invalidates it.
-  const reservation = /(?:^|[;{}])\s*([a-z_]\w*)\s*\.try_reserve(?:_exact)?\s*\(\s*(\w+)\s*\)\s*(?:\.map_err\s*\([^;{}]*\)\s*)?\?\s*;\s*$/u.exec(prefix);
+  const reservation = /(?:^|[;{}])\s*([a-z_]\w*)\s*\.try_reserve(?:_exact)?\s*\(\s*(\w+(?:\.len\(\))?)\s*\)\s*(?:\.map_err\s*\([^;{}]*\)\s*)?\?\s*;\s*$/u.exec(prefix);
   return reservation?.[1] === buffer && reservation[2] === length;
 }
 

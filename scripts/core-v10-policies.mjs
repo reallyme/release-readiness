@@ -220,6 +220,8 @@ export function createV10Policies({
         ? readCargoMetadata(policy.metadataArgs ?? ["metadata", "--format-version", "1", "--locked"])
         : null);
     const result = verifyCapabilityOwnership({
+      trackedFiles: loadTrackedFiles(),
+      readText,
       ownedCapabilities: policy.ownedCapabilities ?? [],
       cargoMetadata,
       npmPackageJson: policy.npmPackageJson ?? null,
