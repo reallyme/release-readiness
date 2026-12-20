@@ -11,6 +11,7 @@
   },
   "include": [
     "scripts/architecture-graph.mjs",
+    "scripts/core-scrub.mjs",
     "scripts/descriptor-set.mjs",
     "scripts/diagnostics.mjs",
     "scripts/isolated-regeneration.mjs",

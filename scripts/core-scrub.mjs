@@ -4,426 +4,162 @@
 
 import { extname } from "node:path";
 
+/** @param {string} value */
 export const escapeRegExpLiteral = (value) => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 
-export const scrubProtoCommentsAndStrings = (source) => {
-  let output = "";
-  let state = "normal";
-  for (let index = 0; index < source.length; index += 1) {
-    const character = source[index];
-    const next = source[index + 1];
-    if (state === "normal") {
-      if (character === "/" && next === "/") {
-        output += "  ";
-        index += 1;
-        state = "line-comment";
-      } else if (character === "/" && next === "*") {
-        output += "  ";
-        index += 1;
-        state = "block-comment";
-      } else if (character === '"' || character === "'") {
-        output += " ";
-        state = character === '"' ? "double-quoted-string" : "single-quoted-string";
-      } else {
-        output += character;
-      }
-      continue;
-    }
-    if (state === "line-comment") {
-      if (character === "\n") {
-        output += "\n";
-        state = "normal";
-      } else {
-        output += " ";
-      }
-      continue;
-    }
-    if (state === "block-comment") {
-      if (character === "*" && next === "/") {
-        output += "  ";
-        index += 1;
-        state = "normal";
-      } else {
-        output += character === "\n" ? "\n" : " ";
-      }
-      continue;
-    }
-    if (character === "\\" && next !== undefined) {
-      output += next === "\n" ? " \n" : "  ";
-      index += 1;
-    } else if (
-      (state === "double-quoted-string" && character === '"') ||
-      (state === "single-quoted-string" && character === "'")
-    ) {
-      output += " ";
-      state = "normal";
+/** @typedef {"proto" | "javascript" | "rust" | "slash"} Syntax
+ * @typedef {Readonly<{preserveComments?: boolean, preserveStrings?: boolean}>} ScrubOptions
+ */
+
+/** @param {string} source @param {number} start */
+function javascriptSlashStartsRegex(source, start) {
+  let cursor = start - 1;
+  while (cursor >= 0 && /\s/u.test(source.charAt(cursor))) cursor -= 1;
+  return cursor < 0 || "=(:,[!&|?;{}".includes(source.charAt(cursor));
+}
+
+/** @param {string} source @param {number} start @param {boolean} nested */
+function blockCommentEnd(source, start, nested) {
+  let depth = 1;
+  let cursor = start + 2;
+  while (cursor < source.length) {
+    if (source.startsWith("*/", cursor)) {
+      cursor += 2;
+      if (--depth === 0) return cursor;
+    } else if (nested && source.startsWith("/*", cursor)) {
+      cursor += 2;
+      depth += 1;
     } else {
-      output += character === "\n" ? "\n" : " ";
+      cursor += 1;
     }
   }
-  return output;
-};
+  return source.length;
+}
 
-const javascriptSlashStartsRegex = (source, index) => {
-  let cursor = index - 1;
-  while (cursor >= 0 && /\s/u.test(source[cursor])) {
-    cursor -= 1;
-  }
-  if (cursor < 0) {
-    return true;
-  }
-  return "=(:,[!&|?;{}".includes(source[cursor]);
-};
+/** @param {string} source @param {number} start @param {string} delimiter */
+function delimitedEnd(source, start, delimiter) {
+  const closing = source.indexOf(delimiter, start);
+  return closing < 0 ? source.length : closing + delimiter.length;
+}
 
-export const scrubJavaScriptCommentsAndStrings = (source, options = {}) => {
-  const preserveStrings = options.preserveStrings ?? false;
-  const preserveComments = options.preserveComments ?? false;
+/** @param {string} source @param {number} start */
+function quotedEnd(source, start) {
+  const delimiter = source.charAt(start);
+  let characterClass = false;
+  for (let cursor = start + 1; cursor < source.length; cursor += 1) {
+    const current = source.charAt(cursor);
+    if (current === "\\") {
+      cursor += 1;
+      continue;
+    }
+    if (delimiter === "/") {
+      if (current === "[") characterClass = true;
+      if (current === "]") characterClass = false;
+    }
+    if (!characterClass && current === delimiter) return cursor + 1;
+  }
+  return source.length;
+}
+
+/** @param {string} source @param {number} start */
+function rustLiteralEnd(source, start) {
+  const first = source.charAt(start);
+  if (first === "'") {
+    // A character containing a double quote must not hide the rest of
+    // the file. A lifetime or label has no closing delimiter.
+    const character = /^'(?:[^'\\\n\r]|\\(?:x[\da-fA-F]{2}|u\{[\da-fA-F_]{1,12}\}|.))'/u
+      .exec(source.slice(start, start + 18));
+    return character ? start + character[0].length : start;
+  }
+  let prefix = start;
+  if (first === "b" || first === "c") prefix += 1;
+  if (source.charAt(prefix) !== "r") return start;
+  let cursor = prefix + 1;
+  while (source.charAt(cursor) === "#") cursor += 1;
+  if (source.charAt(cursor) !== '"') return start;
+  const hashes = source.slice(prefix + 1, cursor);
+  return delimitedEnd(source, cursor + 1, '"' + hashes);
+}
+
+/** @param {string} source @param {number} start @param {Syntax} syntax */
+function literalEnd(source, start, syntax) {
+  const first = source.charAt(start);
+  if (syntax === "slash" && source.startsWith('"""', start)) {
+    return delimitedEnd(source, start + 3, '"""');
+  }
+  if (first === '"') return quotedEnd(source, start);
+  if (syntax === "rust") return rustLiteralEnd(source, start);
+  if (first === "'") return quotedEnd(source, start);
+  if (syntax === "javascript" && (first === "`" || (first === "/" && javascriptSlashStartsRegex(source, start)))) {
+    return quotedEnd(source, start);
+  }
+  return start;
+}
+
+/** @param {string} source @param {number} start @param {Syntax} syntax */
+function commentEnd(source, start, syntax) {
+  if (source.startsWith("//", start)) {
+    const lineEnd = source.indexOf("\n", start + 2);
+    return lineEnd < 0 ? source.length : lineEnd;
+  }
+  if (source.startsWith("/*", start)) {
+    return blockCommentEnd(source, start, syntax === "rust" || syntax === "slash");
+  }
+  return start;
+}
+
+// The source checker indexes UTF-16 offsets. Replace each code unit rather
+// than each Unicode scalar so symbols following non-BMP text stay aligned.
+/** @param {string} source */
+function mask(source) {
+  return source.replace(/[^\n]/g, " ");
+}
+
+/** @param {string} source @param {Syntax} syntax @param {ScrubOptions} [options] */
+function scrub(source, syntax, options = {}) {
   let output = "";
-  let state = "normal";
-  let regexCharacterClass = false;
-  for (let index = 0; index < source.length; index += 1) {
-    const character = source[index];
-    const next = source[index + 1];
-    if (state === "normal") {
-      if (character === "/" && next === "/") {
-        output += preserveComments ? "//" : "  ";
-        index += 1;
-        state = "line-comment";
-      } else if (character === "/" && next === "*") {
-        output += preserveComments ? "/*" : "  ";
-        index += 1;
-        state = "block-comment";
-      } else if (character === "/" && javascriptSlashStartsRegex(source, index)) {
-        output += preserveStrings ? character : " ";
-        regexCharacterClass = false;
-        state = "regex";
-      } else if (character === '"' || character === "'" || character === "`") {
-        output += preserveStrings ? character : " ";
-        state =
-          character === '"'
-            ? "double-quoted-string"
-            : character === "'"
-              ? "single-quoted-string"
-              : "template-string";
-      } else {
-        output += character;
-      }
+  let retained = 0;
+  let cursor = 0;
+  while (cursor < source.length) {
+    const end = commentEnd(source, cursor, syntax);
+    const comment = end > cursor;
+    const next = comment ? end : literalEnd(source, cursor, syntax);
+    if (next === cursor) {
+      cursor += 1;
       continue;
     }
-    if (state === "line-comment") {
-      if (character === "\n") {
-        output += "\n";
-        state = "normal";
-      } else {
-        output += preserveComments ? character : " ";
-      }
-      continue;
+    if (!(comment ? options.preserveComments : options.preserveStrings)) {
+      output += source.slice(retained, cursor) + mask(source.slice(cursor, next));
+      retained = next;
     }
-    if (state === "block-comment") {
-      if (character === "*" && next === "/") {
-        output += preserveComments ? "*/" : "  ";
-        index += 1;
-        state = "normal";
-      } else {
-        output += preserveComments ? character : character === "\n" ? "\n" : " ";
-      }
-      continue;
-    }
-    if (state === "regex") {
-      if (character === "\\" && next !== undefined) {
-        output += preserveStrings ? `${character}${next}` : next === "\n" ? " \n" : "  ";
-        index += 1;
-      } else if (character === "[") {
-        output += preserveStrings ? character : " ";
-        regexCharacterClass = true;
-      } else if (character === "]") {
-        output += preserveStrings ? character : " ";
-        regexCharacterClass = false;
-      } else if (character === "/" && !regexCharacterClass) {
-        output += preserveStrings ? character : " ";
-        state = "normal";
-      } else {
-        output += preserveStrings ? character : character === "\n" ? "\n" : " ";
-      }
-      continue;
-    }
-    if (character === "\\" && next !== undefined) {
-      output += preserveStrings ? `${character}${next}` : next === "\n" ? " \n" : "  ";
-      index += 1;
-    } else if (
-      (state === "double-quoted-string" && character === '"') ||
-      (state === "single-quoted-string" && character === "'") ||
-      (state === "template-string" && character === "`")
-    ) {
-      output += preserveStrings ? character : " ";
-      state = "normal";
-    } else {
-      output += preserveStrings ? character : character === "\n" ? "\n" : " ";
-    }
+    cursor = next;
   }
-  return output;
-};
+  return output + source.slice(retained);
+}
 
-const rustRawStringStart = (source, index) => {
-  let cursor = index;
-  if (source[cursor] === "b" && source[cursor + 1] === "r") {
-    cursor += 2;
-  } else if (source[cursor] === "r") {
-    cursor += 1;
-  } else {
-    return null;
-  }
-  let hashCount = 0;
-  while (source[cursor] === "#") {
-    hashCount += 1;
-    cursor += 1;
-  }
-  if (source[cursor] !== '"') {
-    return null;
-  }
-  return {
-    length: cursor - index + 1,
-    terminator: `"${"#".repeat(hashCount)}`,
-  };
-};
+/** @param {string} source */
+export const scrubProtoCommentsAndStrings = source => scrub(source, "proto");
 
-export const scrubRustCommentsAndStrings = (source) => {
-  let output = "";
-  let state = "normal";
-  let blockDepth = 0;
-  let rawTerminator = "";
-  for (let index = 0; index < source.length; index += 1) {
-    const character = source[index];
-    const next = source[index + 1];
-    if (state === "normal") {
-      if (character === "/" && next === "/") {
-        output += "  ";
-        index += 1;
-        state = "line-comment";
-      } else if (character === "/" && next === "*") {
-        output += "  ";
-        index += 1;
-        blockDepth = 1;
-        state = "block-comment";
-      } else {
-        const rawStart = rustRawStringStart(source, index);
-        if (rawStart !== null) {
-          output += " ".repeat(rawStart.length);
-          index += rawStart.length - 1;
-          rawTerminator = rawStart.terminator;
-          state = "raw-string";
-        } else if (character === '"') {
-          output += " ";
-          state = "quoted-string";
-        } else {
-          output += character;
-        }
-      }
-      continue;
-    }
-    if (state === "line-comment") {
-      if (character === "\n") {
-        output += "\n";
-        state = "normal";
-      } else {
-        output += " ";
-      }
-      continue;
-    }
-    if (state === "block-comment") {
-      if (character === "/" && next === "*") {
-        output += "  ";
-        index += 1;
-        blockDepth += 1;
-      } else if (character === "*" && next === "/") {
-        output += "  ";
-        index += 1;
-        blockDepth -= 1;
-        if (blockDepth === 0) {
-          state = "normal";
-        }
-      } else {
-        output += character === "\n" ? "\n" : " ";
-      }
-      continue;
-    }
-    if (state === "quoted-string") {
-      if (character === "\\" && next !== undefined) {
-        output += next === "\n" ? " \n" : "  ";
-        index += 1;
-      } else if (character === '"') {
-        output += " ";
-        state = "normal";
-      } else {
-        output += character === "\n" ? "\n" : " ";
-      }
-      continue;
-    }
-    if (source.startsWith(rawTerminator, index)) {
-      output += " ".repeat(rawTerminator.length);
-      index += rawTerminator.length - 1;
-      state = "normal";
-    } else {
-      output += character === "\n" ? "\n" : " ";
-    }
-  }
-  return output;
-};
+/** @param {string} source @param {ScrubOptions} [options] */
+export const scrubJavaScriptCommentsAndStrings = (source, options) => scrub(source, "javascript", options);
 
-export const scrubSlashCommentsAndStrings = (source, options = {}) => {
-  const preserveComments = options.preserveComments ?? false;
-  let output = "";
-  let state = "normal";
-  let blockDepth = 0;
-  for (let index = 0; index < source.length; index += 1) {
-    const character = source[index];
-    const next = source[index + 1];
-    if (state === "normal") {
-      if (character === "/" && next === "/") {
-        output += preserveComments ? "//" : "  ";
-        index += 1;
-        state = "line-comment";
-      } else if (character === "/" && next === "*") {
-        output += preserveComments ? "/*" : "  ";
-        index += 1;
-        blockDepth = 1;
-        state = "block-comment";
-      } else if (source.startsWith('"""', index)) {
-        output += "   ";
-        index += 2;
-        state = "triple-quoted-string";
-      } else if (character === '"' || character === "'") {
-        output += " ";
-        state = character === '"' ? "double-quoted-string" : "single-quoted-string";
-      } else {
-        output += character;
-      }
-      continue;
-    }
-    if (state === "line-comment") {
-      if (character === "\n") {
-        output += "\n";
-        state = "normal";
-      } else {
-        output += preserveComments ? character : " ";
-      }
-      continue;
-    }
-    if (state === "block-comment") {
-      if (character === "/" && next === "*") {
-        output += preserveComments ? "/*" : "  ";
-        index += 1;
-        blockDepth += 1;
-      } else if (character === "*" && next === "/") {
-        output += preserveComments ? "*/" : "  ";
-        index += 1;
-        blockDepth -= 1;
-        if (blockDepth === 0) {
-          state = "normal";
-        }
-      } else {
-        output += preserveComments ? character : character === "\n" ? "\n" : " ";
-      }
-      continue;
-    }
-    if (state === "triple-quoted-string") {
-      if (source.startsWith('"""', index)) {
-        output += "   ";
-        index += 2;
-        state = "normal";
-      } else {
-        output += character === "\n" ? "\n" : " ";
-      }
-      continue;
-    }
-    if (character === "\\" && next !== undefined) {
-      output += next === "\n" ? " \n" : "  ";
-      index += 1;
-    } else if (
-      (state === "double-quoted-string" && character === '"') ||
-      (state === "single-quoted-string" && character === "'")
-    ) {
-      output += " ";
-      state = "normal";
-    } else {
-      output += character === "\n" ? "\n" : " ";
-    }
-  }
-  return output;
-};
+/** @param {string} source */
+export const scrubRustCommentsAndStrings = source => scrub(source, "rust");
 
-export const scrubSlashCommentsPreservingStrings = (source) => {
-  let output = "";
-  let state = "normal";
-  let blockDepth = 0;
-  for (let index = 0; index < source.length; index += 1) {
-    const character = source[index];
-    const next = source[index + 1];
-    if (state === "normal") {
-      if (character === "/" && next === "/") {
-        output += "  ";
-        index += 1;
-        state = "line-comment";
-      } else if (character === "/" && next === "*") {
-        output += "  ";
-        index += 1;
-        blockDepth = 1;
-        state = "block-comment";
-      } else {
-        output += character;
-        if (character === '"' || character === "'") {
-          state = character === '"' ? "double-quoted-string" : "single-quoted-string";
-        }
-      }
-      continue;
-    }
-    if (state === "line-comment") {
-      if (character === "\n") {
-        output += "\n";
-        state = "normal";
-      } else {
-        output += " ";
-      }
-      continue;
-    }
-    if (state === "block-comment") {
-      if (character === "/" && next === "*") {
-        output += "  ";
-        index += 1;
-        blockDepth += 1;
-      } else if (character === "*" && next === "/") {
-        output += "  ";
-        index += 1;
-        blockDepth -= 1;
-        if (blockDepth === 0) {
-          state = "normal";
-        }
-      } else {
-        output += character === "\n" ? "\n" : " ";
-      }
-      continue;
-    }
-    output += character;
-    if (character === "\\" && next !== undefined) {
-      output += next;
-      index += 1;
-    } else if (
-      (state === "double-quoted-string" && character === '"') ||
-      (state === "single-quoted-string" && character === "'")
-    ) {
-      state = "normal";
-    }
-  }
-  return output;
-};
+/** @param {string} source @param {Readonly<{preserveComments?: boolean}>} [options] */
+export const scrubSlashCommentsAndStrings = (source, options) => scrub(source, "slash", options);
 
+/** @param {string} source */
+export const scrubSlashCommentsPreservingStrings = source => scrub(source, "slash", { preserveStrings: true });
+
+/** @param {string} source */
 export const scrubHashCommentsPreservingStrings = (source) =>
   source
     .split("\n")
     .map((line) => {
       let quote = null;
       for (let index = 0; index < line.length; index += 1) {
-        const character = line[index];
+        const character = line.charAt(index);
         if (quote !== null) {
           if (character === "\\") {
             index += 1;
@@ -434,7 +170,7 @@ export const scrubHashCommentsPreservingStrings = (source) =>
         }
         if (character === '"' || character === "'") {
           quote = character;
-        } else if (character === "#" && (index === 0 || /\s/u.test(line[index - 1]))) {
+        } else if (character === "#" && (index === 0 || /\s/u.test(line.charAt(index - 1)))) {
           return line.slice(0, index);
         }
       }
@@ -442,9 +178,10 @@ export const scrubHashCommentsPreservingStrings = (source) =>
     })
     .join("\n");
 
-export const scrubHtmlComments = (source) => source.replace(/<!--[\s\S]*?-->/gu, (comment) =>
-  comment.replace(/[^\n]/gu, " "));
+/** @param {string} source */
+export const scrubHtmlComments = source => source.replace(/<!--[\s\S]*?-->/gu, mask);
 
+/** @param {string} path @param {string} source */
 export const scrubCommentsForAssertion = (path, source) => {
   const extension = extname(path).toLowerCase();
   if ([".js", ".jsx", ".mjs", ".mts", ".ts", ".tsx"].includes(extension)) {
@@ -454,6 +191,8 @@ export const scrubCommentsForAssertion = (path, source) => {
     [".c", ".cc", ".cpp", ".h", ".hpp", ".java", ".kt", ".kts", ".proto", ".rs", ".swift"]
       .includes(extension)
   ) {
+    if (extension === ".rs") return scrub(source, "rust", { preserveStrings: true });
+    if (extension === ".proto") return scrub(source, "proto", { preserveStrings: true });
     return scrubSlashCommentsPreservingStrings(source);
   }
   if ([".py", ".rb", ".sh", ".toml", ".yaml", ".yml"].includes(extension) || path.endsWith("/.gitignore")) {

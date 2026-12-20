@@ -21,11 +21,6 @@ scripts/core-rust-release.mjs	assertCargoDenyInstallStep	23	4
 scripts/core-rust-release.mjs	assertRustReleasePolicy	47	2
 scripts/core-schema.mjs	assertProtoContract	24	3
 scripts/core-schema.mjs	assertReallyMeOperationBoundaryContract	35	3
-scripts/core-scrub.mjs	scrubProtoCommentsAndStrings	24	4
-scripts/core-scrub.mjs	scrubJavaScriptCommentsAndStrings	54	5
-scripts/core-scrub.mjs	scrubRustCommentsAndStrings	26	4
-scripts/core-scrub.mjs	scrubSlashCommentsAndStrings	37	5
-scripts/core-scrub.mjs	scrubSlashCommentsPreservingStrings	25	5
 scripts/core-sdk-source.mjs	assertTypeScriptSourcePolicy	45	3
 scripts/core-sdk-source.mjs	assertSwiftSourcePolicy	60	3
 scripts/core-source-state.mjs	createSourcePolicyState	35	3

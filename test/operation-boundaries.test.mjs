@@ -3,6 +3,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import test from "node:test";
+import {
+  scrubCommentsForAssertion,
+  scrubHtmlComments,
+  scrubJavaScriptCommentsAndStrings,
+  scrubProtoCommentsAndStrings,
+  scrubRustCommentsAndStrings,
+  scrubSlashCommentsAndStrings,
+  scrubSlashCommentsPreservingStrings,
+} from "../scripts/core-scrub.mjs";
 import { createFixture, createContext, runFixtureScript } from "./core-fixtures.mjs";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -439,4 +448,40 @@ message ResolveResult { bytes document = 1; }
     correlationResult.stderr,
     /IdentityProviderResponse must echo correlation/u,
   );
+});
+
+test("comment and literal removal preserves UTF-16 offsets and line numbers", () => {
+  for (const [scan, source] of [
+    [scrubRustCommentsAndStrings, '/* 🦀 /* still inside */ end */ r##"hidden"#\n//"## visible'],
+    [scrubJavaScriptCommentsAndStrings, 'const pattern = /[/]hidden/; /* 🦀\n end */ visible'],
+    [scrubProtoCommentsAndStrings, "option name = '🦀//hidden';\nvisible"],
+    [scrubSlashCommentsAndStrings, '"""🦀 " // hidden\n""" /*a /*b*/ end */ visible'],
+    [scrubHtmlComments, "<!-- 🦀 hidden\n--> visible"],
+  ]) {
+    const result = scan(source);
+    assert.equal(result.length, source.length);
+    assert.equal(result.indexOf("visible"), source.indexOf("visible"));
+    assert.equal(result.indexOf("\n"), source.indexOf("\n"));
+    assert.doesNotMatch(result, /hidden|still inside|end/u);
+  }
+});
+
+test("Rust lifetimes and quoted characters cannot conceal executable source", () => {
+  const source = `fn f<'a>(s: &'a str) { let c = '"'; let b = b'"'; let raw = cr#"//"#; s.get(0).unwrap() } // note`;
+  const code = scrubRustCommentsAndStrings(source);
+  assert.match(code, /f<'a>\(s: &'a str\)/u);
+  assert.match(code, /s\.get\(0\)\.unwrap\(\)/u);
+  assert.doesNotMatch(code, /note|"/u);
+  assert.equal(scrubCommentsForAssertion("src/lib.rs", source).trimEnd(), source.split(" // note")[0]);
+});
+
+test("source scans distinguish string and comment retention through escapes and nested comments", () => {
+  const source = 'const s = "\\\\"; const t = `//data`; //comment\nnext';
+  assert.equal(scrubJavaScriptCommentsAndStrings(source, { preserveStrings: true }), source.replace("//comment", " ".repeat(9)));
+  assert.equal(scrubJavaScriptCommentsAndStrings(source, { preserveComments: true }).includes("//comment"), true);
+  const triple = '""" //one\n" /*two*/ """';
+  assert.equal(scrubSlashCommentsPreservingStrings(triple + " //gone"), triple + " ".repeat(7));
+  const nested = "/*".repeat(20000) + " */".repeat(20000);
+  assert.equal(scrubRustCommentsAndStrings(nested + "active"), " ".repeat(nested.length) + "active");
+  assert.equal(scrubProtoCommentsAndStrings("/*open"), " ".repeat(6));
 });
