@@ -3,7 +3,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { constantInitializer, hasTypedBufferWipe } from "./typescript-api.mjs";
-import { escapeRegExpLiteral, scrubJavaScriptCommentsAndStrings, scrubSlashCommentsAndStrings, scrubRustCommentsAndStrings } from "./core-scrub.mjs";
+import {
+  escapeRegExpLiteral, unconditionalRustItem, scrubJavaScriptCommentsAndStrings,
+  scrubSlashCommentsAndStrings, scrubRustCommentsAndStrings,
+} from "./core-scrub.mjs";
 
 // Resource and performance guarantees: bounded parsing/collections,
 // sensitive-memory ownership/copy discipline, and measured performance
@@ -152,13 +155,13 @@ function explicitDrop(text, type, fields) {
   const drop = new RegExp(
     `\\bimpl\\s+(?:core::ops::|std::ops::)?Drop\\s+for\\s+${type}\\s*\\{\\s*fn\\s+drop\\s*\\(\\s*&mut\\s+self\\s*\\)\\s*\\{([^{}]*)\\}\\s*\\}`, "u",
   ).exec(text);
-  if (!drop?.[1]) return false;
+  if (!drop?.[1] || !unconditionalRustItem(text, drop.index)) return false;
   let body = drop[1].trim();
   if (/^self\s*\.\s*zeroize\s*\(\s*\)\s*;?$/u.test(body)) {
     const zeroize = new RegExp(
       `\\bimpl\\s+(?:zeroize::)?Zeroize\\s+for\\s+${type}\\s*\\{\\s*fn\\s+zeroize\\s*\\(\\s*&mut\\s+self\\s*\\)\\s*\\{([^{}]*)\\}\\s*\\}`, "u",
     ).exec(text);
-    if (!zeroize?.[1]) return false;
+    if (!zeroize?.[1] || !unconditionalRustItem(text, zeroize.index)) return false;
     body = zeroize[1].trim();
   }
   const calls = body.replace(/\s+/gu, "").replace(/;$/u, "").split(";");
@@ -172,13 +175,14 @@ function explicitDrop(text, type, fields) {
 /** @param {string} text @param {string} type @param {ReadonlyArray<string>} fields */
 function optionCleanup(text, type, fields) {
   const cleanup = new RegExp(`\\bfn\\s+\\w+\\s*\\(\\s*(\\w+)\\s*:\\s*&mut\\s+${type}\\s*\\)\\s*\\{([^{}]*)\\}`, "gu");
-  for (const [, receiver, body] of text.matchAll(cleanup)) {
+  for (const match of text.matchAll(cleanup)) {
+    const [, receiver, body] = match;
     if (!body || !receiver) continue;
     const calls = body.replace(/\s+/gu, "").replace(/;$/u, "").split(";");
     if (fields.every(field => {
       const name = /\b(\w+)\s*:\s*Option\s*</u.exec(field)?.[1];
       return name && calls.includes(`zeroize_option(&mut${receiver}.${name})`);
-    }) && calls.length === fields.length) return true;
+    }) && calls.length === fields.length && unconditionalRustItem(text, match.index)) return true;
   }
   return false;
 }
@@ -188,7 +192,7 @@ export function hasRustWipe(text, type, { requireDrop = false } = {}) {
   const record = new RegExp(`\\b(?:struct|enum)\\s+${type}\\s*(?:\\(([^{}]*?)\\)\\s*;|\\{([^{}]*)\\})`, "gu");
   const declarations = [...text.matchAll(record)];
   const [declaration] = declarations;
-  if (declarations.length !== 1 || !declaration) return false;
+  if (declarations.length !== 1 || !declaration || !unconditionalRustItem(text, declaration.index)) return false;
   if (/#\s*\[\s*zeroize\s*\(\s*skip\b/u.test(declaration[0])) return false;
   if (/#\[derive\([^\]]*\bZeroizeOnDrop\b[^\]]*\)\]\s*(?:#\[[^\]]+\]\s*)*(?:pub(?:\([^)]*\))?\s+)?$/u.test(text.slice(0, declaration.index))) return true;
   const fields = (declaration[1] ?? declaration[2] ?? "").trim().replace(/,$/u, "").split(",");

@@ -5,6 +5,7 @@
 import {
   escapeRegExpLiteral,
   scrubRustCommentsAndStrings,
+  unconditionalRustItem,
 } from "./core-scrub.mjs";
 import { hasRustWipe } from "./resource-guarantees.mjs";
 import { tokenize, MAX_DEPTH, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
@@ -36,13 +37,28 @@ const INVARIANT_PATTERNS = Object.freeze({
   "canonical-encoding": /^canonical-encoding:[a-z0-9_-]+$/u,
 });
 
+/** @typedef {import("./protobuf-lex.mjs").Token} Token
+ * @typedef {readonly Token[]} Tokens
+ * @typedef {Readonly<Record<string, unknown>>} Metadata
+ * @typedef {Readonly<{protoMessage: string, protoField: string, nativeType: string, ownerCrate: string,
+ *   invariant: string, sourcePath?: string, guarded?: boolean}>} Mapping
+ * @typedef {NonNullable<ReturnType<typeof annotatedField>>} Annotation
+ * @typedef {ReadonlyArray<Readonly<{path: string, text: string}>>} RustSources
+ * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readText: (path: string) => string}>} Sources
+ * @typedef {(message: string, extra?: Metadata) => void} Report
+ */
+
+/** @param {unknown} value @returns {value is Metadata} */
 const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
+/** @returns {never} */
 function invalidAnnotation() {
   throw new PolicyError(POLICY_ERROR_CODES.INVALID_DESCRIPTOR_SET, "malformed native primitive annotation");
 }
 
+/** @param {readonly Tokens[]} tokens */
 function readFieldOptions(tokens) {
+  /** @type {Map<string, number | boolean | string>} */
   const options = new Map();
   for (const part of tokens) {
     if (!part.length) continue;
@@ -53,7 +69,8 @@ function readFieldOptions(tokens) {
       if (part.length !== 7 || !part[6].literal) invalidAnnotation();
       options.set(key, part[6].literal);
     } else {
-      const value = part.slice(6).map(t => t.value).join("");
+      if (part.length !== 7) invalidAnnotation();
+      const value = part[6].value;
       if (key === "(reallyme.guarded)") {
         if (!["true", "false"].includes(value)) invalidAnnotation();
         options.set(key, value === "true");
@@ -66,40 +83,51 @@ function readFieldOptions(tokens) {
   return options;
 }
 
+/** @param {string} file @param {string} message @param {Tokens} statement */
 function annotatedField(file, message, statement) {
   const open = statement.findIndex(t => t.value === "[");
   if (open < 0 || statement.at(-1)?.value !== "]") return null;
+  /** @type {Token[][]} */
   const parts = [[]];
   for (const token of statement.slice(open + 1, -1)) {
     if (token.value === ",") parts.push([]);
-    else parts.at(-1).push(token);
+    else parts.at(-1)?.push(token);
   }
   const options = readFieldOptions(parts);
   if (!options.size) return null;
-  const offset = ["required", "optional", "repeated"].includes(statement[0].value) ? 1 : 0;
-  if (!message || statement[offset + 2]?.value !== "=") invalidAnnotation();
+  const first = statement[0];
+  if (!first) invalidAnnotation();
+  const offset = ["required", "optional", "repeated"].includes(first.value) ? 1 : 0;
+  const scalarKind = statement[offset]?.value;
+  const field = statement[offset + 1]?.value;
+  if (!message || !scalarKind || !field || statement[offset + 2]?.value !== "=") invalidAnnotation();
+  const fixedLength = options.get("(reallyme.fixed_length)");
+  const nativePrimitive = options.get("(reallyme.native_primitive)");
   return {
-    file, message, line: statement[0].line, field: statement[offset + 1].value,
-    scalarKind: statement[offset].value,
-    fixedLength: options.get("(reallyme.fixed_length)") ?? null,
-    nativePrimitive: options.get("(reallyme.native_primitive)") ?? null,
-    guarded: options.get("(reallyme.guarded)") ?? false,
+    file, message, line: first.line, field, scalarKind,
+    fixedLength: typeof fixedLength === "number" ? fixedLength : null,
+    nativePrimitive: typeof nativePrimitive === "string" ? nativePrimitive : null,
+    guarded: options.get("(reallyme.guarded)") === true,
   };
 }
 
 // Token boundaries keep punctuation in quoted options from altering the
 // enclosing message or smuggling an annotation into a different field.
+/** @param {string} protoPath @param {string} protoText */
 export function extractProtoPrimitiveAnnotations(protoPath, protoText) {
   if (Buffer.byteLength(protoText) > MAX_SOURCE_BYTES) invalidAnnotation();
   const tokens = tokenize(protoText, "proto", invalidAnnotation);
   const annotations = [];
+  /** @type {Array<string | null>} */
   const scopes = [];
   let pkg = "";
+  /** @type {Token[]} */
   let statement = [];
   for (const token of tokens) {
     if (token.value === "{") {
       if (scopes.length >= MAX_DEPTH) invalidAnnotation();
-      scopes.push(statement[0]?.value === "message" ? statement[1]?.value : null);
+      if (statement[0]?.value === "message" && !statement[1]) invalidAnnotation();
+      scopes.push(statement[0]?.value === "message" ? statement[1]?.value ?? null : null);
     } else if (token.value === "}") {
       if (!scopes.length) invalidAnnotation();
       scopes.pop();
@@ -118,11 +146,13 @@ export function extractProtoPrimitiveAnnotations(protoPath, protoText) {
   return annotations;
 }
 
+/** @param {string} invariant */
 function validateInvariantSpec(invariant) {
   if (typeof invariant !== "string" || invariant.length === 0) return false;
   for (const [kind, pattern] of Object.entries(INVARIANT_PATTERNS)) {
     const match = pattern.exec(invariant);
     if (match === null) continue;
+    if (match.slice(1).some(part => !Number.isSafeInteger(Number(part)))) return false;
     if (kind === "bounded-length" && Number(match[1]) > Number(match[2])) return false;
     return true;
   }
@@ -131,16 +161,21 @@ function validateInvariantSpec(invariant) {
 
 // Verify that a Rust primitive definition enforces the declared invariant on
 // comment/string-scrubbed executable source so comments cannot spoof compliance.
+/** @param {{mapping: Pick<Mapping, "nativeType" | "invariant" | "guarded">, sourceText: string}} input */
 export function verifyRustPrimitiveImplementation({ mapping, sourceText }) {
+  if (Buffer.byteLength(sourceText) > MAX_SOURCE_BYTES) return ["oversized primitive implementation"];
   const scrubbed = scrubRustCommentsAndStrings(sourceText);
   const issues = [];
-  const typeName = escapeRegExpLiteral(mapping.nativeType.split("::").at(-1));
+  const typeName = escapeRegExpLiteral(mapping.nativeType.split("::").at(-1) ?? "");
   const declarations = [...scrubbed.matchAll(new RegExp(
     `\\bpub\\s+struct\\s+${typeName}\\s*(?:\\(([^{}]*?)\\)\\s*;|\\{([^{}]*)\\})`, "gu",
   ))];
   if (declarations.length !== 1) return ["expected exactly one public primitive declaration"];
   const [declaration] = declarations;
-  const storage = (declaration[1] ?? declaration[2]).trim()
+  if (!declaration || !unconditionalRustItem(scrubbed, declaration.index)) {
+    return ["primitive declaration must be unconditional"];
+  }
+  const storage = (declaration[1] ?? declaration[2] ?? "").trim()
     .replace(/^pub(?:\([^)]*\))?\s+/u, "").replace(/^\w+\s*:(?!:)\s*/u, "")
     .replace(/,\s*$/u, "").replace(/\s+/gu, "");
   const guardedStorage = /^(?:zeroize::)?Zeroizing<(.+)>$/u.exec(storage);
@@ -160,6 +195,7 @@ export function verifyRustPrimitiveImplementation({ mapping, sourceText }) {
   return issues;
 }
 
+/** @param {Mapping} mapping @param {Annotation | undefined} annotation */
 function matchesAnnotation(mapping, annotation) {
   if (!annotation || annotation.scalarKind !== "bytes") return false;
   if (annotation.fixedLength !== null && mapping.invariant !== "fixed-length:" + annotation.fixedLength) return false;
@@ -167,34 +203,49 @@ function matchesAnnotation(mapping, annotation) {
   return !annotation.nativePrimitive || annotation.nativePrimitive === mapping.nativeType;
 }
 
+/** @param {Mapping} mapping @param {RustSources} outputs */
 function generatedFieldMatches(mapping, outputs) {
-  const message = escapeRegExpLiteral(mapping.protoMessage.split(".").at(-1));
+  const message = escapeRegExpLiteral(mapping.protoMessage.split(".").at(-1) ?? "");
   const field = escapeRegExpLiteral(mapping.protoField);
   const type = escapeRegExpLiteral(mapping.nativeType);
   const record = new RegExp(`\\bpub\\s+struct\\s+${message}\\s*\\{([^{}]*)\\}`, "gu");
   const member = new RegExp(`\\bpub\\s+(?:r#)?${field}\\s*:\\s*(?:::)?${type}\\s*(?:,|$)`, "u");
-  const matches = outputs.flatMap(({ text }) => [...text.matchAll(record)]);
-  return matches.length === 1 && member.test(matches[0][1]);
+  const matches = outputs.flatMap(({ text }) => [...text.matchAll(record)].map(match => ({ text, match })));
+  const [entry] = matches;
+  if (!entry || matches.length !== 1 || !unconditionalRustItem(entry.text, entry.match.index)) return false;
+  const fields = entry.match[1] ?? "";
+  return !/#\s*\[\s*(?:r#)?cfg(?:_attr)?\b/u.test(fields) && member.test(fields);
 }
 
+/** @param {unknown} value @returns {value is Mapping} */
+function mappingShape(value) {
+  if (!isPlainObject(value)) return false;
+  const { protoMessage, protoField, nativeType, ownerCrate, invariant, sourcePath, guarded } = value;
+  return typeof protoMessage === "string" && /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/u.test(protoMessage) &&
+    typeof protoField === "string" && /^[A-Za-z_]\w*$/u.test(protoField) &&
+    typeof nativeType === "string" && /^[A-Za-z_]\w*(?:::[A-Za-z_]\w*)+$/u.test(nativeType) &&
+    typeof ownerCrate === "string" && typeof invariant === "string" &&
+    (sourcePath === undefined || typeof sourcePath === "string") &&
+    (guarded === undefined || typeof guarded === "boolean");
+}
+
+/** @param {unknown} mapping @param {number} index
+ * @param {Sources & {ownerSet: ReadonlySet<string>, mappedKeys: Set<string>,
+ * annotations: ReadonlyMap<string, Annotation>, generatedScrubbed: RustSources, report: Report}} context
+ */
 function validateSinglePrimitiveMapping(mapping, index, { ownerSet, mappedKeys, annotations, trackedFiles, readText, generatedScrubbed, report }) {
-  if (!isPlainObject(mapping)) {
-    report(`nativePrimitiveMappings[${index}] must be an object`);
+  if (!mappingShape(mapping)) {
+    report(`invalid nativePrimitiveMappings[${index}] identity, source or invariant`);
     return null;
   }
-  const { protoMessage, protoField, nativeType, ownerCrate, invariant, sourcePath = null, guarded = false } = mapping;
-  if (![protoMessage, protoField, nativeType, ownerCrate].every(value => typeof value === "string" && value.length)) {
-    report(`nativePrimitiveMappings[${index}] requires protoMessage, protoField, nativeType, and ownerCrate`);
-    return null;
-  }
+  const { protoMessage, protoField, nativeType, ownerCrate, invariant, sourcePath = null } = mapping;
   if (!ownerSet.has(ownerCrate)) {
     report(`native primitive ${nativeType} owner crate ${ownerCrate} is not an authoritative shared library`, {
       symbol: nativeType, file: sourcePath,
     });
     return null;
   }
-  if (!nativeType.startsWith(ownerCrate.replaceAll("-", "_") + "::") ||
-      !/^\w+(?:::\w+)+$/u.test(nativeType) || typeof guarded !== "boolean") {
+  if (!nativeType.startsWith(ownerCrate.replaceAll("-", "_") + "::")) {
     report("native type must belong to the authoritative owner crate");
     return null;
   }
@@ -214,7 +265,7 @@ function validateSinglePrimitiveMapping(mapping, index, { ownerSet, mappedKeys, 
   if (!matchesAnnotation(mapping, annotations.get(key))) {
     report(`mapping for ${key} must match exactly one schema annotation`, { symbol: nativeType });
   }
-  if (!sourcePath || !trackedFiles.has(sourcePath)) {
+  if (!sourcePath?.endsWith(".rs") || !trackedFiles.has(sourcePath) || generatedScrubbed.some(out => out.path === sourcePath)) {
     report("native primitive requires a tracked implementation", { symbol: nativeType });
   } else {
     for (const issue of verifyRustPrimitiveImplementation({ mapping, sourceText: readText(sourcePath) })) {
@@ -226,9 +277,11 @@ function validateSinglePrimitiveMapping(mapping, index, { ownerSet, mappedKeys, 
       symbol: nativeType, classification: "missing-generator-capability",
     });
   }
-  return nativeType.split("::").at(-1);
+  return nativeType.split("::").at(-1) ?? null;
 }
 
+/** @param {Sources & {mappings?: readonly unknown[], protoFiles?: readonly string[], generatedRustPaths?: readonly string[],
+ * allowedOwnerCrates?: readonly string[], collector?: {add: (entry: Metadata) => unknown} | null}} input */
 export function verifyNativePrimitiveMappings({
   mappings = [],
   protoFiles = [],
@@ -238,8 +291,11 @@ export function verifyNativePrimitiveMappings({
   readText,
   collector = null,
 }) {
+  /** @type {Metadata[]} */
   const diagnostics = [];
+  /** @type {Set<string>} */
   const approvedSymbols = new Set();
+  /** @type {Report} */
   const report = (message, extra = {}) => {
     const entry = {
       rule: "CONTRACT-004",
@@ -255,12 +311,18 @@ export function verifyNativePrimitiveMappings({
     report("nativePrimitiveMappings must be a non-empty array");
     return { ok: false, approvedSymbols, diagnostics };
   }
+  if (![allowedOwnerCrates, protoFiles, generatedRustPaths].every(list =>
+    Array.isArray(list) && list.every(entry => typeof entry === "string") && new Set(list).size === list.length)) {
+    report("primitive owners and paths must be lists of unique strings");
+    return { ok: false, approvedSymbols, diagnostics };
+  }
   const ownerSet = new Set(DEFAULT_PRIMITIVE_OWNER_CRATES.filter(owner => allowedOwnerCrates.includes(owner)));
   const schemaAnnotations = [];
   for (const protoPath of protoFiles) {
-    if (!trackedFiles.has(protoPath)) report("untracked primitive schema");
+    if (!protoPath.endsWith(".proto") || !trackedFiles.has(protoPath)) report("untracked primitive schema");
     else {
-      schemaAnnotations.push(...extractProtoPrimitiveAnnotations(protoPath, readText(protoPath)));
+      const annotations = extractProtoPrimitiveAnnotations(protoPath, readText(protoPath));
+      for (const annotation of annotations) schemaAnnotations.push(annotation);
     }
   }
   const annotations = new Map();
@@ -271,7 +333,7 @@ export function verifyNativePrimitiveMappings({
   }
   const mappedKeys = new Set();
   const generatedScrubbed = generatedRustPaths
-    .filter((path) => trackedFiles.has(path))
+    .filter((path) => path.endsWith(".rs") && trackedFiles.has(path))
     .map((path) => ({ path, text: scrubRustCommentsAndStrings(readText(path)) }));
 
   if (generatedScrubbed.length !== generatedRustPaths.length) report("untracked generated Rust output");

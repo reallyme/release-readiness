@@ -23,6 +23,7 @@ const MAX_SOURCE_BYTES = 8 * 1024 * 1024;
 const MAX_TOKENS = 500_000;
 const MAX_DEPTH = 256;
 const LINE_END = /[\r\n\u2028\u2029]/gu;
+const PROTO_INTEGER = /\d+/uy;
 const WORD = /[\p{ID_Start}_$][\p{ID_Continue}$]*/uy;
 const TYPE_KEYWORDS = new Set([
   "class", "struct", "record", "interface", "type", "typealias", "enum", "union", "trait", "protocol", "object",
@@ -244,8 +245,11 @@ function tokenize(source, language, rejectAt) {
       i += 2;
       return true;
     }
-    WORD.lastIndex = i;
-    const value = WORD.exec(source)?.[0] ?? source.charAt(i);
+    // Preserve numeric token boundaries in annotations. Joining digits
+    // across whitespace or comments can change a declared length.
+    const pattern = language === "proto" && /\d/u.test(source.charAt(i)) ? PROTO_INTEGER : WORD;
+    pattern.lastIndex = i;
+    const value = pattern.exec(source)?.[0] ?? source.charAt(i);
     tokens.push({ value, line });
     i += value.length;
     return true;
@@ -297,7 +301,7 @@ function addSchema(tokens, { names, operations, shapes, fieldsByName }) {
     } else if (kind === "}") {
       const fields = bodies.pop();
       if (fields && fields.size > 1) shapes.add(shape(fields));
-    } else if (kind === "=" && /^\d$/u.test(name) && /^[A-Za-z_]\w*$/u.test(tokens[i - 1]?.value ?? "")) {
+    } else if (kind === "=" && /^\d+$/u.test(name) && /^[A-Za-z_]\w*$/u.test(tokens[i - 1]?.value ?? "")) {
       const body = bodies.at(-1);
       const previous = tokens[i - 1];
       if (previous && body) {

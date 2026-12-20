@@ -303,6 +303,11 @@ test("sealed Kotlin exceptions require schema codes, fixed messages and a reason
   assert.deepEqual(diagnostics(files), []);
   for (const [target, from, to] of [
     [schema, " = 220;", " = 0;"],
+    [schema, " = 220;", " = 210;"],
+    [schema, " = 220;", " = 22 /* split */ 0;"],
+    [schema, " = 220;", " = 2147483648;"],
+    [schema, "JOSE_SDK_ERROR_CODE_INVALID_INPUT", "option JOSE_SDK_ERROR_CODE_INVALID_INPUT"],
+    [schema, "enum JoseSdkErrorCode", "message Wrapper { enum JoseSdkErrorCode"],
     [schema, "JOSE_SDK_ERROR_CODE_JOSE_FAILURE", "// JOSE_SDK_ERROR_CODE_JOSE_FAILURE"],
     [path, "private constructor", "protected constructor"],
     [path, "reason.branch", "ReallyMeJoseErrorBranch.PRIMITIVE"],

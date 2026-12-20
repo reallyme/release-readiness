@@ -58,11 +58,26 @@ test("inline nested fields bind only the declared primitive and actual generated
   }
   for (const files of [
     { "gen.rs": "pub struct Key { pub k: Vec<u8>, pub other: reallyme_crypto::Key32 }" },
+    { "gen.rs": "pub struct Key { #[cfg(test)] pub k: reallyme_crypto::Key32 }" },
+    { "gen.rs": "#[cfg(test)] mod fixture { pub struct Key { pub k: reallyme_crypto::Key32 } }" },
+    { "key.rs": "#[cfg(any())] pub struct Key32(Zeroizing<[u8; 32]>);" },
+    { "key.rs": "#![cfg(test)] use zeroize::Zeroizing; pub struct Key32(Zeroizing<[u8; 32]>);" },
     { "key.rs": "pub struct Key32([u8; 32]); impl ZeroizeOnDrop for Key32 {}" },
     { "key.rs": "pub struct Key32([u8; 32]); pub struct Other(Zeroizing<[u8; 32]>);" },
     { "key.rs": "pub struct Key32 { data: Vec<u8> } pub struct Other { data: Zeroizing<[u8; 32]> }" },
     { "key.proto": "message Key { bytes k = 1; }" },
   ]) assert.equal(check({}, files).ok, false);
+});
+
+test("primitive annotations preserve token boundaries and reject unsafe length evidence", () => {
+  for (const value of ["3 2", "3/* split */2", "9007199254740992", "032", "0"]) {
+    const source = schema.replace("= 32,", "= " + value + ",");
+    assert.throws(() => extractProtoPrimitiveAnnotations("key.proto", source), { code: "INVALID_DESCRIPTOR_SET" });
+  }
+  assert.equal(check({ guarded: "true" }).ok, false);
+  assert.equal(check({ sourcePath: "gen.rs" }, {
+    "gen.rs": "pub struct Key32(Zeroizing<[u8; 32]>); pub struct Key { pub k: reallyme_crypto::Key32 }",
+  }).ok, false);
 });
 
 test("public API exemptions stay scoped to their declaration", () => {

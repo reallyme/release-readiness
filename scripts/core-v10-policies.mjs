@@ -176,8 +176,8 @@ export function createV10Policies({
       "mappings", "protoFiles", "generatedRustPaths", "allowedOwnerCrates",
     ]);
     const generated = generatedPaths();
-    if (!policy.generatedRustPaths?.length ||
-        policy.generatedRustPaths.some(path => !path.endsWith(".rs") || !generated.has(path))) {
+    if (!Array.isArray(policy.generatedRustPaths) || !policy.generatedRustPaths.length ||
+        policy.generatedRustPaths.some(path => typeof path !== "string" || !path.endsWith(".rs") || !generated.has(path))) {
       fail("[PROVENANCE-005] native primitive bindings require cleanly regenerated Rust artifacts");
     }
     const result = verifyNativePrimitiveMappings({

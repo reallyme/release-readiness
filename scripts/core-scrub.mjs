@@ -143,6 +143,40 @@ export const scrubProtoCommentsAndStrings = source => scrub(source, "proto");
 /** @param {string} source @param {ScrubOptions} [options] */
 export const scrubJavaScriptCommentsAndStrings = (source, options) => scrub(source, "javascript", options);
 
+const MAX_RUST_ITEM_DEPTH = 256;
+
+// Evidence for an owner or destructor must be present in the same build as
+// the protected value. Only ordinary module scopes may enclose the item.
+// Delimiters in comments and literals have already been masked at this point.
+/** @param {string} scrubbed @param {number} offset */
+export function unconditionalRustItem(scrubbed, offset) {
+  const prefix = scrubbed.slice(0, offset);
+  if (/#\s*!\s*\[\s*cfg(?:_attr)?\b/u.test(prefix)) return false;
+  const conditional = /#\s*\[\s*(?:r#)?cfg(?:_attr)?\b/u;
+  /** @type {Array<{start: number, end: number, close: string}>} */
+  const parents = [];
+  let start = 0;
+  for (const token of prefix.matchAll(/[;()[\]{}]/gu)) {
+    const value = token[0];
+    if (value === ";") {
+      start = token.index + 1;
+    } else if (value === "{" || value === "(" || value === "[") {
+      if (parents.length >= MAX_RUST_ITEM_DEPTH) return false;
+      parents.push({ start, end: token.index, close: value === "{" ? "}" : value === "(" ? ")" : "]" });
+      start = token.index + 1;
+    } else {
+      const parent = parents.pop();
+      if (parent?.close !== value) return false;
+      start = value === "}" ? token.index + 1 : parent.start;
+    }
+  }
+  for (const parent of parents) {
+    const head = prefix.slice(parent.start, parent.end);
+    if (parent.close !== "}" || conditional.test(head) || !/\bmod\s+(?:r#)?\w+\s*$/u.test(head)) return false;
+  }
+  return !conditional.test(prefix.slice(start));
+}
+
 /** @param {string} source */
 export const scrubRustCommentsAndStrings = source => scrub(source, "rust");
 

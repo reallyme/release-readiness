@@ -112,12 +112,19 @@ test("sensitive Rust storage requires an owner or cleanup covering the actual fi
   const drop = "impl Drop for Key { fn drop(&mut self) { self.zeroize(); } }";
   for (const source of [
     "struct Key(Zeroizing<[u8; 32]>);",
+    "#[cfg(test)] mod tests {} pub mod model { #[repr(transparent)] pub struct Key(Zeroizing<Vec<u8>>); }",
     "struct Key { value: secrecy::SecretBox<Vec<u8>> }",
     "#[derive(ZeroizeOnDrop)] " + plain,
     plain + drop + "impl Zeroize for Key { fn zeroize(&mut self) { self.0.zeroize(); } }",
     plain + "impl Drop for Key { fn drop(&mut self) { self.0.zeroize(); } }",
   ]) assert.equal(check(source), true, source);
   for (const source of [
+    "#[cfg(test)] #[derive(ZeroizeOnDrop)] " + plain,
+    "mod nested { #[cfg_attr(test, cfg(any()))] struct Key(Zeroizing<Vec<u8>>); }",
+    "macro_rules! unused { () => { struct Key(Zeroizing<Vec<u8>>); } }",
+    plain + "#[cfg(test)] impl Drop for Key { fn drop(&mut self) { self.0.zeroize(); } }",
+    plain + drop + "#[cfg(any())] impl Zeroize for Key { fn zeroize(&mut self) { self.0.zeroize(); } }",
+    "struct Key { data: Option<Vec<u8>> } #[cfg(test)] fn wipe(v: &mut Key) { zeroize_option(&mut v.data); }",
     plain + marker,
     plain + marker + drop,
     plain + "impl Drop for Key { fn drop(&mut self) { return; self.0.zeroize(); } }",

@@ -143,18 +143,35 @@ function verifySourceEvidence({ trackedFiles, readText, readBytes, contract, gen
   }
 }
 
-function indexSdkErrorCodes(path, schemaTokens, contract) {
-  if (path === "crates/proto/proto/reallyme/jose/v1/jose.proto") {
-    const start = schemaTokens.findIndex(({ value }, i) => value === "enum" &&
-      schemaTokens[i + 1]?.value === "JoseSdkErrorCode" && schemaTokens[i + 2]?.value === "{");
-    if (start >= 0) {
-      for (let i = start + 3; i < schemaTokens.length && schemaTokens[i].value !== "}"; i++) {
-        if (schemaTokens[i + 1]?.value === "=" && /^[1-9]$/u.test(schemaTokens[i + 2]?.value)) {
-          contract.joseSdkCodes.add(schemaTokens[i].value);
-        }
+// Only direct members of the top-level SDK enum can authorize a branch.
+// Option assignments and nested declarations are not discriminators.
+function positiveEnumDiscriminators(tokens, name) {
+  const codes = new Set();
+  const numbers = new Set();
+  let depth = 0;
+  let selected = false;
+  let found = false;
+  for (const [i, token] of tokens.entries()) {
+    if (token.value === "{") {
+      if (depth === 0 && tokens[i - 2]?.value === "enum" && tokens[i - 1]?.value === name) {
+        if (found) return new Set();
+        found = true;
+        selected = true;
       }
+      depth++;
+    } else if (token.value === "}") {
+      if (--depth < 0) return new Set();
+      if (!depth) selected = false;
+    } else if (selected && depth === 1 && ["{", ";"].includes(tokens[i - 1]?.value)) {
+      if (tokens[i + 1]?.value !== "=" || ![";", "["].includes(tokens[i + 3]?.value)) continue;
+      const number = tokens[i + 2]?.value;
+      if (!/^[1-9]\d*$/u.test(number) || Number(number) > 2_147_483_647) continue;
+      if (codes.has(token.value) || numbers.has(number)) return new Set();
+      codes.add(token.value);
+      numbers.add(number);
     }
   }
+  return depth === 0 ? codes : new Set();
 }
 
 function indexNativeProjections({ trackedFiles, readText, contract, generated, fail, collector }) {
@@ -266,7 +283,9 @@ export function assertProtobufSources({
     if (path.endsWith(".proto")) {
       const schemaTokens = tokenize(source, "proto", rejectAt);
       addSchema(schemaTokens, contract);
-      indexSdkErrorCodes(path, schemaTokens, contract);
+      if (path === "crates/proto/proto/reallyme/jose/v1/jose.proto") {
+        contract.joseSdkCodes = positiveEnumDiscriminators(schemaTokens, "JoseSdkErrorCode");
+      }
       continue;
     }
     const language = posix.extname(path).slice(1).toLowerCase();

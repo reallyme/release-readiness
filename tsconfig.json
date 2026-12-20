@@ -13,6 +13,7 @@
     "scripts/architecture-graph.mjs",
     "scripts/cargo-manifests.mjs",
     "scripts/cargo-resolution.mjs",
+    "scripts/contract-primitives.mjs",
     "scripts/core-scrub.mjs",
     "scripts/descriptor-set.mjs",
     "scripts/diagnostics.mjs",
