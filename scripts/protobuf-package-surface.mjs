@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { spawnSync } from "node:child_process";
 import { posix } from "node:path";
 import { extractTypeScriptPublishedApi } from "./typescript-api.mjs";
 
@@ -16,45 +15,6 @@ import { extractTypeScriptPublishedApi } from "./typescript-api.mjs";
 /** @param {unknown} value @returns {value is Metadata} */
 function record(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-// Read only tracked manifests, without fetching dependencies or running a
-// consumer build. A crate name or matching filename alone is not provenance.
-/** @param {ReadonlySet<string>} files @param {ReadText} readText
- * @returns {ReadonlyMap<string, Metadata>}
- */
-function cargoManifests(files, readText) {
-  const paths = [...files].filter((path) => /(?:^|\/)Cargo\.toml$/u.test(path));
-  /** @type {Map<string, Metadata>} */
-  const manifests = new Map();
-  if (!paths.length) return manifests;
-  const result = spawnSync("python3", ["-I", "-c",
-    "import json,sys,tomllib; json.dump([tomllib.loads(s) for s in json.load(sys.stdin)],sys.stdout,default=str)"],
-  { input: JSON.stringify(paths.map((path) => readText(path))), encoding: "utf8", timeout: 10000, maxBuffer: 8 * 1024 * 1024 });
-  if (result.error || result.status !== 0) return manifests;
-  try {
-    /** @type {unknown} */
-    const data = JSON.parse(result.stdout);
-    if (Array.isArray(data) && data.length === paths.length && data.every(record)) {
-      for (const [index, entry] of data.entries()) {
-        const path = paths[index];
-        if (path === undefined) return new Map();
-        manifests.set(posix.dirname(path), entry);
-      }
-    }
-  } catch {
-    // Unreadable metadata cannot prove ownership or grant a source exemption.
-    return manifests;
-  }
-  return manifests;
-}
-
-// A single parse serves both the dependency resolver and executable examples.
-/** @param {ReadonlySet<string>} files @param {ReadText} readText */
-export function cargoManifestReader(files, readText) {
-  /** @type {ReadonlyMap<string, Metadata> | undefined} */
-  let cached;
-  return () => cached ??= cargoManifests(files, readText);
 }
 
 const sourceExtension = /\.(?:d\.)?[cm]?[jt]sx?$/u;
@@ -194,7 +154,7 @@ export function privatePackageDeclaration(tokens, index, publicNames) {
 // name alone cannot establish that role: the package must be non-publishable
 // and expose no library, module entrypoint, binary package or build script.
 /** @param {ReadonlySet<string>} trackedFiles @param {ReadText} readText
- * @param {ReturnType<typeof cargoManifestReader>} cargo
+ * @param {ReturnType<typeof import("./cargo-manifests.mjs").cargoManifestReader>} cargo
  */
 export function standaloneVerificationExamples(trackedFiles, readText, cargo) {
   /** @type {Set<string>} */

@@ -33,6 +33,36 @@ test("slice types, indexing expressions, and Rust FFI guard calls remain disting
   assert.equal(ffi("ffi_guard(|| work())").length, 0);
   assert.equal(ffi("let catch_unwind_ignored = false; work()").length, 1);
   assert.equal(ffi("work(); with_ffi_guard(|| 0)").length, 1);
+  assert.equal(detectRustUncheckedIndexing("lib.rs", "get_bytes()?[n]").length, 1);
+  for (const guarded of [
+    "ffi_guard(|| { call(a, b) }).code()",
+    "return std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || work())).unwrap_or(-1);",
+    "match catch_unwind(|| work()) { Ok(value) => value, Err(_) => -1 }",
+  ]) assert.deepEqual(ffi(guarded), []);
+  for (const unguarded of [
+    "ffi_guard(|| 0); work()", "ffi_guard(|| 0, work())", "ffi_guard(|| 0).unwrap()",
+    "catch_unwind(|| work()).unwrap_or(fallback())", "ffi_guard(|| { work(); }",
+    "match catch_unwind(|| work()) { Ok(x) => x, Err(_) => panic!() }",
+    "catch_unwind(AssertUnwindSafe(|| 0).run())",
+  ]) assert.equal(ffi(unguarded).length, 1, unguarded);
+});
+
+test("panic settings come from parsed Cargo tables including per-package overrides", () => {
+  const check = cargoTomlText => verifyCargoPanicSafetyConfig({ cargoTomlText });
+  const valid = `[workspace.lints.clippy]
+unwrap_used = { level = 'deny', priority = 1 }
+expect_used = "forbid"
+"panic" = "deny"
+indexing_slicing.level = 'deny'
+[profile.release]
+overflow-checks = true`;
+  assert.equal(check(valid).ok, true);
+  const literal = 'description = """\n' + valid + '\n"""\n';
+  assert.equal(check(literal).diagnostics.length, 5);
+  assert.equal(check(valid.replace("level =", "ignored_level =")).diagnostics.length, 1);
+  assert.equal(check(valid + "\noverflow-checks = true").ok, false);
+  const overridden = check(valid + '\n[profile.release.package."*"]\noverflow-checks = false');
+  assert.deepEqual(overridden.diagnostics.map(d => d.rule), ["SAFETY-003"]);
 });
 
 test("unrelated Cargo sections and inactive fuzz text cannot satisfy panic evidence", () => {

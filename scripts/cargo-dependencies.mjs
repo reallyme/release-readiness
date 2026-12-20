@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { CARGO_TOML_ARGUMENTS } from "./cargo-manifests.mjs";
 import { compareVersions, crateVersion, record, reject, stableVersion } from "./dependency-versions.mjs";
 
 const registrySource = /^(?:registry\+https:\/\/github\.com\/rust-lang\/crates\.io-index|sparse\+https:\/\/index\.crates\.io\/)$/u;
@@ -20,9 +21,7 @@ export function readCargoManifests(paths, readText, run) {
   // Cargo metadata expands implicit carets. Parse the tracked declarations
   // before Cargo normalizes them so a bare requirement cannot pass this rule.
   const input = JSON.stringify(paths.map((path) => readText(path)));
-  const result = run("python3", ["-I", "-c",
-    "import json,sys,tomllib; json.dump([tomllib.loads(text) for text in json.load(sys.stdin)], sys.stdout, default=str)",
-  ], { input, operation: "CARGO_MANIFEST" });
+  const result = run("python3", CARGO_TOML_ARGUMENTS, { input, operation: "CARGO_MANIFEST" });
   let manifests;
   try { manifests = JSON.parse(result.stdout); } catch { reject("INVALID_CARGO_MANIFEST"); }
   if (!Array.isArray(manifests) || manifests.length !== paths.length || !manifests.every(record)) {

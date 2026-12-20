@@ -11,11 +11,13 @@
   },
   "include": [
     "scripts/architecture-graph.mjs",
+    "scripts/cargo-manifests.mjs",
     "scripts/core-scrub.mjs",
     "scripts/descriptor-set.mjs",
     "scripts/diagnostics.mjs",
     "scripts/isolated-regeneration.mjs",
     "scripts/npm-declarations.mjs",
+    "scripts/panic-safety.mjs",
     "scripts/protobuf-package-surface.mjs",
     "scripts/rustdoc-api.mjs",
     "scripts/self-compliance.mjs",

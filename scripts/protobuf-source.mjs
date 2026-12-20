@@ -41,7 +41,8 @@ import {
   writerPath,
 } from "./protobuf-typescript.mjs";
 import { checkSource } from "./protobuf-declarations.mjs";
-import { cargoManifestReader, packagePrivateExports, standaloneVerificationExamples } from "./protobuf-package-surface.mjs";
+import { cargoManifestReader } from "./cargo-manifests.mjs";
+import { packagePrivateExports, standaloneVerificationExamples } from "./protobuf-package-surface.mjs";
 
 const SOURCE = /\.(?:rs|[cm]?[jt]sx?|swift|kt|java|cs|go|py)$/iu;
 const GENERATED_DIRECTORY = /(?:^|\/)(?:gen|generated)(?:[._-][\w.-]+)?\//iu;
