@@ -65,7 +65,9 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
     ? kotlinJoseExceptions(tokens, contract.joseSdkCodes, rejectAt)
     : rust ? contract.rustProjections.get(path) : contract.sdkBindings.get(path);
   const capabilityAllowed = authorizeCapabilityTokens(path, tokens, language, contract.verifiedCapabilities);
-  const isAuthorized = (index) => projected?.has(index) || capabilityAllowed.has(index);
+  const isAuthorized = (index) => projected?.has(index) || capabilityAllowed.has(index) ||
+    (javascript && scopes.length === 0 && tokens[index]?.value === "export" &&
+      privatePackageDeclaration(tokens, index, contract.packagePrivate.get(path)));
   const testLiterals = rust ? rustTestLiteralIndices(tokens) : undefined;
   const fuzzUse = rust ? fuzzJsonUse(path, tokens, contract.fuzzManifest) : undefined;
   const primitives = rust ? codecPrimitives(path, tokens, contract, (code) => tokenize(code, "rs", rejectAt), rejectAt) : undefined;
@@ -141,7 +143,6 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
     if (javascript && value === "export" && before !== "." && !isAuthorized(i) &&
         !(nextFile && scopes.length === 0 && nextFrameworkExport(nextFile, staticRoute, tokens, i)) &&
         !(path === writerPath && contract.writerExport === i) &&
-        !(scopes.length === 0 && privatePackageDeclaration(tokens, i, contract.packagePrivate.get(path))) &&
         !(scopes.length === 0 && privateHelperExport(tokens, i, contract.helpers.get(path), operations)) &&
         !(scopes.length === 0 && privateCryptoHelperExport(tokens, i, contract.cryptoHelpers?.get(path), operations)) &&
         !(scopes.length === 0 && contract.scriptHelpers?.has(path) && privateScriptHelperExport(tokens, i))) {

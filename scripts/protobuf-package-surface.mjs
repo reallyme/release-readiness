@@ -9,12 +9,15 @@ const sourceExtension = /\.(?:d\.)?[cm]?[jt]sx?$/u;
 const artifactPath = /^\.\/dist\/[\w-]+(?:\/[\w-]+)*\.(?:d\.ts|js)$/u;
 const maximumEntrypoints = 64;
 
+function usesExplicitDistribution(pkg) {
+  const outsideExports = ["main", "module", "browser", "bin", "imports", "types", "typings", "typesVersions", "react-native"];
+  return pkg?.type === "module" && Array.isArray(pkg.files) && pkg.files.length === 1 &&
+    ["dist", "dist/"].includes(pkg.files[0]) && !outsideExports.some(key => Object.hasOwn(pkg, key));
+}
+
 function closedEntrypoints(pkg) {
-  if (pkg?.type !== "module" || !Array.isArray(pkg.files) || pkg.files.length !== 1 ||
-      !["dist", "dist/"].includes(pkg.files[0]) || !pkg.exports || typeof pkg.exports !== "object" ||
-      Array.isArray(pkg.exports) || !Object.hasOwn(pkg.exports, ".") ||
-      ["main", "module", "browser", "bin", "imports", "types", "typings", "typesVersions", "react-native"]
-        .some(key => Object.hasOwn(pkg, key))) return undefined;
+  if (!usesExplicitDistribution(pkg) || !pkg.exports || typeof pkg.exports !== "object" ||
+      Array.isArray(pkg.exports) || !Object.hasOwn(pkg.exports, ".")) return undefined;
   const targets = new Set();
   for (const [route, conditions] of Object.entries(pkg.exports)) {
     if ((route !== "." && !/^\.\/[\w/-]+$/u.test(route)) ||
