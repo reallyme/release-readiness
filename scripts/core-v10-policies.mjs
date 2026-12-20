@@ -81,7 +81,8 @@ export function createV10Policies({
     assertPolicyObject("generated provenance", policy, [
       "manifestPath", "descriptorBytes", "expectedGenerators", "isolatedRegeneration", "requireAllTrackedSchemas",
     ]);
-    if (!policy.isolatedRegeneration || !policy.expectedGenerators || policy.requireAllTrackedSchemas === false) {
+    if (!policy.isolatedRegeneration || !policy.expectedGenerators ||
+        (policy.requireAllTrackedSchemas !== undefined && policy.requireAllTrackedSchemas !== true)) {
       fail("[PROVENANCE-005] generated provenance requires complete schema coverage and pinned clean regeneration");
     }
     const result = verifyProvenanceManifest({

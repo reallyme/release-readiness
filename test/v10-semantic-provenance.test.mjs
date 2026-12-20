@@ -24,7 +24,13 @@ import {
   toSarifReport,
 } from "../scripts/diagnostics.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
-import { generateProvenanceManifest, verifyProvenanceManifest } from "../scripts/provenance.mjs";
+import {
+  generateProvenanceManifest,
+  recheckProvenance,
+  regeneratedPaths,
+  validateProvenanceManifestShape,
+  verifyProvenanceManifest,
+} from "../scripts/provenance.mjs";
 import {
   extractKotlinApiInventory,
   extractProtoDescriptorContract,
@@ -310,9 +316,44 @@ test("provenance manifest verifies digests, rejects tampering, and validates iso
       ],
     },
   };
+  for (const requireAllTrackedSchemas of [0, false, null, "false"]) {
+    const partial = verifyProvenanceManifest({ ...rebuild, requireAllTrackedSchemas });
+    assert.equal(partial.verifiedArtifacts.size, 0);
+    assert.equal(partial.diagnostics[0].rule, "PROVENANCE-005");
+    assert.match(partial.diagnostics[0].message, /complete tracked schema coverage/u);
+  }
+  for (const edit of [
+    value => { value.generators[0].version = "   "; },
+    value => { value.generators[0].additional = true; },
+    value => { value.artifacts[0].extra = true; },
+    value => { value.artifacts[0].publicSymbols.push("Ping"); },
+    value => { value.schemas[0].ignored = true; },
+  ]) {
+    const invalid = structuredClone(manifest);
+    edit(invalid);
+    assert.ok(validateProvenanceManifestShape(invalid).length);
+  }
   const ok = verifyProvenanceManifest(rebuild);
   assert.equal(ok.diagnostics.length, 0);
   assert.ok(ok.verifiedArtifacts.has("gen/rust/ping.rs"));
+
+  const inputs = { trackedFiles: rebuild.trackedFiles, readText: rebuild.readText };
+  const current = recheckProvenance(ok, inputs);
+  assert.deepEqual([...regeneratedPaths(ok, current)], ["gen/rust/ping.rs"]);
+  assert.equal(regeneratedPaths(ok, { ...current }).size, 0);
+  assert.equal(regeneratedPaths(ok, { ...ok, diagnostics: [] }).size, 0);
+  const stale = recheckProvenance(ok, {
+    ...inputs, trackedFiles: new Set([...inputs.trackedFiles, "gen/rust/nested/extra.bin"]),
+  });
+  assert.match(stale.diagnostics[0].message, /output inventory changed/u);
+  stale.diagnostics.length = 0;
+  assert.equal(regeneratedPaths(ok, stale).size, 0);
+  const missing = [];
+  assertProtobufSources({
+    ...inputs, trackedFiles: new Set(["gen/provenance.json", "gen/rust/ping.rs"]),
+    fail: msg => missing.push(msg), provenanceEvidence: ok,
+  });
+  assert.match(missing.join(), /requires tracked protobuf schemas/u);
 
   // Provenance-verified artifact passes assertProtobufSources even without a legacy header banner!
   const errors = [];
@@ -385,6 +426,13 @@ test("provenance manifest verifies digests, rejects tampering, and validates iso
   assert.ok(undeclared.diagnostics.some(d => d.rule === "PROVENANCE-004" && d.symbol === "Ping"));
 
   // Tampering with tracked artifact fails closed!
+  // Declaration checks and digest checks must examine the same bytes.
+  const inconsistent = verifyProvenanceManifest({
+    trackedFiles: new Set(decoy.keys()),
+    readText: path => path === "gen/rust/ping.rs" ? genContent : decoy.get(path),
+    readBytes: path => Buffer.from(decoy.get(path)),
+  });
+  assert.ok(inconsistent.diagnostics.some(d => d.rule === "PROVENANCE-004"));
   const tampered = new Map(files);
   tampered.set("gen/rust/ping.rs", `${genContent}pub fn backdoor() {}\n`);
   const tamperedResult = verifyProvenanceManifest({

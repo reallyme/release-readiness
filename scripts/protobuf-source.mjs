@@ -199,7 +199,14 @@ export function assertProtobufSources({
     report(diagnostic);
   };
   const schemas = [...trackedFiles].filter((path) => path.endsWith(".proto"));
-  if (schemas.length === 0) return;
+  if (schemas.length === 0) {
+    if (provenanceEvidence !== null || trackedFiles.has(provenanceManifestPath)) {
+      const message = "generated provenance requires tracked protobuf schemas";
+      collector?.add({ rule: "PROVENANCE-002", file: provenanceManifestPath, message });
+      reject(fail, provenanceManifestPath, 1, message);
+    }
+    return;
+  }
   const contract = { joseSdkCodes: new Set(), names: new Set(), operations: new Set(), shapes: new Set(), fieldsByName: new Set(), native: new Map() };
   if (trackedFiles.has("fuzz/Cargo.toml")) contract.fuzzManifest = readText("fuzz/Cargo.toml");
   contract.nextApplications = nextApplications(trackedFiles, readText);
@@ -254,6 +261,7 @@ export function assertProtobufSources({
     const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);
     if (Buffer.byteLength(source) > MAX_SOURCE_BYTES || source.includes("\0") || source.includes("\uFFFD")) {
       rejectAt(1, "invalid or oversized source");
+      continue;
     }
     if (path.endsWith(".proto")) {
       const schemaTokens = tokenize(source, "proto", rejectAt);

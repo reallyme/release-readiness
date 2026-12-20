@@ -21,6 +21,7 @@
     "scripts/panic-safety.mjs",
     "scripts/protobuf-lex.mjs",
     "scripts/protobuf-package-surface.mjs",
+    "scripts/provenance.mjs",
     "scripts/resource-guarantees.mjs",
     "scripts/rustdoc-api.mjs",
     "scripts/self-compliance.mjs",

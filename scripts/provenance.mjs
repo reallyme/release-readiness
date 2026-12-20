@@ -9,6 +9,25 @@ export { verifyIsolatedRegeneration };
 import { tokenize, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
 import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
 
+/** @typedef {Readonly<Record<string, unknown>>} Metadata
+ * @typedef {(path: string) => Uint8Array} ReadBytes
+ * @typedef {Readonly<{schemas: readonly string[], readBytes: ReadBytes, descriptorBytes?: Uint8Array | null}>} SchemaInputs
+ * @typedef {Readonly<{id: string, version: string, configPath: string, executableDigest?: string}>} Generator
+ * @typedef {ReturnType<typeof generateProvenanceManifest>} Manifest
+ * @typedef {Parameters<typeof verifyIsolatedRegeneration>[0]} Rebuild
+ * @typedef {Pick<Rebuild, "commands" | "outputDirectories" | "env"> & {extraInputs?: readonly string[]}} Plan
+ * @typedef {ReadonlyMap<string, import("./isolated-regeneration.mjs").Pin & {version: string}>} Pins
+ * @typedef {Readonly<{file: string, rule: string, message: string}>} Diagnostic
+ * @typedef {(rule: string, message: string, extra?: Metadata) => void} Report
+ * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readText: (path: string) => string,
+ *   manifestPath?: string, readBytes?: ReadBytes, collector?: {add: (entry: Diagnostic) => unknown} | null}>} Sources
+ * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readBytes: ReadBytes, report: Report}>} Context
+ * @typedef {Readonly<{manifestDigest: string, manifestPath: string, verifiedArtifacts: ReadonlySet<string>,
+ *   outputDirectories: readonly string[], descriptorBytes: Uint8Array | null, extraDigests: ReadonlyMap<string,string>}>} Proof
+ */
+
+/** @returns {Set<string>} */
+const emptyPaths = () => new Set();
 const SHA256_HEX = /^[0-9a-f]{64}$/u;
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_.:/-]*$/u;
 const ALLOWED_TOP_KEYS = Object.freeze(new Set([
@@ -17,10 +36,14 @@ const ALLOWED_TOP_KEYS = Object.freeze(new Set([
 
 export const PROVENANCE_MANIFEST_SCHEMA = 1;
 
+/** @param {Uint8Array} buffer */
 const sha256Buffer = (buffer) => createHash("sha256").update(buffer).digest("hex");
+/** @param {string} text */
 const sha256String = (text) => createHash("sha256").update(text, "utf8").digest("hex");
+/** @param {unknown} value @returns {value is Metadata} */
 const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
+/** @param {SchemaInputs} input */
 export function computeSchemaDescriptorDigest({ schemas, readBytes, descriptorBytes = null }) {
   if (descriptorBytes !== null && descriptorBytes !== undefined) {
     return sha256Buffer(descriptorBytes);
@@ -35,6 +58,7 @@ export function computeSchemaDescriptorDigest({ schemas, readBytes, descriptorBy
   return hash.digest("hex");
 }
 
+/** @param {unknown} schemas @param {string[]} errors */
 function validateManifestSchemas(schemas, errors) {
   if (!Array.isArray(schemas) || schemas.length === 0) {
     errors.push("provenance manifest requires a non-empty schemas array");
@@ -42,7 +66,7 @@ function validateManifestSchemas(schemas, errors) {
   }
   const seen = new Set();
   for (const [index, entry] of schemas.entries()) {
-    const valid = isPlainObject(entry) && isSafeRepoPath(entry.path) &&
+    const valid = isPlainObject(entry) && Object.keys(entry).length === 2 && isSafeRepoPath(entry.path) &&
       entry.path.endsWith(".proto") && typeof entry.sha256 === "string" && SHA256_HEX.test(entry.sha256);
     if (!valid) {
       errors.push(`provenance schemas[${index}] requires a .proto path and sha256 digest`);
@@ -53,6 +77,7 @@ function validateManifestSchemas(schemas, errors) {
   }
 }
 
+/** @param {unknown} generators @param {string[]} errors */
 function validateManifestGenerators(generators, errors) {
   if (!Array.isArray(generators) || generators.length === 0) {
     errors.push("provenance manifest requires a non-empty generators array");
@@ -61,11 +86,14 @@ function validateManifestGenerators(generators, errors) {
   const seen = new Set();
   for (const [index, gen] of generators.entries()) {
     const valid = isPlainObject(gen) && typeof gen.id === "string" && IDENTIFIER.test(gen.id) &&
-      typeof gen.version === "string" && gen.version.length > 0 &&
+      typeof gen.version === "string" && gen.version.trim().length > 0 &&
       isSafeRepoPath(gen.configPath) && typeof gen.configDigest === "string" && SHA256_HEX.test(gen.configDigest);
     if (!valid) {
       errors.push(`provenance generators[${index}] requires id, version, configPath, and configDigest`);
       continue;
+    }
+    if (Object.keys(gen).some(key => !["id", "version", "configPath", "configDigest", "executableDigest"].includes(key))) {
+      errors.push("unexpected provenance generator field");
     }
     if (seen.has(gen.id)) errors.push("duplicate generator identity");
     seen.add(gen.id);
@@ -76,6 +104,7 @@ function validateManifestGenerators(generators, errors) {
   }
 }
 
+/** @param {unknown} artifacts @param {string[]} errors */
 function validateManifestArtifacts(artifacts, errors) {
   if (!Array.isArray(artifacts) || artifacts.length === 0) {
     errors.push("provenance manifest requires a non-empty artifacts array");
@@ -89,16 +118,21 @@ function validateManifestArtifacts(artifacts, errors) {
       errors.push(`provenance artifacts[${index}] requires path and sha256`);
       continue;
     }
+    if (Object.keys(artifact).some(key => !["path", "sha256", "publicSymbols"].includes(key))) {
+      errors.push("unexpected provenance artifact field");
+    }
     if (artifact.publicSymbols !== undefined &&
         (!Array.isArray(artifact.publicSymbols) ||
-         artifact.publicSymbols.some((sym) => typeof sym !== "string" || sym.length === 0))) {
-      errors.push(`provenance artifacts[${index}].publicSymbols must be an array of non-empty strings`);
+         new Set(artifact.publicSymbols).size !== artifact.publicSymbols.length ||
+         artifact.publicSymbols.some((/** @type {unknown} */ sym) => typeof sym !== "string" || !sym.trim()))) {
+      errors.push(`provenance artifacts[${index}].publicSymbols must be an array of unique non-empty strings`);
     }
     if (seen.has(artifact.path)) errors.push(`duplicate provenance artifact entry: ${artifact.path}`);
     seen.add(artifact.path);
   }
 }
 
+/** @param {unknown} mappings @param {string[]} errors */
 function validateManifestMappings(mappings, errors) {
   if (mappings === undefined) return;
   if (!Array.isArray(mappings)) {
@@ -116,8 +150,10 @@ function validateManifestMappings(mappings, errors) {
   }
 }
 
+/** @param {unknown} manifest */
 export function validateProvenanceManifestShape(manifest) {
   if (!isPlainObject(manifest)) return ["provenance manifest must be a JSON object"];
+  /** @type {string[]} */
   const errors = [];
   for (const key of Object.keys(manifest)) {
     if (!ALLOWED_TOP_KEYS.has(key)) errors.push(`unexpected provenance manifest key: ${key}`);
@@ -135,6 +171,10 @@ export function validateProvenanceManifestShape(manifest) {
   return errors;
 }
 
+/** @param {SchemaInputs & {generators: readonly Generator[],
+ * artifacts: readonly Readonly<{path: string, publicSymbols?: readonly string[]}>[],
+ * nativePrimitiveMappings?: readonly Metadata[]}} input
+ */
 export function generateProvenanceManifest({
   schemas,
   generators,
@@ -157,7 +197,7 @@ export function generateProvenanceManifest({
     configDigest: sha256Buffer(readBytes(gen.configPath)),
   }));
   const sortedArtifacts = [...artifacts]
-    .sort((a, b) => a.path.localeCompare(b.path))
+    .sort((a, b) => a.path === b.path ? 0 : a.path < b.path ? -1 : 1)
     .map((artifact) => ({
       path: artifact.path,
       sha256: sha256Buffer(readBytes(artifact.path)),
@@ -175,12 +215,16 @@ export function generateProvenanceManifest({
   };
 }
 
+/** @param {Manifest} manifest
+ * @param {Context & {descriptorBytes: Uint8Array | null, requireAllTrackedSchemas: boolean}} input
+ */
 function verifyManifestSchemaEntries(manifest, { trackedFiles, readBytes, descriptorBytes, requireAllTrackedSchemas, report }) {
   const trackedSchemas = [...trackedFiles].filter((path) => path.endsWith(".proto")).sort();
   const manifestSchemas = manifest.schemas.map((entry) => entry.path).sort();
   if (requireAllTrackedSchemas) {
+    const declared = new Set(manifestSchemas);
     for (const schema of trackedSchemas) {
-      if (!manifestSchemas.includes(schema)) {
+      if (!declared.has(schema)) {
         report("PROVENANCE-002", `tracked protobuf schema ${schema} is missing from provenance manifest`, {
           authoritativeSource: schema,
         });
@@ -206,9 +250,10 @@ function verifyManifestSchemaEntries(manifest, { trackedFiles, readBytes, descri
 
 // This inventory only checks the declarations listed on the receipt. Public
 // reachability and omissions still require the corresponding compiler inventory.
+/** @param {string} path @param {string} text */
 function declaredSymbols(path, text) {
   if (Buffer.byteLength(text) > MAX_SOURCE_BYTES) return new Set();
-  const lang = path.split(".").at(-1);
+  const lang = path.split(".").at(-1) ?? "";
   const modifiers = new Set(["declare", "default", "abstract", "async", "final", "open", "static", "unsafe"]);
   const declarations = new Set(["struct", "enum", "interface", "class", "fn", "func", "fun", "function",
     "trait", "const", "object", "val", "type", "typealias", "protocol", "union", "mod"]);
@@ -216,30 +261,34 @@ function declaredSymbols(path, text) {
   const tokens = tokenize(text, lang, () => {
     throw new PolicyError(POLICY_ERROR_CODES.INVALID_COMPILER_INVENTORY, "invalid generated declaration");
   });
-  for (let i = 0; i < tokens.length; i++) {
-    if (!["pub", "export", "public", "open"].includes(tokens[i].value)) continue;
+  for (const [i, token] of tokens.entries()) {
+    if (!["pub", "export", "public", "open"].includes(token.value)) continue;
     let declaration = i + 1;
-    while (modifiers.has(tokens[declaration]?.value)) declaration++;
-    if (declarations.has(tokens[declaration]?.value)) symbols.add(tokens[declaration + 1]?.value);
+    while (modifiers.has(tokens[declaration]?.value ?? "")) declaration++;
+    const name = tokens[declaration + 1]?.value;
+    if (name && declarations.has(tokens[declaration]?.value ?? "")) symbols.add(name);
   }
   return symbols;
 }
 
-function verifyManifestArtifactsEntries(manifest, { trackedFiles, readText, readBytes, report }) {
+/** @param {Manifest} manifest @param {Context} input */
+function verifyManifestArtifactsEntries(manifest, { trackedFiles, readBytes, report }) {
+  /** @type {Set<string>} */
   const verifiedArtifacts = new Set();
   for (const artifact of manifest.artifacts) {
     if (!trackedFiles.has(artifact.path)) {
       report("PROVENANCE-004", `provenance artifact ${artifact.path} is not tracked`, { file: artifact.path });
       continue;
     }
-    if (sha256Buffer(readBytes(artifact.path)) !== artifact.sha256) {
+    const bytes = readBytes(artifact.path);
+    if (sha256Buffer(bytes) !== artifact.sha256) {
       report("PROVENANCE-004", `tracked artifact ${artifact.path} differs from verified provenance digest`, { file: artifact.path });
       continue;
     }
     if (Array.isArray(artifact.publicSymbols) && artifact.publicSymbols.length > 0) {
       let symbols;
       try {
-        symbols = declaredSymbols(artifact.path, readText(artifact.path));
+        symbols = declaredSymbols(artifact.path, new TextDecoder("utf-8", { fatal: true }).decode(bytes));
       } catch {
         report("PROVENANCE-004", "cannot verify generated symbol declarations", { file: artifact.path });
         continue;
@@ -258,6 +307,7 @@ function verifyManifestArtifactsEntries(manifest, { trackedFiles, readText, read
   return verifiedArtifacts;
 }
 
+/** @param {Manifest} manifest @param {Context & {isolatedRegeneration: Plan | null, expectedGenerators: Pins | null}} input */
 function verifyGenerators(manifest, { isolatedRegeneration, expectedGenerators, readBytes, trackedFiles, report }) {
   if (isolatedRegeneration !== null || expectedGenerators !== null) {
     if (!(expectedGenerators instanceof Map) || expectedGenerators.size !== manifest.generators.length) {
@@ -286,6 +336,38 @@ function verifyGenerators(manifest, { isolatedRegeneration, expectedGenerators, 
   }
 }
 
+/** @param {unknown} value @param {Report} report @returns {value is Manifest} */
+function validManifest(value, report) {
+  const errors = validateProvenanceManifestShape(value);
+  for (const message of errors) report("PROVENANCE-001", message);
+  return errors.length === 0;
+}
+
+/** @param {string} manifestPath @param {Sources} sources @param {Report} report */
+function readManifest(manifestPath, { trackedFiles, readText }, report) {
+  if (!isSafeRepoPath(manifestPath) || !trackedFiles.has(manifestPath)) {
+    report("PROVENANCE-001", `provenance manifest ${manifestPath} is not tracked`);
+    return null;
+  }
+  /** @type {unknown} */
+  let manifest;
+  try {
+    const text = readText(manifestPath);
+    if (Buffer.byteLength(text) > MAX_SOURCE_BYTES) {
+      report("PROVENANCE-001", "provenance manifest exceeds the source byte limit");
+      return null;
+    }
+    manifest = JSON.parse(text);
+  } catch {
+    report("PROVENANCE-001", `provenance manifest ${manifestPath} is not valid JSON`);
+    return null;
+  }
+  return validManifest(manifest, report) ? manifest : null;
+}
+
+/** @param {Sources & {descriptorBytes?: Uint8Array | null, expectedGenerators?: Pins | null,
+ * isolatedRegeneration?: Plan | null, root?: string | null, requireAllTrackedSchemas?: boolean}} input
+ */
 export function verifyProvenanceManifest({
   manifestPath = "gen/provenance.json",
   trackedFiles,
@@ -298,35 +380,28 @@ export function verifyProvenanceManifest({
   requireAllTrackedSchemas = true,
   collector = null,
 }) {
+  /** @type {Diagnostic[]} */
   const diagnostics = [];
+  /** @type {Report} */
   const report = (rule, message, extra = {}) => {
     const entry = { rule, file: manifestPath, message, ...extra };
     diagnostics.push(entry);
     collector?.add(entry);
   };
-  if (!trackedFiles.has(manifestPath)) {
-    report("PROVENANCE-001", `provenance manifest ${manifestPath} is not tracked`);
-    return { verifiedArtifacts: new Set(), manifest: null, diagnostics };
+  if (typeof requireAllTrackedSchemas !== "boolean" || (isolatedRegeneration !== null && !requireAllTrackedSchemas)) {
+    report("PROVENANCE-005", "verified regeneration requires complete tracked schema coverage");
+    return { verifiedArtifacts: emptyPaths(), manifest: null, diagnostics };
   }
-  let manifest;
-  try {
-    manifest = JSON.parse(readText(manifestPath));
-  } catch {
-    report("PROVENANCE-001", `provenance manifest ${manifestPath} is not valid JSON`);
-    return { verifiedArtifacts: new Set(), manifest: null, diagnostics };
-  }
-  const shapeErrors = validateProvenanceManifestShape(manifest);
-  if (shapeErrors.length > 0) {
-    for (const error of shapeErrors) report("PROVENANCE-001", error);
-    return { verifiedArtifacts: new Set(), manifest: null, diagnostics };
-  }
+  const manifest = readManifest(manifestPath, { trackedFiles, readText }, report);
+  if (!manifest) return { verifiedArtifacts: emptyPaths(), manifest: null, diagnostics };
   verifyManifestSchemaEntries(manifest, {
     trackedFiles, readBytes, descriptorBytes, requireAllTrackedSchemas, report,
   });
   verifyGenerators(manifest, { isolatedRegeneration, expectedGenerators, readBytes, trackedFiles, report });
-  const verifiedArtifacts = verifyManifestArtifactsEntries(manifest, { trackedFiles, readText, readBytes, report });
+  const verifiedArtifacts = verifyManifestArtifactsEntries(manifest, { trackedFiles, readBytes, report });
+  /** @type {Map<string, string>} */
   const extraDigests = new Map();
-  if (isolatedRegeneration !== null && diagnostics.length === 0) {
+  if (isolatedRegeneration !== null && expectedGenerators !== null && diagnostics.length === 0) {
     const extras = isolatedRegeneration.extraInputs ?? [];
     if (typeof root !== "string" || root.length === 0) {
       report("PROVENANCE-005", "isolated regeneration requires repository root");
@@ -348,15 +423,16 @@ export function verifyProvenanceManifest({
       }
     }
   }
-  if (diagnostics.length > 0) return { verifiedArtifacts: new Set(), manifest, diagnostics };
+  if (diagnostics.length > 0) return { verifiedArtifacts: emptyPaths(), manifest, diagnostics };
   const manifestDigest = sha256String(JSON.stringify(manifest));
   // Hash agreement is useful for drift detection but cannot establish origin.
   // Keep the receipt private so a caller cannot edit the set of covered files.
-  const result = { verifiedArtifacts: new Set(), manifest, diagnostics, manifestDigest };
+  const result = { verifiedArtifacts: emptyPaths(), manifest, diagnostics, manifestDigest };
   if (isolatedRegeneration !== null) {
     result.verifiedArtifacts = new Set(verifiedArtifacts);
     receipts.set(result, {
       manifestDigest, verifiedArtifacts, manifestPath, extraDigests,
+      outputDirectories: [...isolatedRegeneration.outputDirectories],
       descriptorBytes: descriptorBytes === null ? null : Buffer.from(descriptorBytes),
     });
   }
@@ -364,12 +440,18 @@ export function verifyProvenanceManifest({
 }
 
 // Bind a successful clean rebuild to the manifest and bytes read by the source gate.
+/** @type {WeakMap<object, Proof>} */
 const receipts = new WeakMap();
+/** @type {WeakMap<object, Proof>} */
+const rechecked = new WeakMap();
+
+/** @param {object | null} evidence @param {Sources} inputs */
 export function recheckProvenance(evidence, inputs) {
-  const proof = receipts.get(evidence);
-  const manifestPath = proof?.manifestPath ?? inputs.manifestPath;
+  const proof = evidence && receipts.get(evidence);
+  const manifestPath = proof?.manifestPath ?? inputs.manifestPath ?? "gen/provenance.json";
   const current = verifyProvenanceManifest({
-    ...inputs, manifestPath, descriptorBytes: proof?.descriptorBytes ?? null,
+    trackedFiles: inputs.trackedFiles, readText: inputs.readText, readBytes: inputs.readBytes,
+    collector: inputs.collector, manifestPath, descriptorBytes: proof?.descriptorBytes ?? null,
   });
   if (!proof || current.diagnostics.length) return current;
 
@@ -379,7 +461,7 @@ export function recheckProvenance(evidence, inputs) {
     inputs.trackedFiles.has(inputs.manifestPath);
   const readBytes = inputs.readBytes ?? (path => Buffer.from(inputs.readText(path), "utf8"));
   let issue;
-  if (conflicting || proof.manifestDigest !== current.manifestDigest) {
+  if (conflicting || !("manifestDigest" in current) || proof.manifestDigest !== current.manifestDigest) {
     issue = {
       rule: "PROVENANCE-005", file: manifestPath,
       message: conflicting ? "conflicting tracked provenance manifests" : "manifest changed after regeneration",
@@ -391,13 +473,25 @@ export function recheckProvenance(evidence, inputs) {
       break;
     }
   }
-  if (!issue) return current;
+  // A later checkout may introduce an unlisted file under a generated root
+  // without changing any of the previously hashed artifacts.
+  for (const path of inputs.trackedFiles) {
+    if (!proof.verifiedArtifacts.has(path) && proof.outputDirectories.some(dir => path === dir || path.startsWith(dir + "/"))) {
+      issue = { rule: "PROVENANCE-005", file: path, message: "output inventory changed after regeneration" };
+      break;
+    }
+  }
+  if (!issue) {
+    rechecked.set(current, proof);
+    return current;
+  }
   inputs.collector?.add(issue);
   return { ...current, diagnostics: [issue] };
 }
 
+/** @param {object | null} evidence @param {ReturnType<typeof recheckProvenance>} current */
 export function regeneratedPaths(evidence, current) {
-  const proof = receipts.get(evidence);
-  if (!proof || proof.manifestDigest !== current.manifestDigest || current.diagnostics.length !== 0) return new Set();
+  const proof = evidence && receipts.get(evidence);
+  if (!proof || rechecked.get(current) !== proof || current.diagnostics.length !== 0) return emptyPaths();
   return new Set(proof.verifiedArtifacts);
 }
