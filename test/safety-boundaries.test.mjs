@@ -1,0 +1,70 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  detectRustUncheckedIndexing, detectUnboundedRustAllocations, detectUnguardedFfiBoundaries,
+  verifyCargoPanicSafetyConfig, verifyPanicSafetyPolicy,
+} from "../scripts/panic-safety.mjs";
+import {
+  verifyPerformanceBaseline, verifyResourceBounds, verifySensitiveMemoryHandling,
+} from "../scripts/resource-guarantees.mjs";
+
+test("Rust fallible reserve must dominate resize of the same local and exact length", () => {
+  const check = source => detectUnboundedRustAllocations("lib.rs", source + "\nb.resize(n, 0);");
+  assert.deepEqual(check("b\n.try_reserve_exact(n)\n.map_err(|_| Fault::Allocation)?;"), []);
+  for (const prefix of [
+    "b.try_reserve(n_plus_one)?;", "b.try_reserve(n);", "ab.try_reserve_exact(n)?;",
+    "if ok { b.try_reserve(n)?; }", "b.try_reserve(n)?; n = new_len;",
+    "let _ = b.try_reserve(n);", "b.try_reserve(n)?; b = Vec::new();",
+  ]) assert.equal(check(prefix).length, 1, prefix);
+  assert.equal(detectUnboundedRustAllocations("lib.rs", "b.resize(1, 0); b.resize(n, 0);").length, 1);
+});
+
+test("slice types, indexing expressions, and Rust FFI guard calls remain distinguishable", () => {
+  const rust = "fn f<'a>(d: &'a mut [u8]) { vec[*n]; d\\n[i]; }".replace("\\n", "\n");
+  assert.deepEqual(detectRustUncheckedIndexing("lib.rs", rust).map(d => d.symbol), ["vec", "d"]);
+  const ffi = body => detectUnguardedFfiBoundaries("ffi.rs", `pub unsafe extern "C" fn execute() { ${body} }`);
+  assert.equal(ffi("ffi_guard(|| work())").length, 0);
+  assert.equal(ffi("let catch_unwind_ignored = false; work()").length, 1);
+  assert.equal(ffi("work(); with_ffi_guard(|| 0)").length, 1);
+});
+
+test("unrelated Cargo sections and inactive fuzz text cannot satisfy panic evidence", () => {
+  const text = '[package.metadata]\nunwrap_used = "deny"\n[profile.release]\n  [other]\noverflow-checks = true';
+  const result = verifyCargoPanicSafetyConfig({ cargoTomlText: text });
+  assert.equal(result.diagnostics.length, 5);
+  const missing = verifyPanicSafetyPolicy({
+    trackedFiles: new Set(["fuzz.rs"]),
+    readText: () => "// fuzz_target!(|data| {});",
+    fuzzTargets: [{ path: "fuzz.rs" }],
+  });
+  assert.deepEqual(missing.diagnostics.map(d => d.rule), ["SAFETY-001", "EVIDENCE-002"]);
+});
+
+test("resource ceilings need measurable finite values and type-specific wipe evidence", () => {
+  const trackedFiles = new Set(["lib.rs"]);
+  for (const expr of ["unknown()", "0", "1 << 60", "16 * 1024"]) {
+    assert.equal(verifyResourceBounds({
+      trackedFiles, readText: () => `const MAX: usize = ${expr};`,
+      bounds: [{ path: "lib.rs", constant: "MAX", maxAllowedValue: 8192 }],
+    }).ok, false);
+  }
+  assert.equal(verifySensitiveMemoryHandling({
+    trackedFiles, sensitiveTypes: [{ name: "Key", path: "lib.rs" }],
+    readText: () => "struct Key([u8; 32]); struct Other(Zeroizing<Vec<u8>>);",
+  }).ok, false);
+});
+
+test("missing or invalid performance data cannot satisfy an allocation budget", () => {
+  const baseline = { schema: 1, operations: { parse: { baselineNs: 30, maxRegressionPct: 0, maxAllocations: 0 } } };
+  const check = parse => verifyPerformanceBaseline({ baseline, measured: { parse } }).ok;
+  assert.equal(check({ measuredNs: 30, allocations: 0 }), true);
+  assert.equal(verifyPerformanceBaseline({ baseline }).ok, false);
+  for (const invalid of [-1, NaN, Infinity, null, undefined]) {
+    assert.equal(check({ measuredNs: 1, allocations: invalid }), false);
+    assert.equal(check({ measuredNs: invalid, allocations: 0 }), false);
+  }
+});

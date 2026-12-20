@@ -40,12 +40,13 @@ export function verifyCargoPanicSafetyConfig({
   };
 
   const scrubbedToml = scrubCommentsForAssertion(cargoTomlPath, cargoTomlText);
+  const clippy = cargoSection(scrubbedToml, "workspace.lints.clippy");
   const lints = [...requiredClippyLints, ...(requireArithmeticLint ? RECOMMENDED_ARITHMETIC_LINTS : [])];
   for (const lint of lints) {
     const denied = new RegExp(
-      `(?:^|\\n)[ \\t]*${lint}[ \\t]*=[ \\t]*(?:"deny"|\\{[^\\n}]*level[ \\t]*=[ \\t]*"deny"[^\\n}]*\\})`,
+      `(?:^|\\n)[ \\t]*${lint}[ \\t]*=[ \\t]*(?:"(?:deny|forbid)"|\\{[^\\n}]*level[ \\t]*=[ \\t]*"(?:deny|forbid)"[^\\n}]*\\})`,
       "u",
-    ).test(scrubbedToml);
+    ).test(clippy);
     if (!denied) {
       const rule = lint === "indexing_slicing"
         ? "SAFETY-002"
@@ -57,7 +58,7 @@ export function verifyCargoPanicSafetyConfig({
   }
 
   if (requireOverflowChecks) {
-    const releaseSection = /\[profile\.release\]([\s\S]*?)(?=\n\[|\n*$)/u.exec(scrubbedToml)?.[1] ?? "";
+    const releaseSection = cargoSection(scrubbedToml, "profile.release");
     if (!/(?:^|\n)[ \t]*overflow-checks[ \t]*=[ \t]*true\b/u.test(releaseSection)) {
       report("SAFETY-003", `${cargoTomlPath} [profile.release] must set overflow-checks = true`);
     }
@@ -69,24 +70,25 @@ const RUST_NON_INDEX_KEYWORDS = Object.freeze(new Set([
   "as", "async", "box", "break", "const", "continue", "dyn", "else", "enum",
   "extern", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
   "move", "mut", "pub", "ref", "return", "static", "struct", "trait", "type",
-  "unsafe", "use", "vec", "where", "while", "yield",
+  "unsafe", "use", "where", "while", "yield",
 ]));
 
-const RUST_PRIMITIVE_SLICE_TYPES = Object.freeze(new Set([
-  "bool", "char", "f32", "f64", "i8", "i16", "i32", "i64", "i128", "isize",
-  "str", "u8", "u16", "u32", "u64", "u128", "usize",
-]));
+function cargoSection(text, section) {
+  const result = [];
+  let active = false;
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (line.startsWith("[")) active = line === "[" + section + "]";
+    else if (active) result.push(line);
+  }
+  return result.join("\n");
+}
 
-function isRustNonIndexBracket(before, target, expr) {
+function isRustNonIndexBracket(before, target) {
   if (RUST_NON_INDEX_KEYWORDS.has(target)) return true;
-  // Lifetime-qualified slice types such as `&'a [u8]`, `&'static [T]`, `&'_ [u8]`.
-  if (before.endsWith("'")) return true;
-  const trimmedBefore = before.trimEnd();
-  if (/#\s*!?$/u.test(trimmedBefore) || trimmedBefore.endsWith("!")) return true;
-  // Array types `[T; N]`, repeat expressions `[0; N]`, and slice types `[u8]`, `[&str]`.
-  if (expr.includes(";") || expr.startsWith("&") || expr.startsWith("*")) return true;
-  if (RUST_PRIMITIVE_SLICE_TYPES.has(expr)) return true;
-  return false;
+  // The type inside brackets cannot distinguish a slice type from an
+  // index expression. Only skip a lifetime, attribute, or macro prefix.
+  return before.endsWith("'") || /#\s*!?\s*$/u.test(before);
 }
 
 // Detect unchecked indexing/slicing (`data[i]`, `&buf[a..b]`) in scrubbed production Rust code
@@ -94,29 +96,22 @@ function isRustNonIndexBracket(before, target, expr) {
 // array types `[u8; 32]`, slice patterns, and array literals.
 export function detectRustUncheckedIndexing(filePath, scrubbedSource) {
   const findings = [];
-  const lines = scrubbedSource.split("\n");
-  const indexPattern = /(?:\b([a-z_][a-z0-9_]*)|(\)))\s*\[([^\]\n;]+)\]/gu;
-
-  for (const [idx, line] of lines.entries()) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("#[") || trimmed.startsWith("#![")) continue;
-    indexPattern.lastIndex = 0;
-    let match = indexPattern.exec(line);
-    while (match !== null) {
-      const target = match[1] ?? "expr()";
-      const expr = match[3].trim();
-      const before = line.slice(0, match.index);
-      if (!isRustNonIndexBracket(before, target, expr)) {
-        findings.push({
-          rule: "SAFETY-002",
-          file: filePath,
-          line: idx + 1,
-          symbol: target,
-          message: `${filePath}:${idx + 1} performs unchecked indexing/slicing on ${target}[${expr}]; use .get(...) with explicit error handling`,
-        });
-      }
-      match = indexPattern.exec(line);
-    }
+  const indexPattern = /(?:\b([A-Za-z_]\w*)|[)\]])\s*\[(?!\s*\])/gu;
+  let cursor = 0;
+  let line = 1;
+  for (const match of scrubbedSource.matchAll(indexPattern)) {
+    const target = match[1] ?? "expression";
+    const before = scrubbedSource.slice(Math.max(0, match.index - 32), match.index);
+    if (isRustNonIndexBracket(before, target)) continue;
+    line += scrubbedSource.slice(cursor, match.index).split("\n").length - 1;
+    cursor = match.index;
+    findings.push({
+      rule: "SAFETY-002",
+      file: filePath,
+      line,
+      symbol: target,
+      message: `${filePath}:${line} performs unchecked indexing/slicing on ${target}; use .get(...) with explicit error handling`,
+    });
   }
   return findings;
 }
@@ -140,7 +135,7 @@ export function detectUnguardedFfiBoundaries(filePath, scrubbedSource) {
       cursor += 1;
     }
     const body = scrubbedSource.slice(bodyStart, Math.max(bodyStart, cursor - 1));
-    const hasGuard = /\b(?:catch_unwind\w*|ffi_boundary\w*|guard_ffi\w*|with_ffi_guard\w*|abort_on_panic|no_panic)\b/u.test(body);
+    const hasGuard = /^\s*(?:return\s+|match\s+)?(?:\w+::)*(?:catch_unwind|ffi_boundary|ffi_guard|guard_ffi|with_ffi_guard|abort_on_panic)\s*\(\s*(?:(?:\w+::)*AssertUnwindSafe\s*\(\s*)?(?:move\s*)?\|\s*\|/u.test(body);
     if (!hasGuard) {
       const line = scrubbedSource.slice(0, match.index).split("\n").length;
       findings.push({
@@ -155,56 +150,39 @@ export function detectUnguardedFfiBoundaries(filePath, scrubbedSource) {
   return findings;
 }
 
-function hasPrecedingTryReserve(lines, lineIdx, bufferName, lengthExpr) {
-  const start = Math.max(0, lineIdx - 8);
-  for (let k = start; k < lineIdx; k++) {
-    const prev = lines[k];
-    if (prev.includes("try_reserve") &&
-        (bufferName === null || prev.includes(`${bufferName}.try_reserve`)) &&
-        prev.includes(lengthExpr)) {
-      return true;
-    }
-  }
-  return false;
+function hasPrecedingTryReserve(prefix, buffer, length) {
+  if (!buffer || !/^[A-Za-z_]\w*$/u.test(length)) return false;
+  // Require propagation of the fallible reservation on the same local and
+  // length. A different branch or intervening reassignment invalidates it.
+  const reservation = /(?:^|[;{}])\s*([a-z_]\w*)\s*\.try_reserve(?:_exact)?\s*\(\s*(\w+)\s*\)\s*(?:\.map_err\s*\([^;{}]*\)\s*)?\?\s*;\s*$/u.exec(prefix);
+  return reservation?.[1] === buffer && reservation[2] === length;
 }
 
-// Detect unbounded allocations on untrusted dynamic lengths (`Vec::with_capacity(n)`,
-// dynamic `vec![...; n]`, or `.resize(n, ...)` without a preceding `try_reserve`/`try_reserve_exact`).
+function isBoundedExpr(expr) {
+  return /^(?:\d[\d_]*|(?:MAX|LIMIT)_[A-Z0-9_]+)$/u.test(expr) ||
+    /^\w+\.min\(\s*(?:\d[\d_]*|(?:MAX|LIMIT)_[A-Z0-9_]+)\s*\)$/u.test(expr);
+}
+
 export function detectUnboundedRustAllocations(filePath, scrubbedSource) {
   const findings = [];
-  const lines = scrubbedSource.split("\n");
-  const isBoundedExpr = (arg) => /^[0-9_]+$/u.test(arg) || /\.min\s*\(|MAX_|LIMIT/u.test(arg);
-  for (const [idx, line] of lines.entries()) {
-    const capMatch = /\b(?:Vec|String)::with_capacity\s*\(\s*([^)]+)\)/u.exec(line);
-    if (capMatch !== null && !isBoundedExpr(capMatch[1].trim())) {
+  const allocations = [
+    [/\b(?:Vec|String)::with_capacity\s*\(\s*(\w+\.min\([^)]*\)|[^);]+)\s*\)/gu, "with_capacity"],
+    [/\bvec!\s*\[[^;\]]+;\s*([^\]]+)\]/gu, "vec!"],
+    [/(?:\b([a-z_]\w*)\s*)?\.resize\s*\(\s*([^,;]+),/gu, "resize"],
+  ];
+  for (const [pattern, operation] of allocations) {
+    for (const match of scrubbedSource.matchAll(pattern)) {
+      const length = match.at(-1).trim();
+      if (isBoundedExpr(length)) continue;
+      if (operation === "resize" &&
+          hasPrecedingTryReserve(scrubbedSource.slice(Math.max(0, match.index - 2048), match.index), match[1], length)) continue;
+      const line = scrubbedSource.slice(0, match.index).split("\n").length;
       findings.push({
         rule: "SAFETY-005",
         file: filePath,
-        line: idx + 1,
-        message: `${filePath}:${idx + 1} calls with_capacity(${capMatch[1].trim()}) without a compile-time constant or explicit upper bound; prefer try_reserve_exact after bounds validation`,
+        line,
+        message: `${filePath}:${line} uses ${operation} without an explicit bound or matching fallible reservation`,
       });
-    }
-    const vecMacro = /\bvec!\s*\[[^;\]]+;\s*([^\]]+)\]/u.exec(line);
-    if (vecMacro !== null && !isBoundedExpr(vecMacro[1].trim())) {
-      findings.push({
-        rule: "SAFETY-005",
-        file: filePath,
-        line: idx + 1,
-        message: `${filePath}:${idx + 1} uses dynamic vec![...; ${vecMacro[1].trim()}] allocation without a compile-time constant or upper bound`,
-      });
-    }
-    const resizeMatch = /(?:\b([a-z_][a-z0-9_]*)\s*)?\.resize\s*\(\s*([^,)]+),/u.exec(line);
-    if (resizeMatch !== null) {
-      const bufferName = resizeMatch[1] ?? null;
-      const lenArg = resizeMatch[2].trim();
-      if (!isBoundedExpr(lenArg) && !hasPrecedingTryReserve(lines, idx, bufferName, lenArg)) {
-        findings.push({
-          rule: "SAFETY-005",
-          file: filePath,
-          line: idx + 1,
-          message: `${filePath}:${idx + 1} calls .resize(${lenArg}, ...) without a constant or preceding try_reserve_exact`,
-        });
-      }
     }
   }
   return findings;
@@ -239,6 +217,8 @@ export function verifyPanicSafetyPolicy({
       requireArithmeticLint,
     });
     for (const entry of configResult.diagnostics) add(entry);
+  } else {
+    add({ rule: "SAFETY-001", file: cargoTomlPath, message: "missing tracked panic-safety configuration" });
   }
 
   for (const filePath of trustBoundaryFiles) {
@@ -272,7 +252,7 @@ export function verifyPanicSafetyPolicy({
       });
       continue;
     }
-    const source = readText(target.path);
+    const source = scrubRustCommentsAndStrings(readText(target.path));
     if (!/\bfuzz_target!\s*\(/u.test(source)) {
       add({
         rule: "EVIDENCE-002",
