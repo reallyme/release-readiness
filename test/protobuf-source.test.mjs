@@ -527,6 +527,12 @@ test("independent examples must belong to closed executable-only packages", () =
   check([["examples/browser/package.json", JSON.stringify(node)], ["examples/browser/run.test.mjs", ""], script]);
   for (const sources of [
     [["examples/cli/Cargo.toml", rust.replace("false", "true")], bin],
+    [["examples/cli/Cargo.toml", 'lib.path = "src/bin/run.rs"\n' + rust], bin],
+    [["examples/cli/Cargo.toml", 'lib = { path = "src/bin/run.rs" }\n' + rust], bin],
+    [["examples/cli/Cargo.toml", rust + 'publish = true\n'], bin],
+    [["examples/cli/Cargo.toml", rust], bin, ["Cargo.toml", 'lib.path = "examples/cli/src/bin/run.rs"']],
+    [["examples/cli/Cargo.toml", rust], bin,
+      ["tools/Cargo.toml", '[package]\nname = "tool"\nbuild = "../examples/cli/src/bin/run.rs"']],
     [["examples/cli/Cargo.toml", rust + '[lib]\npath = "src/helper.rs"\n'], bin],
     [["examples/cli/Cargo.toml", rust + '["lib"]\npath = "src/helper.rs"\n'], bin],
     [["examples/cli/Cargo.toml", rust + '"build" = "src/helper.rs"\n'], bin],
@@ -534,6 +540,10 @@ test("independent examples must belong to closed executable-only packages", () =
     [["examples/cli/Cargo.toml", rust], ["examples/cli/src/helper.rs", bin[1]]],
     [["examples/cli/Cargo.toml", rust], ["examples/cli/src/lib.rs", "pub fn open() {}"], bin],
     [["examples/browser/package.json", JSON.stringify(node)], script],
+    [["examples/browser/package.json", JSON.stringify(node)], ["examples/browser/run.test.mjs", ""],
+      ["examples/browser/index.js", 'export * from "./src/keys.mjs";'], script],
+    [["examples/browser/package.json", JSON.stringify({ ...node, directories: { bin: "src" } })],
+      ["examples/browser/run.test.mjs", ""], script],
     [["examples/browser/package.json", JSON.stringify(node)], ["examples/browser/run.test.mjs", ""],
       ["examples/browser/src/client/package.json", '{"type":"module"}'], script],
     [["examples/browser/package.json", JSON.stringify({ ...node, exports: "./src/keys.mjs" })],

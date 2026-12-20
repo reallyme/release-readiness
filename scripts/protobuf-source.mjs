@@ -41,7 +41,7 @@ import {
   writerPath,
 } from "./protobuf-typescript.mjs";
 import { checkSource } from "./protobuf-declarations.mjs";
-import { packagePrivateExports, standaloneVerificationExamples } from "./protobuf-package-surface.mjs";
+import { cargoManifestReader, packagePrivateExports, standaloneVerificationExamples } from "./protobuf-package-surface.mjs";
 
 const SOURCE = /\.(?:rs|[cm]?[jt]sx?|swift|kt|java|cs|go|py)$/iu;
 const GENERATED_DIRECTORY = /(?:^|\/)(?:gen|generated)(?:[._-][\w.-]+)?\//iu;
@@ -202,11 +202,12 @@ export function assertProtobufSources({
   const contract = { joseSdkCodes: new Set(), names: new Set(), operations: new Set(), shapes: new Set(), fieldsByName: new Set(), native: new Map() };
   if (trackedFiles.has("fuzz/Cargo.toml")) contract.fuzzManifest = readText("fuzz/Cargo.toml");
   contract.nextApplications = nextApplications(trackedFiles, readText);
-  contract.examplePrograms = standaloneVerificationExamples(trackedFiles, readText);
+  const cargo = cargoManifestReader(trackedFiles, readText);
+  contract.examplePrograms = standaloneVerificationExamples(trackedFiles, readText, cargo);
   contract.packagePrivate = packagePrivateExports({ trackedFiles, readText, readPackageModule });
   contract.checks = { generated: new Map(), sources: new Map() };
   contract.codec = codecEvidence(trackedFiles, readText);
-  contract.references = generatedBindings(trackedFiles, readText, (path, source, language) => {
+  contract.references = generatedBindings(trackedFiles, readText, cargo, (path, source, language) => {
     const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);
     if (Buffer.byteLength(source) > MAX_SOURCE_BYTES) {
       rejectAt(1, "oversized binding source");

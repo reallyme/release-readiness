@@ -62,7 +62,6 @@ scripts/jose-views.mjs	bindViewAccessors	56	5
 scripts/protobuf-bindings.mjs	swiftDeclaration	26	2
 scripts/protobuf-bindings.mjs	moduleItems	44	5
 scripts/protobuf-bindings.mjs	resolve	27	2
-scripts/protobuf-bindings.mjs	<callback>	25	3
 scripts/protobuf-bindings.mjs	indexSwiftConstants	22	4
 scripts/protobuf-bindings.mjs	matchSwiftConstants	24	3
 scripts/protobuf-bindings.mjs	indexKotlinConstants	23	4

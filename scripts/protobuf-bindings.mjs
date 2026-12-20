@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { spawnSync } from "node:child_process";
 import { posix } from "node:path";
 export { projectionInventory, verifiedProjections } from "./protobuf-projections.mjs";
 
@@ -76,28 +75,6 @@ function swiftDeclarations(tokens, generated, visit) {
     if (["(", "[", "{"].includes(value)) depth++;
     if ([")", "]", "}"].includes(value)) depth--;
   }
-}
-
-// Read only tracked manifests, without fetching dependencies or running a
-// consumer build. A crate name or matching filename alone is not provenance.
-function cargoManifests(files, readText) {
-  const paths = [...files].filter((path) => /(?:^|\/)Cargo\.toml$/u.test(path));
-  const manifests = new Map();
-  if (!paths.length) return manifests;
-  const result = spawnSync("python3", ["-I", "-c",
-    "import json,sys,tomllib; json.dump([tomllib.loads(s) for s in json.load(sys.stdin)],sys.stdout,default=str)"],
-  { input: JSON.stringify(paths.map((path) => readText(path))), encoding: "utf8", timeout: 10000, maxBuffer: 8 * 1024 * 1024 });
-  if (result.error || result.status !== 0) return manifests;
-  try {
-    const data = JSON.parse(result.stdout);
-    if (Array.isArray(data) && data.length === paths.length) {
-      paths.forEach((path, i) => manifests.set(posix.dirname(path), data[i]));
-    }
-  } catch {
-    // Unreadable metadata never grants permission for an external constant.
-    return manifests;
-  }
-  return manifests;
 }
 
 function dependencyRoot(manifests, directory, name) {
@@ -187,10 +164,26 @@ function moduleItems(tokens, start, end) {
   return depth === 0 ? { items, includes } : undefined;
 }
 
-function rustResolver(files, readText, lex, outputs) {
+function shadowedNames(tokens) {
+  const shadowed = new Set();
+  let importing = false;
+  // A local module or import can win resolution over a Cargo dependency.
+  // Collect names before checking aliases so source order cannot affect it.
+  for (let i = 0; i < tokens.length; i++) {
+    const value = tokens[i].value;
+    if (value === "use") importing = true;
+    if (value === ";") importing = false;
+    if ((importing && tokens[i + 1]?.value !== ":") ||
+        ["mod", "as", "crate", "type", "struct", "enum", "trait"].includes(tokens[i - 1]?.value)) {
+      shadowed.add(value);
+    }
+  }
+  return shadowed;
+}
+
+function rustResolver(files, readText, lex, outputs, cargo) {
   const cache = new Map();
   const sources = new Map();
-  let manifests;
   function resolve(path, modules, name, type, external, first = 0, end, hops = 0) {
     if (hops > 32 || !files.has(path) || !path.endsWith(".rs")) return false;
     const key = JSON.stringify([path, first, end]);
@@ -226,19 +219,7 @@ function rustResolver(files, readText, lex, outputs) {
     const src = path.lastIndexOf("src/");
     if (src < 0 || src && path[src - 1] !== "/") return;
     const directory = posix.dirname(path.slice(0, src + 3));
-    const shadowed = new Set();
-    let importing = false;
-    // A local module or import can win resolution over a Cargo dependency.
-    // Collect names before checking aliases so source order cannot affect it.
-    for (let i = 0; i < tokens.length; i++) {
-      const value = tokens[i].value;
-      if (value === "use") importing = true;
-      if (value === ";") importing = false;
-      if ((importing && tokens[i + 1]?.value !== ":") ||
-          ["mod", "as", "crate", "type", "struct", "enum", "trait"].includes(tokens[i - 1]?.value)) {
-        shadowed.add(value);
-      }
-    }
+    const shadowed = shadowedNames(tokens);
     let depth = 0;
     for (let i = 0; i < tokens.length; i++) {
       const value = tokens[i].value;
@@ -252,8 +233,7 @@ function rustResolver(files, readText, lex, outputs) {
       if (root !== "crate") {
         if (["self", "super"].includes(root)) continue;
         if (!alias.absolute && (shadowed.has(root) || shadowed.has("*"))) continue;
-        manifests ??= cargoManifests(files, readText);
-        target = dependencyRoot(manifests, directory, root);
+        target = dependencyRoot(cargo(), directory, root);
         if (!target) continue;
       }
       if (resolve(posix.join(target, "src/lib.rs"), modules, alias.name, alias.type, root !== "crate")) bindings.add(i);
@@ -408,13 +388,13 @@ function matchKotlinConstants(tokens, constants) {
   return allowed;
 }
 
-export function generatedBindings(files, readText, lex) {
+export function generatedBindings(files, readText, cargo, lex) {
   const outputs = new Set();
   const symbols = new Map();
   const swiftConsts = new Map();
   const kotlinConsts = new Map();
   return {
-    constants: rustResolver(files, readText, lex, outputs),
+    constants: rustResolver(files, readText, lex, outputs, cargo),
     index(path, source) {
       if (path.endsWith(".rs")) outputs.add(path);
       if (path.endsWith(".swift")) {
