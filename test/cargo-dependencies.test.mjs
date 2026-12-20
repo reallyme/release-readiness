@@ -73,16 +73,16 @@ function graphFixture() {
 }
 
 test("lockfile and ownership checks reject contradictory dependency inventories", () => {
-  const { metadata, runtime } = graphFixture();
-  const root = metadata.resolve.nodes[0];
-  root.dependencies = root.deps.map(dep => dep.pkg);
-  const check = () => cargoGraph(metadata, metadata.packages);
-  assert.doesNotThrow(check);
-  root.dependencies = [runtime.id];
-  assert.throws(check, errorCode("INVALID_CARGO_METADATA"));
-  delete root.dependencies;
-  root.deps[0].dep_kinds.push(null);
-  assert.throws(check, errorCode("INVALID_CARGO_METADATA"));
+  const { metadata, runtime, test: testing, target } = graphFixture();
+  const [root, ...others] = metadata.resolve.nodes;
+  assert.ok(root);
+  const check = (/** @type {unknown} */ node) => cargoGraph({
+    ...metadata, resolve: { nodes: [node, ...others] },
+  }, metadata.packages);
+  assert.doesNotThrow(() => check({ ...root, dependencies: [runtime.id, testing.id, target.id] }));
+  assert.throws(() => check({ ...root, dependencies: [runtime.id] }), errorCode("INVALID_CARGO_METADATA"));
+  const malformed = { name: runtime.name, pkg: runtime.id, dep_kinds: [{ kind: null, target: null }, null] };
+  assert.throws(() => check({ ...root, deps: [malformed] }), errorCode("INVALID_CARGO_METADATA"));
 });
 
 test("graph classification retains parents, dependency kinds and cross-target scope", () => {

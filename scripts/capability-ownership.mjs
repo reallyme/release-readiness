@@ -62,8 +62,21 @@ export const DEFAULT_CAPABILITY_OWNERSHIP_REGISTRY = Object.freeze({
   }),
 });
 
+/** @typedef {import("./cargo-resolution.mjs").CargoPackage} CargoPackage
+ * @typedef {ReturnType<typeof readCargoResolution>} Resolution
+ * @typedef {ReadonlyMap<string, string | null>} Predecessors
+ * @typedef {Readonly<Record<string, unknown>>} Metadata
+ * @typedef {Readonly<{
+ *   owner: string, competingCargoCrates?: readonly string[], competingNpmPackages?: readonly string[],
+ *   allowedTransitiveOwners?: Readonly<Record<string, readonly string[]>>
+ * }>} Capability
+ * @typedef {Readonly<{symbol: string, message: string, authoritativeSource?: string}>} OwnershipFinding
+ */
+
+/** @param {unknown} value @returns {value is Metadata} */
 const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
+/** @returns {never} */
 function invalidGraph() {
   throw new PolicyError(POLICY_ERROR_CODES.INVALID_GRAPH_INPUT, "expected a complete resolved dependency graph");
 }
@@ -71,26 +84,44 @@ function invalidGraph() {
 // An independent test oracle is outside the release graph only when Cargo
 // confirms it is a private, non-default conformance tool without a library.
 // Traversal from every other workspace root still follows edges into it.
-function conformanceTool(pkg, metadata) {
-  if (!Array.isArray(pkg.publish) || pkg.publish.length || !metadata.workspace_root ||
-      !metadata.workspace_default_members?.length || metadata.workspace_default_members.includes(pkg.id)) return false;
-  if (pkg.manifest_path !== metadata.workspace_root + "/crates/conformance/Cargo.toml") return false;
+/** @param {CargoPackage} pkg @param {Resolution} graph */
+function conformanceTool(pkg, graph) {
+  if (!Array.isArray(pkg.publish) || pkg.publish.length || !graph.workspace ||
+      !graph.defaults.size || graph.defaults.has(pkg.id)) return false;
+  if (pkg.manifest_path !== graph.workspace + "/crates/conformance/Cargo.toml") return false;
   const kinds = new Set((pkg.targets ?? []).flatMap(target => target.kind));
   return kinds.size === 2 && kinds.has("bin") && kinds.has("test");
 }
 
+/** @param {Resolution["packages"]} packages @param {string} id */
+function packageById(packages, id) {
+  const pkg = packages.get(id);
+  if (!pkg) invalidGraph();
+  return pkg;
+}
+
+/** @param {unknown} metadata */
 function cargoGraph(metadata) {
-  const { members, packages, edges } = readCargoResolution(metadata, invalidGraph);
-  const roots = [...members].filter(id => !conformanceTool(packages.get(id), metadata));
-  return { roots, packages, edges };
+  const resolution = readCargoResolution(metadata, invalidGraph);
+  const { members, packages, edges, workspace } = resolution;
+  const roots = [...members].filter(id => !conformanceTool(packageById(packages, id), resolution));
+  return { roots, packages, edges, workspace };
 }
 
 // Materialize paths only for requested names. Copying every prefix of a
 // long dependency chain would use quadratic space even with no findings.
+/** @param {Resolution["packages"]} packages @param {Predecessors} parents
+ * @param {string} id @param {string} name
+ */
 function dependencyPath(packages, parents, id, name) {
   const path = [name];
-  for (let current = id; current !== null; current = parents.get(current)) {
-    path.push(packages.get(current).name);
+  /** @type {string | null} */
+  let current = id;
+  while (current !== null) {
+    path.push(packageById(packages, current).name);
+    const previous = parents.get(current);
+    if (previous === undefined) invalidGraph();
+    current = previous;
   }
   return path.reverse();
 }
@@ -98,19 +129,30 @@ function dependencyPath(packages, parents, id, name) {
 // Prune authorized routes before recording visits. A second route to the same
 // package through an unrelated adapter must still be examined. Check every
 // incoming edge before deduplication so an exception stays local to its parent.
+/** @param {ReturnType<typeof cargoGraph>} graph
+ * @param {(pkg: CargoPackage) => boolean} owns
+ * @param {(name: string, parent: CargoPackage) => boolean} approved
+ * @param {ReadonlySet<string> | null} requested
+ */
 function reachableCrates({ roots, packages, edges }, owns = () => false, approved = () => false, requested = null) {
+  /** @type {Map<string, string[]>} */
   const reachable = new Map();
+  /** @type {string[]} */
   const queue = [];
+  /** @type {Map<string, string | null>} */
   const parents = new Map();
   for (const id of roots) {
-    if (owns(packages.get(id))) continue;
+    if (owns(packageById(packages, id))) continue;
     parents.set(id, null);
     queue.push(id);
   }
   for (const id of queue) {
-    for (const next of edges.get(id)) {
-      const pkg = packages.get(next);
-      if (owns(pkg) || approved(pkg.name, packages.get(id))) continue;
+    const dependencies = edges.get(id);
+    if (!dependencies) invalidGraph();
+    const parent = packageById(packages, id);
+    for (const next of dependencies) {
+      const pkg = packageById(packages, next);
+      if (owns(pkg) || approved(pkg.name, parent)) continue;
       if ((!requested || requested.has(pkg.name)) && !reachable.has(pkg.name)) {
         reachable.set(pkg.name, dependencyPath(packages, parents, id, pkg.name));
       }
@@ -122,23 +164,47 @@ function reachableCrates({ roots, packages, edges }, owns = () => false, approve
   return reachable;
 }
 
+/** @param {unknown} metadata */
 export function extractCargoDependencyClosure(metadata) {
   return reachableCrates(cargoGraph(metadata));
 }
 
+/** @param {string} path @param {unknown} pkg */
+function installedNpmName(path, pkg) {
+  if (!isPlainObject(pkg)) invalidGraph();
+  if (!path || pkg.dev === true) return null;
+  if (pkg.name !== undefined) {
+    if (typeof pkg.name !== "string" || !pkg.name || pkg.name.trim() !== pkg.name) invalidGraph();
+    return pkg.name;
+  }
+  // Unaliased lock entries often omit the name. Resolve the final path
+  // segment including its scope, never a similarly named ancestor.
+  const match = /(?:^|\/)node_modules\/((?:@[^/]+\/)?[^/]+)$/u.exec(path);
+  return match?.[1] ?? null;
+}
+
+/** @param {{packageJson?: unknown, packageLockJson?: unknown}} input */
 export function extractNpmDependencyClosure({ packageJson = null, packageLockJson = null }) {
+  /** @type {Map<string, string[]>} */
   const reachable = new Map();
+  if (packageJson !== null && !isPlainObject(packageJson)) invalidGraph();
+  if (packageLockJson !== null && !isPlainObject(packageLockJson)) invalidGraph();
   const root = packageJson?.name ?? packageLockJson?.name ?? "root";
+  if (typeof root !== "string" || !root) invalidGraph();
   for (const group of ["dependencies", "optionalDependencies", "peerDependencies"]) {
-    for (const [alias, spec] of Object.entries(packageJson?.[group] ?? {})) {
+    const dependencies = packageJson?.[group];
+    if (dependencies === undefined) continue;
+    if (!isPlainObject(dependencies)) invalidGraph();
+    for (const [alias, spec] of Object.entries(dependencies)) {
+      if (!alias || typeof spec !== "string") invalidGraph();
       const name = /^npm:((?:@[^/]+\/)?[^@]+)/u.exec(spec)?.[1] ?? alias;
       reachable.set(name, [root, name]);
     }
   }
-  if (packageLockJson && !isPlainObject(packageLockJson.packages)) invalidGraph();
-  for (const [path, pkg] of Object.entries(packageLockJson?.packages ?? {})) {
-    if (!path || pkg?.dev === true) continue;
-    const name = pkg?.name ?? /(?:^|\/)node_modules\/((?:@[^/]+\/)?[^/]+)$/u.exec(path)?.[1];
+  if (!packageLockJson) return reachable;
+  if (!isPlainObject(packageLockJson.packages)) invalidGraph();
+  for (const [path, pkg] of Object.entries(packageLockJson.packages)) {
+    const name = installedNpmName(path, pkg);
     // Flattening can move a transitive package to the root. Its install
     // directory is not evidence that an authorized owner introduced it.
     if (name && !reachable.has(name)) reachable.set(name, [root, path, name]);
@@ -146,24 +212,32 @@ export function extractNpmDependencyClosure({ packageJson = null, packageLockJso
   return reachable;
 }
 
+/** @param {unknown} value @returns {value is string} */
 function validDate(value) {
   return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/u.test(value) &&
     Number.isFinite(Date.parse(value)) && new Date(value).toISOString().startsWith(value);
 }
 
+/** @param {readonly Metadata[]} boundaries @param {string} capability @param {string} dependency
+ * @param {string | undefined} parent @param {string} today
+ */
 function isApprovedBoundary(boundaries, capability, dependency, parent, today) {
-  return boundaries.some(entry => entry?.capability === capability &&
+  return parent !== undefined && boundaries.some(entry => entry?.capability === capability &&
     entry.dependency === dependency && parent === entry.ownerBoundary &&
     typeof entry.justification === "string" && entry.justification.trim().length >= 20 &&
     validDate(today) && validDate(entry.expires) && entry.expires >= today);
 }
 
+/** @param {CargoPackage} pkg @param {string} owner */
 function matchesOwner(pkg, owner) {
   const repository = "https://github.com/reallyme/" + owner.replace(/^reallyme-/u, "");
   if (pkg.repository && pkg.repository.replace(/\.git$/u, "") !== repository) return false;
   return pkg.name === owner || (pkg.name.startsWith(owner + "-") && pkg.repository === repository);
 }
 
+/** @param {ReturnType<typeof cargoGraph> | null} graph @param {Capability} spec
+ * @param {(name: string, parent: CargoPackage) => boolean} approved
+ */
 function competingCargoPaths(graph, spec, approved) {
   if (!graph) return new Map();
   const results = new Map();
@@ -173,6 +247,7 @@ function competingCargoPaths(graph, spec, approved) {
     const owners = [spec.owner, ...(spec.allowedTransitiveOwners?.[name] ?? [])];
     const key = owners.join(",");
     if (!closures.has(key)) {
+      /** @param {CargoPackage} pkg */
       const owns = pkg => owners.some(owner => matchesOwner(pkg, owner));
       closures.set(key, reachableCrates(graph, owns, approved, requested));
     }
@@ -185,6 +260,7 @@ function competingCargoPaths(graph, spec, approved) {
 // The generated message runtime may call a bounded ProtoJSON bytes
 // visitor. Bind the exception to that one edge, after checking every
 // reference to the dependency in the package, including generated sources.
+/** @param {ReadonlySet<string>} trackedFiles @param {(path: string) => string} readText */
 function indexedVisitorPolicy(trackedFiles, readText) {
   const codec = codecEvidence(trackedFiles, readText);
   if (!codec) return null;
@@ -197,6 +273,9 @@ function indexedVisitorPolicy(trackedFiles, readText) {
   return codec;
 }
 
+/** @param {CargoPackage} pkg @param {string | undefined} workspace
+ * @param {ReadonlySet<string> | null} trackedFiles @param {((path: string) => string) | null} readText
+ */
 function verifiedBytesVisitor(pkg, workspace, trackedFiles, readText) {
   if (!workspace || pkg.manifest_path !== workspace + "/crates/proto/Cargo.toml" || !trackedFiles || !readText) return false;
   const deps = pkg.dependencies ?? [];
@@ -204,6 +283,7 @@ function verifiedBytesVisitor(pkg, workspace, trackedFiles, readText) {
       !deps.some(dep => dep.name === "reallyme-buffa" && dep.rename === "buffa")) return false;
   const visitor = "crates/proto/src/secret_json_bytes.rs";
   if (!trackedFiles.has(visitor)) return false;
+  /** @param {string} text */
   const lex = text => tokenize(text, "rs", invalidGraph);
   const codec = indexedVisitorPolicy(trackedFiles, readText);
   if (!codec?.customPolicies?.has("SecretBytes")) return false;
@@ -220,6 +300,7 @@ function verifiedBytesVisitor(pkg, workspace, trackedFiles, readText) {
   return true;
 }
 
+/** @param {ReadonlyArray<{readonly value: string}>} tokens */
 function onlyVisitorUses(tokens) {
   const methods = new Set(["encode_slice", "decode_slice"]);
   let encodedLengths = 0;
@@ -236,6 +317,13 @@ function onlyVisitorUses(tokens) {
   return encodedLengths === 1 && !methods.size;
 }
 
+/** @param {Readonly<{
+ *   ownedCapabilities?: readonly string[], cargoMetadata?: unknown, trackedFiles?: ReadonlySet<string> | null,
+ *   readText?: ((path: string) => string) | null, npmPackageJson?: Metadata | null, npmPackageLockJson?: Metadata | null,
+ *   registry?: Readonly<Record<string, Capability>>, approvedBoundaries?: readonly Metadata[],
+ *   todayIso?: string, collector?: ReturnType<typeof import("./diagnostics.mjs").createDiagnosticCollector> | null
+ * }>} options
+ */
 export function verifyCapabilityOwnership({
   ownedCapabilities = [],
   cargoMetadata = null,
@@ -248,8 +336,10 @@ export function verifyCapabilityOwnership({
   todayIso = new Date().toISOString().slice(0, 10),
   collector = null,
 }) {
+  /** @type {Array<OwnershipFinding & { rule: string, rootCause: string, remediation: string }>} */
   const diagnostics = [];
   const owned = new Set(ownedCapabilities);
+  /** @param {OwnershipFinding} details */
   const report = (details) => {
     const entry = {
       rule: "ARCH-007",
@@ -270,13 +360,15 @@ export function verifyCapabilityOwnership({
     if (!Object.hasOwn(capabilities, capability)) invalidGraph();
   }
   for (const [capability, spec] of Object.entries(capabilities)) {
+    /** @param {string} name @param {string | undefined} parent */
     const approved = (name, parent) => isApprovedBoundary(approvedBoundaries, capability, name, parent, todayIso);
+    /** @param {string} name @param {CargoPackage} parent */
     const cargoApproval = (name, parent) => approved(name, parent.name) ||
       (capability === "encodings-canonicalization" && name === "base64" &&
-        verifiedBytesVisitor(parent, cargoMetadata.workspace_root, trackedFiles, readText));
+        verifiedBytesVisitor(parent, graph?.workspace, trackedFiles, readText));
     const npmOwner = "@reallyme/" + spec.owner.replace(/^reallyme-/u, "");
     if (owned.has(capability) && npmPackageJson?.name !== npmOwner &&
-        !graph?.roots.some(id => matchesOwner(graph.packages.get(id), spec.owner))) {
+        !graph?.roots.some(id => matchesOwner(packageById(graph.packages, id), spec.owner))) {
       report({ symbol: capability, message: "declared ownership is inconsistent with package identity" });
     }
     for (const [crateName, chain] of competingCargoPaths(graph, spec, cargoApproval)) {

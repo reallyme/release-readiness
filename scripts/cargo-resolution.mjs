@@ -3,7 +3,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /** @typedef {Readonly<Record<string, unknown>>} CargoRecord
- * @typedef {CargoRecord & {readonly id: string, readonly name: string}} CargoPackage
+ * @typedef {CargoRecord & Readonly<{
+ *   id: string, name: string, repository?: string | null,
+ *   dependencies?: readonly CargoRecord[], targets?: readonly CargoRecord[]
+ * }>} CargoPackage
+ * @typedef {CargoRecord & Readonly<{pkg: string, dep_kinds?: readonly CargoRecord[]}>} CargoDependency
+ * @typedef {CargoRecord & Readonly<{id: string, deps?: readonly CargoDependency[]}>} CargoNode
  * @typedef {() => never} Reject
  */
 
@@ -41,28 +46,37 @@ function identifiers(value, invalid) {
   return result;
 }
 
-/** @param {unknown} kinds @param {Reject} invalid */
-function developmentOnly(kinds, invalid) {
-  // Older inventories do not always carry kind information. Without
-  // positive evidence of a dev-only edge it remains a production path.
-  if (kinds === undefined) return false;
-  if (!Array.isArray(kinds)) invalid();
-  let dev = kinds.length > 0;
-  for (const edge of kinds) {
-    if (!record(edge)) invalid();
-    const kind = edge.kind;
-    if (kind !== null && kind !== "normal" && kind !== "build" && kind !== "dev") invalid();
-    if (kind !== "dev") dev = false;
-  }
-  return dev;
+/** @param {unknown} value
+ * @returns {value is CargoDependency}
+ */
+function validDependency(value) {
+  if (!record(value) || !identifier(value.pkg)) return false;
+  return value.dep_kinds === undefined || (Array.isArray(value.dep_kinds) && value.dep_kinds.every(edge =>
+    record(edge) && (edge.kind === null || edge.kind === "normal" || edge.kind === "build" || edge.kind === "dev")));
 }
 
-/** @param {CargoRecord} node @param {ReadonlyMap<string, CargoRecord>} nodes @param {Reject} invalid */
+/** @param {unknown} value
+ * @returns {value is CargoNode}
+ */
+function validNode(value) {
+  if (!record(value) || !identifier(value.id)) return false;
+  return value.deps === undefined || (Array.isArray(value.deps) && value.deps.every(validDependency));
+}
+
+/** @param {CargoDependency} dependency */
+function developmentOnly(dependency) {
+  // Older inventories do not always carry kind information. Without
+  // positive evidence of a dev-only edge it remains a production path.
+  const kinds = dependency.dep_kinds;
+  return kinds !== undefined && kinds.length > 0 && kinds.every(edge => edge.kind === "dev");
+}
+
+/** @param {CargoNode} node @param {ReadonlyMap<string, CargoNode>} nodes @param {Reject} invalid */
 function productionEdges(node, nodes, invalid) {
   const flat = node.dependencies === undefined ? null : identifiers(node.dependencies, invalid);
   if (flat && [...flat].some(id => !nodes.has(id))) invalid();
   if (node.deps === undefined && flat) return flat;
-  if (!Array.isArray(node.deps)) invalid();
+  if (!node.deps) invalid();
 
   // Cargo's flat list and renamed edges describe the same package IDs.
   // Compare before pruning dev dependencies, including every alias.
@@ -71,9 +85,9 @@ function productionEdges(node, nodes, invalid) {
   /** @type {Set<string>} */
   const production = new Set();
   for (const dep of node.deps) {
-    if (!record(dep) || !identifier(dep.pkg) || !nodes.has(dep.pkg)) invalid();
+    if (!nodes.has(dep.pkg)) invalid();
     all.add(dep.pkg);
-    if (!developmentOnly(dep.dep_kinds, invalid)) production.add(dep.pkg);
+    if (!developmentOnly(dep)) production.add(dep.pkg);
   }
   if (flat && (all.size !== flat.size || [...all].some(id => !flat.has(id)))) invalid();
   return production;
@@ -89,20 +103,20 @@ export function readCargoResolution(metadata, invalid) {
     if (!validPackage(pkg) || packages.has(pkg.id)) invalid();
     packages.set(pkg.id, pkg);
   }
-  /** @type {Map<string, CargoRecord>} */
+  /** @type {Map<string, CargoNode>} */
   const nodes = new Map();
   for (const node of metadata.resolve.nodes) {
-    if (!record(node) || !identifier(node.id) || !packages.has(node.id) || nodes.has(node.id)) invalid();
+    if (!validNode(node) || !packages.has(node.id) || nodes.has(node.id)) invalid();
     nodes.set(node.id, node);
   }
   const members = identifiers(metadata.workspace_members, invalid);
   if (!members.size || [...members].some(id => !nodes.has(id))) invalid();
-  if (metadata.workspace_default_members !== undefined) {
-    const defaults = identifiers(metadata.workspace_default_members, invalid);
-    for (const id of defaults) if (!members.has(id)) invalid();
-  }
+  const defaults = identifiers(metadata.workspace_default_members === undefined ? [] : metadata.workspace_default_members, invalid);
+  for (const id of defaults) if (!members.has(id)) invalid();
+  const workspace = metadata.workspace_root;
+  if (workspace !== undefined && !identifier(workspace)) invalid();
   /** @type {Map<string, Set<string>>} */
   const edges = new Map();
   for (const [id, node] of nodes) edges.set(id, productionEdges(node, nodes, invalid));
-  return { members, packages, nodes, edges };
+  return { members, packages, nodes, edges, workspace, defaults };
 }

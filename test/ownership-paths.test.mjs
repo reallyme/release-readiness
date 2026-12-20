@@ -4,8 +4,9 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { extractCargoDependencyClosure, verifyCapabilityOwnership } from "../scripts/capability-ownership.mjs";
+import { extractCargoDependencyClosure, extractNpmDependencyClosure, verifyCapabilityOwnership } from "../scripts/capability-ownership.mjs";
 
+/** @param {Record<string, string[]>} edges */
 function graph(edges) {
   return {
     workspace_members: ["client"],
@@ -25,7 +26,7 @@ test("owner and consumer paths to the same crate are checked independently, incl
     });
     const result = verifyCapabilityOwnership({ cargoMetadata });
     assert.deepEqual(result.diagnostics.map(d => d.symbol), ["base64"]);
-    assert.match(result.diagnostics[0].message, /client -> wrapper -> common -> base64/u);
+    assert.match(result.diagnostics[0]?.message ?? "", /client -> wrapper -> common -> base64/u);
   }
 });
 
@@ -45,6 +46,7 @@ test("temporary approvals apply only at the named boundary, with a valid expiry"
     justification: "Used only for the reviewed transport integration.",
     expires: "2028-01-01",
   };
+  /** @param {boolean} direct @param {Partial<typeof boundary>} [overrides] */
   const check = (direct, overrides) => verifyCapabilityOwnership({
     cargoMetadata: graph({ client: direct ? ["transport", "ring"] : ["transport"], transport: ["ring"], ring: [] }),
     approvedBoundaries: [{ ...boundary, ...overrides }],
@@ -67,57 +69,52 @@ test("unverified ownership and aliases cannot suppress findings", () => {
 });
 
 test("standalone oracle tooling cannot shelter production or publishable dependency paths", () => {
-  const metadata = graph({ client: [], oracle: ["ring"], ring: [] });
-  metadata.workspace_members.push("oracle");
-  metadata.workspace_root = "/project";
-  metadata.workspace_default_members = ["client"];
-  const oracle = metadata.packages.find(pkg => pkg.name === "oracle");
-  Object.assign(oracle, {
-    publish: [], manifest_path: "/project/crates/conformance/Cargo.toml",
-    targets: [{ kind: ["bin"] }, { kind: ["test"] }],
-  });
-  const check = () => verifyCapabilityOwnership({ cargoMetadata: metadata }).ok;
-  assert.equal(check(), true);
-  oracle.publish = null;
-  assert.equal(check(), false);
-  oracle.publish = [];
-  metadata.resolve.nodes[0].dependencies.push("oracle");
-  assert.equal(check(), false);
+  /** @param {string[] | null} publish @param {string[]} client */
+  const check = (publish, client) => {
+    const metadata = graph({ client, oracle: ["ring"], ring: [] });
+    const packages = metadata.packages.map(pkg => pkg.id !== "oracle" ? pkg : {
+      ...pkg, publish, manifest_path: "/project/crates/conformance/Cargo.toml",
+      targets: [{ kind: ["bin"] }, { kind: ["test"] }],
+    });
+    const cargoMetadata = {
+      ...metadata, packages, workspace_root: "/project",
+      workspace_members: ["client", "oracle"], workspace_default_members: ["client"],
+    };
+    return verifyCapabilityOwnership({ cargoMetadata }).ok;
+  };
+  assert.equal(check([], []), true);
+  assert.equal(check(null, []), false);
+  assert.equal(check([], ["oracle"]), false);
 });
 
 test("flat and named Cargo edges must agree before dev-only paths are excluded", () => {
   const cargoMetadata = graph({ client: ["wrapper", "ring"], wrapper: [], ring: [] });
-  const root = cargoMetadata.resolve.nodes[0];
+  const [, ...others] = cargoMetadata.resolve.nodes;
   const dev = { pkg: "ring", name: "test_backend", dep_kinds: [{ kind: "dev" }] };
   const normal = { pkg: "wrapper", dep_kinds: [{ kind: null }] };
-  const check = () => verifyCapabilityOwnership({ cargoMetadata });
-  root.deps = [dev, normal];
-  assert.equal(check().ok, true);
-  root.deps.push({ pkg: "ring", name: "platform_backend", dep_kinds: [{ kind: "build" }] });
-  assert.deepEqual(check().diagnostics.map(d => d.symbol), ["ring"]);
-  root.deps = [normal, { ...dev, dep_kinds: [{ kind: "dev" }, { kind: null }] }];
-  assert.equal(check().ok, false);
+  const build = { pkg: "ring", name: "platform_backend", dep_kinds: [{ kind: "build" }] };
+  const check = (/** @type {unknown} */ deps, dependencies = ["wrapper", "ring"]) => verifyCapabilityOwnership({
+    cargoMetadata: { ...cargoMetadata, resolve: { nodes: [{ id: "client", deps, dependencies }, ...others] } },
+  });
+  assert.equal(check([dev, normal]).ok, true);
+  assert.deepEqual(check([dev, normal, build]).diagnostics.map(d => d.symbol), ["ring"]);
+  assert.equal(check([normal, { ...dev, dep_kinds: [{ kind: "dev" }, { kind: null }] }]).ok, false);
   for (const deps of [null, [], [normal], [dev], [normal, { ...dev, pkg: "unknown" }]]) {
-    root.deps = deps;
-    assert.throws(check, { code: "INVALID_GRAPH_INPUT" });
+    assert.throws(() => check(deps), { code: "INVALID_GRAPH_INPUT" });
   }
-  root.deps = [dev, normal];
-  root.dependencies = ["wrapper"];
-  assert.throws(check, { code: "INVALID_GRAPH_INPUT" });
+  assert.throws(() => check([dev, normal], ["wrapper"]), { code: "INVALID_GRAPH_INPUT" });
 });
 
 test("malformed graph evidence raises a domain error even for unreachable dev dependencies", () => {
   const cargoMetadata = graph({ client: [], helper: [], ring: [] });
-  const helper = cargoMetadata.resolve.nodes[1];
-  const check = () => extractCargoDependencyClosure(cargoMetadata);
-  delete helper.dependencies;
+  const [root, , ring] = cargoMetadata.resolve.nodes;
+  const check = (/** @type {unknown} */ dep) => extractCargoDependencyClosure({
+    ...cargoMetadata, resolve: { nodes: [root, { id: "helper", deps: [dep] }, ring] },
+  });
   for (const dep_kinds of [null, true, [null], [{}], [{ kind: "dev" }, { kind: "test" }]]) {
-    helper.deps = [{ pkg: "ring", dep_kinds }];
-    assert.throws(check, { code: "INVALID_GRAPH_INPUT" });
+    assert.throws(() => check({ pkg: "ring", dep_kinds }), { code: "INVALID_GRAPH_INPUT" });
   }
-  helper.deps = [{ pkg: "missing", dep_kinds: [{ kind: "dev" }] }];
-  assert.throws(check, { code: "INVALID_GRAPH_INPUT" });
-  helper.deps = [];
+  assert.throws(() => check({ pkg: "missing", dep_kinds: [{ kind: "dev" }] }), { code: "INVALID_GRAPH_INPUT" });
   for (const patch of [
     { workspace_members: ["client", "client"] }, { workspace_default_members: ["ring"] },
     { workspace_default_members: "client" },
@@ -135,9 +132,24 @@ test("path reconstruction preserves shortest witnesses and handles deep dependen
   assert.deepEqual(closure.get("client"), ["client", "leaf", "client"]);
 
   const depth = 12_000;
+  /** @type {Record<string, string[]>} */
   const edges = { client: ["lib0"], ring: [] };
   for (let i = 0; i < depth; i++) edges[`lib${i}`] = [i + 1 === depth ? "ring" : `lib${i + 1}`];
   const { diagnostics } = verifyCapabilityOwnership({ cargoMetadata: graph(edges) });
   assert.deepEqual(diagnostics.map(d => d.symbol), ["ring"]);
-  assert.match(diagnostics[0].message, /client -> lib0 -> .*lib11999 -> ring/u);
+  assert.match(diagnostics[0]?.message ?? "", /client -> lib0 -> .*lib11999 -> ring/u);
+});
+
+test("npm ownership rejects malformed dependency declarations and resolved package identities", () => {
+  for (const input of [true, 1, "invalid", []]) {
+    assert.throws(() => extractNpmDependencyClosure({ packageJson: input }), { code: "INVALID_GRAPH_INPUT" });
+    assert.throws(() => extractNpmDependencyClosure({ packageLockJson: input }), { code: "INVALID_GRAPH_INPUT" });
+  }
+  for (const npmPackageJson of [
+    { name: 1 }, { dependencies: [] }, { peerDependencies: { token: false } }, { optionalDependencies: null },
+  ]) assert.throws(() => verifyCapabilityOwnership({ npmPackageJson }), { code: "INVALID_GRAPH_INPUT" });
+  for (const pkg of [null, false, { name: 123 }, { name: "" }, { name: null }, { name: " jose" }]) {
+    const npmPackageLockJson = { packages: { "node_modules/token": pkg } };
+    assert.throws(() => verifyCapabilityOwnership({ npmPackageLockJson }), { code: "INVALID_GRAPH_INPUT" });
+  }
 });
