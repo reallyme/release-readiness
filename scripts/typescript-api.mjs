@@ -356,3 +356,105 @@ export function inspectJavaScript(path, text) {
   inspect(source);
   return { imports: [...imports], functions, throwsGenericError, ...moduleFacts(ts, source) };
 }
+
+// The parser decides whether a line break ends an initializer. Only a
+// single immutable top-level binding can supply a package resource limit.
+/** @param {string} path @param {string} text @param {string} name */
+export function constantInitializer(path, text, name) {
+  const ts = compiler();
+  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+  let initializer;
+  for (const statement of source.statements) {
+    if (!ts.isVariableStatement(statement)) continue;
+    for (const declaration of statement.declarationList.declarations) {
+      if (!ts.isIdentifier(declaration.name) || declaration.name.text !== name) continue;
+      if (!(statement.declarationList.flags & ts.NodeFlags.Const) || !declaration.initializer || initializer !== undefined) {
+        return undefined;
+      }
+      initializer = declaration.initializer.getText(source);
+    }
+  }
+  return initializer;
+}
+
+// Accept only direct, unconditional writes to the declared owner. A nearby
+// buffer, nested callback, or zero-length range proves nothing about it.
+/** @param {typeof import("typescript")} ts @param {import("typescript").Statement} statement
+ * @param {string | null} binding */
+function filledMember(ts, statement, binding) {
+  if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) return null;
+  const call = statement.expression;
+  const method = call.expression;
+  const [value] = call.arguments;
+  if (!value || !ts.isNumericLiteral(value) || value.text !== "0" || call.arguments.length !== 1 ||
+      !ts.isPropertyAccessExpression(method) || method.name.text !== "fill" ||
+      call.questionDotToken || method.questionDotToken) return null;
+  const buffer = method.expression;
+  if (binding !== null && ts.isIdentifier(buffer) && buffer.text === binding) return "";
+  if (!ts.isPropertyAccessExpression(buffer) || buffer.questionDotToken) return null;
+  const owner = buffer.expression;
+  const owned = binding === null ? owner.kind === ts.SyntaxKind.ThisKeyword
+    : ts.isIdentifier(owner) && owner.text === binding;
+  return owned ? buffer.name.text : null;
+}
+
+/** @param {typeof import("typescript")} ts @param {import("typescript").Node} member */
+function byteField(ts, member) {
+  if (!ts.isPropertyDeclaration(member) && !ts.isPropertySignature(member) && !ts.isParameter(member)) return null;
+  if (ts.isParameter(member) && !ts.isParameterPropertyDeclaration(member, member.parent)) return null;
+  if (!ts.isIdentifier(member.name) && !ts.isPrivateIdentifier(member.name)) return null;
+  if (member.type && ts.isTypeReferenceNode(member.type) && member.type.typeName.getText() === "Uint8Array") {
+    return member.name.text;
+  }
+  if (ts.isPropertyDeclaration(member) && member.initializer && ts.isNewExpression(member.initializer) &&
+      member.initializer.expression.getText() === "Uint8Array") return member.name.text;
+  return null;
+}
+
+/** @param {typeof import("typescript")} ts @param {import("typescript").SourceFile} source @param {string} type */
+function declaredBuffers(ts, source, type) {
+  /** @type {Set<string>} */
+  const buffers = new Set();
+  for (const item of source.statements) {
+    if (!ts.isClassDeclaration(item) && !ts.isInterfaceDeclaration(item) && !ts.isTypeAliasDeclaration(item)) continue;
+    if (item.name?.text !== type) continue;
+    const record = ts.isTypeAliasDeclaration(item) ? item.type : item;
+    if (ts.isTypeReferenceNode(record) && record.typeName.getText(source) === "Uint8Array") buffers.add("");
+    if (!ts.isClassDeclaration(record) && !ts.isInterfaceDeclaration(record) && !ts.isTypeLiteralNode(record)) continue;
+    for (const member of record.members) {
+      for (const field of ts.isConstructorDeclaration(member) ? member.parameters : [member]) {
+        const name = byteField(ts, field);
+        if (name !== null) buffers.add(name);
+      }
+    }
+  }
+  return buffers;
+}
+
+/** @param {string} path @param {string} text @param {string} type */
+export function hasTypedBufferWipe(path, text, type) {
+  const ts = compiler();
+  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+  const buffers = declaredBuffers(ts, source, type);
+  /** @param {import("typescript").Block} body @param {string | null} binding */
+  function covers(body, binding) {
+    const fills = new Set(body.statements.map(statement => filledMember(ts, statement, binding)));
+    return fills.size > 0 && !fills.has(null) && [...buffers].every(name => fills.has(name));
+  }
+  for (const statement of source.statements) {
+    if (ts.isClassDeclaration(statement) && statement.name?.text === type) {
+      for (const method of statement.members) {
+        if (!ts.isMethodDeclaration(method) || !method.body ||
+            method.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.StaticKeyword)) continue;
+        if (covers(method.body, null)) return true;
+      }
+    }
+    if (!ts.isFunctionDeclaration(statement) || !statement.body) continue;
+    for (const parameter of statement.parameters) {
+      if (!ts.isIdentifier(parameter.name) || !parameter.type || !ts.isTypeReferenceNode(parameter.type) ||
+          parameter.type.typeName.getText(source) !== type) continue;
+      if (covers(statement.body, parameter.name.text)) return true;
+    }
+  }
+  return false;
+}

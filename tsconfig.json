@@ -19,6 +19,7 @@
     "scripts/npm-declarations.mjs",
     "scripts/panic-safety.mjs",
     "scripts/protobuf-package-surface.mjs",
+    "scripts/resource-guarantees.mjs",
     "scripts/rustdoc-api.mjs",
     "scripts/self-compliance.mjs",
     "scripts/semantic-analysis.mjs",

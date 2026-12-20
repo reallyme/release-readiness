@@ -127,3 +127,47 @@ test("sensitive Rust storage requires an owner or cleanup covering the actual fi
     "struct Key { data: Option<Vec<u8>> } fn wipe(v: &mut Key) { return; zeroize_option(&mut v.data); }",
   ]) assert.equal(check(source), false, source);
 });
+
+test("resource ceilings require a unique complete expression and a finite policy limit", () => {
+  const check = (source, maxAllowedValue = 100, path = "limits.rs") => verifyResourceBounds({
+    trackedFiles: new Set([path]), readText: () => source, bounds: [{ path, constant: "MAX", maxAllowedValue }],
+  }).ok;
+  assert.ok(check("const MAX: usize = 0x10usize *\n 4;"));
+  assert.ok(check("const MAX: usize = 1_u32 << 6;"));
+  assert.ok(check("export const MAX: number = 100;", 100, "limits.ts"));
+  assert.ok(check("export const MAX = 10\nexport const OTHER = 200", 100, "limits.ts"));
+  assert.ok(check("let MAX = 10\nlet OTHER = 200", 100, "limits.swift"));
+  assert.ok(check("const val MAX = 10\nconst val OTHER = 200", 100, "Limits.kt"));
+  assert.equal(check("const MAX = 1\n + 200", 100, "limits.ts"), false);
+  assert.equal(check("const MAX = 1 << 31", 2 ** 32, "limits.ts"), false);
+  for (const source of [
+    "const MAX: usize = 1\n + 200;", "const MAX: usize = _1;", "let MAX = 1;",
+    "const MAX: usize = 1; mod inner { const MAX: usize = 200; }",
+    "const MAX: usize = 0xFFFF_FFFF_FFFF_FFFF;", "const MAX: usize = 1 << 63;",
+  ]) assert.equal(check(source), false, source);
+  assert.equal(check("const MAX: usize = 1;", null), false);
+  assert.equal(check('const note = "const MAX = 1;";', 100, "limits.ts"), false);
+});
+
+test("wiping evidence belongs to the declared storage and covers complete buffers", () => {
+  const check = (path, source) => verifySensitiveMemoryHandling({
+    trackedFiles: new Set([path]), readText: () => source, sensitiveTypes: [{ path, name: "Key" }],
+  }).ok;
+  assert.ok(check("key.rs", "#[derive(Clone)] struct Other; struct Key(Zeroizing<Vec<u8>>);"));
+  assert.ok(check("key.ts", "class Key { value: Uint8Array; clear() { this.value.fill(0); } }"));
+  assert.ok(check("key.ts", "type Key = Uint8Array; function erase(key: Key) { key.fill(0); }"));
+  assert.ok(check("Key.kt", "class Key(val value: ByteArray) { fun erase() { value.fill(0) } }"));
+  assert.ok(check("Key.swift", "class Key { var value: Data; deinit { clearOwned(&self.value) } }"));
+  for (const call of [
+    "other.fill(0)", "return; this.value.fill(0)", "this.value.fill(0, 0, 1)", "if (enabled) this.value.fill(0)",
+    "this.value?.fill(0)", "const note = 'this.value.fill(0)'", "this.value.fill(1)",
+  ]) assert.equal(check("key.ts", `class Key { value: Uint8Array; clear() { ${call}; } }`), false, call);
+  assert.equal(check("key.ts", "class Key { a: Uint8Array; b: Uint8Array; clear() { this.a.fill(0); } }"), false);
+  const pair = "interface Key { a: Uint8Array; b: Uint8Array; }";
+  assert.ok(check("key.ts", pair + "function wipe(key: Key) { key.a.fill(0); key.b.fill(0); }"));
+  assert.equal(check("key.ts", pair + "function wipe(key: Key) { key.a.fill(0); }"), false);
+  assert.equal(check("key.ts", "class Key { constructor(private a: Uint8Array) {} wipe() { this.b.fill(0); } }"), false);
+  assert.equal(check("key.ts", "class Key {} class Other { clear() { this.bytes.fill(0); } }"), false);
+  assert.equal(check("Key.swift", "class Key {} class Other { deinit { clearOwned(&self.value) } }"), false);
+  assert.equal(check("Key.kt", "class Key {} class Other { fun erase() { value.fill(0) } }"), false);
+});
