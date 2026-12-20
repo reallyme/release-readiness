@@ -1,0 +1,26 @@
+# Shrinking-only line baseline for pre-0.10.0 release-readiness modules and tests.
+# All new production modules must stay <= 500 lines and all new test files <= 800 lines.
+core.mjs	1694
+scripts/core-protobuf.mjs	1654
+scripts/core-repository-shape.mjs	748
+scripts/core-scrub.mjs	511
+scripts/core-source-policies.mjs	1289
+scripts/core-workflows.mjs	2048
+scripts/dependency-compatibility.mjs	522
+scripts/dependency-maintenance.mjs	614
+scripts/dependency-versions.mjs	625
+scripts/protobuf-bindings.mjs	539
+scripts/protobuf-cose.mjs	721
+scripts/protobuf-json.mjs	1034
+scripts/protobuf-rust.mjs	1405
+scripts/protobuf-source.mjs	1073
+scripts/protobuf-typescript.mjs	1253
+scripts/public-release.mjs	1085
+scripts/secondary-dependencies.mjs	623
+scripts/tooling-compatibility.mjs	577
+test/core-improvements.test.mjs	1228
+test/core.test.mjs	5327
+test/protobuf-cose.test.mjs	947
+test/protobuf-projections.test.mjs	1002
+test/protobuf-source.test.mjs	2368
+test/runner.test.mjs	1274

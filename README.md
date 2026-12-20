@@ -63,6 +63,22 @@ policy fixes from remaining trapped in stale local copies.
 - Generated protobuf hardening checks for native Buffa guarded owners,
   redacted Debug, zeroization, strict ProtoJSON, borrowed-only views, and explicit
   sensitivity classification for every `bytes` and `string` schema field.
+- Compiler-aware semantic contract verification (`assertSemanticContractPolicy`)
+  across compiled protobuf descriptor sets, Rust `rustdoc` JSON, TypeScript
+  published package exports, Swift symbol graphs, and Kotlin `.api` inventories.
+- Machine-generated, independently verified generated-code provenance manifests
+  (`assertGeneratedProvenancePolicy`) with isolated empty-directory regeneration
+  and schema-declared native invariant primitive mappings (`assertNativePrimitiveMappingsPolicy`).
+- General declarative architectural capability contracts (`assertArchitectureCapabilitiesPolicy`),
+  layer dependency direction and cycle checks (`assertArchitectureGraphPolicy`),
+  and capability ownership enforcement across direct and transitive graphs (`assertCapabilityOwnershipPolicy`).
+- Production panic-safety verification (`assertPanicSafetyPolicy`), bounded resource
+  and sensitive-memory guarantees (`assertResourceGuaranteesPolicy`), risk-based
+  verification evidence profiles (`assertVerificationEvidencePolicy`), published
+  package surface verification (`assertPublishedPackagePolicy`), reproducible
+  dependency stage separation (`assertDependencyResolutionPolicy`), structured
+  root-cause diagnostics with SARIF 2.1.0 output, and ecosystem-wide differential
+  regression reporting (`--ecosystem-diff`).
 - Command matrices for repository-specific release suites.
 
 The package and Git release share one semantic version. Consumer checkers load
@@ -72,7 +88,7 @@ current marker is:
 ```js
 assertContains(
   "core.mjs",
-  'RELEASE_READINESS_VERSION = "0.9.24"',
+  'RELEASE_READINESS_VERSION = "0.10.0"',
 );
 ```
 
@@ -226,7 +242,7 @@ Other exact requirements are intentional toolchain and release contracts:
 | ReallyMe Buffa runtime and generators | Exact workflow `BUFFA_VERSION`. Cargo accepts a matching exact requirement or a caret requirement locked to that version. | Update the workflow, Cargo requirement, lockfile where used, and generated output together |
 | cargo-fuzz template | Exact workflow `CARGO_FUZZ_VERSION` | Update the workflow value; both install lanes use that variable |
 | Node runtime | 26 in this repository and template; consumer minimum and package engine `>=26` | Review a runtime-major migration in this repository's workflow, checker, template, and package engine |
-| Release-readiness package | 0.9.24 | Publish a new package revision and update consumer pins |
+| Release-readiness package | 0.10.0 | Publish a new package revision and update consumer pins |
 
 Dependabot does not update version literals embedded in checker source. The
 shared core validates Buf, the ReallyMe Buffa toolchain, and template cargo-fuzz
@@ -352,10 +368,12 @@ target and the applicable hard ceiling in a tracked TSV as
 overrides the 500/800 ceilings. Remove the entry once the file reaches its
 target.
 
-As a human-review convention, prefer action-named implementation files such as
-`create.rs`, `evaluate.ts`, `sign.swift`, and `verify.kt`. This is intentionally
-not enforced by the checker because whether a name expresses the repository's
-domain operation requires architectural judgment.
+Implementation files must use verb-based, action-named stems such as
+`create.rs`, `evaluate.ts`, `sign.swift`, and `verify.kt` when `verbBasedNaming`
+is enabled; vague noun-bag filenames (`utils`, `helpers`, `misc`, `common`,
+`manager`, `handler`, `processor`) are rejected alongside structural complexity
+bounds (`complexity`), while preserving the mandatory 500-line production and
+800-line separate-test hard ceilings.
 
 For authored TypeScript, use `assertTypeScriptSourcePolicy`. It governs `.ts`,
 `.tsx`, `.mts`, and `.cts`; requires explicit strict compiler settings in every

@@ -1,0 +1,269 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { escapeRegExpLiteral, scrubCommentsForAssertion, scrubRustCommentsAndStrings } from "./core-scrub.mjs";
+
+// Resource and performance guarantees: bounded parsing/collections,
+// sensitive-memory ownership/copy discipline, and measured performance
+// regression verification against tracked baselines.
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// Verify declared finite resource-limit constants exist in tracked source
+// and are strictly positive finite values (never usize::MAX / u64::MAX / Infinity).
+export function verifyResourceBounds({ bounds = [], trackedFiles, readText, collector = null }) {
+  const diagnostics = [];
+  const add = (entry) => {
+    diagnostics.push(entry);
+    collector?.add(entry);
+  };
+
+  for (const [index, bound] of bounds.entries()) {
+    if (!isPlainObject(bound) || typeof bound.path !== "string" || typeof bound.constant !== "string") {
+      add({
+        rule: "SAFETY-005",
+        message: `resourceBounds[${index}] requires path and constant name`,
+      });
+      continue;
+    }
+    if (!trackedFiles.has(bound.path)) {
+      add({
+        rule: "SAFETY-005",
+        file: bound.path,
+        message: `resource bound source ${bound.path} is not tracked`,
+      });
+      continue;
+    }
+    const source = scrubCommentsForAssertion(bound.path, readText(bound.path));
+    const decl = new RegExp(
+      `\\b(?:const|static|let)\\s+${escapeRegExpLiteral(bound.constant)}\\b[^=;]*=\\s*([^;\\n]+)`,
+      "u",
+    ).exec(source);
+    if (decl === null) {
+      add({
+        rule: "SAFETY-005",
+        file: bound.path,
+        symbol: bound.constant,
+        message: `${bound.path} does not define resource bound constant ${bound.constant}`,
+      });
+      continue;
+    }
+    const expr = decl[1].trim();
+    if (/\b(?:usize::MAX|u64::MAX|u32::MAX|Number\.MAX_SAFE_INTEGER|Infinity)\b/u.test(expr)) {
+      add({
+        rule: "SAFETY-005",
+        file: bound.path,
+        symbol: bound.constant,
+        message: `${bound.path} resource bound ${bound.constant} uses an unbounded maximum (${expr})`,
+      });
+      continue;
+    }
+    if (Number.isSafeInteger(bound.maxAllowedValue)) {
+      const numericText = expr.replaceAll("_", "").replace(/(?:usize|u64|u32|u16|u8)$/u, "").trim();
+      const parsed = /^\d+$/u.test(numericText) ? Number(numericText) : null;
+      if (parsed !== null && (parsed <= 0 || parsed > bound.maxAllowedValue)) {
+        add({
+          rule: "SAFETY-005",
+          file: bound.path,
+          symbol: bound.constant,
+          message: `${bound.path} resource bound ${bound.constant} = ${parsed} exceeds allowed ceiling ${bound.maxAllowedValue}`,
+        });
+      }
+    }
+  }
+  return { ok: diagnostics.length === 0, diagnostics };
+}
+
+// Detect unnecessary cloning of sensitive types (which undermines wiping guarantees)
+// and verify that declared sensitive types implement ZeroizeOnDrop or explicit wiping.
+export function verifySensitiveMemoryHandling({
+  sensitiveTypes = [],
+  sourceFiles = [],
+  trackedFiles,
+  readText,
+  collector = null,
+}) {
+  const diagnostics = [];
+  const add = (entry) => {
+    diagnostics.push(entry);
+    collector?.add(entry);
+  };
+
+  for (const typeSpec of sensitiveTypes) {
+    if (!isPlainObject(typeSpec) || typeof typeSpec.name !== "string" || typeof typeSpec.path !== "string") {
+      add({ rule: "SAFETY-006", message: "sensitiveTypes entries require name and path" });
+      continue;
+    }
+    if (!trackedFiles.has(typeSpec.path)) {
+      add({ rule: "SAFETY-006", file: typeSpec.path, message: `sensitive type file ${typeSpec.path} is not tracked` });
+      continue;
+    }
+    const text = typeSpec.path.endsWith(".rs")
+      ? scrubRustCommentsAndStrings(readText(typeSpec.path))
+      : scrubCommentsForAssertion(typeSpec.path, readText(typeSpec.path));
+    const escapedType = escapeRegExpLiteral(typeSpec.name);
+    const derivesClone = new RegExp(
+      `#\\[derive\\([^\\]]*\\bClone\\b[^\\]]*\\)\\][\\s\\S]{0,160}\\b(?:struct|enum)\\s+${escapedType}\\b`,
+      "u",
+    ).test(text);
+    if (derivesClone && typeSpec.allowClone !== true) {
+      add({
+        rule: "SAFETY-006",
+        file: typeSpec.path,
+        symbol: typeSpec.name,
+        message: `sensitive type ${typeSpec.name} derives Clone, risking unwiped memory copies`,
+      });
+    }
+    const hasWipe = /\bZeroizeOnDrop\b|\bZeroizing\b|\bzeroize\s*\(|\bDrop\s+for\b/u.test(text);
+    if (!hasWipe) {
+      add({
+        rule: "SAFETY-006",
+        file: typeSpec.path,
+        symbol: typeSpec.name,
+        message: `sensitive type ${typeSpec.name} lacks verified ZeroizeOnDrop or Drop wiping`,
+      });
+    }
+  }
+
+  for (const filePath of sourceFiles) {
+    if (!trackedFiles.has(filePath) || !filePath.endsWith(".rs")) continue;
+    const scrubbed = scrubRustCommentsAndStrings(readText(filePath));
+    for (const [idx, line] of scrubbed.split("\n").entries()) {
+      if (/\b(?:secret|private_key|seed|cek|signing_key|master_key)[a-z0-9_]*\.clone\s*\(\s*\)/iu.test(line)) {
+        add({
+          rule: "SAFETY-006",
+          file: filePath,
+          line: idx + 1,
+          message: `${filePath}:${idx + 1} clones a sensitive key/secret value; borrow or move ownership instead`,
+        });
+      }
+    }
+  }
+  return { ok: diagnostics.length === 0, diagnostics };
+}
+
+// Compare measured benchmark metrics against a tracked performance baseline.
+// Flags regressions exceeding per-operation tolerance without imposing arbitrary universal targets.
+export function verifyPerformanceBaseline({
+  baseline,
+  measured = null,
+  baselinePath = "benchmarks/baseline.json",
+  collector = null,
+}) {
+  const diagnostics = [];
+  const add = (entry) => {
+    diagnostics.push(entry);
+    collector?.add(entry);
+  };
+
+  if (!isPlainObject(baseline) || baseline.schema !== 1 || !isPlainObject(baseline.operations)) {
+    add({
+      rule: "PERF-001",
+      file: baselinePath,
+      message: `${baselinePath} must be an object with schema: 1 and an operations map`,
+    });
+    return { ok: false, diagnostics };
+  }
+
+  for (const [opName, spec] of Object.entries(baseline.operations)) {
+    if (!isPlainObject(spec) ||
+        typeof spec.baselineNs !== "number" || !Number.isFinite(spec.baselineNs) || spec.baselineNs <= 0 ||
+        typeof spec.maxRegressionPct !== "number" || !Number.isFinite(spec.maxRegressionPct) ||
+        spec.maxRegressionPct < 0 || spec.maxRegressionPct > 100) {
+      add({
+        rule: "PERF-001",
+        file: baselinePath,
+        symbol: opName,
+        message: `baseline operation ${opName} requires positive baselineNs and maxRegressionPct (0..100)`,
+      });
+      continue;
+    }
+    if (measured === null) continue;
+    const actual = measured[opName];
+    if (!isPlainObject(actual) || typeof actual.measuredNs !== "number" || !Number.isFinite(actual.measuredNs)) {
+      add({
+        rule: "PERF-001",
+        file: baselinePath,
+        symbol: opName,
+        classification: "insufficient-verification-evidence",
+        message: `missing measured performance result for baseline operation ${opName}`,
+      });
+      continue;
+    }
+    const maxAllowedNs = spec.baselineNs * (1 + spec.maxRegressionPct / 100);
+    if (actual.measuredNs > maxAllowedNs) {
+      const pct = (((actual.measuredNs - spec.baselineNs) / spec.baselineNs) * 100).toFixed(1);
+      add({
+        rule: "PERF-001",
+        file: baselinePath,
+        symbol: opName,
+        message: `operation ${opName} regressed by ${pct}% (${actual.measuredNs}ns vs baseline ${spec.baselineNs}ns, max +${spec.maxRegressionPct}%)`,
+      });
+    }
+    if (Number.isSafeInteger(spec.maxAllocations) &&
+        Number.isSafeInteger(actual.allocations) &&
+        actual.allocations > spec.maxAllocations) {
+      add({
+        rule: "PERF-001",
+        file: baselinePath,
+        symbol: opName,
+        message: `operation ${opName} performed ${actual.allocations} allocations, exceeding budget ${spec.maxAllocations}`,
+      });
+    }
+  }
+  return { ok: diagnostics.length === 0, diagnostics };
+}
+
+export function verifyResourceGuaranteesPolicy({
+  bounds = [],
+  sensitiveTypes = [],
+  sourceFiles = [],
+  performanceBaselinePath = null,
+  measuredPerformance = null,
+  trackedFiles,
+  readText,
+  collector = null,
+}) {
+  const diagnostics = [];
+  diagnostics.push(...verifyResourceBounds({ bounds, trackedFiles, readText, collector }).diagnostics);
+  diagnostics.push(...verifySensitiveMemoryHandling({ sensitiveTypes, sourceFiles, trackedFiles, readText, collector }).diagnostics);
+
+  if (performanceBaselinePath !== null) {
+    if (!trackedFiles.has(performanceBaselinePath)) {
+      const entry = {
+        rule: "PERF-001",
+        file: performanceBaselinePath,
+        classification: "insufficient-verification-evidence",
+        message: `performance baseline ${performanceBaselinePath} is not tracked`,
+      };
+      diagnostics.push(entry);
+      collector?.add(entry);
+    } else {
+      let baseline;
+      try {
+        baseline = JSON.parse(readText(performanceBaselinePath));
+      } catch {
+        const entry = {
+          rule: "PERF-001",
+          file: performanceBaselinePath,
+          message: `performance baseline ${performanceBaselinePath} is not valid JSON`,
+        };
+        diagnostics.push(entry);
+        collector?.add(entry);
+        return { ok: false, diagnostics };
+      }
+      diagnostics.push(
+        ...verifyPerformanceBaseline({
+          baseline,
+          measured: measuredPerformance,
+          baselinePath: performanceBaselinePath,
+          collector,
+        }).diagnostics,
+      );
+    }
+  }
+  return { ok: diagnostics.length === 0, diagnostics };
+}

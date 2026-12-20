@@ -140,8 +140,15 @@ For generated sources, use a `gen` or `generated` directory under a tracked
 Buf generator output (`out` in `buf.gen.yaml`) and retain the generator's
 header. A packaged copy in another generated directory may be renamed if
 its contents and file extension match a tracked Buf output exactly. Other
-files are checked as authored code. Verify generated output by regenerating
-it in CI. Source checks inspect tokens and cannot prove
+files are checked as authored code. Starting in `0.10.0`, repositories may
+supply a tracked `gen/provenance.json` provenance manifest verified by
+recomputing schema descriptor, generator configuration, and artifact digests
+(including isolated empty-directory regeneration), declare strongly typed
+native invariant primitives via `assertNativePrimitiveMappingsPolicy`, replace
+repository-specific recognizers with declarative capability contracts in
+`.github/architecture-contract.json`, and run compiler-aware semantic
+verification with `assertSemanticContractPolicy`. Verify generated output by
+regenerating it in CI. Source checks inspect tokens and cannot prove
 generator provenance, resolve all aliases, or expand macros. Keep native
 compiler and lint checks in each SDK lane.
 

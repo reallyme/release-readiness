@@ -35,7 +35,7 @@ const repositoryPolicy = {
   generatedFreshnessMode,
   releasePackage: {
     scriptPath: "scripts/check_release_readiness.mjs",
-    version: "0.9.24",
+    version: "0.10.0",
   },
   workflowActions: {},
   nodeWorkflows: { nodeVersion: "26" },
@@ -113,6 +113,11 @@ const repositoryPolicy = {
     forbidSubstantiveFacades: true,
     forbidPanickingProductionCode: true,
     forbidDynamicErrorSurfaces: true,
+    // Enforce action-verb implementation filenames and reject noun-bag names
+    // (utils, helpers, misc, common) alongside the 500/800 line ceilings.
+    verbBasedNaming: true,
+    // Optional structural complexity ceilings alongside the 500/800 line limits:
+    // complexity: { maxFunctionComplexity: 20, maxNestingDepth: 6, maxImports: 25, maxPublicSymbols: 20 },
   },
   // Enable each policy when the repository contains authored source in that
   // language. Generated bindings belong in generatedPrefixes, never roots-only

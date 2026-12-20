@@ -1,0 +1,553 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import test from "node:test";
+
+import { createReleaseReadinessContext, RELEASE_READINESS_VERSION } from "../core.mjs";
+
+import {
+  buildCargoDependencyGraph,
+  detectDependencyCycles,
+  measureForwardingLayer,
+  verifyArchitectureGraph,
+} from "../scripts/architecture-graph.mjs";
+import { verifyCapabilityOwnership } from "../scripts/capability-ownership.mjs";
+import {
+  createDependencyResolutionSnapshot,
+  resolveEnforcementStage,
+  stageAllowsLiveRegistryLookup,
+  verifyDependencyResolutionSnapshot,
+} from "../scripts/dependency-stages.mjs";
+import {
+  buildEcosystemDifferentialReport,
+  formatEcosystemDifferentialSummary,
+} from "../scripts/ecosystem-regression.mjs";
+import { verifyPublishedPackagePolicy } from "../scripts/package-verification.mjs";
+import { verifyPanicSafetyPolicy } from "../scripts/panic-safety.mjs";
+import { verifyResourceGuaranteesPolicy } from "../scripts/resource-guarantees.mjs";
+import { verifySelfCompliance } from "../scripts/self-compliance.mjs";
+import {
+  checkSourceComplexityLimits,
+  checkVerbBasedFilename,
+} from "../scripts/source-complexity.mjs";
+import { verifyVerificationEvidencePolicy } from "../scripts/verification-evidence.mjs";
+
+test("architecture graph rejects layer violations, cycles, forbidden frameworks, fan-out, and forwarding layers", () => {
+  const metadata = {
+    workspace_members: ["proto-id", "domain-id", "adapter-id"],
+    packages: [
+      { id: "proto-id", name: "ssi-proto", dependencies: [{ name: "ssi-domain", kind: null }] },
+      { id: "domain-id", name: "ssi-domain", dependencies: [{ name: "axum", kind: null }, { name: "ssi-proto", kind: null }] },
+      { id: "adapter-id", name: "ssi-adapter", dependencies: [{ name: "ssi-domain", kind: null }] },
+    ],
+  };
+  const graph = buildCargoDependencyGraph(metadata);
+  assert.equal(detectDependencyCycles(graph.workspaceDeps).length, 1);
+
+  const result = verifyArchitectureGraph({
+    graph,
+    componentLayers: {
+      "ssi-proto": "proto",
+      "ssi-domain": "domain",
+      "ssi-adapter": "runtime-adapter",
+    },
+    forbiddenFrameworksByLayer: { domain: ["axum", "tokio"] },
+    maxFanOut: 1,
+    maxPublicSymbolsByComponent: 5,
+    publicSymbolCounts: { "ssi-domain": 9 },
+    forwardingChecks: [
+      {
+        file: "crates/adapter/src/forward.rs",
+        sourceText: `
+          pub fn a(x: u8) -> u8 { inner::a(x) }
+          pub fn b(x: u8) -> u8 { inner::b(x) }
+          pub fn c(x: u8) -> u8 { inner::c(x) }
+          pub fn d(x: u8) -> u8 { inner::d(x) }
+        `,
+      },
+    ],
+  });
+  assert.equal(result.ok, false);
+  const rules = new Set(result.diagnostics.map((d) => d.rule));
+  assert.ok(rules.has("ARCH-001"));
+  assert.ok(rules.has("ARCH-002"));
+  assert.ok(rules.has("ARCH-003"));
+  assert.ok(rules.has("ARCH-004"));
+  assert.ok(rules.has("ARCH-005"));
+  assert.ok(rules.has("ARCH-006"));
+  assert.equal(measureForwardingLayer("pub fn f() { inner::f() }").ratio, 1);
+});
+
+test("capability ownership catches competing direct and transitive Cargo and npm implementations", () => {
+  const metadata = {
+    workspace_members: ["ssi-id"],
+    packages: [
+      { id: "ssi-id", name: "reallyme-ssi", dependencies: [] },
+      { id: "helper-id", name: "some-helper", dependencies: [] },
+      { id: "ring-id", name: "ring", dependencies: [] },
+      { id: "crypto-id", name: "reallyme-crypto", dependencies: [] },
+      { id: "sha2-id", name: "sha2", dependencies: [] },
+    ],
+    resolve: {
+      nodes: [
+        { id: "ssi-id", deps: [{ pkg: "helper-id", dep_kinds: [] }, { pkg: "crypto-id", dep_kinds: [] }] },
+        { id: "helper-id", deps: [{ pkg: "ring-id", dep_kinds: [] }] },
+        { id: "crypto-id", deps: [{ pkg: "sha2-id", dep_kinds: [] }] },
+        { id: "ring-id", deps: [] },
+        { id: "sha2-id", deps: [] },
+      ],
+    },
+  };
+  // `sha2` enters ONLY through authoritative `reallyme-crypto` (allowed),
+  // whereas `ring` enters through `some-helper` (forbidden competing crypto)!
+  const result = verifyCapabilityOwnership({
+    ownedCapabilities: ["identity-protocol"],
+    cargoMetadata: metadata,
+    npmPackageJson: { name: "@reallyme/ssi", dependencies: { jose: "^5.0.0" } },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.diagnostics.length, 2);
+  assert.ok(result.diagnostics.some((d) => d.symbol === "ring"));
+  assert.ok(result.diagnostics.some((d) => d.symbol === "jose"));
+  assert.ok(!result.diagnostics.some((d) => d.symbol === "sha2"));
+
+  // Scoped, non-expired approved boundary allows an explicit exception.
+  const scoped = verifyCapabilityOwnership({
+    ownedCapabilities: ["identity-protocol"],
+    cargoMetadata: metadata,
+    approvedBoundaries: [
+      {
+        capability: "cryptographic-primitives",
+        dependency: "ring",
+        ownerBoundary: "crates/tls-adapter",
+        justification: "Required solely by rustls TLS transport until crypto provider hook lands.",
+        expires: "2099-01-01",
+      },
+    ],
+    todayIso: "2026-12-20",
+  });
+  assert.equal(scoped.ok, true);
+});
+
+test("verb-based naming and structural complexity enforce action verbs and reject noun-bags", () => {
+  assert.equal(checkVerbBasedFilename("crates/ssi/src/verify_credential.rs"), null);
+  assert.equal(checkVerbBasedFilename("packages/ts/src/createPresentation.ts"), null);
+  assert.equal(checkVerbBasedFilename("crates/ssi/src/lib.rs", { isFacade: true }), null);
+  assert.equal(checkVerbBasedFilename("crates/ssi/src/error.rs"), null);
+  assert.equal(checkVerbBasedFilename("crates/ssi/tests/helpers.rs", { isTest: true }), null);
+
+  const nounBag = checkVerbBasedFilename("crates/ssi/src/utils.rs");
+  assert.equal(nounBag?.rule, "SOURCE-002");
+  const nounModule = checkVerbBasedFilename("crates/ssi/src/credential_bag.rs");
+  assert.equal(nounModule?.rule, "SOURCE-002");
+
+  const complexRust = `
+    use a::A;
+    use b::B;
+    use c::C;
+    pub fn evaluate(x: u8) -> u8 {
+      if x == 1 {
+        if x == 2 {
+          if x == 3 {
+            if x == 4 { return 1; }
+          }
+        }
+      }
+      if x == 5 || x == 6 && x == 7 { return 2; }
+      0
+    }
+  `;
+  const complexity = checkSourceComplexityLimits("crates/ssi/src/evaluate.rs", complexRust, "rust", {
+    maxFunctionComplexity: 5,
+    maxNestingDepth: 3,
+    maxImports: 2,
+  });
+  assert.equal(complexity.diagnostics.length, 3);
+  assert.deepEqual(
+    complexity.diagnostics.map((d) => d.rule),
+    ["SOURCE-003", "SOURCE-004", "SOURCE-005"],
+  );
+});
+
+test("panic-safety verification enforces Clippy lints, overflow checks, indexing, FFI guards, and fuzz targets", () => {
+  const badFiles = new Map([
+    ["Cargo.toml", "[workspace.lints.clippy]\nunwrap_used = \"deny\"\n[profile.release]\nopt-level = 3\n"],
+    [
+      "crates/ffi/src/parse.rs",
+      `#[no_mangle]
+pub extern "C" fn ssi_parse(ptr: *const u8, len: usize) -> i32 {
+  let slice = [0u8; 4];
+  let first = slice[len];
+  let buf: Vec<u8> = Vec::with_capacity(len);
+  (first as i32) + (buf.len() as i32)
+}`,
+    ],
+    ["fuzz/fuzz_targets/parse.rs", "fn main() {}\n"],
+  ]);
+  const bad = verifyPanicSafetyPolicy({
+    trustBoundaryFiles: ["crates/ffi/src/parse.rs"],
+    fuzzTargets: [{ path: "fuzz/fuzz_targets/parse.rs" }],
+    trackedFiles: new Set(badFiles.keys()),
+    readText: (p) => badFiles.get(p),
+  });
+  assert.equal(bad.ok, false);
+  const rules = new Set(bad.diagnostics.map((d) => d.rule));
+  assert.ok(rules.has("SAFETY-001"));
+  assert.ok(rules.has("SAFETY-002"));
+  assert.ok(rules.has("SAFETY-003"));
+  assert.ok(rules.has("SAFETY-004"));
+  assert.ok(rules.has("SAFETY-005"));
+  assert.ok(rules.has("EVIDENCE-002"));
+
+  const goodFiles = new Map([
+    [
+      "Cargo.toml",
+      `[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+[profile.release]
+overflow-checks = true
+`,
+    ],
+    [
+      "crates/ffi/src/parse.rs",
+      `#[no_mangle]
+pub extern "C" fn ssi_parse(len: usize) -> i32 {
+  std::panic::catch_unwind(|| {
+    let slice = [0u8; 4];
+    let _ = slice.get(len);
+    let mut buf: Vec<u8> = Vec::with_capacity(64);
+    buf.len() as i32
+  }).unwrap_or(-1)
+}`,
+    ],
+    ["fuzz/fuzz_targets/parse.rs", "fuzz_target!(|data: &[u8]| { let _ = data; });\n"],
+  ]);
+  const good = verifyPanicSafetyPolicy({
+    trustBoundaryFiles: ["crates/ffi/src/parse.rs"],
+    fuzzTargets: [{ path: "fuzz/fuzz_targets/parse.rs" }],
+    trackedFiles: new Set(goodFiles.keys()),
+    readText: (p) => goodFiles.get(p),
+  });
+  assert.equal(good.ok, true, JSON.stringify(good.diagnostics));
+});
+
+test("resource guarantees check finite bounds, sensitive clones, and benchmark regressions", () => {
+  const files = new Map([
+    ["crates/ssi/src/limits.rs", "pub const MAX_DOC_BYTES: usize = 65_536;\npub const BAD_LIMIT: usize = usize::MAX;\n"],
+    ["crates/ssi/src/key.rs", "#[derive(Clone)]\npub struct SigningKey([u8; 32]);\n"],
+    ["crates/ssi/src/sign.rs", "fn sign(signing_key: &SigningKey) { let _ = signing_key.clone(); }\n"],
+    [
+      "benchmarks/baseline.json",
+      JSON.stringify({ schema: 1, operations: { verify_vc: { baselineNs: 1000, maxRegressionPct: 10, maxAllocations: 4 } } }),
+    ],
+  ]);
+  const result = verifyResourceGuaranteesPolicy({
+    bounds: [
+      { path: "crates/ssi/src/limits.rs", constant: "MAX_DOC_BYTES", maxAllowedValue: 131_072 },
+      { path: "crates/ssi/src/limits.rs", constant: "BAD_LIMIT" },
+    ],
+    sensitiveTypes: [{ name: "SigningKey", path: "crates/ssi/src/key.rs" }],
+    sourceFiles: ["crates/ssi/src/sign.rs"],
+    performanceBaselinePath: "benchmarks/baseline.json",
+    measuredPerformance: { verify_vc: { measuredNs: 1300, allocations: 7 } },
+    trackedFiles: new Set(files.keys()),
+    readText: (p) => files.get(p),
+  });
+  assert.equal(result.ok, false);
+  assert.ok(result.diagnostics.some((d) => d.rule === "SAFETY-005"));
+  assert.ok(result.diagnostics.some((d) => d.rule === "SAFETY-006"));
+  assert.ok(result.diagnostics.some((d) => d.rule === "PERF-001"));
+});
+
+test("verification evidence profiles require substantive artifacts and mutation testing", () => {
+  const files = new Map([
+    ["fuzz/fuzz_targets/decode.rs", "fuzz_target!(|data: &[u8]| {});\n"],
+    ["tests/malformed.rs", "fn rejects_malformed_input() { assert!(decode(b\"bad\").is_err()); }\n"],
+    ["tests/canonical.rs", "fn enforces_canonical_rfc8785() { assert_eq!(1, 1); }\n"],
+    [".github/workflows/ci.yml", "steps:\n  - name: Run mutants\n    run: cargo mutants --minimum-test-timeout 30\n"],
+    ["crates/ssi/src/verify.rs", "pub fn verify() {}\n"],
+  ]);
+  const ok = verifyVerificationEvidencePolicy({
+    components: [
+      {
+        name: "ssi-decoder",
+        profile: "parser-decoder",
+        evidence: [
+          { kind: "fuzzing", paths: ["fuzz/fuzz_targets/decode.rs"] },
+          { kind: "malformed-inputs", paths: ["tests/malformed.rs"] },
+          { kind: "canonicalization", paths: ["tests/canonical.rs"] },
+        ],
+        mutationTesting: {
+          tool: "cargo-mutants",
+          workflow: ".github/workflows/ci.yml",
+          command: "cargo mutants",
+          minimumKillRate: 85,
+          targetPaths: ["crates/ssi/src/verify.rs"],
+        },
+      },
+    ],
+    trackedFiles: new Set(files.keys()),
+    readText: (p) => files.get(p),
+  });
+  assert.equal(ok.ok, true, JSON.stringify(ok.diagnostics));
+
+  const missing = verifyVerificationEvidencePolicy({
+    components: [{ name: "ssi-decoder", profile: "parser-decoder", evidence: [] }],
+    trackedFiles: new Set(files.keys()),
+    readText: (p) => files.get(p),
+  });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.diagnostics.length, 3);
+});
+
+test("dependency stages block live lookups in CI/release and verify recorded resolution snapshots", () => {
+  assert.equal(resolveEnforcementStage("release"), "release");
+  assert.equal(stageAllowsLiveRegistryLookup("ci"), false);
+  assert.equal(stageAllowsLiveRegistryLookup("release"), false);
+  assert.equal(stageAllowsLiveRegistryLookup("scheduled-freshness"), true);
+
+  const files = new Map([["Cargo.lock", "version = 4\nname = \"reallyme-crypto\"\n"]]);
+  const snapshot = createDependencyResolutionSnapshot({
+    lockfiles: ["Cargo.lock"],
+    approvedVersions: { "reallyme-crypto": "0.4.2" },
+    readText: (p) => files.get(p),
+  });
+  files.set(".github/dependency-resolution.json", JSON.stringify(snapshot));
+
+  const verified = verifyDependencyResolutionSnapshot({
+    stage: "release",
+    observedVersions: { "reallyme-crypto": "0.4.2" },
+    trackedFiles: new Set(files.keys()),
+    readText: (p) => files.get(p),
+  });
+  assert.equal(verified.ok, true);
+
+  const drifted = verifyDependencyResolutionSnapshot({
+    stage: "release",
+    observedVersions: { "reallyme-crypto": "0.4.3" },
+    trackedFiles: new Set(files.keys()),
+    readText: (p) => files.get(p),
+  });
+  assert.equal(drifted.ok, false);
+  assert.equal(drifted.diagnostics[0].rule, "DEPS-002");
+});
+
+test("published package verification checks API inventory, artifact leakage, and clean consumer tests", () => {
+  const files = new Map([
+    [".github/workflows/release.yml", "- name: Clean consumer smoke\n  run: npm run test:consumer-pack\n"],
+    ["smoke/package.json", "{}\n"],
+  ]);
+  const bad = verifyPublishedPackagePolicy({
+    packages: [
+      {
+        name: "@reallyme/ssi",
+        publishedSymbols: ["VerifyRequest", "__internalSecretHelper"],
+        generatedContractSymbols: ["VerifyRequest", "VerifyResponse"],
+        requiredContractSymbols: ["VerifyRequest", "VerifyResponse"],
+        packagedFiles: ["package.json", "dist/index.js", ".github/workflows/ci.yml", "AGENTS.md"],
+        requiredFiles: ["package.json", "LICENSE-MIT"],
+        cleanConsumer: {
+          workflow: ".github/workflows/release.yml",
+          step: "Clean consumer smoke",
+          command: "npm run test:consumer-pack",
+          consumerProjectPath: "smoke/package.json",
+        },
+      },
+    ],
+    trackedFiles: new Set(files.keys()),
+    readText: (p) => files.get(p),
+  });
+  assert.equal(bad.ok, false);
+  assert.ok(bad.diagnostics.some((d) => d.rule === "PACKAGE-001"));
+  assert.ok(bad.diagnostics.some((d) => d.rule === "PACKAGE-002"));
+});
+
+test("ecosystem differential regression classifies new rules, false-positive fixes, and corpus coverage", () => {
+  const report = buildEcosystemDifferentialReport({
+    baselineVersion: "0.9.24",
+    candidateVersion: "0.10.0",
+    baselineRuleCatalog: ["CONTRACT-001", "SOURCE-001"],
+    repositories: [
+      {
+        name: "ssi",
+        baselineDiagnostics: [
+          { rule: "CONTRACT-001", file: "crates/ssi/src/retry.rs", line: 3, symbol: "RetryPolicy", rootCause: "parallel-public-representation" },
+        ],
+        candidateDiagnostics: [
+          { rule: "PROVENANCE-001", file: "gen/provenance.json", line: 1, category: "generated-provenance", rootCause: "invalid-provenance-manifest" },
+          { rule: "ARCH-007", file: "Cargo.toml", line: 1, symbol: "ring", rootCause: "competing-capability-implementation" },
+        ],
+      },
+    ],
+  });
+  assert.equal(report.corpusComplete, false);
+  assert.equal(report.totals.addedTotal, 2);
+  assert.equal(report.totals.removedTotal, 1);
+  assert.equal(report.totals.byClassification["corrected-false-positive"], 1);
+  assert.equal(report.totals.byClassification["changed-evidence-requirement"], 1);
+  assert.equal(report.totals.byClassification["new-rule"], 1);
+  assert.match(formatEcosystemDifferentialSummary(report), /0\.9\.24 -> 0\.10\.0/u);
+});
+
+test("self-compliance enforces 500/800 limits, rejects circular imports, and protects foundation layers", () => {
+  const files = new Map([
+    ["scripts/diagnostics.mjs", 'import { x } from "./a.mjs";\nexport const d = x;\n'],
+    ["scripts/a.mjs", 'import { b } from "./b.mjs";\nexport const a = b;\n'],
+    ["scripts/b.mjs", 'import { a } from "./a.mjs";\nexport const b = a;\n'],
+    ["scripts/huge.mjs", "export const x = 1;\n".repeat(505)],
+  ]);
+  const result = verifySelfCompliance({
+    trackedFiles: new Set(files.keys()),
+    readText: (p) => files.get(p),
+  });
+  assert.equal(result.ok, false);
+  const rules = new Set(result.diagnostics.map((d) => d.rule));
+  assert.ok(rules.has("SOURCE-001"));
+  assert.ok(rules.has("ARCH-001"));
+  assert.ok(rules.has("ARCH-002"));
+});
+
+test("core context enforces v0.10.0 version, offline CI/release stage separation, and verb-based naming", (t) => {
+  assert.equal(RELEASE_READINESS_VERSION, "0.10.0");
+  const root = mkdtempSync(join(tmpdir(), "reallyme-v10-core-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "scripts"), { recursive: true });
+  mkdirSync(join(root, "crates/demo/src"), { recursive: true });
+  writeFileSync(join(root, "crates/demo/src/lib.rs"), "pub mod utils;\n");
+  writeFileSync(join(root, "crates/demo/src/utils.rs"), "pub fn run() {}\n");
+
+  const runCheck = (scriptBody) =>
+    spawnSync(process.execPath, ["--input-type=module", "-e", scriptBody], {
+      cwd: root,
+      encoding: "utf8",
+    });
+
+  const coreUrl = pathToFileURL(new URL("../core.mjs", import.meta.url).pathname).href;
+  const scriptUrl = pathToFileURL(join(root, "scripts/check.mjs")).href;
+
+  // 1. Reproducible release stage rejects live cargo search lookup without recorded latestStableVersions.
+  const liveLookupBlocked = runCheck(`
+    import { createReleaseReadinessContext } from ${JSON.stringify(coreUrl)};
+    const ctx = createReleaseReadinessContext({ scriptUrl: ${JSON.stringify(scriptUrl)} });
+    ctx.assertCargoMetadataDocument(
+      { packages: [{ name: "demo", version: "0.1.0", publish: false, dependencies: [{ name: "reallyme-crypto", req: "^0.4.0", source: "registry+https://github.com/rust-lang/crates.io-index" }] }] },
+      { stage: "release", reallyMeLatestStableDependencies: true }
+    );
+  `);
+  assert.equal(liveLookupBlocked.status, 1);
+  assert.match(liveLookupBlocked.stderr, /DEPS-001/u);
+
+  // 2. Recorded latestStableVersions passes deterministically in release stage.
+  const recordedAllowed = runCheck(`
+    import { createReleaseReadinessContext } from ${JSON.stringify(coreUrl)};
+    const ctx = createReleaseReadinessContext({ scriptUrl: ${JSON.stringify(scriptUrl)} });
+    ctx.assertCargoMetadataDocument(
+      { packages: [{ name: "demo", version: "0.1.0", publish: false, dependencies: [{ name: "reallyme-crypto", req: "^0.4.2", source: "registry+https://github.com/rust-lang/crates.io-index" }] }] },
+      { stage: "release", reallyMeLatestStableDependencies: true, latestStableVersions: { "reallyme-crypto": "0.4.2" } }
+    );
+  `);
+  assert.equal(recordedAllowed.status, 0, recordedAllowed.stderr);
+
+  // 3. Context exposes all v0.10.0 policy methods and diagnosticCollector.
+  const ctx = createReleaseReadinessContext({ scriptUrl });
+  for (const method of [
+    "diagnosticCollector",
+    "assertGeneratedProvenancePolicy",
+    "assertSemanticContractPolicy",
+    "assertNativePrimitiveMappingsPolicy",
+    "assertArchitectureCapabilitiesPolicy",
+    "assertArchitectureGraphPolicy",
+    "assertCapabilityOwnershipPolicy",
+    "assertPanicSafetyPolicy",
+    "assertResourceGuaranteesPolicy",
+    "assertVerificationEvidencePolicy",
+    "assertDependencyResolutionPolicy",
+    "assertPublishedPackagePolicy",
+    "assertSelfCompliancePolicy",
+    "buildEcosystemDifferentialReport",
+  ]) {
+    assert.ok(ctx[method] !== undefined, `missing v0.10.0 context export: ${method}`);
+  }
+
+  // 4. Unknown keys in v0.10.0 policy configs fail closed (no silent typos).
+  const unknownKey = runCheck(`
+    import { createReleaseReadinessContext } from ${JSON.stringify(coreUrl)};
+    const ctx = createReleaseReadinessContext({ scriptUrl: ${JSON.stringify(scriptUrl)} });
+    ctx.assertPanicSafetyPolicy({ unknownTypoKey: true });
+  `);
+  assert.equal(unknownKey.status, 1);
+  assert.match(unknownKey.stderr, /unknown key "unknownTypoKey"/u);
+});
+
+test("adversarial checks reject TOML/YAML/source comment spoofing, dynamic vec!/resize, and generic Error throws in self-compliance", () => {
+  // Commented-out Clippy lints and dynamic vec!/resize allocations must fail panic-safety.
+  const files = new Map([
+    [
+      "Cargo.toml",
+      `[workspace.lints.clippy]
+# unwrap_used = "deny"
+# expect_used = "deny"
+# panic = "deny"
+# indexing_slicing = "deny"
+[profile.release]
+# overflow-checks = true
+`,
+    ],
+    [
+      "crates/ffi/src/alloc.rs",
+      `fn parse(n: usize, data: &[u8]) {
+  let _ = vec![0u8; n];
+  let mut v = Vec::new();
+  v.resize(n, 0);
+  let _ = data.as_ref()[0];
+}`,
+    ],
+  ]);
+  const panicRes = verifyPanicSafetyPolicy({
+    trustBoundaryFiles: ["crates/ffi/src/alloc.rs"],
+    trackedFiles: new Set(files.keys()),
+    readText: (p) => files.get(p),
+  });
+  assert.equal(panicRes.ok, false);
+  assert.ok(panicRes.diagnostics.some((d) => d.rule === "SAFETY-002"));
+  assert.ok(panicRes.diagnostics.some((d) => d.rule === "SAFETY-003"));
+  assert.ok(panicRes.diagnostics.filter((d) => d.rule === "SAFETY-005").length >= 2);
+
+  // Commented-out workflow steps and `if: false` bypasses must fail verification-evidence & package checks.
+  const wfFiles = new Map([
+    [".github/workflows/ci.yml", "jobs:\n  test:\n    if: false\n    steps:\n      # run: npm run test:consumer-pack\n      - name: Clean consumer smoke\n        run: npm run test:consumer-pack\n"],
+  ]);
+  const pkgRes = verifyPublishedPackagePolicy({
+    packages: [{
+      name: "@reallyme/ssi",
+      cleanConsumer: {
+        workflow: ".github/workflows/ci.yml",
+        step: "Clean consumer smoke",
+        command: "npm run test:consumer-pack",
+      },
+    }],
+    trackedFiles: new Set(wfFiles.keys()),
+    readText: (p) => wfFiles.get(p),
+  });
+  assert.equal(pkgRes.ok, false);
+  assert.match(pkgRes.diagnostics[0].message, /if: false/u);
+
+  // Self-compliance rejects generic `throw new Error(...)` in new v0.10.0 modules.
+  const selfRes = verifySelfCompliance({
+    trackedFiles: new Set(["scripts/new-module.mjs"]),
+    readText: () => 'export function failBad() { throw new Error("generic"); }\n',
+  });
+  assert.equal(selfRes.ok, false);
+  assert.equal(selfRes.diagnostics[0].rule, "SAFETY-001");
+});
+

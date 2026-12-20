@@ -72,6 +72,22 @@ function copyFixtureCore(root) {
     "scripts/core-source-policies.mjs",
     "scripts/core-workflows.mjs",
     "scripts/core-protobuf.mjs",
+    "scripts/core-v10-policies.mjs",
+    "scripts/diagnostics.mjs",
+    "scripts/provenance.mjs",
+    "scripts/semantic-analysis.mjs",
+    "scripts/contract-primitives.mjs",
+    "scripts/architecture-capabilities.mjs",
+    "scripts/architecture-graph.mjs",
+    "scripts/capability-ownership.mjs",
+    "scripts/source-complexity.mjs",
+    "scripts/panic-safety.mjs",
+    "scripts/resource-guarantees.mjs",
+    "scripts/verification-evidence.mjs",
+    "scripts/dependency-stages.mjs",
+    "scripts/package-verification.mjs",
+    "scripts/ecosystem-regression.mjs",
+    "scripts/self-compliance.mjs",
     "scripts/cargo-dependencies.mjs",
     "scripts/dependency-versions.mjs",
     "scripts/protobuf-buffa.mjs",
@@ -5156,7 +5172,7 @@ test("vendored core policy rejects assertions hidden in strings", () => {
   const root = createTrackedFixture();
   writeFileSync(
     join(root, "scripts", "release-readiness", "core.mjs"),
-    `export const RELEASE_READINESS_VERSION = "0.9.24";
+    `export const RELEASE_READINESS_VERSION = "0.10.0";
 const assertReallyMeVendoredCorePolicy = () => {
   "assertGeneratedArtifactsFresh";
   "assertGeneratedProtoHardeningPolicy";

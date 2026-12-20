@@ -1,0 +1,538 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { verifyArchitectureCapabilities } from "../scripts/architecture-capabilities.mjs";
+import {
+  ARCHITECTURAL_OWNERS,
+  extractProtoPrimitiveAnnotations,
+  verifyNativePrimitiveMappings,
+} from "../scripts/contract-primitives.mjs";
+import {
+  createDiagnosticCollector,
+  groupDiagnosticsByRootCause,
+  POLICY_ERROR_CODES,
+  PolicyError,
+  RULE_CATALOG,
+  toSarifReport,
+} from "../scripts/diagnostics.mjs";
+import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
+import { generateProvenanceManifest, verifyProvenanceManifest } from "../scripts/provenance.mjs";
+import {
+  extractKotlinApiInventory,
+  extractProtoDescriptorContract,
+  extractRustdocPublicApi,
+  extractSwiftSymbolGraphApi,
+  extractTypeScriptPublishedApi,
+  verifySemanticContracts,
+} from "../scripts/semantic-analysis.mjs";
+
+test("structured diagnostics emit stable rules, group by root cause, and render SARIF 2.1.0", () => {
+  const collector = createDiagnosticCollector({ version: "0.10.0" });
+  collector.add({
+    rule: "CONTRACT-001",
+    file: "crates/ssi/src/claims.rs",
+    line: 12,
+    symbol: "ClaimDefinition",
+    authoritativeSource: "claims.proto",
+    message: "duplicate ClaimDefinition",
+  });
+  collector.add({
+    rule: "CONTRACT-001",
+    file: "crates/ssi/src/verify.rs",
+    line: 88,
+    symbol: "ClaimDefinition",
+    authoritativeSource: "claims.proto",
+    message: "duplicate ClaimDefinition",
+  });
+  collector.add({
+    rule: "CONTRACT-004",
+    file: "crates/ssi/src/digest.rs",
+    line: 4,
+    symbol: "Digest",
+    classification: "missing-generator-capability",
+    message: "missing native primitive mapping",
+  });
+
+  const grouped = groupDiagnosticsByRootCause(collector.all());
+  assert.equal(grouped.length, 2);
+  assert.equal(grouped[0].rule, "CONTRACT-001");
+  assert.equal(grouped[0].relatedFindings, 2);
+  assert.equal(grouped[0].locations.length, 2);
+
+  const json = collector.toJsonReport();
+  assert.equal(json.version, "0.10.0");
+  assert.equal(json.summary.total, 3);
+  assert.equal(json.summary.rootCauses, 2);
+
+  const sarif = toSarifReport(collector.all(), "0.10.0");
+  assert.equal(sarif.version, "2.1.0");
+  assert.equal(sarif.runs[0].tool.driver.rules.length, 2);
+  assert.equal(sarif.runs[0].results.length, 3);
+  assert.equal(sarif.runs[0].results[0].ruleId, "CONTRACT-001");
+  assert.equal(sarif.runs[0].results[0].locations[0].physicalLocation.region.startLine, 12);
+  assert.ok(RULE_CATALOG["PROVENANCE-001"]);
+  assert.throws(
+    () => collector.add({ rule: "UNKNOWN-999" }),
+    (err) => err instanceof PolicyError && err.code === POLICY_ERROR_CODES.UNKNOWN_DIAGNOSTIC_RULE,
+  );
+});
+
+test("semantic analysis ignores private RetryPolicy and catches public un-suffixed VerificationContext", () => {
+  const descriptorSet = {
+    file: [
+      {
+        name: "reallyme/ssi/v1/verify.proto",
+        package: "reallyme.ssi.v1",
+        messageType: [
+          {
+            name: "VerificationContext",
+            field: [
+              { name: "issuer_did", number: 1, type: "TYPE_STRING" },
+              { name: "challenge_nonce", number: 2, type: "TYPE_BYTES" },
+            ],
+          },
+        ],
+        enumType: [{ name: "VerifyStatus", value: [{ name: "OK", number: 1 }] }],
+        service: [{ name: "VerifyService", method: [{ name: "VerifyCredential" }] }],
+      },
+    ],
+  };
+  const protoContract = extractProtoDescriptorContract(descriptorSet);
+  assert.ok(protoContract.messages.has("reallyme.ssi.v1.VerificationContext"));
+  assert.ok(protoContract.operations.has("verifycredential"));
+
+  // Rustdoc JSON: RetryPolicy is private (visibility: "default"), VerificationContext is public.
+  const rustApi = extractRustdocPublicApi({
+    root: 0,
+    index: {
+      0: { name: "reallyme_ssi", visibility: "public", inner: { module: {} } },
+      1: {
+        name: "RetryPolicy",
+        visibility: "default",
+        span: { filename: "crates/ssi/src/retry.rs", begin: [5, 1] },
+        inner: { struct: { kind: { plain: { fields: [] } } } },
+      },
+      2: {
+        name: "VerificationContext",
+        visibility: "public",
+        span: { filename: "crates/ssi/src/context.rs", begin: [10, 1] },
+        inner: { struct: { kind: { plain: { fields: [3, 4] } } } },
+      },
+      3: { name: "issuer_did", visibility: "public", inner: { struct_field: {} } },
+      4: { name: "challenge_nonce", visibility: "public", inner: { struct_field: {} } },
+    },
+  });
+  assert.equal(rustApi.symbols.length, 1);
+  assert.equal(rustApi.symbols[0].name, "VerificationContext");
+
+  const result = verifySemanticContracts({ protoContract, rustApis: [rustApi] });
+  assert.equal(result.ok, false);
+  assert.equal(result.diagnostics.length, 1);
+  assert.equal(result.diagnostics[0].rule, "CONTRACT-001");
+  assert.equal(result.diagnostics[0].symbol, "VerificationContext");
+  assert.equal(result.diagnostics[0].authoritativeSource, "reallyme/ssi/v1/verify.proto");
+
+  // TypeScript, Swift, and Kotlin semantic extractors resolve public symbols accurately.
+  const tsApi = extractTypeScriptPublishedApi({
+    packageJson: { name: "@reallyme/ssi", exports: { ".": { types: "./dist/index.d.ts" } } },
+    readText: () => 'export interface VerificationContext { issuerDid: string; }\nexport { VerifyStatus } from "./gen/verify_pb.js";\n',
+  });
+  assert.equal(tsApi.symbols.length, 2);
+
+  const swiftApi = extractSwiftSymbolGraphApi({
+    module: { name: "ReallyMeSSI" },
+    symbols: [
+      { accessLevel: "internal", names: { title: "InternalRetryPolicy" }, kind: { identifier: "swift.struct" } },
+      { accessLevel: "public", names: { title: "VerificationContext" }, kind: { identifier: "swift.struct" } },
+    ],
+  });
+  assert.equal(swiftApi.symbols.length, 1);
+
+  const kotlinApi = extractKotlinApiInventory(
+    "public final class VerificationContext {\n  public fun verify(): Boolean\n}\n",
+    "packages/kotlin/api/ssi.api",
+  );
+  assert.equal(kotlinApi.symbols.length, 2);
+
+  const multiLang = verifySemanticContracts({
+    protoContract,
+    typescriptApis: [tsApi],
+    swiftApis: [swiftApi],
+    kotlinApis: [kotlinApi],
+    approvedPlatformSymbols: new Set(["verify"]),
+  });
+  assert.equal(multiLang.ok, false);
+  assert.equal(multiLang.diagnostics.filter((d) => d.rule === "CONTRACT-001").length, 3);
+});
+
+test("native primitive mappings accept fixed-length Digest([u8; 32]) and reject weakened Vec<u8>", () => {
+  assert.equal(ARCHITECTURAL_OWNERS["invariant-primitive"], "authoritative-shared-library");
+  const protoText = `syntax = "proto3";
+message Attestation {
+  bytes digest = 1 [(reallyme.fixed_length) = 32, (reallyme.native_primitive) = "reallyme_crypto::Digest32"];
+}`;
+  const annotations = extractProtoPrimitiveAnnotations("proto/attestation.proto", protoText);
+  assert.equal(annotations.length, 1);
+  assert.equal(annotations[0].fixedLength, 32);
+
+  const files = new Map([
+    ["proto/attestation.proto", protoText],
+    ["crates/crypto/src/digest.rs", "pub struct Digest32([u8; 32]);\n"],
+    ["crates/proto/src/generated/attestation.rs", "pub struct Attestation { pub digest: reallyme_crypto::Digest32 }\n"],
+  ]);
+  const valid = verifyNativePrimitiveMappings({
+    mappings: [
+      {
+        protoMessage: "Attestation",
+        protoField: "digest",
+        nativeType: "reallyme_crypto::Digest32",
+        ownerCrate: "reallyme-crypto",
+        invariant: "fixed-length:32",
+        sourcePath: "crates/crypto/src/digest.rs",
+      },
+    ],
+    protoFiles: ["proto/attestation.proto"],
+    generatedRustPaths: ["crates/proto/src/generated/attestation.rs"],
+    trackedFiles: new Set(files.keys()),
+    readText: (p) => files.get(p),
+  });
+  assert.equal(valid.ok, true);
+  assert.ok(valid.approvedSymbols.has("Digest32"));
+
+  // Weakening Digest32 to Vec<u8> must be rejected!
+  const weakenedFiles = new Map(files);
+  weakenedFiles.set("crates/crypto/src/digest.rs", "pub struct Digest32 { pub bytes: Vec<u8> }\n");
+  const weakened = verifyNativePrimitiveMappings({
+    mappings: [
+      {
+        protoMessage: "Attestation",
+        protoField: "digest",
+        nativeType: "reallyme_crypto::Digest32",
+        ownerCrate: "reallyme-crypto",
+        invariant: "fixed-length:32",
+        sourcePath: "crates/crypto/src/digest.rs",
+      },
+    ],
+    protoFiles: ["proto/attestation.proto"],
+    generatedRustPaths: ["crates/proto/src/generated/attestation.rs"],
+    trackedFiles: new Set(weakenedFiles.keys()),
+    readText: (p) => weakenedFiles.get(p),
+  });
+  assert.equal(weakened.ok, false);
+  assert.match(weakened.diagnostics[0].message, /weakens fixed-length:32/u);
+
+  // Unowned crate must be rejected!
+  const unowned = verifyNativePrimitiveMappings({
+    mappings: [
+      {
+        protoMessage: "Attestation",
+        protoField: "digest",
+        nativeType: "random_crate::Digest32",
+        ownerCrate: "random-crate",
+        invariant: "fixed-length:32",
+      },
+    ],
+    protoFiles: ["proto/attestation.proto"],
+    trackedFiles: new Set(files.keys()),
+    readText: (p) => files.get(p),
+  });
+  assert.equal(unowned.ok, false);
+  assert.match(unowned.diagnostics[0].message, /not an authoritative shared library/u);
+});
+
+test("provenance manifest verifies digests, rejects tampering, and validates isolated empty-dir regeneration", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "reallyme-prov-test-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "proto"), { recursive: true });
+  mkdirSync(join(root, "gen/rust"), { recursive: true });
+
+  const schemaContent = 'syntax = "proto3";\nmessage Ping { string id = 1; }\n';
+  const cfgContent = "version: v2\n";
+  const genContent = "pub struct Ping { pub id: String }\n";
+  writeFileSync(join(root, "proto/ping.proto"), schemaContent);
+  writeFileSync(join(root, "buf.gen.yaml"), cfgContent);
+  writeFileSync(join(root, "gen/rust/ping.rs"), genContent);
+
+  const files = new Map([
+    ["proto/ping.proto", schemaContent],
+    ["buf.gen.yaml", cfgContent],
+    ["gen/rust/ping.rs", genContent],
+  ]);
+  const readBytes = (p) => Buffer.from(files.get(p), "utf8");
+  const manifest = generateProvenanceManifest({
+    schemas: ["proto/ping.proto"],
+    generators: [{ id: "protoc-gen-reallyme-buffa", version: "0.1.4", configPath: "buf.gen.yaml" }],
+    artifacts: [{ path: "gen/rust/ping.rs", publicSymbols: ["Ping"] }],
+    readBytes,
+  });
+  files.set("gen/provenance.json", `${JSON.stringify(manifest, null, 2)}\n`);
+
+  // Verify against tracked files + isolated regeneration in an empty temporary directory.
+  const ok = verifyProvenanceManifest({
+    trackedFiles: new Set(files.keys()),
+    readText: (p) => files.get(p),
+    root,
+    isolatedRegeneration: {
+      outputDirectories: ["gen/rust"],
+      commands: [
+        [
+          process.execPath,
+          [
+            "-e",
+            `const fs=require('fs');fs.mkdirSync('gen/rust',{recursive:true});fs.writeFileSync('gen/rust/ping.rs',${JSON.stringify(genContent)});`,
+          ],
+        ],
+      ],
+    },
+  });
+  assert.equal(ok.diagnostics.length, 0);
+  assert.ok(ok.verifiedArtifacts.has("gen/rust/ping.rs"));
+
+  // Provenance-verified artifact passes assertProtobufSources even without a legacy header banner!
+  const errors = [];
+  assertProtobufSources({
+    trackedFiles: new Set(files.keys()),
+    readText: (p) => files.get(p),
+    fail: (msg) => errors.push(msg),
+    forbidLegacyRepoRecognizers: true,
+  });
+  assert.deepEqual(errors, []);
+
+  // Tampering with tracked artifact fails closed!
+  const tampered = new Map(files);
+  tampered.set("gen/rust/ping.rs", `${genContent}pub fn backdoor() {}\n`);
+  const tamperedResult = verifyProvenanceManifest({
+    trackedFiles: new Set(tampered.keys()),
+    readText: (p) => tampered.get(p),
+  });
+  assert.ok(tamperedResult.diagnostics.some((d) => d.rule === "PROVENANCE-004"));
+  assert.equal(tamperedResult.verifiedArtifacts.size, 0);
+
+  // Divergent isolated regeneration fails PROVENANCE-005!
+  const driftResult = verifyProvenanceManifest({
+    trackedFiles: new Set(files.keys()),
+    readText: (p) => files.get(p),
+    root,
+    isolatedRegeneration: {
+      outputDirectories: ["gen/rust"],
+      commands: [
+        [
+          process.execPath,
+          [
+            "-e",
+            "const fs=require('fs');fs.mkdirSync('gen/rust',{recursive:true});fs.writeFileSync('gen/rust/ping.rs','pub struct Drifted;\\n');",
+          ],
+        ],
+      ],
+    },
+  });
+  assert.ok(driftResult.diagnostics.some((d) => d.rule === "PROVENANCE-005"));
+});
+
+test("general architecture capability contracts verify security properties without repo-specific hardcoding", () => {
+  const files = new Map([
+    [
+      "crates/domain/src/secret_box.rs",
+      `pub struct SecretKeyBox(Zeroizing<Vec<u8>>);
+impl ZeroizeOnDrop for SecretKeyBox {}
+impl core::fmt::Debug for SecretKeyBox { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str("<redacted>") } }
+impl serde::Serialize for SecretKeyBox { fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> { Err(serde::ser::Error::custom(PROVIDER_ACCESS_DENIED)) } }`,
+    ],
+    [
+      "crates/proto/proto/ssi.proto",
+      "syntax = \"proto3\";\nmessage SsiRequest {}\nmessage SsiResponse {}\nmessage CanonicalDoc {}\n",
+    ],
+    [
+      "crates/domain/src/decode_doc.rs",
+      `fn decode(input: &[u8]) {
+  if input.len() > MAX_INPUT_BYTES { return; }
+  let next = depth.checked_add(1);
+  reject_duplicate_keys(input);
+  let _ = CanonicalDoc::default();
+}`,
+    ],
+    [
+      "crates/domain/src/execute_op.rs",
+      "pub fn execute_ssi(req: SsiRequest) -> SsiResponse { todo!() }\n",
+    ],
+    [
+      "packages/ts/package.json",
+      JSON.stringify({ name: "@reallyme/ssi", exports: { ".": { default: "./dist/index.js", types: "./dist/index.d.ts" } } }),
+    ],
+    ["packages/ts/src/index.ts", 'export { executeSsi } from "./gen/ssi_pb.js";\n'],
+    ["packages/ts/src/encode_wire.ts", "export const encodeWire = () => new Uint8Array(0);\n"],
+  ]);
+
+  const good = verifyArchitectureCapabilities({
+    contract: {
+      schema: 1,
+      capabilities: [
+        {
+          kind: "guarded-storage",
+          path: "crates/domain/src/secret_box.rs",
+          typeName: "SecretKeyBox",
+          forbidRawSerialize: true,
+          requireDenySerializeImpl: true,
+          requireRedactedDebug: true,
+        },
+        {
+          kind: "canonical-serialization-boundary",
+          path: "crates/domain/src/decode_doc.rs",
+          schemaPath: "crates/proto/proto/ssi.proto",
+          targetGeneratedMessage: "CanonicalDoc",
+        },
+        {
+          kind: "schema-derived-operation",
+          path: "crates/domain/src/execute_op.rs",
+          schemaPath: "crates/proto/proto/ssi.proto",
+          requestMessage: "SsiRequest",
+          responseMessage: "SsiResponse",
+          entrypoint: "execute_ssi",
+        },
+        {
+          kind: "private-adapter-boundary",
+          path: "packages/ts/src/encode_wire.ts",
+          exports: ["encodeWire"],
+          packageManifestPath: "packages/ts/package.json",
+          publicEntrypoints: ["packages/ts/src/index.ts"],
+        },
+      ],
+    },
+    trackedFiles: new Set(files.keys()),
+    readText: (p) => files.get(p),
+  });
+  assert.equal(good.ok, true, JSON.stringify(good.diagnostics));
+
+  // Leaking the private adapter in index.ts must fail CONTRACT-005!
+  const leaky = new Map(files);
+  leaky.set("packages/ts/src/index.ts", 'export { encodeWire } from "./encode_wire.js";\n');
+  const bad = verifyArchitectureCapabilities({
+    contract: {
+      schema: 1,
+      capabilities: [
+        {
+          kind: "private-adapter-boundary",
+          path: "packages/ts/src/encode_wire.ts",
+          exports: ["encodeWire"],
+          packageManifestPath: "packages/ts/package.json",
+          publicEntrypoints: ["packages/ts/src/index.ts"],
+        },
+      ],
+    },
+    trackedFiles: new Set(leaky.keys()),
+    readText: (p) => leaky.get(p),
+  });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.diagnostics[0].rule, "CONTRACT-005");
+});
+
+test("adversarial checks reject comment spoofing, enforce scoped capability tokens in assertProtobufSources, and follow rustdoc pub use", () => {
+  // 1. Comments cannot spoof ZeroizeOnDrop or fixed-length [u8; 32] in capability or primitive checks.
+  const spoofedFiles = new Map([
+    [
+      "crates/domain/src/secret_box.rs",
+      "// impl ZeroizeOnDrop for SecretKeyBox {}\n// impl core::fmt::Debug for SecretKeyBox {}\npub struct SecretKeyBox(Vec<u8>);\n",
+    ],
+    [
+      "crates/crypto/src/digest.rs",
+      "// pub struct Digest32([u8; 32]);\npub struct Digest32(Vec<u8>);\n",
+    ],
+    [
+      "proto/a.proto",
+      'syntax = "proto3";\n/* comment */\nmessage A {\n  bytes d = 1 [\n    (reallyme.fixed_length) = 32\n  ];\n}\n',
+    ],
+  ]);
+  const spoofedCap = verifyArchitectureCapabilities({
+    contract: {
+      schema: 1,
+      capabilities: [{ kind: "guarded-storage", path: "crates/domain/src/secret_box.rs", typeName: "SecretKeyBox", requireRedactedDebug: true }],
+    },
+    trackedFiles: new Set(spoofedFiles.keys()),
+    readText: (p) => spoofedFiles.get(p),
+  });
+  assert.equal(spoofedCap.ok, false);
+
+  const multilineAnns = extractProtoPrimitiveAnnotations("proto/a.proto", spoofedFiles.get("proto/a.proto"));
+  assert.equal(multilineAnns.length, 1);
+  const spoofedPrim = verifyNativePrimitiveMappings({
+    mappings: [{
+      protoMessage: "A",
+      protoField: "d",
+      nativeType: "reallyme_crypto::Digest32",
+      ownerCrate: "reallyme-crypto",
+      invariant: "fixed-length:32",
+      sourcePath: "crates/crypto/src/digest.rs",
+    }],
+    protoFiles: ["proto/a.proto"],
+    trackedFiles: new Set(spoofedFiles.keys()),
+    readText: (p) => spoofedFiles.get(p),
+  });
+  assert.equal(spoofedPrim.ok, false);
+
+  // 2. rustdoc JSON follows `pub use` re-exports of private submodule types.
+  const reexportApi = extractRustdocPublicApi({
+    root: 0,
+    index: {
+      0: { name: "ssi", visibility: "public", inner: { module: {} } },
+      1: { name: "use_ctx", visibility: "public", inner: { use: { name: "VerificationContext", id: 2 } } },
+      2: {
+        name: "VerificationContext",
+        visibility: "default",
+        span: { filename: "crates/ssi/src/internal.rs", begin: [3, 1] },
+        inner: { struct: { kind: { plain: { fields: [] } } } },
+      },
+    },
+  });
+  assert.equal(reexportApi.symbols.length, 1);
+  assert.equal(reexportApi.symbols[0].name, "VerificationContext");
+
+  // 3. Verified private-adapter-boundary authorizes ONLY declared exports in assertProtobufSources;
+  //    a second undeclared export in the same file is STILL rejected!
+  const capFiles = new Map([
+    ["proto/ssi.proto", 'syntax = "proto3";\nmessage Ping {}\n'],
+    ["buf.gen.yaml", "plugins:\n  - local: protoc-gen-es\n    out: packages/ts/src/gen\n"],
+    ["packages/ts/src/gen/ssi_pb.ts", "// Generated by protoc-gen-es\n// source: proto/ssi.proto\nexport interface Ping {}\n"],
+    ["packages/ts/package.json", JSON.stringify({ name: "@reallyme/ssi", exports: { ".": { default: "./dist/index.js", types: "./dist/index.d.ts" } } })],
+    ["packages/ts/src/index.ts", 'export { Ping } from "./gen/ssi_pb.js";\n'],
+    ["packages/ts/src/encode_wire.ts", "export const encodeWire = () => new Uint8Array(0);\n"],
+    [
+      ".github/architecture-contract.json",
+      JSON.stringify({
+        schema: 1,
+        capabilities: [{
+          kind: "private-adapter-boundary",
+          path: "packages/ts/src/encode_wire.ts",
+          exports: ["encodeWire"],
+          packageManifestPath: "packages/ts/package.json",
+          publicEntrypoints: ["packages/ts/src/index.ts"],
+        }],
+      }),
+    ],
+  ]);
+  const okErrors = [];
+  assertProtobufSources({
+    trackedFiles: new Set(capFiles.keys()),
+    readText: (p) => capFiles.get(p),
+    fail: (msg) => okErrors.push(msg),
+    forbidLegacyRepoRecognizers: true,
+  });
+  assert.deepEqual(okErrors, []);
+
+  // Adding an undeclared export to the same file must still be rejected!
+  capFiles.set("packages/ts/src/encode_wire.ts", "export const encodeWire = () => new Uint8Array(0);\nexport const sneakOut = () => 1;\n");
+  const sneakErrors = [];
+  assertProtobufSources({
+    trackedFiles: new Set(capFiles.keys()),
+    readText: (p) => capFiles.get(p),
+    fail: (msg) => sneakErrors.push(msg),
+    forbidLegacyRepoRecognizers: true,
+  });
+  assert.ok(sneakErrors.some((msg) => msg.includes("handwritten public API")));
+});

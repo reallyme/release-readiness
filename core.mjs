@@ -18,13 +18,15 @@ import { createRepositoryShapePolicy } from "./scripts/core-repository-shape.mjs
 import { createSourcePolicies } from "./scripts/core-source-policies.mjs";
 import { createWorkflowPolicies } from "./scripts/core-workflows.mjs";
 import { createProtobufPolicies } from "./scripts/core-protobuf.mjs";
+import { createV10Policies } from "./scripts/core-v10-policies.mjs";
+import { resolveEnforcementStage, stageAllowsLiveRegistryLookup } from "./scripts/dependency-stages.mjs";
 
 export { scrubCommentsForAssertion };
 
 // This module is the release package's shared policy core. The public runner
 // supplies this exact immutable module to consumers so release-critical checks
 // cannot drift independently from the pinned package revision.
-export const RELEASE_READINESS_VERSION = "0.9.24";
+export const RELEASE_READINESS_VERSION = "0.10.0";
 
 const DEFAULT_FAILURE_PREFIX = "release readiness check failed";
 const MAX_CARGO_METADATA_BYTES = 16 * 1024 * 1024;
@@ -533,13 +535,19 @@ export function createReleaseReadinessContext(options) {
     return parsed;
   };
 
-  const loadLatestCargoRegistryVersion = (crateName, latestStableVersions) => {
+  const loadLatestCargoRegistryVersion = (crateName, latestStableVersions, stage = null) => {
     if (!/^[a-z][a-z0-9_-]*$/u.test(crateName)) {
       fail("latest Cargo registry version lookup requires a crate identifier");
     }
     const overriddenVersion = latestStableVersions.get(crateName);
     if (overriddenVersion !== undefined) {
       return overriddenVersion;
+    }
+    const activeStage = resolveEnforcementStage(stage);
+    if (!stageAllowsLiveRegistryLookup(activeStage)) {
+      fail(
+        `[DEPS-001] live Cargo registry lookup for ${crateName} is forbidden in reproducible "${activeStage}" stage; supply recorded latestStableVersions or use scheduled-freshness`,
+      );
     }
     const result = run("cargo", ["search", crateName, "--limit", "20"], {
       capture: true,
@@ -561,11 +569,12 @@ export function createReleaseReadinessContext(options) {
     crateName,
     requirementStyle,
     latestStableVersions,
+    stage = null,
   ) => {
     if (!["caret", "exact"].includes(requirementStyle)) {
       fail(`${crateName} latest stable requirement policy is invalid`);
     }
-    const version = loadLatestCargoRegistryVersion(crateName, latestStableVersions);
+    const version = loadLatestCargoRegistryVersion(crateName, latestStableVersions, stage);
     return requirementStyle === "caret" ? `^${version}` : version;
   };
 
@@ -604,6 +613,7 @@ export function createReleaseReadinessContext(options) {
 
   const assertCargoMetadataDocument = (metadata, policy) => {
     const packages = policy?.packages ?? [];
+    const enforcementStage = policy?.stage ?? null;
     const latestStableVersions = validateLatestStableVersions(policy?.latestStableVersions);
     const latestStableDependencyPolicy = normalizeLatestStableDependencyPolicy(
       policy?.reallyMeLatestStableDependencies,
@@ -733,6 +743,7 @@ export function createReleaseReadinessContext(options) {
                 dependencyName,
                 latestStable === true ? "caret" : latestStable,
                 latestStableVersions,
+                enforcementStage,
               );
         if (expectedRequirement !== undefined && dependency.req !== expectedRequirement) {
           fail(
@@ -813,6 +824,7 @@ export function createReleaseReadinessContext(options) {
             dependency.name,
             latestStableDependencyPolicy.requirement,
             latestStableVersions,
+            enforcementStage,
           );
           if (dependency.req !== expectedRequirement) {
             fail(
@@ -1277,6 +1289,33 @@ export function createReleaseReadinessContext(options) {
     assertRequiredVerificationStep,
   });
 
+  const v10Policies = createV10Policies({
+    root,
+    fail,
+    releaseReadinessVersion: RELEASE_READINESS_VERSION,
+    assertRegularFile,
+    readText,
+    readJson,
+    loadTrackedFiles,
+    readCargoMetadata,
+  });
+  const {
+    diagnosticCollector,
+    assertGeneratedProvenancePolicy,
+    assertSemanticContractPolicy,
+    assertNativePrimitiveMappingsPolicy,
+    assertArchitectureCapabilitiesPolicy,
+    assertArchitectureGraphPolicy,
+    assertCapabilityOwnershipPolicy,
+    assertPanicSafetyPolicy,
+    assertResourceGuaranteesPolicy,
+    assertVerificationEvidencePolicy,
+    assertDependencyResolutionPolicy,
+    assertPublishedPackagePolicy,
+    assertSelfCompliancePolicy,
+    buildEcosystemDifferentialReport,
+  } = v10Policies;
+
   const assertReallyMeVendoredCorePolicy = (policy = {}) => {
     if (policy === null || typeof policy !== "object" || Array.isArray(policy)) {
       fail("vendored core policy must be an object");
@@ -1299,7 +1338,7 @@ export function createReleaseReadinessContext(options) {
     const coreText = readText(corePath);
     const coreDir = posix.dirname(corePath);
     const importedSources = [...coreText.matchAll(
-      /^\s*import\s+[\s\S]*?\s+from\s+["'](\.\/scripts\/core-[a-z-]+\.mjs)["'];/gmu,
+      /^\s*import\s+[\s\S]*?\s+from\s+["'](\.\/scripts\/core-[a-z0-9-]+\.mjs)["'];/gmu,
     )].map((match) => {
       const target = posix.join(coreDir, match[1]);
       requireTracked(target);
@@ -1405,6 +1444,17 @@ export function createReleaseReadinessContext(options) {
       text,
       workflows = [],
       retiredPaths = [],
+      generatedProvenance,
+      semanticContract,
+      nativePrimitiveMappings,
+      architectureCapabilities,
+      architectureGraph,
+      capabilityOwnership,
+      panicSafety,
+      resourceGuarantees,
+      verificationEvidence,
+      dependencyResolution,
+      publishedPackages,
     } = policy;
     if (typeof generatedFreshnessMode !== "boolean") {
       fail("ReallyMe Rust protobuf repository policy requires generatedFreshnessMode");
@@ -1551,10 +1601,22 @@ export function createReleaseReadinessContext(options) {
     for (const workflow of workflows) {
       assertWorkflowPolicy(workflow);
     }
+    if (generatedProvenance !== undefined) assertGeneratedProvenancePolicy(generatedProvenance);
+    if (semanticContract !== undefined) assertSemanticContractPolicy(semanticContract);
+    if (nativePrimitiveMappings !== undefined) assertNativePrimitiveMappingsPolicy(nativePrimitiveMappings);
+    if (architectureCapabilities !== undefined) assertArchitectureCapabilitiesPolicy(architectureCapabilities);
+    if (architectureGraph !== undefined) assertArchitectureGraphPolicy(architectureGraph);
+    if (capabilityOwnership !== undefined) assertCapabilityOwnershipPolicy(capabilityOwnership);
+    if (panicSafety !== undefined) assertPanicSafetyPolicy(panicSafety);
+    if (resourceGuarantees !== undefined) assertResourceGuaranteesPolicy(resourceGuarantees);
+    if (verificationEvidence !== undefined) assertVerificationEvidencePolicy(verificationEvidence);
+    if (dependencyResolution !== undefined) assertDependencyResolutionPolicy(dependencyResolution);
+    if (publishedPackages !== undefined) assertPublishedPackagePolicy(publishedPackages);
   };
   return {
     root,
     fail,
+    diagnosticCollector,
     readText,
     readJson,
     listFiles,
@@ -1615,5 +1677,18 @@ export function createReleaseReadinessContext(options) {
     assertReallyMeOperationBoundaryContract,
     assertGranularProviderBoundary,
     assertSpdxHeaders,
+    assertGeneratedProvenancePolicy,
+    assertSemanticContractPolicy,
+    assertNativePrimitiveMappingsPolicy,
+    assertArchitectureCapabilitiesPolicy,
+    assertArchitectureGraphPolicy,
+    assertCapabilityOwnershipPolicy,
+    assertPanicSafetyPolicy,
+    assertResourceGuaranteesPolicy,
+    assertVerificationEvidencePolicy,
+    assertDependencyResolutionPolicy,
+    assertPublishedPackagePolicy,
+    assertSelfCompliancePolicy,
+    buildEcosystemDifferentialReport,
   };
 }

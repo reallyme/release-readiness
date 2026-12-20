@@ -26,6 +26,10 @@ import { checkDependencyMaintenance, checkReallyMeCargoCarets, dependencyCommand
 import { checkDependencySources, checkPackageDependencies } from "./dependency-compatibility.mjs";
 import { assertDependencyUpdates, renderDependencyUpdates } from "./dependency-updates.mjs";
 import { assertDocumentationPolicy, DocumentationPolicyError } from "./documentation-policy.mjs";
+import { resolveEnforcementStage } from "./dependency-stages.mjs";
+import { createDiagnosticCollector } from "./diagnostics.mjs";
+import { buildEcosystemDifferentialReport, formatEcosystemDifferentialSummary } from "./ecosystem-regression.mjs";
+import { verifySelfCompliance } from "./self-compliance.mjs";
 
 const MAX_CHECKER_BYTES = 524_288;
 const MAX_SHARED_CORE_BYTES = 262_144;
@@ -42,6 +46,8 @@ const commandArguments = new Map([
   ["--render-ci", [0]],
   ["--render-preflight-summary", [0, 1]],
   ["--check-release", [5]],
+  ["--check-self-compliance", [0, 1, 2]],
+  ["--ecosystem-diff", [2, 3]],
 ]);
 const workflowCommand = args.find((arg) => commandArguments.has(arg));
 
@@ -133,7 +139,16 @@ if (workflowCommand !== undefined &&
     (args[0] !== workflowCommand || !commandArguments.get(workflowCommand).includes(args.length - 1))) {
   if (workflowCommand === "--check-release") failure("use --check-release ECOSYSTEM PHASE VERSION TAG SOURCE_SHA");
   if (workflowCommand === "--render-preflight-summary") failure("use --render-preflight-summary [ECOSYSTEM]");
+  if (workflowCommand === "--ecosystem-diff") failure("use --ecosystem-diff BASELINE_JSON CANDIDATE_JSON [--format=json]");
   failure(`${workflowCommand} must be used on its own`);
+}
+const stageArg = args.find((arg) => arg.startsWith("--stage="));
+if (stageArg !== undefined) {
+  try {
+    process.env.RELEASE_READINESS_STAGE = resolveEnforcementStage(stageArg.slice("--stage=".length));
+  } catch (error) {
+    failure(error instanceof Error ? error.message : "invalid --stage value");
+  }
 }
 if ([undefined, "--review-holds", "--check-dependencies", "--check-release", "--check-workflows", "--check-package-dependencies"].includes(workflowCommand)) {
   // Check the tracked tree before executing consumer code. A checker that
@@ -184,6 +199,37 @@ if (["--check-dependency-updates", "--render-dependency-updates"].includes(workf
     if (publishWorkflow === undefined) failure("choose a release ecosystem declared in .github/release-readiness.json");
   }
   process.stdout.write(renderPreflightSummaryStep(publishWorkflow));
+} else if (workflowCommand === "--check-self-compliance") {
+  const format = args.find((arg) => arg.startsWith("--format="))?.slice("--format=".length) ?? "human";
+  const baselineArg = args.slice(1).find((arg) => !arg.startsWith("--")) ?? null;
+  const collector = createDiagnosticCollector({ version: RELEASE_READINESS_VERSION });
+  const result = verifySelfCompliance({
+    trackedFiles,
+    readText: repositoryContext.readText,
+    baselinePath: baselineArg,
+    collector,
+  });
+  if (format === "json") process.stdout.write(`${JSON.stringify(collector.toJsonReport(), null, 2)}\n`);
+  else if (format === "sarif") process.stdout.write(`${JSON.stringify(collector.toSarifReport(), null, 2)}\n`);
+  else console.log(collector.formatHuman());
+  if (!result.ok) process.exit(1);
+} else if (workflowCommand === "--ecosystem-diff") {
+  const [, baselinePath, candidatePath, formatFlag] = args;
+  const baseline = repositoryContext.readJson(baselinePath);
+  const candidate = repositoryContext.readJson(candidatePath);
+  const repoNames = [...new Set([...Object.keys(baseline.repositories ?? {}), ...Object.keys(candidate.repositories ?? {})])].sort();
+  const report = buildEcosystemDifferentialReport({
+    baselineVersion: baseline.version ?? "baseline",
+    candidateVersion: candidate.version ?? RELEASE_READINESS_VERSION,
+    baselineRuleCatalog: baseline.ruleCatalog ?? null,
+    repositories: repoNames.map((name) => ({
+      name,
+      baselineDiagnostics: baseline.repositories?.[name] ?? [],
+      candidateDiagnostics: candidate.repositories?.[name] ?? [],
+    })),
+  });
+  if (formatFlag === "--format=json") process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  else console.log(formatEcosystemDifferentialSummary(report));
 } else if (workflowCommand === "--render-ci") {
   // Let stdout flush when a caller pipes the rendered file.
   const { lanes, mergeQueue } = readPublicCiConfig(repositoryContext, trackedFiles, { selfCheck });

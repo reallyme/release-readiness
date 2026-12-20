@@ -24,6 +24,7 @@ const {
   assertNodeWorkflowJobsPinNode,
   assertNotContains,
   assertRepositoryShapePolicy,
+  assertSelfCompliancePolicy,
   assertSpdxHeaders,
   assertWorkflowActionsPinned,
   assertWorkflowRunStep,
@@ -70,8 +71,8 @@ allow = [
 if (packageJson.version !== RELEASE_READINESS_VERSION) {
   fail("package version must match the shared core release version");
 }
-if (RELEASE_READINESS_VERSION !== "0.9.24") {
-  fail("package version must remain 0.9.24 for this release");
+if (RELEASE_READINESS_VERSION !== "0.10.0") {
+  fail("package version must remain 0.10.0 for this release");
 }
 if (
   JSON.stringify(packageJson.files) !==
@@ -85,6 +86,22 @@ if (
     "scripts/core-source-policies.mjs",
     "scripts/core-workflows.mjs",
     "scripts/core-protobuf.mjs",
+    "scripts/core-v10-policies.mjs",
+    "scripts/diagnostics.mjs",
+    "scripts/provenance.mjs",
+    "scripts/semantic-analysis.mjs",
+    "scripts/contract-primitives.mjs",
+    "scripts/architecture-capabilities.mjs",
+    "scripts/architecture-graph.mjs",
+    "scripts/capability-ownership.mjs",
+    "scripts/source-complexity.mjs",
+    "scripts/panic-safety.mjs",
+    "scripts/resource-guarantees.mjs",
+    "scripts/verification-evidence.mjs",
+    "scripts/dependency-stages.mjs",
+    "scripts/package-verification.mjs",
+    "scripts/ecosystem-regression.mjs",
+    "scripts/self-compliance.mjs",
     "scripts/protobuf-buffa.mjs",
     "scripts/protobuf-source.mjs",
     "scripts/protobuf-cose.mjs",
@@ -124,7 +141,7 @@ for (const field of ["dependencies", "optionalDependencies", "peerDependencies"]
   }
 }
 
-assertContains("core.mjs", 'RELEASE_READINESS_VERSION = "0.9.24"');
+assertContains("core.mjs", 'RELEASE_READINESS_VERSION = "0.10.0"');
 assertNotContains("core.mjs", "RELEASE_READINESS_CORE_CONTRACT_VERSION");
 if (Buffer.byteLength(readText("core.mjs"), "utf8") > 200_000) {
   fail("core.mjs must stay well below MAX_SHARED_CORE_BYTES (262144) by modularizing under scripts/core-*.mjs");
@@ -282,7 +299,7 @@ assertContains("README.md", "buf generate");
 assertContains("README.md", "ReallyMe Buffa generator");
 assertContains("README.md", "actions/workflows/ci.yml/badge.svg");
 assertContains("README.md", "docs/public-ci.md");
-assertContains("README.md", 'RELEASE_READINESS_VERSION = "0.9.24"');
+assertContains("README.md", 'RELEASE_READINESS_VERSION = "0.10.0"');
 assertContains("README.md", "repository: reallyme/release-readiness");
 assertContains("README.md", "ref: FULL_RELEASE_READINESS_COMMIT_SHA");
 assertContains("README.md", "persist-credentials: false");
@@ -310,7 +327,7 @@ for (const needle of [
   "validatePublishablePathDependencies: true",
   "rustRelease: {",
   "rustSource: {",
-  'version: "0.9.24"',
+  'version: "0.10.0"',
   "repositoryShape: {",
   'archetype: "protocol-engine"',
   "typescriptSource: {",
@@ -379,5 +396,27 @@ assertRepositoryShapePolicy({
   subLanes: {},
   forbiddenPaths: [],
   requireReleaseReadiness: false,
+});
+assertSelfCompliancePolicy({
+  baselinePath: ".github/self-compliance-baseline.tsv",
+  extraFiles: [...context.listFiles("scripts"), ...context.listFiles("test")],
+  complexity: {
+    maxFunctionComplexity: 20,
+    maxNestingDepth: 5,
+    maxImports: 20,
+  },
+  // Pre-0.10.0 files awaiting decomposition; all new v0.10.0+ modules must pass unconditionally.
+  legacyComplexityFiles: [
+    "scripts/android-publication.mjs",
+    "scripts/android-runtime.mjs",
+    "scripts/cargo-dependencies.mjs",
+    "scripts/dependency-updates.mjs",
+    "scripts/documentation-policy.mjs",
+    "scripts/protobuf-cose-sdk.mjs",
+    "scripts/protobuf-jose-rust.mjs",
+    "scripts/protobuf-jose-sdk.mjs",
+    "scripts/repository-privacy.mjs",
+    "scripts/run-consumer-check.mjs",
+  ],
 });
 assertSpdxHeaders();

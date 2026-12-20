@@ -14,6 +14,12 @@ import {
   scrubSlashCommentsAndStrings,
   scrubSlashCommentsPreservingStrings,
 } from "./core-scrub.mjs";
+import {
+  checkSourceComplexityLimits,
+  checkVerbBasedFilename,
+  validateComplexityOptions,
+  validateVerbNamingOptions,
+} from "./source-complexity.mjs";
 
 const MAX_PRODUCTION_SOURCE_LINES = 500;
 const MAX_SEPARATE_TEST_SOURCE_LINES = 800;
@@ -84,6 +90,8 @@ export function createSourcePolicies({
       forbidSubstantiveFacades = true,
       forbidPanickingProductionCode = true,
       forbidDynamicErrorSurfaces = true,
+      verbBasedNaming = null,
+      complexity = null,
     } = policy;
     if (
       !Array.isArray(roots) ||
@@ -128,6 +136,14 @@ export function createSourcePolicies({
       testHardLines,
       moduleHardLines,
     };
+    const validatedVerbNaming = (() => {
+      try { return validateVerbNamingOptions(verbBasedNaming, "Rust"); }
+      catch (err) { fail(err.message); }
+    })();
+    const validatedComplexity = (() => {
+      try { return validateComplexityOptions(complexity, "Rust"); }
+      catch (err) { fail(err.message); }
+    })();
     for (const [name, value] of Object.entries(limits)) {
       if (!Number.isSafeInteger(value) || value <= 0) {
         fail(`Rust source ${name} policy must be a positive safe integer`);
@@ -311,12 +327,21 @@ export function createSourcePolicies({
       }
       const lines = lineCount(text);
       const fileName = path.slice(path.lastIndexOf("/") + 1);
+      const isFacade = fileName === "lib.rs" || fileName === "mod.rs";
       const isTest =
         path.includes("/tests/") ||
         fileName === "test.rs" ||
         fileName === "tests.rs" ||
         fileName.endsWith("_test.rs") ||
         fileName.endsWith("_tests.rs");
+      if (validatedVerbNaming !== null) {
+        const namingIssue = checkVerbBasedFilename(path, { isTest, isFacade, ...validatedVerbNaming });
+        if (namingIssue !== null) fail(`[${namingIssue.rule}] ${namingIssue.message}`);
+      }
+      if (!isTest && validatedComplexity !== null) {
+        const { diagnostics: complexityIssues } = checkSourceComplexityLimits(path, executableSource, "rust", validatedComplexity);
+        if (complexityIssues.length > 0) fail(`[${complexityIssues[0].rule}] ${complexityIssues[0].message}`);
+      }
       if (!isTest && forbidInlineTests) {
         const withoutExternalTestModules = executableSource.replace(externalTestModule, "");
         if (
@@ -468,6 +493,14 @@ export function createSourcePolicies({
       testHardLines,
       facadeHardLines,
     };
+    const validatedVerbNaming = (() => {
+      try { return validateVerbNamingOptions(policy.verbBasedNaming, language); }
+      catch (err) { fail(err.message); }
+    })();
+    const validatedComplexity = (() => {
+      try { return validateComplexityOptions(policy.complexity, language); }
+      catch (err) { fail(err.message); }
+    })();
     for (const [name, value] of Object.entries(limits)) {
       if (!Number.isSafeInteger(value) || value <= 0) {
         fail(`${language} source ${name} policy must be a positive safe integer`);
@@ -630,7 +663,22 @@ export function createSourcePolicies({
       }
       return { isFacade, isTest };
     };
-    return { assertFileLimits, sourceFiles };
+    const assertStyleAndComplexity = (path, scrubbedSource, { isFacade, isTest }) => {
+      if (validatedVerbNaming !== null) {
+        const namingIssue = checkVerbBasedFilename(path, { isTest, isFacade, ...validatedVerbNaming });
+        if (namingIssue !== null) fail(`[${namingIssue.rule}] ${namingIssue.message}`);
+      }
+      if (!isTest && validatedComplexity !== null) {
+        const { diagnostics: complexityIssues } = checkSourceComplexityLimits(
+          path,
+          scrubbedSource,
+          language.toLowerCase(),
+          validatedComplexity,
+        );
+        if (complexityIssues.length > 0) fail(`[${complexityIssues[0].rule}] ${complexityIssues[0].message}`);
+      }
+    };
+    return { assertFileLimits, assertStyleAndComplexity, sourceFiles };
   };
 
   const assertBooleanPolicyOptions = (language, options) => {
@@ -766,6 +814,7 @@ export function createSourcePolicies({
         preserveComments: true,
       });
       const { isFacade, isTest } = state.assertFileLimits(path, text);
+      state.assertStyleAndComplexity(path, source, { isFacade, isTest });
       const hasForbiddenSuppression =
         /\/\/[^\n]*(?:@ts-ignore\b|eslint-(?:disable|disable-line|disable-next-line)\b)/u.test(directiveSource) ||
         /\/\*[\s\S]*?(?:@ts-ignore\b|eslint-(?:disable|disable-line|disable-next-line)\b)[\s\S]*?\*\//u.test(directiveSource);
@@ -940,6 +989,7 @@ export function createSourcePolicies({
         preserveComments: true,
       });
       const { isFacade, isTest } = state.assertFileLimits(path, text);
+      state.assertStyleAndComplexity(path, source, { isFacade, isTest });
       const hasSwiftLintSuppression =
         /\/\/[^\n]*swiftlint[ \t]*:[ \t]*disable\b/u.test(directiveSource) ||
         /\/\*[\s\S]*?swiftlint[ \t]*:[ \t]*disable\b[\s\S]*?\*\//u.test(directiveSource);
@@ -1183,6 +1233,7 @@ export function createSourcePolicies({
       const text = readText(path);
       const source = scrubSlashCommentsAndStrings(text);
       const { isFacade, isTest } = state.assertFileLimits(path, text);
+      state.assertStyleAndComplexity(path, source, { isFacade, isTest });
       if (forbidSuppressions && suppressionAnnotation.test(source)) {
         fail(`${path} contains a forbidden Kotlin suppression`);
       }

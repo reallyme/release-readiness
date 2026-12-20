@@ -1,0 +1,305 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { readFileSync } from "node:fs";
+import { verifyArchitectureCapabilities } from "./architecture-capabilities.mjs";
+import { buildCargoDependencyGraph, verifyArchitectureGraph } from "./architecture-graph.mjs";
+import { verifyCapabilityOwnership } from "./capability-ownership.mjs";
+import { verifyNativePrimitiveMappings } from "./contract-primitives.mjs";
+import { verifyDependencyResolutionSnapshot } from "./dependency-stages.mjs";
+import { createDiagnosticCollector } from "./diagnostics.mjs";
+import { buildEcosystemDifferentialReport } from "./ecosystem-regression.mjs";
+import { verifyPublishedPackagePolicy } from "./package-verification.mjs";
+import { verifyPanicSafetyPolicy } from "./panic-safety.mjs";
+import { verifyProvenanceManifest } from "./provenance.mjs";
+import { verifyResourceGuaranteesPolicy } from "./resource-guarantees.mjs";
+import { verifySelfCompliance } from "./self-compliance.mjs";
+import {
+  compileProtoDescriptorSet,
+  extractKotlinApiInventory,
+  extractProtoDescriptorContract,
+  extractRustdocPublicApi,
+  extractSwiftSymbolGraphApi,
+  extractTypeScriptPublishedApi,
+  verifySemanticContracts,
+} from "./semantic-analysis.mjs";
+import { verifyVerificationEvidencePolicy } from "./verification-evidence.mjs";
+
+// Wires all v0.10.0 semantic, provenance, capability, architectural complexity,
+// panic-safety, resource, verification-evidence, dependency-stage, package,
+// ecosystem-regression, and self-compliance policies into the shared core context.
+export function createV10Policies({
+  root,
+  fail,
+  releaseReadinessVersion,
+  assertRegularFile,
+  readText,
+  readJson,
+  loadTrackedFiles,
+  readCargoMetadata,
+}) {
+  const diagnosticCollector = createDiagnosticCollector({ version: releaseReadinessVersion });
+
+  const failOnDiagnostics = (label, diagnostics) => {
+    if (diagnostics.length === 0) return;
+    const first = diagnostics[0];
+    const prefix = first.rule ? `[${first.rule}] ` : "";
+    fail(`${label}: ${prefix}${first.message} (${diagnostics.length} finding(s))`);
+  };
+
+  const readBytes = (path) => readFileSync(assertRegularFile(path));
+  const assertPolicyObject = (name, policy, allowedKeys) => {
+    if (policy === null || typeof policy !== "object" || Array.isArray(policy)) {
+      fail(`${name} policy must be an object`);
+    }
+    const allowed = new Set(allowedKeys);
+    for (const key of Object.keys(policy)) {
+      if (!allowed.has(key)) fail(`${name} policy contains unknown key "${key}"`);
+    }
+  };
+
+  const assertGeneratedProvenancePolicy = (policy = {}) => {
+    assertPolicyObject("generated provenance", policy, [
+      "manifestPath", "descriptorBytes", "expectedGenerators", "isolatedRegeneration", "requireAllTrackedSchemas",
+    ]);
+    const result = verifyProvenanceManifest({
+      manifestPath: policy.manifestPath ?? "gen/provenance.json",
+      trackedFiles: loadTrackedFiles(),
+      readText,
+      readBytes,
+      descriptorBytes: policy.descriptorBytes ?? null,
+      expectedGenerators: policy.expectedGenerators ?? null,
+      isolatedRegeneration: policy.isolatedRegeneration ?? null,
+      root,
+      requireAllTrackedSchemas: policy.requireAllTrackedSchemas ?? true,
+      collector: diagnosticCollector,
+    });
+    failOnDiagnostics("generated provenance check failed", result.diagnostics);
+    return result;
+  };
+
+  const assertSemanticContractPolicy = (policy = {}) => {
+    assertPolicyObject("semantic contract", policy, [
+      "descriptorSet", "descriptorSetPath", "compileWithBuf", "bufTarget",
+      "rustdocPaths", "typescriptPackages", "swiftSymbolGraphPaths", "kotlinApiPaths",
+      "generatedFiles", "approvedPrimitives", "approvedPlatformSymbols",
+    ]);
+    let descriptorSet = policy.descriptorSet ?? null;
+    if (descriptorSet === null && typeof policy.descriptorSetPath === "string") {
+      descriptorSet = readJson(policy.descriptorSetPath);
+    }
+    if (descriptorSet === null && policy.compileWithBuf === true) {
+      const compiled = compileProtoDescriptorSet({ cwd: root, target: policy.bufTarget ?? "." });
+      if (!compiled.ok) fail(`semantic contract policy could not compile protobuf descriptors: ${compiled.error}`);
+      descriptorSet = compiled.descriptorSet;
+    }
+    if (descriptorSet === null) {
+      fail("semantic contract policy requires descriptorSet, descriptorSetPath, or compileWithBuf: true");
+    }
+    const protoContract = extractProtoDescriptorContract(descriptorSet);
+    const rustApis = (policy.rustdocPaths ?? []).map((path) => extractRustdocPublicApi(readJson(path)));
+    const typescriptApis = (policy.typescriptPackages ?? []).map(({ packageJsonPath, packageDir }) =>
+      extractTypeScriptPublishedApi({ packageJson: readJson(packageJsonPath), readText, packageDir }),
+    );
+    const swiftApis = (policy.swiftSymbolGraphPaths ?? []).map((path) => extractSwiftSymbolGraphApi(readJson(path)));
+    const kotlinApis = (policy.kotlinApiPaths ?? []).map((path) => extractKotlinApiInventory(readText(path), path));
+
+    const result = verifySemanticContracts({
+      protoContract,
+      rustApis,
+      typescriptApis,
+      swiftApis,
+      kotlinApis,
+      generatedFiles: new Set(policy.generatedFiles ?? []),
+      approvedPrimitives: new Set(policy.approvedPrimitives ?? []),
+      approvedPlatformSymbols: new Set(policy.approvedPlatformSymbols ?? []),
+      collector: diagnosticCollector,
+    });
+    failOnDiagnostics("semantic contract policy failed", result.diagnostics);
+    return result;
+  };
+
+  const assertNativePrimitiveMappingsPolicy = (policy = {}) => {
+    assertPolicyObject("native primitive mapping", policy, [
+      "mappings", "protoFiles", "generatedRustPaths", "allowedOwnerCrates",
+    ]);
+    const result = verifyNativePrimitiveMappings({
+      mappings: policy.mappings ?? [],
+      protoFiles: policy.protoFiles ?? [...loadTrackedFiles()].filter((p) => p.endsWith(".proto")),
+      generatedRustPaths: policy.generatedRustPaths ?? [],
+      allowedOwnerCrates: policy.allowedOwnerCrates,
+      trackedFiles: loadTrackedFiles(),
+      readText,
+      collector: diagnosticCollector,
+    });
+    failOnDiagnostics("native primitive mapping policy failed", result.diagnostics);
+    return result;
+  };
+
+  const assertArchitectureCapabilitiesPolicy = (policy = {}) => {
+    assertPolicyObject("architecture capabilities", policy, ["contract", "contractPath"]);
+    const contract = policy.contract ?? readJson(policy.contractPath ?? ".github/architecture-contract.json");
+    const result = verifyArchitectureCapabilities({
+      contract,
+      trackedFiles: loadTrackedFiles(),
+      readText,
+      collector: diagnosticCollector,
+    });
+    failOnDiagnostics("architecture capabilities policy failed", result.diagnostics);
+    return result;
+  };
+
+  const assertArchitectureGraphPolicy = (policy = {}) => {
+    assertPolicyObject("architecture graph", policy, [
+      "cargoMetadata", "metadataArgs", "componentLayers", "layerRules", "forbiddenFrameworksByLayer",
+      "maxFanOut", "maxPublicSymbolsByComponent", "publicSymbolCounts", "forwardingFiles",
+      "minForwardingFunctions", "maxForwardingRatio",
+    ]);
+    const metadata = policy.cargoMetadata ??
+      readCargoMetadata(policy.metadataArgs ?? ["metadata", "--format-version", "1", "--no-deps", "--locked"]);
+    const graph = buildCargoDependencyGraph(metadata);
+    const forwardingChecks = (policy.forwardingFiles ?? []).map((file) => ({
+      file,
+      sourceText: readText(file),
+      minFunctions: policy.minForwardingFunctions ?? 4,
+      maxForwardingRatio: policy.maxForwardingRatio ?? 0.8,
+    }));
+    const result = verifyArchitectureGraph({
+      graph,
+      componentLayers: policy.componentLayers ?? {},
+      layerRules: policy.layerRules,
+      forbiddenFrameworksByLayer: policy.forbiddenFrameworksByLayer ?? {},
+      maxFanOut: policy.maxFanOut ?? null,
+      maxPublicSymbolsByComponent: policy.maxPublicSymbolsByComponent ?? null,
+      publicSymbolCounts: policy.publicSymbolCounts ?? {},
+      forwardingChecks,
+      collector: diagnosticCollector,
+    });
+    failOnDiagnostics("architecture graph policy failed", result.diagnostics);
+    return result;
+  };
+
+  const assertCapabilityOwnershipPolicy = (policy = {}) => {
+    assertPolicyObject("capability ownership", policy, [
+      "ownedCapabilities", "cargoMetadata", "metadataArgs", "npmPackageJson",
+      "npmPackageLockJson", "registry", "approvedBoundaries", "todayIso",
+    ]);
+    const cargoMetadata = policy.cargoMetadata ??
+      (loadTrackedFiles().has("Cargo.toml")
+        ? readCargoMetadata(policy.metadataArgs ?? ["metadata", "--format-version", "1", "--locked"])
+        : null);
+    const result = verifyCapabilityOwnership({
+      ownedCapabilities: policy.ownedCapabilities ?? [],
+      cargoMetadata,
+      npmPackageJson: policy.npmPackageJson ?? null,
+      npmPackageLockJson: policy.npmPackageLockJson ?? null,
+      registry: policy.registry,
+      approvedBoundaries: policy.approvedBoundaries ?? [],
+      todayIso: policy.todayIso,
+      collector: diagnosticCollector,
+    });
+    failOnDiagnostics("capability ownership policy failed", result.diagnostics);
+    return result;
+  };
+
+  const assertPanicSafetyPolicy = (policy = {}) => {
+    assertPolicyObject("panic-safety", policy, [
+      "cargoTomlPath", "trustBoundaryFiles", "fuzzTargets", "requireOverflowChecks",
+      "requireArithmeticLint", "forbidUncheckedIndexing", "requireFfiPanicGuards", "forbidUnboundedAllocations",
+    ]);
+    const result = verifyPanicSafetyPolicy({
+      ...policy,
+      trackedFiles: loadTrackedFiles(),
+      readText,
+      collector: diagnosticCollector,
+    });
+    failOnDiagnostics("panic-safety policy failed", result.diagnostics);
+    return result;
+  };
+
+  const assertResourceGuaranteesPolicy = (policy = {}) => {
+    assertPolicyObject("resource guarantees", policy, [
+      "bounds", "sensitiveTypes", "sourceFiles", "performanceBaselinePath", "measuredPerformance",
+    ]);
+    const result = verifyResourceGuaranteesPolicy({
+      ...policy,
+      trackedFiles: loadTrackedFiles(),
+      readText,
+      collector: diagnosticCollector,
+    });
+    failOnDiagnostics("resource guarantees policy failed", result.diagnostics);
+    return result;
+  };
+
+  const assertVerificationEvidencePolicy = (policy = {}) => {
+    assertPolicyObject("verification evidence", policy, ["components"]);
+    const result = verifyVerificationEvidencePolicy({
+      components: policy.components ?? [],
+      trackedFiles: loadTrackedFiles(),
+      readText,
+      collector: diagnosticCollector,
+    });
+    failOnDiagnostics("verification evidence policy failed", result.diagnostics);
+    return result;
+  };
+
+  const assertDependencyResolutionPolicy = (policy = {}) => {
+    assertPolicyObject("dependency resolution", policy, ["snapshotPath", "stage", "observedVersions"]);
+    const result = verifyDependencyResolutionSnapshot({
+      snapshotPath: policy.snapshotPath ?? ".github/dependency-resolution.json",
+      stage: policy.stage ?? "release",
+      observedVersions: policy.observedVersions ?? {},
+      trackedFiles: loadTrackedFiles(),
+      readText,
+      collector: diagnosticCollector,
+    });
+    failOnDiagnostics("dependency resolution policy failed", result.diagnostics);
+    return result;
+  };
+
+  const assertPublishedPackagePolicy = (policy = {}) => {
+    assertPolicyObject("published package", policy, ["packages"]);
+    const result = verifyPublishedPackagePolicy({
+      packages: policy.packages ?? [],
+      trackedFiles: loadTrackedFiles(),
+      readText,
+      collector: diagnosticCollector,
+    });
+    failOnDiagnostics("published package policy failed", result.diagnostics);
+    return result;
+  };
+
+  const assertSelfCompliancePolicy = (policy = {}) => {
+    assertPolicyObject("self-compliance", policy, ["baselinePath", "extraFiles", "complexity", "legacyComplexityFiles"]);
+    const files = new Set(loadTrackedFiles());
+    for (const extra of policy.extraFiles ?? []) files.add(extra);
+    const result = verifySelfCompliance({
+      trackedFiles: files,
+      readText,
+      baselinePath: policy.baselinePath ?? null,
+      complexity: policy.complexity ?? null,
+      legacyComplexityFiles: policy.legacyComplexityFiles ?? [],
+      collector: diagnosticCollector,
+    });
+    failOnDiagnostics("self-compliance policy failed", result.diagnostics);
+    return result;
+  };
+
+  return {
+    diagnosticCollector,
+    assertGeneratedProvenancePolicy,
+    assertSemanticContractPolicy,
+    assertNativePrimitiveMappingsPolicy,
+    assertArchitectureCapabilitiesPolicy,
+    assertArchitectureGraphPolicy,
+    assertCapabilityOwnershipPolicy,
+    assertPanicSafetyPolicy,
+    assertResourceGuaranteesPolicy,
+    assertVerificationEvidencePolicy,
+    assertDependencyResolutionPolicy,
+    assertPublishedPackagePolicy,
+    assertSelfCompliancePolicy,
+    buildEcosystemDifferentialReport,
+  };
+}

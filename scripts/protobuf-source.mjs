@@ -4,6 +4,12 @@
 
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
+import {
+  ARCHITECTURE_CONTRACT_PATH,
+  authorizeCapabilityTokens,
+  verifyArchitectureCapabilities,
+} from "./architecture-capabilities.mjs";
+import { verifyProvenanceManifest } from "./provenance.mjs";
 import { joseSdkBindings } from "./protobuf-jose-sdk.mjs";
 import { coseSdkBindings } from "./protobuf-cose-sdk.mjs";
 import { coseInventory, coseProjections, coseRustBindings } from "./protobuf-cose.mjs";
@@ -205,7 +211,15 @@ function hasSchemaOrigin(source, schemas) {
   return matched;
 }
 
-function reject(fail, path, line, reason) {
+function reject(fail, path, line, reason, collector = null) {
+  if (collector !== null) {
+    const rule = reason.includes("JSON")
+      ? "CONTRACT-003"
+      : reason.includes("contract") || reason.includes("operation")
+        ? "CONTRACT-001"
+        : "CONTRACT-002";
+    collector.add({ rule, file: path, line, message: `${path}:${line} ${reason}` });
+  }
   fail(`${JSON.stringify(path)}:${line} violates protobuf-first policy: ${reason}`);
 }
 
@@ -711,6 +725,8 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
   const projected = kotlin && path === "packages/kotlin/src/main/kotlin/me/really/jose/Errors.kt"
     ? kotlinJoseExceptions(tokens, contract.joseSdkCodes, rejectAt)
     : rust ? contract.rustProjections.get(path) : contract.sdkBindings.get(path);
+  const capabilityAllowed = authorizeCapabilityTokens(path, tokens, language, contract.verifiedCapabilities);
+  const isAuthorized = (index) => projected?.has(index) || capabilityAllowed.has(index);
   const testLiterals = rust ? rustTestLiteralIndices(tokens) : undefined;
   const fuzzUse = rust ? fuzzJsonUse(path, tokens, contract.fuzzManifest) : undefined;
   const primitives = rust ? codecPrimitives(path, tokens, contract, (code) => tokenize(code, "rs", rejectAt), rejectAt) : undefined;
@@ -731,7 +747,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
     const before = tokens[i - 1]?.value;
     const next = tokens[i + 1];
     const after = next?.value;
-    if (!primitives?.has(i) && !projected?.has(i) && !testLiterals?.has(i) && !(value === "serde_json" && fuzzUse?.(i)) &&
+    if (!primitives?.has(i) && !isAuthorized(i) && !testLiterals?.has(i) && !(value === "serde_json" && fuzzUse?.(i)) &&
         !(contract.joseFixture && fixtureJson(path, tokens, i))) {
       checkJson(token, before, after, language, rejectAt, { tokens, index: i, unreboundTomllib });
     }
@@ -759,7 +775,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
         hasRestrictedRustVisibility(tokens, i, { allowQualifiers: false, allowOpenBrace: scopes.length > 0 })) {
       pendingScope = "privateStruct";
     }
-    if (!projected?.has(i) && TYPE_KEYWORDS.has(value) && after && before !== "." && before !== "import" &&
+    if (!isAuthorized(i) && TYPE_KEYWORDS.has(value) && after && before !== "." && before !== "import" &&
         !(value === "type" && javascript && tokens[i + 2]?.value !== "=" && tokens[i + 2]?.value !== "<")) {
       const key = nameKey(after);
       if (names.has(key) || names.has(key.replace(/(?:dto|model|wire|record|data)$/u, "")) ||
@@ -769,7 +785,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
       if (kotlin || swift) pendingScope = restricted ? "private" : "type";
     }
 
-    if (rust && !projected?.has(i) && value === "pub" && after === "use") {
+    if (rust && !isAuthorized(i) && value === "pub" && after === "use") {
       // An unchanged re-export preserves the original declaration. Check the
       // declaration at its source and forbid aliases that mint a new API name.
       for (let j = i + 2; j < tokens.length && tokens[j].value !== ";"; j++) {
@@ -778,12 +794,12 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
       }
     }
     if (rust && value === "pub" && !["(", "mod", "use"].includes(after)) {
-      if (!bindings.has(i) && !projected?.has(i) && !isPrivateRustStructField(tokens, i, scopes, parens) &&
+      if (!bindings.has(i) && !isAuthorized(i) && !isPrivateRustStructField(tokens, i, scopes, parens) &&
           !contract.privateRustUnitStructs?.get(path)?.has(i)) {
         rejectAt(line, "handwritten public API");
       }
     }
-    if (javascript && value === "export" && before !== "." && !projected?.has(i) &&
+    if (javascript && value === "export" && before !== "." && !isAuthorized(i) &&
         !(nextFile && scopes.length === 0 && nextFrameworkExport(nextFile, staticRoute, tokens, i)) &&
         !(path === writerPath && contract.writerExport === i) &&
         !(scopes.length === 0 && privateHelperExport(tokens, i, contract.helpers.get(path), operations)) &&
@@ -806,7 +822,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
         (value === "public" && before !== "." && after !== ":"))) {
       rejectAt(line, "handwritten public API");
     }
-    if (swift && !linkage.has(i) && !projected?.has(i) && (["public", "_cdecl", "_silgen_name"].includes(value) ||
+    if (swift && !linkage.has(i) && !isAuthorized(i) && (["public", "_cdecl", "_silgen_name"].includes(value) ||
         (["package", "open"].includes(value) && before !== "." && /^[a-zA-Z_]/u.test(after ?? "")))) {
       rejectAt(line, "handwritten public API");
     }
@@ -828,17 +844,17 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
     if (kotlinDeclaration) {
       const local = scopes.includes("block") || scopes.includes("private");
       if (!local && !restricted && !override && parens === 0 && !(value === "object" && after === ":") &&
-          !projected?.has(i) && !kotlinAllowed?.has(i)) {
+          !isAuthorized(i) && !kotlinAllowed?.has(i)) {
         rejectAt(line, "handwritten public API");
       }
       if (value === "fun") pendingScope = "block";
     }
     if (["fn", "func", "fun", "function"].includes(value) && after &&
-        !primitives?.has(i) && !projected?.has(i) && /^(?:to|from|parse|decode|encode|serialize|deserialize|build)_?json$/iu.test(after)) {
+        !primitives?.has(i) && !isAuthorized(i) && /^(?:to|from|parse|decode|encode|serialize|deserialize|build)_?json$/iu.test(after)) {
       rejectAt(line, "handwritten JSON codec");
     }
     if (["fn", "func", "fun", "function"].includes(value) && after &&
-        !bindings?.has(i) && operations.has(nameKey(after)) && !override && !scopes.length && !restricted &&
+        !bindings?.has(i) && !isAuthorized(i) && operations.has(nameKey(after)) && !override && !scopes.length && !restricted &&
         !(rust && hasRestrictedRustVisibility(tokens, i))) {
       rejectAt(line, "parallel protobuf operation");
     }
@@ -849,7 +865,15 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
   }
 }
 
-export function assertProtobufSources({ trackedFiles, readText, fail: report }) {
+export function assertProtobufSources({
+  trackedFiles,
+  readText,
+  fail: report,
+  collector = null,
+  provenanceManifestPath = "gen/provenance.json",
+  architectureContractPath = ARCHITECTURE_CONTRACT_PATH,
+  forbidLegacyRepoRecognizers = false,
+}) {
   // Collecting callers may encounter the same rule via multiple token checks.
   // Preserve the first diagnostic and keep distinct files, lines and rules.
   const seen = new Set();
@@ -864,9 +888,9 @@ export function assertProtobufSources({ trackedFiles, readText, fail: report }) 
   if (trackedFiles.has("fuzz/Cargo.toml")) contract.fuzzManifest = readText("fuzz/Cargo.toml");
   contract.nextApplications = nextApplications(trackedFiles, readText);
   contract.checks = { generated: new Map(), sources: new Map() };
-  contract.codec = codecEvidence(trackedFiles, readText);
+  contract.codec = forbidLegacyRepoRecognizers ? undefined : codecEvidence(trackedFiles, readText);
   contract.references = generatedBindings(trackedFiles, readText, (path, source, language) => {
-    const rejectAt = (line, reason) => reject(fail, path, line, reason);
+    const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);
     if (Buffer.byteLength(source) > MAX_SOURCE_BYTES) {
       rejectAt(1, "oversized binding source");
       return [];
@@ -874,26 +898,72 @@ export function assertProtobufSources({ trackedFiles, readText, fail: report }) 
     return tokenize(source, language, rejectAt);
   });
   const authored = new Set();
-  const generated = verifiedProjections(trackedFiles, readText, message => reject(fail, "gen/projections/jose.json", 1, message));
+  const generated = forbidLegacyRepoRecognizers
+    ? new Set()
+    : verifiedProjections(trackedFiles, readText, message => reject(fail, "gen/projections/jose.json", 1, message, collector));
+  if (trackedFiles.has(provenanceManifestPath)) {
+    const provenance = verifyProvenanceManifest({
+      manifestPath: provenanceManifestPath,
+      trackedFiles,
+      readText,
+      collector,
+    });
+    for (const issue of provenance.diagnostics) {
+      reject(fail, issue.file ?? provenanceManifestPath, 1, issue.message);
+    }
+    for (const artifactPath of provenance.verifiedArtifacts) {
+      generated.add(artifactPath);
+    }
+  }
+  contract.verifiedCapabilities = null;
+  if (trackedFiles.has(architectureContractPath)) {
+    try {
+      const parsedContract = JSON.parse(readText(architectureContractPath));
+      const capResult = verifyArchitectureCapabilities({
+        contract: parsedContract,
+        trackedFiles,
+        readText,
+        collector,
+      });
+      for (const issue of capResult.diagnostics) {
+        reject(fail, issue.file ?? architectureContractPath, 1, issue.message);
+      }
+      contract.verifiedCapabilities = capResult.verifiedCapabilities;
+    } catch {
+      reject(fail, architectureContractPath, 1, "invalid architecture contract JSON", collector);
+    }
+  }
   contract.projections = new Set(generated);
-  for (const path of coseProjections(trackedFiles, readText, message => reject(fail, coseInventory, 1, message))) {
-    generated.add(path);
+  if (!forbidLegacyRepoRecognizers) {
+    for (const path of coseProjections(trackedFiles, readText, message => reject(fail, coseInventory, 1, message, collector))) {
+      generated.add(path);
+    }
   }
   const abiInventory = trackedFiles.has(coseInventory) ? coseInventory : "gen/projections/jose.json";
-  const abiError = reason => reject(fail, abiInventory, 1, reason);
-  contract.sdkBindings = coseSdkBindings(trackedFiles, generated, readText,
-    (code, language) => tokenize(code, language, (_line, reason) => abiError(reason)), abiError);
-  for (const [path, indices] of joseSdkBindings(trackedFiles, generated, readText,
-    (code, language) => tokenize(code, language, (_line, reason) => abiError(reason)))) {
-    contract.sdkBindings.set(path, indices);
+  const abiError = reason => reject(fail, abiInventory, 1, reason, collector);
+  contract.sdkBindings = forbidLegacyRepoRecognizers
+    ? new Map()
+    : coseSdkBindings(trackedFiles, generated, readText,
+      (code, language) => tokenize(code, language, (_line, reason) => abiError(reason)), abiError);
+  if (!forbidLegacyRepoRecognizers) {
+    for (const [path, indices] of joseSdkBindings(trackedFiles, generated, readText,
+      (code, language) => tokenize(code, language, (_line, reason) => abiError(reason)))) {
+      contract.sdkBindings.set(path, indices);
+    }
   }
-  contract.schemaNative = schemaNativeChecks(trackedFiles, generated, readText,
-    code => tokenize(code, "rs", (_line, reason) => abiError(reason)), abiError);
-  contract.rustProjections = joseRustBindings(trackedFiles, generated, contract.schemaNative, readText,
-    code => tokenize(code, "rs", (_line, reason) => abiError(reason)), abiError);
-  for (const [path, indices] of coseRustBindings(trackedFiles, generated, readText,
-    code => tokenize(code, "rs", (_line, reason) => abiError(reason)), abiError)) {
-    contract.rustProjections.set(path, indices);
+  contract.schemaNative = forbidLegacyRepoRecognizers
+    ? new Map()
+    : schemaNativeChecks(trackedFiles, generated, readText,
+      code => tokenize(code, "rs", (_line, reason) => abiError(reason)), abiError);
+  contract.rustProjections = forbidLegacyRepoRecognizers
+    ? new Map()
+    : joseRustBindings(trackedFiles, generated, contract.schemaNative, readText,
+      code => tokenize(code, "rs", (_line, reason) => abiError(reason)), abiError);
+  if (!forbidLegacyRepoRecognizers) {
+    for (const [path, indices] of coseRustBindings(trackedFiles, generated, readText,
+      code => tokenize(code, "rs", (_line, reason) => abiError(reason)), abiError)) {
+      contract.rustProjections.set(path, indices);
+    }
   }
   const fingerprints = new Set();
   const copies = new Map();
@@ -966,7 +1036,7 @@ export function assertProtobufSources({ trackedFiles, readText, fail: report }) 
   });
   for (const path of [...schemas, ...authored]) {
     const source = readText(path);
-    const rejectAt = (line, reason) => reject(fail, path, line, reason);
+    const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);
     if (Buffer.byteLength(source) > MAX_SOURCE_BYTES || source.includes("\0") || source.includes("\uFFFD")) {
       rejectAt(1, "invalid or oversized source");
     }
