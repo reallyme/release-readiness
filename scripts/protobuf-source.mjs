@@ -101,7 +101,7 @@ function indexGeneratedSources({ trackedFiles, readText, schemas, contract, gene
 
 function verifySourceEvidence({ trackedFiles, readText, contract, generated,
   provenanceEvidence, provenanceManifestPath, architectureContractPath, fail, collector }) {
-  if (trackedFiles.has(provenanceManifestPath)) {
+  if (provenanceEvidence !== null || trackedFiles.has(provenanceManifestPath)) {
     const provenance = recheckProvenance(provenanceEvidence, {
       manifestPath: provenanceManifestPath,
       trackedFiles,

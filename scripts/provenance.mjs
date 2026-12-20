@@ -365,11 +365,23 @@ export function verifyProvenanceManifest({
 const receipts = new WeakMap();
 export function recheckProvenance(evidence, inputs) {
   const proof = receipts.get(evidence);
-  return verifyProvenanceManifest({
-    ...inputs,
-    manifestPath: proof?.manifestPath ?? inputs.manifestPath,
-    descriptorBytes: proof?.descriptorBytes ?? null,
+  const manifestPath = proof?.manifestPath ?? inputs.manifestPath;
+  const current = verifyProvenanceManifest({
+    ...inputs, manifestPath, descriptorBytes: proof?.descriptorBytes ?? null,
   });
+  if (!proof || current.diagnostics.length) return current;
+
+  // A custom receipt can locate its manifest, but must never take precedence
+  // over a different tracked manifest selected by the release gate.
+  const conflicting = inputs.manifestPath !== undefined && inputs.manifestPath !== manifestPath &&
+    inputs.trackedFiles.has(inputs.manifestPath);
+  if (!conflicting && proof.manifestDigest === current.manifestDigest) return current;
+  const issue = {
+    rule: "PROVENANCE-005", file: manifestPath,
+    message: conflicting ? "conflicting tracked provenance manifests" : "manifest changed after regeneration",
+  };
+  inputs.collector?.add(issue);
+  return { ...current, diagnostics: [issue] };
 }
 
 export function regeneratedPaths(evidence, current) {

@@ -289,7 +289,7 @@ test("provenance manifest verifies digests, rejects tampering, and validates iso
   files.set("gen/provenance.json", `${JSON.stringify(manifest, null, 2)}\n`);
 
   // Verify against tracked files + isolated regeneration in an empty temporary directory.
-  const ok = verifyProvenanceManifest({
+  const rebuild = {
     trackedFiles: new Set(files.keys()),
     readText: (p) => files.get(p),
     root,
@@ -306,7 +306,8 @@ test("provenance manifest verifies digests, rejects tampering, and validates iso
         ],
       ],
     },
-  });
+  };
+  const ok = verifyProvenanceManifest(rebuild);
   assert.equal(ok.diagnostics.length, 0);
   assert.ok(ok.verifiedArtifacts.has("gen/rust/ping.rs"));
 
@@ -319,6 +320,33 @@ test("provenance manifest verifies digests, rejects tampering, and validates iso
     provenanceEvidence: ok,
   });
   assert.deepEqual(errors, []);
+
+  const custom = new Map(files);
+  const manifestPath = "gen/proof.json";
+  custom.set(manifestPath, custom.get("gen/provenance.json"));
+  custom.delete("gen/provenance.json");
+  const proof = verifyProvenanceManifest({
+    ...rebuild, manifestPath, trackedFiles: new Set(custom.keys()), readText: path => custom.get(path),
+  });
+  assert.deepEqual(proof.diagnostics, []);
+  const sourceErrors = () => {
+    const messages = [];
+    assertProtobufSources({
+      trackedFiles: new Set(custom.keys()), readText: path => custom.get(path),
+      fail: message => messages.push(message), provenanceEvidence: proof,
+    });
+    return messages;
+  };
+  assert.deepEqual(sourceErrors(), []);
+  custom.set("gen/provenance.json", "{}");
+  assert.match(sourceErrors().join(), /conflicting tracked provenance manifests/u);
+  custom.delete("gen/provenance.json");
+  const altered = structuredClone(manifest);
+  delete altered.artifacts[0].publicSymbols;
+  custom.set(manifestPath, JSON.stringify(altered));
+  assert.match(sourceErrors().join(), /manifest changed after regeneration/u);
+  custom.delete(manifestPath);
+  assert.match(sourceErrors().join(), /is not tracked/u);
 
   const untrusted = verifyProvenanceManifest({ trackedFiles: new Set(files.keys()), readText: path => files.get(path) });
   assert.equal(untrusted.diagnostics.length, 0);
