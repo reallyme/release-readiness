@@ -51,8 +51,10 @@ function sha256Text(text) {
 
 export function resolveEnforcementStage(explicitStage = null, env = process.env) {
   const candidate = explicitStage ?? env.RELEASE_READINESS_STAGE ?? null;
-  if (candidate === null || candidate === "") return null;
-  if (!Object.hasOwn(DEPENDENCY_STAGES, candidate)) {
+  if (candidate === null) return null;
+  const inherited = env.RELEASE_READINESS_STAGE;
+  if (typeof candidate !== "string" || !Object.hasOwn(DEPENDENCY_STAGES, candidate) ||
+      (inherited !== undefined && !stageAllowsLiveRegistryLookup(inherited) && candidate !== inherited)) {
     throw new PolicyError(
       POLICY_ERROR_CODES.INVALID_STAGE,
       `unsupported enforcement stage "${candidate}"; expected one of ${Object.keys(DEPENDENCY_STAGES).join(", ")}`,
@@ -64,9 +66,7 @@ export function resolveEnforcementStage(explicitStage = null, env = process.env)
 
 export function stageAllowsLiveRegistryLookup(stage) {
   if (stage === null || stage === undefined) return true;
-  const spec = DEPENDENCY_STAGES[stage];
-  if (spec === undefined) return false;
-  return spec.allowLiveRegistryLookups;
+  return Object.hasOwn(DEPENDENCY_STAGES, stage) && DEPENDENCY_STAGES[stage].allowLiveRegistryLookups;
 }
 
 // Create a reproducible dependency resolution snapshot from tracked lockfiles
@@ -90,6 +90,53 @@ export function createDependencyResolutionSnapshot({
   };
 }
 
+function verifySnapshotLockfiles(lockfiles, snapshotPath, trackedFiles, readText, add) {
+  const lockfile = /(?:^|\/)(?:Cargo\.lock|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|Package\.resolved|gradle\.lockfile|go\.sum|uv\.lock|poetry\.lock|packages\.lock\.json)$/u;
+  const remaining = new Set([...trackedFiles].filter(file => lockfile.test(file)));
+  for (const [index, entry] of lockfiles.entries()) {
+    if (!isPlainObject(entry) || typeof entry.path !== "string" || !SHA256_HEX.test(entry.sha256 ?? "")) {
+      add("DEPS-002", `${snapshotPath} lockfiles[${index}] requires path and sha256`);
+      continue;
+    }
+    if (!remaining.delete(entry.path)) {
+      add("DEPS-002", `duplicate, unsupported or untracked lockfile ${entry.path}`, { file: entry.path });
+      continue;
+    }
+    if (sha256Text(readText(entry.path)) !== entry.sha256) {
+      add("DEPS-002", `lockfile ${entry.path} digest differs from approved resolution snapshot`, {
+        file: entry.path,
+      });
+    }
+  }
+  for (const file of remaining) add("DEPS-002", "missing tracked lockfile in snapshot", { file });
+}
+
+function verifySnapshotVersions(declaredVersions, observedVersions, add) {
+  const approvedVersions = Object.create(null);
+  if (!isPlainObject(observedVersions)) {
+    add("DEPS-002", "invalid observed versions");
+    return approvedVersions;
+  }
+  for (const pkg of Object.keys(observedVersions)) {
+    if (!Object.hasOwn(declaredVersions, pkg)) add("DEPS-002", "unapproved observed version", { symbol: pkg });
+  }
+  for (const [pkg, version] of Object.entries(declaredVersions)) {
+    if (!pkg || Object.hasOwn(Object.prototype, pkg) || typeof version !== "string" || !SEMVER.test(version)) {
+      add("DEPS-002", `approvedVersions.${pkg} must be an exact semantic version`);
+      continue;
+    }
+    approvedVersions[pkg] = version;
+    if (!Object.hasOwn(observedVersions, pkg) || observedVersions[pkg] !== version) {
+      add(
+        "DEPS-002",
+        `resolved dependency ${pkg} is ${observedVersions[pkg]}, expected approved ${version}`,
+        { symbol: pkg },
+      );
+    }
+  }
+  return approvedVersions;
+}
+
 // Verify a recorded dependency resolution snapshot offline without touching any
 // external registry. Guarantees deterministic, independently auditable releases.
 export function verifyDependencyResolutionSnapshot({
@@ -107,7 +154,7 @@ export function verifyDependencyResolutionSnapshot({
     collector?.add(entry);
   };
 
-  if (stage !== null && !Object.hasOwn(DEPENDENCY_STAGES, stage)) {
+  if (typeof stage !== "string" || !Object.hasOwn(DEPENDENCY_STAGES, stage)) {
     add("DEPS-001", `unsupported dependency stage "${String(stage)}"`);
     return { ok: false, approvedVersions: {}, diagnostics };
   }
@@ -128,38 +175,7 @@ export function verifyDependencyResolutionSnapshot({
     add("DEPS-002", `${snapshotPath} must contain schema: 1, non-empty lockfiles, and approvedVersions`);
     return { ok: false, approvedVersions: {}, diagnostics };
   }
-
-  for (const [index, entry] of snapshot.lockfiles.entries()) {
-    if (!isPlainObject(entry) || typeof entry.path !== "string" || !SHA256_HEX.test(entry.sha256 ?? "")) {
-      add("DEPS-002", `${snapshotPath} lockfiles[${index}] requires path and sha256`);
-      continue;
-    }
-    if (!trackedFiles.has(entry.path)) {
-      add("DEPS-002", `recorded lockfile ${entry.path} is not tracked`, { file: entry.path });
-      continue;
-    }
-    const actual = sha256Text(readText(entry.path));
-    if (actual !== entry.sha256) {
-      add("DEPS-002", `lockfile ${entry.path} digest differs from approved resolution snapshot`, {
-        file: entry.path,
-      });
-    }
-  }
-
-  const approvedVersions = {};
-  for (const [pkg, version] of Object.entries(snapshot.approvedVersions)) {
-    if (typeof version !== "string" || !SEMVER.test(version)) {
-      add("DEPS-002", `approvedVersions.${pkg} must be an exact semantic version`);
-      continue;
-    }
-    approvedVersions[pkg] = version;
-    if (observedVersions[pkg] !== undefined && observedVersions[pkg] !== version) {
-      add(
-        "DEPS-002",
-        `resolved dependency ${pkg} is ${observedVersions[pkg]}, expected approved ${version}`,
-        { symbol: pkg },
-      );
-    }
-  }
+  verifySnapshotLockfiles(snapshot.lockfiles, snapshotPath, trackedFiles, readText, add);
+  const approvedVersions = verifySnapshotVersions(snapshot.approvedVersions, observedVersions, add);
   return { ok: diagnostics.length === 0, approvedVersions, diagnostics };
 }

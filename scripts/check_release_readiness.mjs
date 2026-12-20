@@ -81,6 +81,61 @@ if (
     "LICENSE-MIT",
     "core.mjs",
     "docs/",
+    "scripts/codec-framing.mjs",
+    "scripts/core-archetypes.mjs",
+    "scripts/core-assertions.mjs",
+    "scripts/core-buffa.mjs",
+    "scripts/core-cargo.mjs",
+    "scripts/core-consumer.mjs",
+    "scripts/core-freshness.mjs",
+    "scripts/core-hardening.mjs",
+    "scripts/core-inventory.mjs",
+    "scripts/core-kotlin-source.mjs",
+    "scripts/core-protobuf-release.mjs",
+    "scripts/core-provider.mjs",
+    "scripts/core-repository-io.mjs",
+    "scripts/core-rust-release.mjs",
+    "scripts/core-rust-source.mjs",
+    "scripts/core-schema.mjs",
+    "scripts/core-sdk-source.mjs",
+    "scripts/core-source-limits.mjs",
+    "scripts/core-source-state.mjs",
+    "scripts/core-versions.mjs",
+    "scripts/core-workflow-evidence.mjs",
+    "scripts/core-workflow-jobs.mjs",
+    "scripts/core-workflow-paths.mjs",
+    "scripts/core-workflow-scalars.mjs",
+    "scripts/core-workflow-steps.mjs",
+    "scripts/core-workflow-tools.mjs",
+    "scripts/cose-callbacks.mjs",
+    "scripts/cose-native.mjs",
+    "scripts/cose-projections.mjs",
+    "scripts/dependency-holds.mjs",
+    "scripts/dependency-ranges.mjs",
+    "scripts/dependency-selection.mjs",
+    "scripts/gradle-inventory.mjs",
+    "scripts/guarded-json.mjs",
+    "scripts/isolated-regeneration.mjs",
+    "scripts/jose-json.mjs",
+    "scripts/jose-views.mjs",
+    "scripts/protobuf-declarations.mjs",
+    "scripts/protobuf-framework.mjs",
+    "scripts/protobuf-lex.mjs",
+    "scripts/protobuf-projections.mjs",
+    "scripts/protobuf-runtime.mjs",
+    "scripts/release-config.mjs",
+    "scripts/release-evidence.mjs",
+    "scripts/release-workflows.mjs",
+    "scripts/rust-exports.mjs",
+    "scripts/rust-signatures.mjs",
+    "scripts/rust-visibility.mjs",
+    "scripts/secondary-inputs.mjs",
+    "scripts/tooling-inputs.mjs",
+    "scripts/typescript-api.mjs",
+    "scripts/typescript-crypto.mjs",
+    "scripts/typescript-entrypoints.mjs",
+    "scripts/typescript-private.mjs",
+    "scripts/typescript-usage.mjs",
     "scripts/core-scrub.mjs",
     "scripts/core-repository-shape.mjs",
     "scripts/core-source-policies.mjs",
@@ -188,7 +243,7 @@ const repositoryArchetypes = [
   "tooling",
 ];
 for (const archetype of repositoryArchetypes) {
-  assertContains("scripts/core-repository-shape.mjs", `"${archetype}": {`);
+  assertContains("scripts/core-archetypes.mjs", `"${archetype}": {`);
   assertContains("docs/repository-shapes.md", `| \`${archetype}\` |`);
   assertContains("docs/archetype-matrix.md", `| \`${archetype}\` |`);
 }
@@ -235,16 +290,16 @@ assertContains("core.mjs", "assertReallyMeProtobufReleasePolicy");
 assertContains("core.mjs", "assertProtobufFirstPolicy");
 assertContains("README.md", "docs/protobuf-first.md");
 assertContains("core.mjs", "assertWorkflowChangePathCovered");
-assertContains("scripts/core-protobuf.mjs", 'checkerPath = "scripts/check_release_readiness.mjs"');
-assertContains("scripts/core-protobuf.mjs", "corePath = null");
+assertContains("scripts/core-protobuf-release.mjs", 'checkerPath = "scripts/check_release_readiness.mjs"');
+assertContains("scripts/core-protobuf-release.mjs", "corePath = null");
 assertContains(
-  "scripts/core-protobuf.mjs",
+  "scripts/core-protobuf-release.mjs",
   '"node .release-readiness/scripts/run-consumer-check.mjs --generated-freshness"',
 );
 assertContains("core.mjs", "assertWorkflowToolVersion");
-assertContains("core.mjs", "DEFAULT_REALLYME_LATEST_STABLE_DEPENDENCIES");
-assertContains("core.mjs", "reallyMeLatestStableDependencies");
-assertContains("core.mjs", "loadLatestCargoRegistryVersion");
+assertContains("scripts/core-cargo.mjs", "DEFAULT_REALLYME_LATEST_STABLE_DEPENDENCIES");
+assertContains("scripts/core-cargo.mjs", "reallyMeLatestStableDependencies");
+assertContains("scripts/core-cargo.mjs", "loadLatestCargoRegistryVersion");
 assertContains("core.mjs", "assertReallyMeVendoredCorePolicy");
 assertContains("core.mjs", "assertReallyMeRustProtoRepositoryPolicy");
 assertContains("core.mjs", "assertCargoMetadataPolicy");
@@ -263,27 +318,27 @@ assertContains("core.mjs", "assertWorkflowPolicy");
 assertContains("core.mjs", "assertWorkflowPermissionsPolicy");
 assertContains("core.mjs", "assertSpdxHeaders");
 assertContains("core.mjs", "runCommands");
-assertContains("scripts/core-protobuf.mjs", "scalarFieldClassifications");
+assertContains("scripts/core-freshness.mjs", "scalarFieldClassifications");
 assertContains("core.mjs", "snapshotDirectory");
 assertContains("core.mjs", "assertSnapshotsEqual");
 assertContains("core.mjs", "snapshotRepositoryFilesOutside");
 assertContains("core.mjs", "assertRepositorySnapshotsEqual");
-assertContains("core.mjs", 'createHash("sha256")');
+assertContains("scripts/core-repository-io.mjs", 'createHash("sha256")');
 assertContains("core.mjs", "assertProtoContract");
 assertContains("core.mjs", "assertReallyMeOperationBoundaryContract");
 assertContains("core.mjs", "assertGranularProviderBoundary");
 assertContains("core.mjs", "assertPathsAbsent");
-assertContains("scripts/core-protobuf.mjs", "provider request and result oneofs must contain only declared granular operations");
-assertContains("core.mjs", "lstatSync(absolute);");
-assertContains("scripts/core-protobuf.mjs", "requiredCodecNeedles");
-assertContains("scripts/core-protobuf.mjs", "forbiddenCodecNeedles");
+assertContains("scripts/core-provider.mjs", "provider request and result oneofs must contain only declared granular operations");
+assertContains("scripts/core-repository-io.mjs", "lstatSync(absolute);");
+assertContains("scripts/core-schema.mjs", "requiredCodecNeedles");
+assertContains("scripts/core-schema.mjs", "forbiddenCodecNeedles");
 assertContains("core.mjs", "assertNodeWorkflowJobsPinNode");
 assertContains("core.mjs", "assertWorkflowRunStep");
 assertContains("core.mjs", "assertWorkflowUsesStep");
 assertContains("core.mjs", "assertLockPackageVersion");
 assertContains("core.mjs", "assertPackageFiles");
-assertContains("scripts/core-workflows.mjs", "corepack");
-assertContains("scripts/core-workflows.mjs", "requiredInstallSteps");
+assertContains("scripts/core-workflow-paths.mjs", "corepack");
+assertContains("scripts/core-workflow-tools.mjs", "requiredInstallSteps");
 assertContains("LICENSE-APACHE", "Apache License");
 assertContains("LICENSE-APACHE", "Version 2.0, January 2004");
 assertContains("LICENSE-MIT", "MIT License");
@@ -306,8 +361,8 @@ assertContains("README.md", "persist-credentials: false");
 assertContains("README.md", "node .release-readiness/scripts/run-consumer-check.mjs");
 assertContains("README.md", "github:reallyme/release-readiness#FULL_COMMIT_SHA");
 assertNotContains("README.md", "Sister repositories can vendor the core");
-assertContains("scripts/core-protobuf.mjs", "scalarFieldClassifications");
-assertContains("scripts/core-protobuf.mjs", "unclassified protobuf scalar field");
+assertContains("scripts/core-freshness.mjs", "scalarFieldClassifications");
+assertContains("scripts/core-freshness.mjs", "unclassified protobuf scalar field");
 const templatePath = "templates/check_release_readiness.mjs";
 const templateSource = readText(templatePath);
 const assertTemplateContains = (needle) => {
@@ -399,24 +454,11 @@ assertRepositoryShapePolicy({
 });
 assertSelfCompliancePolicy({
   baselinePath: ".github/self-compliance-baseline.tsv",
-  extraFiles: [...context.listFiles("scripts"), ...context.listFiles("test")],
+  extraFiles: [...context.listFiles("scripts"), ...context.listFiles("test"), ...context.listFiles("templates")],
   complexity: {
     maxFunctionComplexity: 20,
     maxNestingDepth: 5,
     maxImports: 20,
   },
-  // Pre-0.10.0 files awaiting decomposition; all new v0.10.0+ modules must pass unconditionally.
-  legacyComplexityFiles: [
-    "scripts/android-publication.mjs",
-    "scripts/android-runtime.mjs",
-    "scripts/cargo-dependencies.mjs",
-    "scripts/dependency-updates.mjs",
-    "scripts/documentation-policy.mjs",
-    "scripts/protobuf-cose-sdk.mjs",
-    "scripts/protobuf-jose-rust.mjs",
-    "scripts/protobuf-jose-sdk.mjs",
-    "scripts/repository-privacy.mjs",
-    "scripts/run-consumer-check.mjs",
-  ],
 });
 assertSpdxHeaders();

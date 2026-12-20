@@ -31,6 +31,8 @@ jobs:
           node-version: "26"
       - name: Check repository privacy
         run: node scripts/repository-privacy.mjs --staged
+      - name: Install pinned analysis tools
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Run release readiness checks
         run: npm run check
       - name: Record verified source

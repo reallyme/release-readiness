@@ -1,26 +1,121 @@
-# Shrinking-only line baseline for pre-0.10.0 release-readiness modules and tests.
-# All new production modules must stay <= 500 lines and all new test files <= 800 lines.
-core.mjs	1694
-scripts/core-protobuf.mjs	1654
-scripts/core-repository-shape.mjs	748
-scripts/core-scrub.mjs	511
-scripts/core-source-policies.mjs	1289
-scripts/core-workflows.mjs	2048
-scripts/dependency-compatibility.mjs	522
-scripts/dependency-maintenance.mjs	614
-scripts/dependency-versions.mjs	625
-scripts/protobuf-bindings.mjs	539
-scripts/protobuf-cose.mjs	721
-scripts/protobuf-json.mjs	1034
-scripts/protobuf-rust.mjs	1405
-scripts/protobuf-source.mjs	1073
-scripts/protobuf-typescript.mjs	1253
-scripts/public-release.mjs	1085
-scripts/secondary-dependencies.mjs	623
-scripts/tooling-compatibility.mjs	577
-test/core-improvements.test.mjs	1228
-test/core.test.mjs	5327
-test/protobuf-cose.test.mjs	947
-test/protobuf-projections.test.mjs	1002
-test/protobuf-source.test.mjs	2368
-test/runner.test.mjs	1274
+# Exact AST complexity baseline for pre-0.10.0 legacy functions exceeding maxFunctionComplexity=20 or maxNestingDepth=5.
+# Format: path<TAB>function<TAB>complexity<TAB>nesting. Entries expire automatically as soon as a function changes.
+scripts/android-publication.mjs	checkAndroidPublication	21	2
+scripts/android-runtime.mjs	main	30	2
+scripts/cargo-dependencies.mjs	cargoGraph	52	4
+scripts/cargo-dependencies.mjs	cargoUpdates	21	3
+scripts/codec-framing.mjs	codecEvidence	21	2
+scripts/codec-framing.mjs	index	23	3
+scripts/core-buffa.mjs	assertReallyMeBuffaRuntime	25	2
+scripts/core-cargo.mjs	assertCargoMetadataDocument	74	5
+scripts/core-consumer.mjs	assertReallyMeRustProtoRepositoryPolicy	64	2
+scripts/core-freshness.mjs	validateGeneratedArtifactsPolicy	21	2
+scripts/core-hardening.mjs	assertGeneratedProtoHardeningPolicy	73	5
+scripts/core-inventory.mjs	assertSpdxHeaders	32	3
+scripts/core-kotlin-source.mjs	assertKotlinHouseStyle	22	2
+scripts/core-kotlin-source.mjs	assertKotlinSourcePolicy	32	4
+scripts/core-protobuf-release.mjs	assertReallyMeProtobufReleasePolicy	25	3
+scripts/core-protobuf-release.mjs	assertProtobufFirstPolicy	36	3
+scripts/core-provider.mjs	assertGranularProviderBoundary	80	3
+scripts/core-repository-shape.mjs	assertRepositoryShapePolicy	123	3
+scripts/core-rust-release.mjs	assertCargoDenyInstallStep	23	4
+scripts/core-rust-release.mjs	assertRustReleasePolicy	47	2
+scripts/core-rust-source.mjs	assertRustSourcePolicy	85	4
+scripts/core-schema.mjs	assertProtoContract	24	3
+scripts/core-schema.mjs	assertReallyMeOperationBoundaryContract	35	3
+scripts/core-scrub.mjs	scrubProtoCommentsAndStrings	24	4
+scripts/core-scrub.mjs	scrubJavaScriptCommentsAndStrings	54	5
+scripts/core-scrub.mjs	scrubRustCommentsAndStrings	26	4
+scripts/core-scrub.mjs	scrubSlashCommentsAndStrings	37	5
+scripts/core-scrub.mjs	scrubSlashCommentsPreservingStrings	25	5
+scripts/core-sdk-source.mjs	assertTypeScriptSourcePolicy	45	3
+scripts/core-sdk-source.mjs	assertSwiftSourcePolicy	60	3
+scripts/core-source-state.mjs	createSourcePolicyState	35	3
+scripts/core-workflow-evidence.mjs	assertFormalVerificationWorkflow	64	3
+scripts/core-workflow-evidence.mjs	assertWorkflowPrivacyWiring	23	8
+scripts/core-workflow-jobs.mjs	extractWorkflowStepsFromLines	33	6
+scripts/core-workflow-paths.mjs	assertNodeWorkflowJobsPinNode	26	5
+scripts/core-workflow-paths.mjs	assertWorkflowChangePathCovered	39	3
+scripts/core-workflow-tools.mjs	assertCargoFuzzWorkflowPolicy	41	3
+scripts/cose-callbacks.mjs	bindCallbacks	42	4
+scripts/cose-callbacks.mjs	sign1Verification	22	4
+scripts/cose-native.mjs	bindAliases	27	3
+scripts/cose-native.mjs	bindSignatures	49	5
+scripts/cose-projections.mjs	coseProjections	24	3
+scripts/dependency-compatibility.mjs	swiftFindings	32	3
+scripts/dependency-compatibility.mjs	mavenFindings	49	5
+scripts/dependency-holds.mjs	validateVersionHolds	26	3
+scripts/dependency-holds.mjs	readCargoCaretExceptions	22	2
+scripts/dependency-holds.mjs	reviewDependencyVersions	57	4
+scripts/dependency-maintenance.mjs	cargoInventory	60	6
+scripts/dependency-ranges.mjs	reviewRanges	22	3
+scripts/dependency-selection.mjs	satisfiesNpmComparator	36	3
+scripts/dependency-selection.mjs	satisfiesGradleConstraint	21	4
+scripts/dependency-selection.mjs	selectSecondaryUpdates	27	4
+scripts/dependency-updates.mjs	dependencyUpdateProjects	39	4
+scripts/dependency-versions.mjs	<callback>	47	4
+scripts/dependency-versions.mjs	installedCargoDependency	37	3
+scripts/dependency-versions.mjs	workflowDependencies	32	5
+scripts/gradle-inventory.mjs	collectGradleParentConstraints	22	6
+scripts/gradle-inventory.mjs	inventoryGradle	58	3
+scripts/guarded-json.mjs	guardedViewRefusal	21	3
+scripts/guarded-json.mjs	cryptoBytesJsonPolicy	29	2
+scripts/jose-json.mjs	joseDuplicateMemberGuard	24	2
+scripts/jose-json.mjs	verifiedProjectionJsonValue	32	5
+scripts/jose-json.mjs	verifiedProjectionSerdeImports	28	4
+scripts/jose-views.mjs	bindJweCapabilities	40	5
+scripts/jose-views.mjs	bindAdapterProofs	25	4
+scripts/jose-views.mjs	bindViewAccessors	56	5
+scripts/protobuf-bindings.mjs	swiftDeclaration	26	2
+scripts/protobuf-bindings.mjs	moduleItems	44	5
+scripts/protobuf-bindings.mjs	resolve	27	2
+scripts/protobuf-bindings.mjs	<callback>	25	3
+scripts/protobuf-bindings.mjs	indexSwiftConstants	22	4
+scripts/protobuf-bindings.mjs	matchSwiftConstants	24	3
+scripts/protobuf-bindings.mjs	indexKotlinConstants	23	4
+scripts/protobuf-bindings.mjs	matchKotlinConstants	21	3
+scripts/protobuf-cose.mjs	coseRustBindings	38	3
+scripts/protobuf-declarations.mjs	checkSource	176	4
+scripts/protobuf-framework.mjs	nextFrameworkExport	21	1
+scripts/protobuf-jose-rust.mjs	bindFailureEnums	34	4
+scripts/protobuf-jose-rust.mjs	bindJoseClaims	30	1
+scripts/protobuf-jose-rust.mjs	bindJoseRuntime	32	4
+scripts/protobuf-jose-sdk.mjs	mobileFacade	40	4
+scripts/protobuf-jose-sdk.mjs	typescriptFacade	35	5
+scripts/protobuf-json.mjs	codecPrimitives	39	2
+scripts/protobuf-json.mjs	cryptoStorageBindings	59	3
+scripts/protobuf-json.mjs	storageBindings	38	2
+scripts/protobuf-lex.mjs	tokenize	47	5
+scripts/protobuf-lex.mjs	hasUnreboundTomllib	22	5
+scripts/protobuf-lex.mjs	checkJson	41	2
+scripts/protobuf-projections.mjs	verifiedProjections	29	2
+scripts/protobuf-runtime.mjs	hasRestrictedRustVisibility	35	4
+scripts/protobuf-rust.mjs	schemaNativeChecks	49	3
+scripts/protobuf-rust.mjs	joseRustBindings	30	2
+scripts/protobuf-source.mjs	assertProtobufSources	56	6
+scripts/protobuf-typescript.mjs	verificationLiteral	30	2
+scripts/protobuf-typescript.mjs	privateWriterExport	22	2
+scripts/protobuf-typescript.mjs	privateHelperExport	23	2
+scripts/public-ci.mjs	readPublicCiConfig	52	4
+scripts/public-release.mjs	readPublicRelease	86	4
+scripts/public-release.mjs	assertPublicReleaseVersion	24	3
+scripts/release-workflows.mjs	assertPublicationPrivacyWorkflow	28	3
+scripts/release-workflows.mjs	assertGatedReleaseWorkflow	42	3
+scripts/repository-privacy.mjs	inspectPush	28	3
+scripts/repository-privacy.mjs	main	28	3
+scripts/rust-exports.mjs	indexGeneratedRust	22	3
+scripts/rust-signatures.mjs	functionType	57	4
+scripts/rust-signatures.mjs	parseFeatureGuard	34	4
+scripts/rust-signatures.mjs	<callback>	27	3
+scripts/rust-signatures.mjs	<callback>	31	3
+scripts/rust-signatures.mjs	bindFunctions	66	4
+scripts/rust-visibility.mjs	privateRustUnitStructs	71	6
+scripts/secondary-dependencies.mjs	auditNpmLocks	29	3
+scripts/secondary-dependencies.mjs	inventorySwift	24	3
+scripts/secondary-dependencies.mjs	checkScannerInventory	29	5
+scripts/tooling-inputs.mjs	parseToolingCompatibility	62	4
+scripts/typescript-private.mjs	privateCryptoHelpers	75	5
+scripts/typescript-private.mjs	privateCryptoHelperExport	144	8
+scripts/typescript-usage.mjs	reExportsCryptoModule	51	5
+scripts/typescript-usage.mjs	collectCryptoPackageUsage	41	6
+scripts/typescript-usage.mjs	parseTsParamList	30	4

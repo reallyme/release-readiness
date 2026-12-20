@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { groupDiagnosticsByRootCause } from "./diagnostics.mjs";
+import { createDiagnostic, groupDiagnosticsByRootCause, PolicyError, POLICY_ERROR_CODES } from "./diagnostics.mjs";
 
 // Policy versioning and ecosystem-wide differential regression analysis.
 // Compares baseline vs candidate release-readiness findings across the
@@ -19,6 +19,7 @@ export const ECOSYSTEM_CORPUS_ROLES = Object.freeze({
 });
 
 export const DELTA_CLASSIFICATIONS = Object.freeze([
+  "unreviewed-removal",
   "new-rule",
   "stronger-existing-rule",
   "corrected-false-positive",
@@ -33,6 +34,10 @@ function diagnosticKey(item) {
     item.line ?? null,
     item.symbol ?? null,
     item.rootCause ?? null,
+    item.message,
+    item.severity,
+    item.relatedFindings,
+    item.authoritativeSource,
   ]);
 }
 
@@ -58,7 +63,7 @@ function classifyRemovedFinding(finding, ruleMetadata) {
       DELTA_CLASSIFICATIONS.includes(meta.removedClassification)) {
     return meta.removedClassification;
   }
-  return "corrected-false-positive";
+  return "unreviewed-removal";
 }
 
 // Produce a structured differential report comparing baseline vs candidate
@@ -72,11 +77,23 @@ export function diffRepositoryDiagnostics({
   baselineRuleCatalog = null,
   ruleMetadata = {},
 }) {
+  const index = entries => {
+    const counts = new Map();
+    const indexed = new Map();
+    for (const raw of entries) {
+      const item = createDiagnostic(raw);
+      const key = diagnosticKey(item);
+      const count = (counts.get(key) ?? 0) + 1;
+      counts.set(key, count);
+      indexed.set(key + "#" + count, item);
+    }
+    return indexed;
+  };
   const baselineRules = new Set(
     baselineRuleCatalog ?? baselineDiagnostics.map((item) => item.rule),
   );
-  const baselineByKey = new Map(baselineDiagnostics.map((item) => [diagnosticKey(item), item]));
-  const candidateByKey = new Map(candidateDiagnostics.map((item) => [diagnosticKey(item), item]));
+  const baselineByKey = index(baselineDiagnostics);
+  const candidateByKey = index(candidateDiagnostics);
 
   const added = [];
   const removed = [];
@@ -109,7 +126,7 @@ export function diffRepositoryDiagnostics({
 
   return {
     repository,
-    role: ECOSYSTEM_CORPUS_ROLES[repository] ?? "consumer",
+    role: Object.hasOwn(ECOSYSTEM_CORPUS_ROLES, repository) ? ECOSYSTEM_CORPUS_ROLES[repository] : "consumer",
     baselineVersion,
     candidateVersion,
     summary: {
@@ -135,8 +152,12 @@ export function buildEcosystemDifferentialReport({
   repositories = [],
   baselineRuleCatalog = null,
   ruleMetadata = {},
-  requireFullCorpus = false,
 }) {
+  if (![baselineVersion, candidateVersion].every(v => typeof v === "string" && v.length > 0) ||
+      !Array.isArray(repositories) || new Set(repositories.map(repo => repo?.name)).size !== repositories.length ||
+      repositories.some(repo => !repo?.name || !Array.isArray(repo.baselineDiagnostics) || !Array.isArray(repo.candidateDiagnostics))) {
+    throw new PolicyError(POLICY_ERROR_CODES.INVALID_ARGUMENT, "expected unique repositories with both diagnostic inventories");
+  }
   const diffs = repositories.map((repo) =>
     diffRepositoryDiagnostics({
       repository: repo.name,
@@ -180,7 +201,8 @@ export function buildEcosystemDifferentialReport({
     candidateVersion,
     corpusComplete: missingCorpusRepositories.length === 0,
     missingCorpusRepositories,
-    readyForRelease: !requireFullCorpus || missingCorpusRepositories.length === 0,
+    readyForRelease: missingCorpusRepositories.length === 0 && totals.addedTotal === 0 &&
+      totals.byClassification["unreviewed-removal"] === 0,
     totals,
     repositories: diffs,
   };

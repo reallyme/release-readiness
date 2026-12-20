@@ -272,10 +272,10 @@ test("resource guarantees check finite bounds, sensitive clones, and benchmark r
 
 test("verification evidence profiles require substantive artifacts and mutation testing", () => {
   const files = new Map([
-    ["fuzz/fuzz_targets/decode.rs", "fuzz_target!(|data: &[u8]| {});\n"],
+    ["fuzz/fuzz_targets/decode.rs", "fuzz_target!(|data: &[u8]| { let _ = decode(data); });\n"],
     ["tests/malformed.rs", "fn rejects_malformed_input() { assert!(decode(b\"bad\").is_err()); }\n"],
-    ["tests/canonical.rs", "fn enforces_canonical_rfc8785() { assert_eq!(1, 1); }\n"],
-    [".github/workflows/ci.yml", "steps:\n  - name: Run mutants\n    run: cargo mutants --minimum-test-timeout 30\n"],
+    ["tests/canonical.rs", "fn enforces_canonical_rfc8785() { assert_eq!(canonicalize(INPUT), EXPECTED); }\n"],
+    [".github/workflows/ci.yml", "jobs:\n  mutation:\n    steps:\n      - name: Run mutants\n        run: cargo mutants --minimum-test-timeout 30\n"],
     ["crates/ssi/src/verify.rs", "pub fn verify() {}\n"],
   ]);
   const ok = verifyVerificationEvidencePolicy({
@@ -378,6 +378,7 @@ test("ecosystem differential regression classifies new rules, false-positive fix
     baselineVersion: "0.9.24",
     candidateVersion: "0.10.0",
     baselineRuleCatalog: ["CONTRACT-001", "SOURCE-001"],
+    ruleMetadata: { "CONTRACT-001": { removedClassification: "corrected-false-positive" } },
     repositories: [
       {
         name: "ssi",

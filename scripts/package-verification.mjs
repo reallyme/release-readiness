@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { scrubCommentsForAssertion } from "./core-scrub.mjs";
+import { hasRequiredRunStep } from "./core-workflow-steps.mjs";
+import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 
 // Final enforcement boundary: verify what consumers actually receive in shipped
 // packages (published public API inventory, packaged file surface, and clean
@@ -30,6 +31,11 @@ const DEFAULT_FORBIDDEN_INTERNAL_SYMBOL_PATTERNS = Object.freeze([
   /Mock[A-Z]/u,
 ]);
 
+function nonemptyInventory(values) {
+  return Array.isArray(values) && values.length > 0 && new Set(values).size === values.length &&
+    values.every(value => typeof value === "string" && value.trim() !== "");
+}
+
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -52,6 +58,11 @@ export function verifyPublishedApiInventory({
     collector?.add(entry);
   };
 
+  if (!nonemptyInventory(publishedSymbols) || !nonemptyInventory(generatedContractSymbols) ||
+      !nonemptyInventory(requiredContractSymbols) || !Array.isArray(approvedPlatformSymbols)) {
+    add("PACKAGE-001", { symbol: packageName, message: "missing or invalid published, generated or required API inventory" });
+    return { ok: false, diagnostics };
+  }
   const allowed = new Set([...generatedContractSymbols, ...approvedPlatformSymbols]);
   const published = new Set(publishedSymbols);
 
@@ -64,7 +75,7 @@ export function verifyPublishedApiInventory({
         });
       }
     }
-    if (allowed.size > 0 && !allowed.has(sym)) {
+    if (!allowed.has(sym)) {
       add("PACKAGE-001", {
         symbol: sym,
         message: `published package ${packageName} exposes undeclared public symbol ${sym} outside generated contract and approved platform surface`,
@@ -72,7 +83,7 @@ export function verifyPublishedApiInventory({
     }
   }
   for (const required of requiredContractSymbols) {
-    if (!published.has(required)) {
+    if (!published.has(required) || !generatedContractSymbols.includes(required)) {
       add("PACKAGE-001", {
         symbol: required,
         message: `published package ${packageName} is missing required contracted public symbol ${required}`,
@@ -99,20 +110,21 @@ export function verifyPackagedArtifactFiles({
     collector?.add(entry);
   };
 
-  if (!Array.isArray(packagedFiles) || packagedFiles.length === 0) {
+  if (!nonemptyInventory(packagedFiles) || !nonemptyInventory(requiredFiles) || !Array.isArray(allowedExtraFiles)) {
     add("PACKAGE-002", {
       symbol: packageName,
-      message: `packaged artifact for ${packageName} contains no files`,
+      message: `packaged artifact for ${packageName} requires a file inventory and required files`,
     });
     return { ok: false, diagnostics };
   }
 
   const normalized = packagedFiles.map((file) => file.replaceAll("\\", "/").replace(/^\.\//u, ""));
   const fileSet = new Set(normalized);
-  const allowedExtra = new Set(allowedExtraFiles);
+  if (fileSet.size !== normalized.length || normalized.some(path => !isSafeRepoPath(path))) {
+    add("PACKAGE-002", { symbol: packageName, message: "ambiguous or unsafe packaged file path" });
+  }
 
   for (const file of normalized) {
-    if (allowedExtra.has(file)) continue;
     for (const pattern of forbiddenPatterns) {
       if (pattern.test(file)) {
         add("PACKAGE-002", {
@@ -169,17 +181,10 @@ export function verifyCleanConsumerVerification({
     });
     return { ok: false, diagnostics };
   }
-  const wfText = scrubCommentsForAssertion(workflow, readText(workflow));
-  if (typeof step !== "string" || !wfText.includes(step)) {
-    add({ file: workflow, message: `workflow ${workflow} is missing clean consumer step "${String(step)}" for ${packageName}` });
+  if (typeof step !== "string" || !step.trim() || !hasRequiredRunStep(workflow, readText(workflow), step, command)) {
+    add({ file: workflow, message: "clean consumer command requires a unique blocking step without if: false or other conditions" });
   }
-  if (typeof command !== "string" || !wfText.includes(command)) {
-    add({ file: workflow, message: `workflow ${workflow} does not execute clean consumer command "${String(command)}"` });
-  }
-  if (/^[ \t]*if:[ \t]*(?:false|\$\{\{\s*false\s*\}\})[ \t]*$/mu.test(wfText)) {
-    add({ file: workflow, message: `workflow ${workflow} contains an unconditional if: false bypass` });
-  }
-  if (consumerProjectPath !== null && !trackedFiles.has(consumerProjectPath)) {
+  if (typeof consumerProjectPath !== "string" || !trackedFiles.has(consumerProjectPath)) {
     add({
       file: consumerProjectPath,
       message: `clean consumer manifest ${consumerProjectPath} for ${packageName} is not tracked`,
@@ -211,40 +216,23 @@ export function verifyPublishedPackagePolicy({
       collector?.add(entry);
       continue;
     }
-    if (Array.isArray(pkg.publishedSymbols)) {
-      diagnostics.push(
-        ...verifyPublishedApiInventory({
-          packageName: pkg.name,
-          publishedSymbols: pkg.publishedSymbols,
-          generatedContractSymbols: pkg.generatedContractSymbols ?? [],
-          approvedPlatformSymbols: pkg.approvedPlatformSymbols ?? [],
-          requiredContractSymbols: pkg.requiredContractSymbols ?? [],
-          collector,
-        }).diagnostics,
-      );
-    }
-    if (Array.isArray(pkg.packagedFiles)) {
-      diagnostics.push(
-        ...verifyPackagedArtifactFiles({
-          packageName: pkg.name,
-          packagedFiles: pkg.packagedFiles,
-          requiredFiles: pkg.requiredFiles ?? [],
-          allowedExtraFiles: pkg.allowedExtraFiles ?? [],
-          collector,
-        }).diagnostics,
-      );
-    }
-    if (pkg.cleanConsumer !== undefined) {
-      diagnostics.push(
-        ...verifyCleanConsumerVerification({
-          packageName: pkg.name,
-          cleanConsumer: pkg.cleanConsumer,
-          trackedFiles,
-          readText,
-          collector,
-        }).diagnostics,
-      );
-    }
+    const shared = { packageName: pkg.name, collector };
+    diagnostics.push(...verifyCleanConsumerVerification({
+      ...shared, cleanConsumer: pkg.cleanConsumer, trackedFiles, readText,
+    }).diagnostics);
+    diagnostics.push(...verifyPublishedApiInventory({
+      ...shared,
+      publishedSymbols: pkg.publishedSymbols,
+      generatedContractSymbols: pkg.generatedContractSymbols,
+      approvedPlatformSymbols: pkg.approvedPlatformSymbols,
+      requiredContractSymbols: pkg.requiredContractSymbols,
+    }).diagnostics);
+    diagnostics.push(...verifyPackagedArtifactFiles({
+      ...shared,
+      packagedFiles: pkg.packagedFiles,
+      requiredFiles: pkg.requiredFiles,
+      allowedExtraFiles: pkg.allowedExtraFiles,
+    }).diagnostics);
   }
   return { ok: diagnostics.length === 0, diagnostics };
 }

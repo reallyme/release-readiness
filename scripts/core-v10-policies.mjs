@@ -7,12 +7,12 @@ import { verifyArchitectureCapabilities } from "./architecture-capabilities.mjs"
 import { buildCargoDependencyGraph, verifyArchitectureGraph } from "./architecture-graph.mjs";
 import { verifyCapabilityOwnership } from "./capability-ownership.mjs";
 import { verifyNativePrimitiveMappings } from "./contract-primitives.mjs";
-import { verifyDependencyResolutionSnapshot } from "./dependency-stages.mjs";
+import { resolveEnforcementStage, verifyDependencyResolutionSnapshot } from "./dependency-stages.mjs";
 import { createDiagnosticCollector } from "./diagnostics.mjs";
 import { buildEcosystemDifferentialReport } from "./ecosystem-regression.mjs";
 import { verifyPublishedPackagePolicy } from "./package-verification.mjs";
 import { verifyPanicSafetyPolicy } from "./panic-safety.mjs";
-import { verifyProvenanceManifest } from "./provenance.mjs";
+import { regeneratedPaths, verifyProvenanceManifest } from "./provenance.mjs";
 import { verifyResourceGuaranteesPolicy } from "./resource-guarantees.mjs";
 import { verifySelfCompliance } from "./self-compliance.mjs";
 import {
@@ -38,6 +38,7 @@ export function createV10Policies({
   readJson,
   loadTrackedFiles,
   readCargoMetadata,
+  reportPolicy,
 }) {
   const diagnosticCollector = createDiagnosticCollector({ version: releaseReadinessVersion });
 
@@ -59,10 +60,17 @@ export function createV10Policies({
     }
   };
 
+  let generationEvidence = null;
+  let primitiveBindings = new Set();
+  const generatedPaths = () => generationEvidence === null
+    ? new Set() : regeneratedPaths(generationEvidence, generationEvidence);
   const assertGeneratedProvenancePolicy = (policy = {}) => {
     assertPolicyObject("generated provenance", policy, [
       "manifestPath", "descriptorBytes", "expectedGenerators", "isolatedRegeneration", "requireAllTrackedSchemas",
     ]);
+    if (!policy.isolatedRegeneration || !policy.expectedGenerators || policy.requireAllTrackedSchemas === false) {
+      fail("[PROVENANCE-005] generated provenance requires complete schema coverage and pinned clean regeneration");
+    }
     const result = verifyProvenanceManifest({
       manifestPath: policy.manifestPath ?? "gen/provenance.json",
       trackedFiles: loadTrackedFiles(),
@@ -76,6 +84,9 @@ export function createV10Policies({
       collector: diagnosticCollector,
     });
     failOnDiagnostics("generated provenance check failed", result.diagnostics);
+    generationEvidence = result;
+    primitiveBindings = new Set();
+    if ((policy.manifestPath ?? "gen/provenance.json") === "gen/provenance.json") reportPolicy("provenance");
     return result;
   };
 
@@ -83,7 +94,7 @@ export function createV10Policies({
     assertPolicyObject("semantic contract", policy, [
       "descriptorSet", "descriptorSetPath", "compileWithBuf", "bufTarget",
       "rustdocPaths", "typescriptPackages", "swiftSymbolGraphPaths", "kotlinApiPaths",
-      "generatedFiles", "approvedPrimitives", "approvedPlatformSymbols",
+      "generatedFiles", "approvedPlatformSymbols",
     ]);
     let descriptorSet = policy.descriptorSet ?? null;
     if (descriptorSet === null && typeof policy.descriptorSetPath === "string") {
@@ -98,9 +109,13 @@ export function createV10Policies({
       fail("semantic contract policy requires descriptorSet, descriptorSetPath, or compileWithBuf: true");
     }
     const protoContract = extractProtoDescriptorContract(descriptorSet);
+    const generatedFiles = generatedPaths();
+    if ((policy.generatedFiles ?? []).some(file => !generatedFiles.has(file))) {
+      fail("[PROVENANCE-005] semantic generated files must have clean rebuild evidence");
+    }
     const rustApis = (policy.rustdocPaths ?? []).map((path) => extractRustdocPublicApi(readJson(path)));
     const typescriptApis = (policy.typescriptPackages ?? []).map(({ packageJsonPath, packageDir }) =>
-      extractTypeScriptPublishedApi({ packageJson: readJson(packageJsonPath), readText, packageDir }),
+      extractTypeScriptPublishedApi({ packageJson: readJson(packageJsonPath), readText, packageDir, trackedFiles: loadTrackedFiles() }),
     );
     const swiftApis = (policy.swiftSymbolGraphPaths ?? []).map((path) => extractSwiftSymbolGraphApi(readJson(path)));
     const kotlinApis = (policy.kotlinApiPaths ?? []).map((path) => extractKotlinApiInventory(readText(path), path));
@@ -111,8 +126,8 @@ export function createV10Policies({
       typescriptApis,
       swiftApis,
       kotlinApis,
-      generatedFiles: new Set(policy.generatedFiles ?? []),
-      approvedPrimitives: new Set(policy.approvedPrimitives ?? []),
+      generatedFiles,
+      approvedPrimitives: primitiveBindings,
       approvedPlatformSymbols: new Set(policy.approvedPlatformSymbols ?? []),
       collector: diagnosticCollector,
     });
@@ -124,6 +139,11 @@ export function createV10Policies({
     assertPolicyObject("native primitive mapping", policy, [
       "mappings", "protoFiles", "generatedRustPaths", "allowedOwnerCrates",
     ]);
+    const generated = generatedPaths();
+    if (!policy.generatedRustPaths?.length ||
+        policy.generatedRustPaths.some(path => !path.endsWith(".rs") || !generated.has(path))) {
+      fail("[PROVENANCE-005] native primitive bindings require cleanly regenerated Rust artifacts");
+    }
     const result = verifyNativePrimitiveMappings({
       mappings: policy.mappings ?? [],
       protoFiles: policy.protoFiles ?? [...loadTrackedFiles()].filter((p) => p.endsWith(".proto")),
@@ -134,6 +154,8 @@ export function createV10Policies({
       collector: diagnosticCollector,
     });
     failOnDiagnostics("native primitive mapping policy failed", result.diagnostics);
+    primitiveBindings = new Set(policy.mappings.map(mapping =>
+      [mapping.sourcePath, mapping.nativeType.split("::").at(-1)].join("#")));
     return result;
   };
 
@@ -248,7 +270,7 @@ export function createV10Policies({
     assertPolicyObject("dependency resolution", policy, ["snapshotPath", "stage", "observedVersions"]);
     const result = verifyDependencyResolutionSnapshot({
       snapshotPath: policy.snapshotPath ?? ".github/dependency-resolution.json",
-      stage: policy.stage ?? "release",
+      stage: resolveEnforcementStage(policy.stage) ?? "release",
       observedVersions: policy.observedVersions ?? {},
       trackedFiles: loadTrackedFiles(),
       readText,
@@ -271,7 +293,7 @@ export function createV10Policies({
   };
 
   const assertSelfCompliancePolicy = (policy = {}) => {
-    assertPolicyObject("self-compliance", policy, ["baselinePath", "extraFiles", "complexity", "legacyComplexityFiles"]);
+    assertPolicyObject("self-compliance", policy, ["baselinePath", "extraFiles", "complexity"]);
     const files = new Set(loadTrackedFiles());
     for (const extra of policy.extraFiles ?? []) files.add(extra);
     const result = verifySelfCompliance({
@@ -279,7 +301,6 @@ export function createV10Policies({
       readText,
       baselinePath: policy.baselinePath ?? null,
       complexity: policy.complexity ?? null,
-      legacyComplexityFiles: policy.legacyComplexityFiles ?? [],
       collector: diagnosticCollector,
     });
     failOnDiagnostics("self-compliance policy failed", result.diagnostics);
@@ -287,6 +308,7 @@ export function createV10Policies({
   };
 
   return {
+    getGenerationEvidence: () => generationEvidence,
     diagnosticCollector,
     assertGeneratedProvenancePolicy,
     assertSemanticContractPolicy,

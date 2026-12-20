@@ -18,6 +18,10 @@ export const POLICY_ERROR_CODES = Object.freeze({
 
 // Domain-specific error class with closed typed error codes and no raw PII.
 export class PolicyError extends Error {
+  /** @param {keyof typeof POLICY_ERROR_CODES} code
+   * @param {string} message
+   * @param {Readonly<Record<string, unknown>> | null} details
+   */
   constructor(code, message, details = null) {
     super(message);
     this.name = "PolicyError";
@@ -34,6 +38,12 @@ export const DIAGNOSTIC_CLASSIFICATIONS = Object.freeze([
 
 export const DIAGNOSTIC_SEVERITIES = Object.freeze(["error", "warning", "note"]);
 
+/** @param {string} category
+ * @param {string} severity
+ * @param {string} rootCause
+ * @param {string} remediation
+ * @param {string} summary
+ */
 const rule = (category, severity, rootCause, remediation, summary) =>
   Object.freeze({ category, severity, rootCause, remediation, summary });
 
@@ -81,38 +91,53 @@ export const RULE_CATALOG = Object.freeze({
   "PERF-001": rule("resource-performance", "error", "performance-baseline-regression", "investigate-and-resolve-performance-regression", "Measured operation exceeds allowed latency, memory, or allocation regression tolerance."),
 });
 
+/** @param {unknown} value
+ * @returns {value is number}
+ */
+function positiveInteger(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+/** @param {unknown} value
+ * @returns {value is keyof typeof RULE_CATALOG}
+ */
+function knownRule(value) {
+  return typeof value === "string" && Object.hasOwn(RULE_CATALOG, value);
+}
+
+/** @param {Readonly<Record<string, unknown>>} input */
 export function createDiagnostic(input) {
   if (input === null || typeof input !== "object" || Array.isArray(input)) {
     throw new PolicyError(POLICY_ERROR_CODES.INVALID_ARGUMENT, "diagnostic input must be an object");
   }
-  const spec = RULE_CATALOG[input.rule];
-  if (spec === undefined) {
+  if (!knownRule(input.rule)) {
     throw new PolicyError(
       POLICY_ERROR_CODES.UNKNOWN_DIAGNOSTIC_RULE,
       `unknown diagnostic rule: ${String(input.rule)}`,
       { rule: String(input.rule) },
     );
   }
+  const spec = RULE_CATALOG[input.rule];
   const severity = input.severity ?? spec.severity;
-  if (!DIAGNOSTIC_SEVERITIES.includes(severity)) {
+  if (typeof severity !== "string" || !DIAGNOSTIC_SEVERITIES.includes(severity)) {
     throw new PolicyError(
       POLICY_ERROR_CODES.INVALID_DIAGNOSTIC_FIELD,
       `invalid diagnostic severity: ${String(severity)}`,
     );
   }
   const classification = input.classification ?? "policy-violation";
-  if (!DIAGNOSTIC_CLASSIFICATIONS.includes(classification)) {
+  if (typeof classification !== "string" || !DIAGNOSTIC_CLASSIFICATIONS.includes(classification)) {
     throw new PolicyError(
       POLICY_ERROR_CODES.INVALID_DIAGNOSTIC_FIELD,
       `invalid diagnostic classification: ${String(classification)}`,
     );
   }
-  const line = Number.isSafeInteger(input.line) && input.line > 0 ? input.line : null;
+  const line = positiveInteger(input.line) ? input.line : null;
   const relatedFindings =
-    Number.isSafeInteger(input.relatedFindings) && input.relatedFindings > 0 ? input.relatedFindings : 1;
+    positiveInteger(input.relatedFindings) ? input.relatedFindings : 1;
   return Object.freeze({
     rule: input.rule,
-    category: input.category ?? spec.category,
+    category: spec.category,
     severity,
     file: typeof input.file === "string" ? input.file : null,
     line,
@@ -126,16 +151,17 @@ export function createDiagnostic(input) {
   });
 }
 
+/** @param {ReadonlyArray<ReturnType<typeof createDiagnostic>>} diagnostics */
 export function groupDiagnosticsByRootCause(diagnostics) {
   const groups = new Map();
   for (const item of diagnostics) {
-    const key = [
+    const key = JSON.stringify([
       item.rule,
       item.rootCause,
       item.authoritativeSource ?? "",
       item.symbol ?? "",
       item.classification,
-    ].join("|");
+    ]);
     if (!groups.has(key)) {
       groups.set(key, {
         rule: item.rule,
@@ -161,8 +187,10 @@ export function groupDiagnosticsByRootCause(diagnostics) {
 }
 
 export function createDiagnosticCollector({ version = "0.10.0" } = {}) {
+  /** @type {Array<ReturnType<typeof createDiagnostic>>} */
   const items = [];
   const dedupe = new Set();
+  /** @param {Readonly<Record<string, unknown>>} input */
   const add = (input) => {
     const diagnostic = createDiagnostic(input);
     const fingerprint = JSON.stringify([
@@ -202,6 +230,7 @@ export function createDiagnosticCollector({ version = "0.10.0" } = {}) {
   };
 }
 
+/** @param {ReturnType<typeof createDiagnostic>} item */
 function buildSarifResult(item) {
   const level = item.severity === "error" ? "error" : item.severity === "warning" ? "warning" : "note";
   const result = {
@@ -220,11 +249,12 @@ function buildSarifResult(item) {
   };
   if (item.file !== null) {
     const region = item.line !== null ? { region: { startLine: item.line } } : {};
-    result.locations = [{ physicalLocation: { artifactLocation: { uri: item.file }, ...region } }];
+    return { ...result, locations: [{ physicalLocation: { artifactLocation: { uri: item.file }, ...region } }] };
   }
   return result;
 }
 
+/** @param {ReadonlyArray<ReturnType<typeof createDiagnostic>>} diagnostics */
 export function toSarifReport(diagnostics, version = "0.10.0") {
   const usedRules = [...new Set(diagnostics.map((item) => item.rule))].sort();
   const rules = usedRules.map((id) => ({
@@ -243,6 +273,7 @@ export function toSarifReport(diagnostics, version = "0.10.0") {
   };
 }
 
+/** @param {ReadonlyArray<ReturnType<typeof createDiagnostic>>} diagnostics */
 export function formatHumanDiagnostics(diagnostics) {
   if (diagnostics.length === 0) return "No architectural diagnostics reported.";
   const lines = [];

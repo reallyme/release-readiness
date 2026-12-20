@@ -10,9 +10,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { createReleaseReadinessContext, RELEASE_READINESS_VERSION } from "../core.mjs";
-import { projectionInventory } from "./protobuf-bindings.mjs";
-import { coseInventory } from "./protobuf-cose.mjs";
-import { assertProtobufSources } from "./protobuf-source.mjs";
+import { assertProtobufSources, coseInventory, projectionInventory } from "./protobuf-source.mjs";
 import { readPublicCiConfig, renderPublicCi } from "./public-ci.mjs";
 import {
   assertOnMain, assertPublicCiRun, assertPublicPreflightDispatch, assertPublicPreflightRun, assertPublicToolingRuns,
@@ -26,15 +24,15 @@ import { checkDependencyMaintenance, checkReallyMeCargoCarets, dependencyCommand
 import { checkDependencySources, checkPackageDependencies } from "./dependency-compatibility.mjs";
 import { assertDependencyUpdates, renderDependencyUpdates } from "./dependency-updates.mjs";
 import { assertDocumentationPolicy, DocumentationPolicyError } from "./documentation-policy.mjs";
-import { resolveEnforcementStage } from "./dependency-stages.mjs";
-import { createDiagnosticCollector } from "./diagnostics.mjs";
+import { resolveEnforcementStage, stageAllowsLiveRegistryLookup } from "./dependency-stages.mjs";
 import { buildEcosystemDifferentialReport, formatEcosystemDifferentialSummary } from "./ecosystem-regression.mjs";
-import { verifySelfCompliance } from "./self-compliance.mjs";
+import { createDiagnosticCollector, verifySelfCompliance } from "./self-compliance.mjs";
 
 const MAX_CHECKER_BYTES = 524_288;
 const MAX_SHARED_CORE_BYTES = 262_144;
 const MAX_TRACKED_FILES_BYTES = 16_777_216;
-const args = process.argv.slice(2);
+const rawArguments = process.argv.slice(2);
+const args = rawArguments.filter(arg => !arg.startsWith("--stage="));
 const commandArguments = new Map([
   ["--check-workflows", [0]],
   ["--check-dependencies", [0, 1]],
@@ -46,6 +44,7 @@ const commandArguments = new Map([
   ["--render-ci", [0]],
   ["--render-preflight-summary", [0, 1]],
   ["--check-release", [5]],
+  ["--check-protobuf-sources", [0, 1]],
   ["--check-self-compliance", [0, 1, 2]],
   ["--ecosystem-diff", [2, 3]],
 ]);
@@ -142,13 +141,20 @@ if (workflowCommand !== undefined &&
   if (workflowCommand === "--ecosystem-diff") failure("use --ecosystem-diff BASELINE_JSON CANDIDATE_JSON [--format=json]");
   failure(`${workflowCommand} must be used on its own`);
 }
-const stageArg = args.find((arg) => arg.startsWith("--stage="));
-if (stageArg !== undefined) {
-  try {
-    process.env.RELEASE_READINESS_STAGE = resolveEnforcementStage(stageArg.slice("--stage=".length));
-  } catch (error) {
-    failure(error instanceof Error ? error.message : "invalid --stage value");
+const stages = rawArguments.filter(arg => arg.startsWith("--stage="));
+if (stages.length > 1 || args.includes("--stage")) failure("use --stage=STAGE once");
+try {
+  const stage = resolveEnforcementStage(stages[0]?.slice("--stage=".length));
+  if (stage !== null) process.env.RELEASE_READINESS_STAGE = stage;
+  if (!stageAllowsLiveRegistryLookup(stage)) {
+    if (["--check-dependencies", "--review-holds"].includes(workflowCommand) ||
+        (workflowCommand === "--check-release" && args[2] === "preflight")) {
+      failure("[DEPS-001] live freshness and advisory checks require a separate online stage");
+    }
+    process.env.CARGO_NET_OFFLINE = "true";
   }
+} catch {
+  failure("[DEPS-001] invalid or conflicting enforcement stage");
 }
 if ([undefined, "--review-holds", "--check-dependencies", "--check-release", "--check-workflows", "--check-package-dependencies"].includes(workflowCommand)) {
   // Check the tracked tree before executing consumer code. A checker that
@@ -199,37 +205,51 @@ if (["--check-dependency-updates", "--render-dependency-updates"].includes(workf
     if (publishWorkflow === undefined) failure("choose a release ecosystem declared in .github/release-readiness.json");
   }
   process.stdout.write(renderPreflightSummaryStep(publishWorkflow));
-} else if (workflowCommand === "--check-self-compliance") {
-  const format = args.find((arg) => arg.startsWith("--format="))?.slice("--format=".length) ?? "human";
-  const baselineArg = args.slice(1).find((arg) => !arg.startsWith("--")) ?? null;
+} else if (["--check-self-compliance", "--check-protobuf-sources"].includes(workflowCommand)) {
+  const options = args.slice(1).filter(arg => arg.startsWith("--"));
+  const paths = args.slice(1).filter(arg => !arg.startsWith("--"));
+  const self = workflowCommand === "--check-self-compliance";
+  if (paths.length > (self ? 1 : 0) || options.length > 1 ||
+      options.some(arg => !/^--format=(?:json|sarif|human)$/u.test(arg))) {
+    failure("expected an optional report format of json, sarif or human");
+  }
   const collector = createDiagnosticCollector({ version: RELEASE_READINESS_VERSION });
-  const result = verifySelfCompliance({
-    trackedFiles,
-    readText: repositoryContext.readText,
-    baselinePath: baselineArg,
-    collector,
-  });
-  if (format === "json") process.stdout.write(`${JSON.stringify(collector.toJsonReport(), null, 2)}\n`);
-  else if (format === "sarif") process.stdout.write(`${JSON.stringify(collector.toSarifReport(), null, 2)}\n`);
+  const inputs = { trackedFiles, readText: repositoryContext.readText, collector };
+  if (self) {
+    const result = verifySelfCompliance({
+      ...inputs,
+      baselinePath: paths[0] ?? null,
+      complexity: { maxFunctionComplexity: 20, maxNestingDepth: 5, maxImports: 20 },
+    });
+    if (!result.ok) process.exitCode = 1;
+  } else {
+    assertProtobufSources({ ...inputs, fail: () => { process.exitCode = 1; } });
+  }
+  if (options[0] === "--format=json") process.stdout.write(`${JSON.stringify(collector.toJsonReport(), null, 2)}\n`);
+  else if (options[0] === "--format=sarif") process.stdout.write(`${JSON.stringify(collector.toSarifReport(), null, 2)}\n`);
   else console.log(collector.formatHuman());
-  if (!result.ok) process.exit(1);
 } else if (workflowCommand === "--ecosystem-diff") {
   const [, baselinePath, candidatePath, formatFlag] = args;
+  if (formatFlag !== undefined && formatFlag !== "--format=json") failure("unsupported ecosystem diff format");
   const baseline = repositoryContext.readJson(baselinePath);
   const candidate = repositoryContext.readJson(candidatePath);
-  const repoNames = [...new Set([...Object.keys(baseline.repositories ?? {}), ...Object.keys(candidate.repositories ?? {})])].sort();
-  const report = buildEcosystemDifferentialReport({
-    baselineVersion: baseline.version ?? "baseline",
-    candidateVersion: candidate.version ?? RELEASE_READINESS_VERSION,
-    baselineRuleCatalog: baseline.ruleCatalog ?? null,
-    repositories: repoNames.map((name) => ({
-      name,
-      baselineDiagnostics: baseline.repositories?.[name] ?? [],
-      candidateDiagnostics: candidate.repositories?.[name] ?? [],
-    })),
-  });
+  let report;
+  try {
+    const repoNames = [...new Set([...Object.keys(baseline.repositories), ...Object.keys(candidate.repositories)])].sort();
+    report = buildEcosystemDifferentialReport({
+      baselineVersion: baseline.version,
+      candidateVersion: candidate.version,
+      baselineRuleCatalog: baseline.ruleCatalog ?? null,
+      repositories: repoNames.map(name => ({
+        name, baselineDiagnostics: baseline.repositories[name], candidateDiagnostics: candidate.repositories[name],
+      })),
+    });
+  } catch {
+    failure("invalid ecosystem inventories or missing repository comparison");
+  }
   if (formatFlag === "--format=json") process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   else console.log(formatEcosystemDifferentialSummary(report));
+  if (!report.readyForRelease) process.exitCode = 1;
 } else if (workflowCommand === "--render-ci") {
   // Let stdout flush when a caller pipes the rendered file.
   const { lanes, mergeQueue } = readPublicCiConfig(repositoryContext, trackedFiles, { selfCheck });
@@ -385,6 +405,7 @@ function runConsumerChecker(standardCiPaths) {
     repositoryContext.run(process.execPath, ["scripts/generate_cose_contract.mjs", "--check"]);
   }
   const requiredSourcePolicies = new Set();
+  if (trackedFiles.has("gen/provenance.json")) requiredSourcePolicies.add("provenance");
   for (const path of trackedFiles) {
     if (path.endsWith(".rs")) {
       requiredSourcePolicies.add("rust");

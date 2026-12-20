@@ -3,8 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { spawnSync } from "node:child_process";
-import { posix } from "node:path";
-import { scrubJavaScriptCommentsAndStrings } from "./core-scrub.mjs";
 import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
 
 const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -27,9 +25,15 @@ function collectFieldPrimitiveAnnotation(field, fullName, fileName, out) {
 }
 
 function visitDescriptorMessage(msg, pkg, fileName, state, prefix = "") {
+  if (prefix.split(".").length > 100 || !msg?.name || (msg.field !== undefined && !Array.isArray(msg.field))) {
+    throw new PolicyError(POLICY_ERROR_CODES.INVALID_DESCRIPTOR_SET, "invalid or deeply nested descriptor");
+  }
   const qualified = prefix ? `${prefix}.${msg.name}` : msg.name;
   const fullName = pkg ? `${pkg}.${qualified}` : qualified;
-  const fields = Array.isArray(msg.field) ? msg.field : [];
+  const fields = msg.field ?? [];
+  if (state.messages.has(fullName) || fields.some(field => typeof field?.name !== "string")) {
+    throw new PolicyError(POLICY_ERROR_CODES.INVALID_DESCRIPTOR_SET, "duplicate message or invalid field");
+  }
   const fieldNames = fields.map((field) => normalizeSymbolKey(field.name)).sort();
   state.messages.set(fullName, {
     name: msg.name,
@@ -71,7 +75,7 @@ function visitDescriptorMessage(msg, pkg, fileName, state, prefix = "") {
 // Parse a compiled Protobuf FileDescriptorSet (JSON format from `buf build --as-file-descriptor-set -o -#format=json`
 // or `protoc`) into authoritative contract facts.
 export function extractProtoDescriptorContract(descriptorSet) {
-  if (!isPlainObject(descriptorSet) || !Array.isArray(descriptorSet.file)) {
+  if (!isPlainObject(descriptorSet) || !Array.isArray(descriptorSet.file) || !descriptorSet.file.length) {
     throw new PolicyError(
       POLICY_ERROR_CODES.INVALID_DESCRIPTOR_SET,
       "protobuf descriptor set must contain a file array",
@@ -86,7 +90,9 @@ export function extractProtoDescriptorContract(descriptorSet) {
     primitiveAnnotations: [],
   };
   for (const file of descriptorSet.file) {
-    if (!isPlainObject(file) || typeof file.name !== "string") continue;
+    if (!isPlainObject(file) || typeof file.name !== "string" || !file.name.endsWith(".proto")) {
+      throw new PolicyError(POLICY_ERROR_CODES.INVALID_DESCRIPTOR_SET, "invalid file descriptor");
+    }
     const pkg = typeof file.package === "string" ? file.package : "";
     for (const msg of file.messageType ?? []) visitDescriptorMessage(msg, pkg, file.name, state);
     for (const enumType of file.enumType ?? []) {
@@ -168,6 +174,7 @@ export function extractRustdocPublicApi(rustdocJson) {
       crateName,
       name: exportedName,
       kind,
+      originalName: item.name,
       file: item.span?.filename ?? null,
       line: item.span?.begin?.[0] ?? null,
       reexport: isReexport,
@@ -175,80 +182,60 @@ export function extractRustdocPublicApi(rustdocJson) {
     });
   };
 
-  for (const [id, item] of Object.entries(rustdocJson.index)) {
-    if (!isPlainObject(item) || item.visibility !== "public" || !isPlainObject(item.inner)) continue;
-    const useItem = item.inner.use ?? item.inner.import;
-    if (isPlainObject(useItem) && useItem.id !== undefined && useItem.id !== null) {
-      const target = rustdocJson.index[String(useItem.id)];
-      if (target !== undefined) {
-        const aliasName = typeof useItem.name === "string" && useItem.name.length > 0 ? useItem.name : target.name;
-        pushItem(String(useItem.id), target, aliasName, true);
-      }
-      continue;
-    }
-    pushItem(id, item, item.name, false);
-  }
+  visitRustExports(rustdocJson, rootItem, crateName, symbols, pushItem);
   return { crateName, symbols };
 }
 
-function collectTsExportEntrypoints(packageJson) {
-  const entrypoints = new Set();
-  if (typeof packageJson.types === "string") entrypoints.add(packageJson.types);
-  if (typeof packageJson.typings === "string") entrypoints.add(packageJson.typings);
-  const walk = (node) => {
-    if (typeof node === "string") {
-      if (node.endsWith(".d.ts") || node.endsWith(".ts")) entrypoints.add(node);
-      return;
-    }
-    if (!isPlainObject(node)) return;
-    if (typeof node.types === "string") entrypoints.add(node.types);
-    for (const value of Object.values(node)) walk(value);
-  };
-  if (packageJson.exports !== undefined) walk(packageJson.exports);
-  return [...entrypoints].sort();
+function visitRustBinding({ binding, rustdocJson, item, symbols, invalid, work }) {
+  if (binding.id == null) invalid();
+  const target = rustdocJson.index[String(binding.id)];
+  if (target) {
+    work.push({ id: binding.id, exported: true, alias: binding.is_glob ? undefined : binding.name });
+  } else {
+    const path = rustdocJson.paths?.[String(binding.id)];
+    if (!path || binding.is_glob || !binding.name) invalid();
+    symbols.push({ name: binding.name, kind: path.kind, reexport: true, file: item.span?.filename ?? null });
+  }
 }
 
-// Extract resolved public TypeScript package exports from comment-scrubbed `.d.ts` / `.ts`
-// entrypoints declared in package.json, including multiline re-export blocks.
-export function extractTypeScriptPublishedApi({ packageJson, readText, packageDir = "." }) {
-  if (!isPlainObject(packageJson)) {
-    throw new PolicyError(
-      POLICY_ERROR_CODES.INVALID_COMPILER_INVENTORY,
-      "TypeScript packageJson must be an object",
-    );
-  }
-  const entrypoints = collectTsExportEntrypoints(packageJson);
-  const symbols = [];
-  const declPattern =
-    /^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(interface|type|class|enum|function|const)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/gmu;
-  const reexportPattern = /\bexport\s+(?:type\s+)?\{([^}]+)\}\s+from\s+["']([^"']+)["']/gu;
-
-  for (const entry of entrypoints) {
-    const resolved = posix.normalize(posix.join(packageDir, entry));
-    let raw;
-    try {
-      raw = readText(resolved);
-    } catch {
-      continue;
-    }
-    const content = scrubJavaScriptCommentsAndStrings(raw, { preserveStrings: true });
-    const lineOf = (offset) => content.slice(0, offset).split("\n").length;
-    for (const match of content.matchAll(declPattern)) {
-      symbols.push({ name: match[2], kind: match[1], file: resolved, line: lineOf(match.index), reexport: false });
-    }
-    for (const match of content.matchAll(reexportPattern)) {
-      const line = lineOf(match.index);
-      for (const rawItem of match[1].split(",")) {
-        const trimmed = rawItem.trim();
-        if (!trimmed) continue;
-        const parts = trimmed.split(/\s+as\s+/u);
-        const exportedName = (parts[1] ?? parts[0]).replace(/^type\s+/u, "").trim();
-        symbols.push({ name: exportedName, kind: "reexport", file: resolved, line, reexport: true, from: match[2] });
+function visitRustExports(rustdocJson, rootItem, crateName, symbols, pushItem) {
+  // Rustdoc indexes public declarations in private modules as well as
+  // dependency items. Visibility alone does not imply crate reachability.
+  const visited = new Set();
+  const invalid = () => {
+    throw new PolicyError(POLICY_ERROR_CODES.INVALID_COMPILER_INVENTORY, "invalid or unresolved rustdoc export graph");
+  };
+  if (!Array.isArray(rootItem?.inner?.module?.items) || !crateName) invalid();
+  const work = [{ id: rustdocJson.root, exported: true }];
+  while (work.length) {
+    const { id, exported, alias } = work.pop();
+    const item = rustdocJson.index[String(id)];
+    if (!isPlainObject(item?.inner)) invalid();
+    if (!exported && item.visibility !== "public") continue;
+    const key = String(id) + ":" + (alias ?? "");
+    if (visited.has(key)) continue;
+    visited.add(key);
+    const binding = item.inner.use ?? item.inner.import;
+    if (binding) {
+      visitRustBinding({ binding, rustdocJson, item, symbols, invalid, work });
+    } else if (item.inner.module) {
+      if (!Array.isArray(item.inner.module.items)) invalid();
+      for (const child of item.inner.module.items) work.push({ id: child, exported: false });
+    } else {
+      if (RUST_PUBLIC_KINDS.has(Object.keys(item.inner)[0]) && !item.name) invalid();
+      pushItem(id, item, alias || item.name, exported);
+      for (const implId of item.inner.struct?.impls ?? item.inner.enum?.impls ?? []) {
+        const impl = rustdocJson.index[String(implId)]?.inner?.impl;
+        if (impl && !impl.trait) {
+          if (!Array.isArray(impl.items)) invalid();
+          for (const method of impl.items) work.push({ id: method, exported: false });
+        }
       }
     }
   }
-  return { packageName: packageJson.name ?? null, entrypoints, symbols };
 }
+
+export { extractTypeScriptPublishedApi } from "./typescript-api.mjs";
 
 export function extractSwiftSymbolGraphApi(symbolGraphJson) {
   if (!isPlainObject(symbolGraphJson) || !Array.isArray(symbolGraphJson.symbols)) {
@@ -279,7 +266,7 @@ export function extractKotlinApiInventory(apiText, filePath = null) {
   for (const [idx, rawLine] of apiText.split(/\r?\n/u).entries()) {
     const line = rawLine.trim();
     if (!line || line.startsWith("//")) continue;
-    const classMatch = /^public\s+(?:final\s+|abstract\s+|sealed\s+|open\s+|data\s+|value\s+)?(class|interface|object|enum\s+class)\s+([^\s{:]+)/u.exec(line);
+    const classMatch = /^public\s+(?:(?:final|abstract|sealed|open|data|value|annotation|static)\s+)*(class|interface|object|enum\s+class)\s+([^\s{:]+)/u.exec(line);
     if (classMatch !== null) {
       currentClass = classMatch[2].replaceAll("/", ".");
       symbols.push({
@@ -295,7 +282,7 @@ export function extractKotlinApiInventory(apiText, filePath = null) {
       currentClass = null;
       continue;
     }
-    const memberMatch = /^public\s+(?:static\s+|final\s+|abstract\s+)?(?:fun|val|var)\s+([A-Za-z_][A-Za-z0-9_]*)\b/u.exec(line);
+    const memberMatch = /^public\s+(?:(?:static|final|abstract|synthetic|suspend|open|bridge)\s+)*(?:fun|val|var|field)\s+([^\s(]+)/u.exec(line);
     if (memberMatch !== null && currentClass !== null) {
       symbols.push({
         name: memberMatch[1],
@@ -304,6 +291,8 @@ export function extractKotlinApiInventory(apiText, filePath = null) {
         file: filePath,
         line: idx + 1,
       });
+    } else if (/^(?:public|protected)\s/u.test(line)) {
+      throw new PolicyError(POLICY_ERROR_CODES.INVALID_COMPILER_INVENTORY, "unsupported Kotlin API declaration");
     }
   }
   return { symbols };
@@ -326,15 +315,24 @@ export function verifySemanticContracts({
     diagnostics.push(entry);
     collector?.add(entry);
   };
+  const inventories = [...rustApis, ...typescriptApis, ...swiftApis, ...kotlinApis];
+  if (inventories.length === 0 || inventories.some(api => !Array.isArray(api?.symbols) || !api.symbols.length)) {
+    report("EVIDENCE-002", { classification: "insufficient-verification-evidence",
+      message: "semantic verification requires non-empty compiler inventories" });
+  }
   const protoShortNames = new Map();
   for (const msg of protoContract.messages.values()) protoShortNames.set(normalizeSymbolKey(msg.name), msg.file);
   for (const en of protoContract.enums.values()) protoShortNames.set(normalizeSymbolKey(en.name), en.file);
 
   const checkSymbol = (lang, sym) => {
-    if (!sym.name) return;
-    if (sym.file !== null && generatedFiles.has(sym.file)) return;
-    if (sym.reexport === true && typeof sym.from === "string" && /(?:^|\/)(?:gen|generated)\//u.test(sym.from)) return;
-    if (approvedPrimitives.has(sym.name) || approvedPlatformSymbols.has(sym.name)) return;
+    if (!sym.name) {
+      throw new PolicyError(POLICY_ERROR_CODES.INVALID_COMPILER_INVENTORY, "missing public symbol identity");
+    }
+    if (sym.file && generatedFiles.has(sym.file) && (!sym.originalName || sym.originalName === sym.name)) return;
+    // A short name may occur in several packages or languages. Native
+    // approvals belong only to the verified definition, never an alias.
+    if (lang === "Rust" && sym.kind === "struct" && sym.name === sym.originalName &&
+        approvedPrimitives.has(sym.file + "#" + sym.name)) return;
     const key = normalizeSymbolKey(sym.name);
     const matchingProto = protoShortNames.get(key) ??
       protoShortNames.get(key.replace(/(?:dto|model|wire|record|data)$/u, ""));
@@ -366,7 +364,8 @@ export function verifySemanticContracts({
         return;
       }
     }
-    if (!sym.reexport) {
+    if (sym.file && approvedPlatformSymbols.has([lang, sym.file, sym.kind, sym.name].join("#"))) return;
+    {
       report("CONTRACT-002", {
         file: sym.file,
         line: sym.line,

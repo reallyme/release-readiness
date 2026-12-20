@@ -3,15 +3,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createHash } from "node:crypto";
-import { cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import { isSafeRepoPath, verifyIsolatedRegeneration } from "./isolated-regeneration.mjs";
+
+export { verifyIsolatedRegeneration };
 import { scrubCommentsForAssertion } from "./core-scrub.mjs";
-import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
 
 const SHA256_HEX = /^[0-9a-f]{64}$/u;
-const SAFE_PATH = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[^\0]+$/u;
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_.:/-]*$/u;
 const ALLOWED_TOP_KEYS = Object.freeze(new Set([
   "schema", "schemaDescriptorDigest", "schemas", "generators", "artifacts", "nativePrimitiveMappings",
@@ -22,7 +19,6 @@ export const PROVENANCE_MANIFEST_SCHEMA = 1;
 const sha256Buffer = (buffer) => createHash("sha256").update(buffer).digest("hex");
 const sha256String = (text) => createHash("sha256").update(text, "utf8").digest("hex");
 const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-const isSafeRepoPath = (value) => typeof value === "string" && value.length > 0 && SAFE_PATH.test(value);
 
 export function computeSchemaDescriptorDigest({ schemas, readBytes, descriptorBytes = null }) {
   if (descriptorBytes !== null && descriptorBytes !== undefined) {
@@ -61,6 +57,7 @@ function validateManifestGenerators(generators, errors) {
     errors.push("provenance manifest requires a non-empty generators array");
     return;
   }
+  const seen = new Set();
   for (const [index, gen] of generators.entries()) {
     const valid = isPlainObject(gen) && typeof gen.id === "string" && IDENTIFIER.test(gen.id) &&
       typeof gen.version === "string" && gen.version.length > 0 &&
@@ -69,6 +66,8 @@ function validateManifestGenerators(generators, errors) {
       errors.push(`provenance generators[${index}] requires id, version, configPath, and configDigest`);
       continue;
     }
+    if (seen.has(gen.id)) errors.push("duplicate generator identity");
+    seen.add(gen.id);
     if (gen.executableDigest !== undefined &&
         (typeof gen.executableDigest !== "string" || !SHA256_HEX.test(gen.executableDigest))) {
       errors.push(`provenance generators[${index}].executableDigest must be a SHA-256 hex digest`);
@@ -175,125 +174,6 @@ export function generateProvenanceManifest({
   };
 }
 
-function collectDirectoryFiles(rootDir, currentDir = rootDir, result = new Map()) {
-  for (const entry of readdirSync(currentDir).sort()) {
-    const abs = resolve(currentDir, entry);
-    const stat = lstatSync(abs);
-    if (stat.isSymbolicLink()) {
-      throw new PolicyError(
-        POLICY_ERROR_CODES.ISOLATED_REGENERATION_UNSAFE,
-        `isolated regeneration produced a symlink at ${relative(rootDir, abs)}`,
-      );
-    }
-    if (stat.isDirectory()) collectDirectoryFiles(rootDir, abs, result);
-    else if (stat.isFile()) result.set(relative(rootDir, abs).replaceAll("\\", "/"), sha256Buffer(readFileSync(abs)));
-  }
-  return result;
-}
-
-function stageIsolatedInputs(root, scratch, inputPaths, failures) {
-  for (const relPath of inputPaths) {
-    if (!isSafeRepoPath(relPath)) {
-      failures.push(`unsafe input path for isolated regeneration: ${relPath}`);
-      continue;
-    }
-    const src = resolve(root, relPath);
-    if (lstatSync(src).isSymbolicLink()) {
-      failures.push(`isolated regeneration input must not be a symlink: ${relPath}`);
-      continue;
-    }
-    const dst = resolve(scratch, relPath);
-    mkdirSync(dirname(dst), { recursive: true });
-    cpSync(src, dst, { recursive: false, dereference: false });
-  }
-}
-
-function runIsolatedCommands(scratch, commands, env, failures) {
-  if (!Array.isArray(commands) || commands.length === 0) {
-    failures.push("isolated regeneration requires at least one command tuple");
-    return false;
-  }
-  for (const tuple of commands) {
-    if (!Array.isArray(tuple) || tuple.length < 2 || tuple.length > 3 ||
-        typeof tuple[0] !== "string" || !Array.isArray(tuple[1])) {
-      failures.push("isolated regeneration command must be [command, args, options?]");
-      return false;
-    }
-    const [command, args, options = {}] = tuple;
-    const cwd = options.cwd !== undefined ? resolve(scratch, options.cwd) : scratch;
-    const relCwd = relative(scratch, cwd);
-    if (relCwd.startsWith("..") || isAbsolute(relCwd)) {
-      failures.push(`isolated regeneration command cwd escapes sandbox: ${options.cwd}`);
-      return false;
-    }
-    const result = spawnSync(command, args, {
-      cwd,
-      encoding: "utf8",
-      env: { ...env, ...(options.env ?? {}), REALLYME_PROVENANCE_ISOLATED: "1" },
-      timeout: options.timeoutMs ?? 120_000,
-    });
-    if (result.error || result.status !== 0) {
-      failures.push(
-        `isolated regeneration command failed: ${[command, ...args].join(" ")} (${result.error?.message ?? `exit ${result.status}`})`,
-      );
-      return false;
-    }
-  }
-  return true;
-}
-
-export function verifyIsolatedRegeneration({
-  root,
-  inputPaths,
-  outputDirectories,
-  commands,
-  expectedArtifacts,
-  env = process.env,
-}) {
-  const failures = [];
-  if (!Array.isArray(outputDirectories) || outputDirectories.length === 0 ||
-      outputDirectories.some((dir) => !isSafeRepoPath(dir))) {
-    return ["isolated regeneration requires non-empty repository-relative outputDirectories"];
-  }
-  const scratch = mkdtempSync(join(tmpdir(), "reallyme-provenance-"));
-  try {
-    stageIsolatedInputs(root, scratch, inputPaths, failures);
-    if (failures.length > 0 || !runIsolatedCommands(scratch, commands, env, failures)) return failures;
-    const produced = new Map();
-    for (const outputDir of outputDirectories) {
-      const absOut = resolve(scratch, outputDir);
-      let stat;
-      try {
-        stat = lstatSync(absOut);
-      } catch {
-        failures.push(`isolated regeneration did not create output directory ${outputDir}`);
-        continue;
-      }
-      if (!stat.isDirectory()) {
-        failures.push(`isolated regeneration output ${outputDir} is not a directory`);
-        continue;
-      }
-      for (const [rel, digest] of collectDirectoryFiles(absOut)) {
-        produced.set(posix.join(outputDir, rel), digest);
-      }
-    }
-    const expectedMap = new Map(expectedArtifacts.map((entry) => [entry.path, entry.sha256]));
-    for (const [path, expectedDigest] of expectedMap) {
-      const actualDigest = produced.get(path);
-      if (actualDigest === undefined) failures.push(`isolated regeneration omitted tracked artifact ${path}`);
-      else if (actualDigest !== expectedDigest) failures.push(`isolated regeneration produced different bytes for ${path}`);
-    }
-    for (const path of produced.keys()) {
-      if (!expectedMap.has(path)) failures.push(`isolated regeneration produced untracked artifact ${path}`);
-    }
-  } catch (error) {
-    failures.push(error instanceof PolicyError ? error.message : "isolated regeneration failed unexpectedly");
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
-  return failures;
-}
-
 function verifyManifestSchemaEntries(manifest, { trackedFiles, readBytes, descriptorBytes, requireAllTrackedSchemas, report }) {
   const trackedSchemas = [...trackedFiles].filter((path) => path.endsWith(".proto")).sort();
   const manifestSchemas = manifest.schemas.map((entry) => entry.path).sort();
@@ -351,6 +231,34 @@ function verifyManifestArtifactsEntries(manifest, { trackedFiles, readText, read
   return verifiedArtifacts;
 }
 
+function verifyGenerators(manifest, { isolatedRegeneration, expectedGenerators, readBytes, trackedFiles, report }) {
+  if (isolatedRegeneration !== null || expectedGenerators !== null) {
+    if (!(expectedGenerators instanceof Map) || expectedGenerators.size !== manifest.generators.length) {
+      report("PROVENANCE-003", "regeneration requires an independent pin for every generator");
+    }
+  }
+  for (const gen of manifest.generators) {
+    if (!trackedFiles.has(gen.configPath)) {
+      report("PROVENANCE-003", `provenance generator config ${gen.configPath} is not tracked`, { file: gen.configPath });
+      continue;
+    }
+    if (sha256Buffer(readBytes(gen.configPath)) !== gen.configDigest) {
+      report("PROVENANCE-003", `provenance generator config digest mismatch for ${gen.configPath}`, { file: gen.configPath });
+    }
+    const expected = expectedGenerators instanceof Map ? expectedGenerators.get(gen.id) : undefined;
+    if (expectedGenerators !== null && (!expected || typeof expected.version !== "string" ||
+        !SHA256_HEX.test(expected.executableDigest ?? ""))) {
+      report("PROVENANCE-003", "generator identity, version and executable digest must be pinned independently");
+    }
+    if (expected?.version !== undefined && expected.version !== gen.version) {
+      report("PROVENANCE-003", `generator ${gen.id} version ${gen.version} does not match expected ${expected.version}`);
+    }
+    if (expected?.executableDigest !== undefined && expected.executableDigest !== gen.executableDigest) {
+      report("PROVENANCE-003", `generator ${gen.id} executableDigest does not match pinned binary digest`);
+    }
+  }
+}
+
 export function verifyProvenanceManifest({
   manifestPath = "gen/provenance.json",
   trackedFiles,
@@ -388,22 +296,7 @@ export function verifyProvenanceManifest({
   const manifestSchemas = verifyManifestSchemaEntries(manifest, {
     trackedFiles, readBytes, descriptorBytes, requireAllTrackedSchemas, report,
   });
-  for (const gen of manifest.generators) {
-    if (!trackedFiles.has(gen.configPath)) {
-      report("PROVENANCE-003", `provenance generator config ${gen.configPath} is not tracked`, { file: gen.configPath });
-      continue;
-    }
-    if (sha256Buffer(readBytes(gen.configPath)) !== gen.configDigest) {
-      report("PROVENANCE-003", `provenance generator config digest mismatch for ${gen.configPath}`, { file: gen.configPath });
-    }
-    const expected = expectedGenerators instanceof Map ? expectedGenerators.get(gen.id) : undefined;
-    if (expected?.version !== undefined && expected.version !== gen.version) {
-      report("PROVENANCE-003", `generator ${gen.id} version ${gen.version} does not match expected ${expected.version}`);
-    }
-    if (expected?.executableDigest !== undefined && expected.executableDigest !== gen.executableDigest) {
-      report("PROVENANCE-003", `generator ${gen.id} executableDigest does not match pinned binary digest`);
-    }
-  }
+  verifyGenerators(manifest, { isolatedRegeneration, expectedGenerators, readBytes, trackedFiles, report });
   const verifiedArtifacts = verifyManifestArtifactsEntries(manifest, { trackedFiles, readText, readBytes, report });
   if (isolatedRegeneration !== null && diagnostics.length === 0) {
     if (typeof root !== "string" || root.length === 0) {
@@ -415,7 +308,7 @@ export function verifyProvenanceManifest({
         ...(isolatedRegeneration.extraInputs ?? []),
       ])];
       for (const msg of verifyIsolatedRegeneration({
-        root, inputPaths,
+        root, inputPaths, trackedFiles, expectedGenerators,
         outputDirectories: isolatedRegeneration.outputDirectories,
         commands: isolatedRegeneration.commands,
         expectedArtifacts: manifest.artifacts,
@@ -426,5 +319,21 @@ export function verifyProvenanceManifest({
     }
   }
   if (diagnostics.length > 0) return { verifiedArtifacts: new Set(), manifest, diagnostics };
-  return { verifiedArtifacts, manifest, diagnostics, manifestDigest: sha256String(JSON.stringify(manifest)) };
+  const manifestDigest = sha256String(JSON.stringify(manifest));
+  // Hash agreement is useful for drift detection but cannot establish origin.
+  // Keep the receipt private so a caller cannot edit the set of covered files.
+  const result = { verifiedArtifacts: new Set(), manifest, diagnostics, manifestDigest };
+  if (isolatedRegeneration !== null) {
+    result.verifiedArtifacts = new Set(verifiedArtifacts);
+    receipts.set(result, { manifestDigest, verifiedArtifacts });
+  }
+  return result;
+}
+
+// Bind a successful clean rebuild to the manifest and bytes read by the source gate.
+const receipts = new WeakMap();
+export function regeneratedPaths(evidence, current) {
+  const proof = receipts.get(evidence);
+  if (!proof || proof.manifestDigest !== current.manifestDigest || current.diagnostics.length !== 0) return new Set();
+  return new Set(proof.verifiedArtifacts);
 }

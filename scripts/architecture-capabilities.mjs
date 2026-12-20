@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { posix } from "node:path";
+import { extractTypeScriptPublishedApi } from "./typescript-api.mjs";
 import {
   escapeRegExpLiteral,
   scrubCommentsForAssertion,
@@ -54,7 +55,7 @@ function verifyGuardedStorageCapability(entry, { trackedFiles, readText }) {
   if (!/\bZeroizeOnDrop\b|\bZeroizing\b|\bzeroize\s*\(|\bclearOwned\b|\.fill\(\s*0\s*\)/u.test(source)) {
     issues.push(`${entry.path} guarded storage ${entry.typeName} lacks unconditional zeroization`);
   }
-  if (entry.forbidRawSerialize === true) {
+  if (entry.forbidRawSerialize === true || entry.requireDenySerializeImpl === true) {
     if (/#\[derive\([^)]*\bSerialize\b[^)]*\)\]/u.test(source)) {
       issues.push(`${entry.path} guarded storage ${entry.typeName} must not derive Serialize`);
     }
@@ -86,6 +87,9 @@ function verifyCanonicalSerializationCapability(entry, { trackedFiles, readText 
   }
   const source = scrubExecutableSource(entry.path, readText(entry.path));
   const requireLimits = entry.requiredLimits ?? ["inputBytes", "nestingDepth", "duplicateKeys"];
+  if (!Array.isArray(requireLimits) || !["inputBytes", "nestingDepth", "duplicateKeys"].every(limit => requireLimits.includes(limit))) {
+    return ["canonical serialization requires input, nesting, and duplicate-key checks"];
+  }
   if (requireLimits.includes("inputBytes") &&
       !/\b(?:len\(\)\s*>|max_bytes|MAX_[A-Z0-9_]*BYTES|budget\.input|byteLength\s*>)/u.test(source)) {
     issues.push(`${entry.path} canonical serialization boundary lacks explicit input-size bound check`);
@@ -133,9 +137,13 @@ function verifySchemaDerivedOperationCapability(entry, { trackedFiles, readText 
   if (!new RegExp(`\\b(?:fn|function|func|fun|const)\\s+${escapeRegExpLiteral(entry.entrypoint)}\\b`, "u").test(source)) {
     issues.push(`${entry.path} does not define schema-derived entrypoint ${entry.entrypoint}`);
   }
-  const bindsReq = new RegExp(`\\b${escapeRegExpLiteral(entry.requestMessage)}\\b`, "u").test(source);
-  const bindsRes = new RegExp(`\\b${escapeRegExpLiteral(entry.responseMessage)}\\b`, "u").test(source);
-  if (!bindsReq && !bindsRes) {
+  const signature = new RegExp(
+    "\\b(?:fn|func|fun|function)\\s+" + escapeRegExpLiteral(entry.entrypoint) +
+    "\\s*\\(([^(){};]*)\\)\\s*(?:->|:)\\s*([^{};]+)\\{", "u",
+  ).exec(source);
+  const bindsReq = new RegExp("\\b" + escapeRegExpLiteral(entry.requestMessage) + "\\b", "u").test(signature?.[1] ?? "");
+  const bindsRes = new RegExp(`\\b${escapeRegExpLiteral(entry.responseMessage)}\\b`, "u").test(signature?.[2] ?? "");
+  if (!bindsReq || !bindsRes) {
     issues.push(`${entry.path} entrypoint ${entry.entrypoint} does not bind to ${entry.requestMessage}/${entry.responseMessage}`);
   }
   return issues;
@@ -146,44 +154,57 @@ function verifyPrivateAdapterBoundaryCapability(entry, { trackedFiles, readText 
   if (!isSafePath(entry.path) || !trackedFiles.has(entry.path)) {
     return [`private-adapter-boundary path ${String(entry.path)} is not a tracked file`];
   }
+  if (typeof entry.packageManifestPath !== "string" ||
+      posix.basename(entry.packageManifestPath) !== "package.json" ||
+      !Array.isArray(entry.publicEntrypoints) || entry.publicEntrypoints.length === 0) {
+    return ["private-adapter-boundary requires a package manifest and public entrypoints"];
+  }
   if (!Array.isArray(entry.exports) || entry.exports.length === 0 ||
       entry.exports.some((name) => typeof name !== "string" || name.length === 0)) {
     return ["private-adapter-boundary requires a non-empty exports list"];
   }
-  const baseName = posix.basename(entry.path, posix.extname(entry.path));
-  if (typeof entry.packageManifestPath === "string") {
-    if (!isSafePath(entry.packageManifestPath) || !trackedFiles.has(entry.packageManifestPath)) {
-      return [`private-adapter-boundary manifest ${entry.packageManifestPath} is not tracked`];
+  const manifest = entry.packageManifestPath;
+  if (!trackedFiles.has(manifest) || !isSafePath(manifest)) return ["missing private adapter manifest"];
+  const dir = posix.dirname(manifest);
+  const local = posix.relative(dir, entry.path);
+  if (local.startsWith("../") || !local.startsWith("src/")) return ["adapter must belong to the declared package"];
+  try {
+    const pkg = JSON.parse(readText(manifest));
+    const roots = publicAdapterRoots(pkg, dir);
+    if (!roots || roots.has(entry.path) || roots.size !== entry.publicEntrypoints.length ||
+        entry.publicEntrypoints.some(path => !roots.has(path) || !trackedFiles.has(path))) {
+      return ["private adapter requires complete, closed public entrypoints"];
     }
-    if (entry.packageManifestPath.endsWith("package.json")) {
-      let pkg;
-      try {
-        pkg = JSON.parse(readText(entry.packageManifestPath));
-      } catch {
-        return [`${entry.packageManifestPath} is not valid JSON`];
-      }
-      if (!isPlainObject(pkg.exports) && pkg.private !== true) {
-        issues.push(`${entry.packageManifestPath} must declare a closed exports map or private: true`);
-      }
-      const serializedExports = JSON.stringify(pkg.exports ?? {});
-      if (serializedExports.includes(`/${baseName}`) || serializedExports.includes(`"./${baseName}"`)) {
-        issues.push(`${entry.packageManifestPath} exposes private adapter ${entry.path} in package exports`);
-      }
+    const api = extractTypeScriptPublishedApi({
+      packageDir: dir, trackedFiles, readText,
+      packageJson: { exports: [...roots].map(path => "./" + posix.relative(dir, path)) },
+    });
+    if (api.symbols.some(sym => sym.file === entry.path || entry.exports.includes(sym.name))) {
+      issues.push("published entrypoint exposes private adapter");
     }
-  }
-  const escapedBase = escapeRegExpLiteral(baseName);
-  for (const publicFile of Array.isArray(entry.publicEntrypoints) ? entry.publicEntrypoints : []) {
-    if (!isSafePath(publicFile) || !trackedFiles.has(publicFile)) {
-      issues.push(`private-adapter-boundary publicEntrypoint ${publicFile} is not tracked`);
-      continue;
-    }
-    const text = scrubCommentsForAssertion(publicFile, readText(publicFile));
-    if (new RegExp(`\\bexport\\b[^;\\n]*${escapedBase}\\b`, "u").test(text) ||
-        new RegExp(`\\bpub\\s+use\\b[^;\\n]*${escapedBase}\\b`, "u").test(text)) {
-      issues.push(`public entrypoint ${publicFile} re-exports private adapter ${entry.path}`);
-    }
+  } catch {
+    issues.push("could not resolve private adapter package exports");
   }
   return issues;
+}
+
+// Only the closed src/*.ts -> dist/* layout is unambiguous without a
+// build manifest. Wildcards, alternate roots and subpath aliases need
+// independent evidence of the emitted package surface.
+function publicAdapterRoots(pkg, dir) {
+  if (!isPlainObject(pkg?.exports) || !Object.hasOwn(pkg.exports, ".")) return null;
+  const alternative = ["main", "module", "browser", "bin", "types", "typings", "typesVersions", "publishConfig"];
+  if (alternative.some(key => Object.hasOwn(pkg, key))) return null;
+  const roots = new Set();
+  for (const [key, conditions] of Object.entries(pkg.exports)) {
+    if (key.includes("*") || !isPlainObject(conditions) || !Object.keys(conditions).length) return null;
+    for (const target of Object.values(conditions)) {
+      const match = typeof target === "string" && /^\.\/dist\/([\w-]+(?:\/[\w-]+)*)\.(?:d\.ts|js)$/u.exec(target);
+      if (!match) return null;
+      roots.add(posix.join(dir, "src", match[1] + ".ts"));
+    }
+  }
+  return roots;
 }
 
 function verifySemanticRoleCapability(entry, { trackedFiles, readText }) {
@@ -253,12 +274,12 @@ export function verifyArchitectureCapabilities({
     report(`architecture contract must be an object with schema: ${ARCHITECTURE_CONTRACT_SCHEMA}`);
     return { ok: false, verifiedCapabilities, diagnostics };
   }
-  if (!Array.isArray(contract.capabilities)) {
+  if (!Array.isArray(contract.capabilities) || contract.capabilities.length === 0) {
     report("architecture contract requires a capabilities array");
     return { ok: false, verifiedCapabilities, diagnostics };
   }
   for (const [index, entry] of contract.capabilities.entries()) {
-    const handler = isPlainObject(entry) ? CAPABILITY_HANDLERS[entry.kind] : undefined;
+    const handler = isPlainObject(entry) && typeof entry.kind === "string" && Object.hasOwn(CAPABILITY_HANDLERS, entry.kind) ? CAPABILITY_HANDLERS[entry.kind] : undefined;
     if (handler === undefined) {
       report(`capabilities[${index}] must declare a supported kind: ${SUPPORTED_CAPABILITY_KINDS.join(", ")}`);
       continue;
@@ -273,36 +294,13 @@ export function verifyArchitectureCapabilities({
   return { ok: diagnostics.length === 0, verifiedCapabilities, diagnostics };
 }
 
-function authorizeGuardedTokens(tokens, allowed) {
-  for (let i = 0; i < tokens.length; i++) {
-    if (["Serialize", "Serializer"].includes(tokens[i].value)) allowed.add(i);
-  }
-}
-
-function authorizeFramingTokens(tokens, allowed) {
-  for (let i = 0; i < tokens.length; i++) {
-    if (["serde_json", "Deserializer", "DeserializeSeed", "Deserialize"].includes(tokens[i].value)) {
-      allowed.add(i);
-    }
-  }
-}
-
-function authorizeOperationTokens(tokens, entrypoint, allowed) {
-  const fnKeywords = new Set(["fn", "function", "func", "fun", "const"]);
-  for (let i = 0; i < tokens.length; i++) {
-    if (!fnKeywords.has(tokens[i].value) || tokens[i + 1]?.value !== entrypoint) continue;
-    allowed.add(i);
-    if (i > 0 && ["pub", "export", "public"].includes(tokens[i - 1].value)) allowed.add(i - 1);
-  }
-}
-
 function authorizePrivateAdapterTokens(tokens, exportNames, allowed) {
   const allowedNames = new Set(exportNames);
   for (let i = 0; i < tokens.length; i++) {
     if (tokens[i].value !== "export") continue;
     const declKind = tokens[i + 1]?.value;
     const declName = tokens[i + 2]?.value;
-    if (["const", "function", "type", "interface"].includes(declKind) && allowedNames.has(declName)) {
+    if (["const", "function"].includes(declKind) && allowedNames.has(declName)) {
       allowed.add(i);
     }
   }
@@ -313,15 +311,9 @@ function authorizePrivateAdapterTokens(tokens, exportNames, allowed) {
 export function authorizeCapabilityTokens(path, tokens, language, capabilities) {
   const allowed = new Set();
   if (!capabilities) return allowed;
-  const guarded = capabilities.guardedStorage.get(path);
-  if (guarded && language === "rs" && guarded.requireDenySerializeImpl === true) {
-    authorizeGuardedTokens(tokens, allowed);
-  }
-  if (capabilities.canonicalSerialization.has(path) && language === "rs") {
-    authorizeFramingTokens(tokens, allowed);
-  }
-  const derivedOp = capabilities.schemaDerivedOperations.get(path);
-  if (derivedOp) authorizeOperationTokens(tokens, derivedOp.entrypoint, allowed);
+  // Storage, framing, and operation checks are additional obligations. A
+  // matching name or call cannot establish the origin of a public API or
+  // authorize serialization elsewhere in the module.
   const privateAdapter = capabilities.privateAdapters.get(path);
   if (privateAdapter && /^[cm]?[jt]sx?$/u.test(language)) {
     authorizePrivateAdapterTokens(tokens, privateAdapter.exports, allowed);

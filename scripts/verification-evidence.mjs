@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { scrubCommentsForAssertion } from "./core-scrub.mjs";
+import { hasRequiredRunStep } from "./core-workflow-steps.mjs";
+import { scrubRustCommentsAndStrings, scrubJavaScriptCommentsAndStrings, scrubCommentsForAssertion } from "./core-scrub.mjs";
 
 // Risk-based correctness verification profiles.
 // Enforces evidence of specific correctness and security properties
@@ -45,6 +46,12 @@ function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function evidenceSource(path, text) {
+  if (path.endsWith(".rs")) return scrubRustCommentsAndStrings(text);
+  if (/\.[cm]?[jt]sx?$/u.test(path)) return scrubJavaScriptCommentsAndStrings(text);
+  return scrubCommentsForAssertion(path, text);
+}
+
 function verifyEvidenceArtifact(componentName, evidence, { trackedFiles, readText, add }) {
   const { kind, paths = [], workflow = null, step = null, run = null } = evidence;
   if (!Array.isArray(paths) || paths.length === 0) {
@@ -70,7 +77,7 @@ function verifyEvidenceArtifact(componentName, evidence, { trackedFiles, readTex
       continue;
     }
     const content = readText(artifactPath);
-    const executable = scrubCommentsForAssertion(artifactPath, content);
+    const executable = evidenceSource(artifactPath, content);
     if (executable.trim().length === 0) {
       add({
         rule: "EVIDENCE-002",
@@ -81,7 +88,7 @@ function verifyEvidenceArtifact(componentName, evidence, { trackedFiles, readTex
       });
       continue;
     }
-    if (marker === undefined || marker.test(executable)) {
+    if (marker?.test(executable) && !(kind === "fuzzing" && /fuzz_target!\s*\(\s*\|[^|]*\|\s*\{\s*\}/u.test(executable))) {
       matchedSubstantive = true;
     }
   }
@@ -94,46 +101,20 @@ function verifyEvidenceArtifact(componentName, evidence, { trackedFiles, readTex
       message: `component ${componentName} evidence "${kind}" artifacts lack substantive ${kind} verification markers`,
     });
   }
-  if (workflow !== null) {
-    if (typeof workflow !== "string" || !trackedFiles.has(workflow)) {
-      add({
-        rule: "EVIDENCE-002",
-        file: typeof workflow === "string" ? workflow : null,
-        symbol: componentName,
-        classification: "insufficient-verification-evidence",
-        message: `component ${componentName} evidence "${kind}" workflow ${String(workflow)} is not tracked`,
-      });
-    } else {
-      const wfText = scrubCommentsForAssertion(workflow, readText(workflow));
-      if (typeof step === "string" && !wfText.includes(step)) {
-        add({
-          rule: "EVIDENCE-002",
-          file: workflow,
-          symbol: componentName,
-          classification: "insufficient-verification-evidence",
-          message: `workflow ${workflow} is missing step "${step}" for ${componentName} (${kind})`,
-        });
-      }
-      if (typeof run === "string" && !wfText.includes(run)) {
-        add({
-          rule: "EVIDENCE-002",
-          file: workflow,
-          symbol: componentName,
-          classification: "insufficient-verification-evidence",
-          message: `workflow ${workflow} is missing command "${run}" for ${componentName} (${kind})`,
-        });
-      }
-      if (/^[ \t]*if:[ \t]*(?:false|\$\{\{\s*false\s*\}\})[ \t]*$/mu.test(wfText)) {
-        add({
-          rule: "EVIDENCE-002",
-          file: workflow,
-          symbol: componentName,
-          classification: "insufficient-verification-evidence",
-          message: `workflow ${workflow} contains an unconditional if: false bypass`,
-        });
-      }
-    }
+  if (workflow !== null && (!trackedFiles.has(workflow) || !step ||
+      !hasRequiredRunStep(workflow, readText(workflow), step, run))) {
+    add({
+      rule: "EVIDENCE-002", file: workflow, symbol: componentName,
+      classification: "insufficient-verification-evidence",
+      message: "evidence requires an unconditional workflow step executing the declared command",
+    });
   }
+}
+
+function mutationInvocation(tool, command) {
+  if (typeof command !== "string") return false;
+  return tool === "cargo-mutants" ? /^cargo mutants(?: |$)/u.test(command) :
+    /^(?:npx )?stryker run(?: |$)/u.test(command);
 }
 
 function verifyMutationTesting(componentName, mutationTesting, { trackedFiles, readText, add }) {
@@ -155,7 +136,7 @@ function verifyMutationTesting(componentName, mutationTesting, { trackedFiles, r
       message: `component ${componentName} mutationTesting tool must be cargo-mutants or stryker`,
     });
   }
-  if (typeof minimumKillRate !== "number" || minimumKillRate < 50 || minimumKillRate > 100) {
+  if (!Number.isFinite(minimumKillRate) || minimumKillRate < 50 || minimumKillRate > 100) {
     add({
       rule: "EVIDENCE-003",
       symbol: componentName,
@@ -180,7 +161,7 @@ function verifyMutationTesting(componentName, mutationTesting, { trackedFiles, r
       classification: "insufficient-verification-evidence",
       message: `component ${componentName} mutationTesting workflow ${String(workflow)} is not tracked`,
     });
-  } else if (typeof command === "string" && !scrubCommentsForAssertion(workflow, readText(workflow)).includes(command)) {
+  } else if (!mutationInvocation(tool, command) || !hasRequiredRunStep(workflow, readText(workflow), null, command, true)) {
     add({
       rule: "EVIDENCE-003",
       file: workflow,
@@ -234,7 +215,7 @@ export function verifyVerificationEvidencePolicy({
     }
     seenNames.add(component.name);
     const requiredKinds = VERIFICATION_PROFILES[component.profile];
-    if (requiredKinds === undefined) {
+    if (!Object.hasOwn(VERIFICATION_PROFILES, component.profile)) {
       add({
         rule: "EVIDENCE-001",
         symbol: component.name,

@@ -28,38 +28,31 @@ function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-// Find all elementary directed cycles in an adjacency map using deterministic DFS.
+// Report deterministic back edges without relying on the call stack. A
+// workspace may contain a long acyclic prefix before the offending edge.
 export function detectDependencyCycles(adjacency) {
   const visited = new Set();
-  const inStack = new Set();
+  const active = new Map();
   const stack = [];
   const cycles = [];
-  const seenSignatures = new Set();
-
-  const visit = (node) => {
+  const enter = node => {
     visited.add(node);
-    inStack.add(node);
-    stack.push(node);
-    const neighbors = [...(adjacency.get(node) ?? [])].sort();
-    for (const next of neighbors) {
-      if (!visited.has(next)) {
-        visit(next);
-      } else if (inStack.has(next)) {
-        const start = stack.indexOf(next);
-        const cycle = [...stack.slice(start), next];
-        const canonical = [...cycle.slice(0, -1)].sort().join("->");
-        if (!seenSignatures.has(canonical)) {
-          seenSignatures.add(canonical);
-          cycles.push(cycle);
-        }
+    active.set(node, stack.length);
+    stack.push({ node, neighbors: [...(adjacency.get(node) ?? [])].sort().values() });
+  };
+  for (const node of [...adjacency.keys()].sort()) {
+    if (visited.has(node)) continue;
+    enter(node);
+    while (stack.length) {
+      const { value, done } = stack.at(-1).neighbors.next();
+      if (done) {
+        active.delete(stack.pop().node);
+      } else if (active.has(value)) {
+        cycles.push([...stack.slice(active.get(value)).map(frame => frame.node), value]);
+      } else if (!visited.has(value)) {
+        enter(value);
       }
     }
-    stack.pop();
-    inStack.delete(node);
-  };
-
-  for (const node of [...adjacency.keys()].sort()) {
-    if (!visited.has(node)) visit(node);
   }
   return cycles;
 }
@@ -84,7 +77,7 @@ export function buildCargoDependencyGraph(metadata) {
     }
   }
   for (const pkg of metadata.packages) {
-    if (!isPlainObject(pkg) || typeof pkg.name !== "string" || !workspaceNames.has(pkg.name)) continue;
+    if (!isPlainObject(pkg) || typeof pkg.name !== "string" || (!workspaceNames.has(pkg.name) || (workspaceIds.size && !workspaceIds.has(pkg.id)))) continue;
     const allDeps = new Set();
     const internalDeps = new Set();
     for (const dep of pkg.dependencies ?? []) {
@@ -159,7 +152,10 @@ export function verifyArchitectureGraph({
   // 2. Layer direction enforcement.
   for (const [component, deps] of graph.workspaceDeps) {
     const sourceLayer = componentLayers[component];
-    if (sourceLayer === undefined) continue;
+    if (!Object.hasOwn(componentLayers, component)) {
+      report("ARCH-001", { symbol: component, message: "missing layer assignment for " + component });
+      continue;
+    }
     const allowedTargets = layerRules[sourceLayer];
     if (!Array.isArray(allowedTargets)) {
       report("ARCH-001", {
@@ -203,9 +199,19 @@ export function verifyArchitectureGraph({
     }
   }
 
+  checkExposure({ graph, maxPublicSymbolsByComponent, publicSymbolCounts, forwardingChecks, report });
+  return { ok: diagnostics.length === 0, diagnostics };
+}
+
+function checkExposure({ graph, maxPublicSymbolsByComponent, publicSymbolCounts, forwardingChecks, report }) {
   // 4. Public surface growth check.
   if (Number.isSafeInteger(maxPublicSymbolsByComponent) && maxPublicSymbolsByComponent > 0) {
-    for (const [component, count] of Object.entries(publicSymbolCounts)) {
+    for (const component of graph.workspaceDeps.keys()) {
+      const count = publicSymbolCounts[component];
+      if (!Number.isSafeInteger(count) || count < 0) {
+        report("ARCH-005", { symbol: component, message: "missing public symbol inventory for " + component });
+        continue;
+      }
       if (Number.isSafeInteger(count) && count > maxPublicSymbolsByComponent) {
         report("ARCH-005", {
           symbol: component,
@@ -227,5 +233,4 @@ export function verifyArchitectureGraph({
     }
   }
 
-  return { ok: diagnostics.length === 0, diagnostics };
 }

@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -112,7 +113,7 @@ test("semantic analysis ignores private RetryPolicy and catches public un-suffix
   const rustApi = extractRustdocPublicApi({
     root: 0,
     index: {
-      0: { name: "reallyme_ssi", visibility: "public", inner: { module: {} } },
+      0: { name: "reallyme_ssi", visibility: "public", inner: { module: { items: [1, 2] } } },
       1: {
         name: "RetryPolicy",
         visibility: "default",
@@ -142,7 +143,10 @@ test("semantic analysis ignores private RetryPolicy and catches public un-suffix
   // TypeScript, Swift, and Kotlin semantic extractors resolve public symbols accurately.
   const tsApi = extractTypeScriptPublishedApi({
     packageJson: { name: "@reallyme/ssi", exports: { ".": { types: "./dist/index.d.ts" } } },
-    readText: () => 'export interface VerificationContext { issuerDid: string; }\nexport { VerifyStatus } from "./gen/verify_pb.js";\n',
+    readText: path => new Map([
+      ["dist/gen/verify_pb.d.ts", "export declare enum VerifyStatus { OK }"],
+      ["dist/index.d.ts", 'export interface VerificationContext { issuerDid: string; }\nexport { VerifyStatus } from "./gen/verify_pb.js";\n'],
+    ]).get(path),
   });
   assert.equal(tsApi.symbols.length, 2);
 
@@ -167,6 +171,7 @@ test("semantic analysis ignores private RetryPolicy and catches public un-suffix
     swiftApis: [swiftApi],
     kotlinApis: [kotlinApi],
     approvedPlatformSymbols: new Set(["verify"]),
+    generatedFiles: new Set(["dist/gen/verify_pb.d.ts"]),
   });
   assert.equal(multiLang.ok, false);
   assert.equal(multiLang.diagnostics.filter((d) => d.rule === "CONTRACT-001").length, 3);
@@ -266,9 +271,13 @@ test("provenance manifest verifies digests, rejects tampering, and validates iso
     ["gen/rust/ping.rs", genContent],
   ]);
   const readBytes = (p) => Buffer.from(files.get(p), "utf8");
+  const executableDigest = createHash("sha256").update(readFileSync(process.execPath)).digest("hex");
+  const expectedGenerators = new Map([["protoc-gen-reallyme-buffa", {
+    executableDigest, executablePath: process.execPath, version: "0.1.4",
+  }]]);
   const manifest = generateProvenanceManifest({
     schemas: ["proto/ping.proto"],
-    generators: [{ id: "protoc-gen-reallyme-buffa", version: "0.1.4", configPath: "buf.gen.yaml" }],
+    generators: [{ id: "protoc-gen-reallyme-buffa", version: "0.1.4", executableDigest, configPath: "buf.gen.yaml" }],
     artifacts: [{ path: "gen/rust/ping.rs", publicSymbols: ["Ping"] }],
     readBytes,
   });
@@ -279,6 +288,7 @@ test("provenance manifest verifies digests, rejects tampering, and validates iso
     trackedFiles: new Set(files.keys()),
     readText: (p) => files.get(p),
     root,
+    expectedGenerators,
     isolatedRegeneration: {
       outputDirectories: ["gen/rust"],
       commands: [
@@ -301,7 +311,7 @@ test("provenance manifest verifies digests, rejects tampering, and validates iso
     trackedFiles: new Set(files.keys()),
     readText: (p) => files.get(p),
     fail: (msg) => errors.push(msg),
-    forbidLegacyRepoRecognizers: true,
+    provenanceEvidence: ok,
   });
   assert.deepEqual(errors, []);
 
@@ -320,6 +330,7 @@ test("provenance manifest verifies digests, rejects tampering, and validates iso
     trackedFiles: new Set(files.keys()),
     readText: (p) => files.get(p),
     root,
+    expectedGenerators,
     isolatedRegeneration: {
       outputDirectories: ["gen/rust"],
       commands: [
@@ -366,6 +377,7 @@ impl serde::Serialize for SecretKeyBox { fn serialize<S: serde::Serializer>(&sel
       "packages/ts/package.json",
       JSON.stringify({ name: "@reallyme/ssi", exports: { ".": { default: "./dist/index.js", types: "./dist/index.d.ts" } } }),
     ],
+    ["packages/ts/src/gen/ssi_pb.ts", "export declare function executeSsi(): void;"],
     ["packages/ts/src/index.ts", 'export { executeSsi } from "./gen/ssi_pb.js";\n'],
     ["packages/ts/src/encode_wire.ts", "export const encodeWire = () => new Uint8Array(0);\n"],
   ]);
@@ -480,7 +492,7 @@ test("adversarial checks reject comment spoofing, enforce scoped capability toke
   const reexportApi = extractRustdocPublicApi({
     root: 0,
     index: {
-      0: { name: "ssi", visibility: "public", inner: { module: {} } },
+      0: { name: "ssi", visibility: "public", inner: { module: { items: [1] } } },
       1: { name: "use_ctx", visibility: "public", inner: { use: { name: "VerificationContext", id: 2 } } },
       2: {
         name: "VerificationContext",
@@ -521,7 +533,6 @@ test("adversarial checks reject comment spoofing, enforce scoped capability toke
     trackedFiles: new Set(capFiles.keys()),
     readText: (p) => capFiles.get(p),
     fail: (msg) => okErrors.push(msg),
-    forbidLegacyRepoRecognizers: true,
   });
   assert.deepEqual(okErrors, []);
 
@@ -532,7 +543,24 @@ test("adversarial checks reject comment spoofing, enforce scoped capability toke
     trackedFiles: new Set(capFiles.keys()),
     readText: (p) => capFiles.get(p),
     fail: (msg) => sneakErrors.push(msg),
-    forbidLegacyRepoRecognizers: true,
   });
   assert.ok(sneakErrors.some((msg) => msg.includes("handwritten public API")));
+
+  // 4. TypeScript published API handles real ReallyMe WASM package manifests with paired types/default and .wasm assets.
+  const wasmPkgApi = extractTypeScriptPublishedApi({
+    packageJson: {
+      name: "@reallyme/codec",
+      main: "./dist/index.js",
+      types: "./dist/index.d.ts",
+      exports: {
+        ".": { types: "./dist/index.d.ts", default: "./dist/index.js" },
+        "./wasm/reallyme_codec_wasm_bg.wasm": { default: "./dist/wasm/reallyme_codec_wasm_bg.wasm" },
+      },
+    },
+    readText: (path) => new Map([
+      ["dist/index.d.ts", "export declare function decodeEnvelope(bytes: Uint8Array): Uint8Array;\n"],
+    ]).get(path),
+  });
+  assert.equal(wasmPkgApi.symbols.length, 1);
+  assert.equal(wasmPkgApi.symbols[0].name, "decodeEnvelope");
 });
