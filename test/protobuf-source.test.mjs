@@ -95,6 +95,18 @@ test("manual JSON APIs, aliases, literals and interpolations fail without leakin
   });
 });
 
+test("regular expressions preserve lexical scope and do not mask code in a division expression", () => {
+  const validation = `const valid = (input: string) => !/[<>'"\x60]|%(?![a-f0-9]{2})/iu.test(input);`;
+  check([["validate.ts", validation]]);
+  assert.throws(() => check([["validate.ts", validation + "\nexport const leaked = 1;"]]), /handwritten public API/u);
+  assert.throws(() => check([["validate.ts", "const result = value! / JSON.stringify(input) / scale;"]]), /handwritten JSON/u);
+});
+
+test("object members named type do not become declarations of nearby object literals", () => {
+  check([["adapter.ts", 'const request = { type: "transfer", body: { accountId: key, amount: units } };']]);
+  assert.throws(() => check([["adapter.ts", "type Copy = { accountId: string; amount: bigint };"]]), /contract field set/u);
+});
+
 test("neither directory names, comments nor undeclared generator banners exempt authored sources", () => {
   for (const [path, header] of [
     ["gen/fake.ts", banner],
@@ -466,4 +478,65 @@ test("Buffa wipe assertions do not index large messages as native declarations",
   verify(header + assertion + binding, "pub fn read() {}");
   assert.throws(() => verify(header + assertion + binding, "pub fn read(x: u8) {}"), /public API/u);
   assert.throws(() => verify(large + binding), /token limit/u);
+});
+
+test("a closed package proves internal exports against both source and emitted entrypoints", async () => {
+  const { assertProtobufSources } = await import("../scripts/protobuf-source.mjs");
+  const pkg = { type: "module", files: ["dist"],
+    exports: { ".": { types: "./dist/index.d.ts", import: "./dist/index.js" } } };
+  const files = new Map([
+    ["example.proto", 'syntax = "proto3"; message Request {}'],
+    ["packages/client/package.json", JSON.stringify(pkg)],
+    ["packages/client/src/index.ts", 'export { exposed } from "./helpers.js";'],
+    ["packages/client/src/helpers.ts", "export const internal = 1;\nexport function exposed(): number { return 2; }"],
+  ]);
+  const artifacts = new Map([
+    ["packages/client/dist/index.js", 'export { exposed } from "./helpers.js";'],
+    ["packages/client/dist/index.d.ts", 'export { exposed } from "./helpers.js";'],
+    ["packages/client/dist/helpers.js", "export const internal = 1;\nexport function exposed() { return 2; }"],
+    ["packages/client/dist/helpers.d.ts", "export declare const internal: number;\nexport declare function exposed(): number;"],
+  ]);
+  const diagnose = () => {
+    const found = [];
+    assertProtobufSources({
+      trackedFiles: new Set(files.keys()),
+      readText: file => files.get(file),
+      readPackageModule: file => artifacts.get(file),
+      fail: message => found.push(message),
+    });
+    return found.filter(message => message.includes("helpers.ts"));
+  };
+  assert.deepEqual(diagnose(), ['"packages/client/src/helpers.ts":2 violates protobuf-first policy: handwritten public API']);
+  files.set("packages/client/src/index.ts", 'export { internal as leaked } from "./helpers.js";');
+  assert.ok(diagnose().some(message => message.includes("helpers.ts\":1")));
+  files.set("packages/client/src/index.ts", 'export { exposed } from "./helpers.js";');
+  artifacts.set("packages/client/dist/index.js", 'export { internal } from "./helpers.js";');
+  assert.ok(diagnose().some(message => message.includes("helpers.ts\":1")));
+  artifacts.set("packages/client/dist/index.js", 'export * as namespace from "./helpers.js";');
+  assert.ok(diagnose().some(message => message.includes("helpers.ts\":1")));
+  artifacts.delete("packages/client/dist/index.js");
+  assert.ok(diagnose().some(message => message.includes("helpers.ts\":1")));
+});
+
+test("independent examples must belong to closed executable-only packages", () => {
+  const rust = '[package]\nname = "cli-example"\npublish = false\n';
+  const node = { private: true, type: "module", scripts: { test: "node --test run.test.mjs" } };
+  const bin = ["examples/cli/src/bin/run.rs", 'fn main() { let _ = serde_json::Value::Null; }'];
+  const script = ["examples/browser/src/keys.mjs", "export const exampleKey = () => 1;"];
+  check([["examples/cli/Cargo.toml", rust], bin]);
+  check([["examples/browser/package.json", JSON.stringify(node)], ["examples/browser/run.test.mjs", ""], script]);
+  for (const sources of [
+    [["examples/cli/Cargo.toml", rust.replace("false", "true")], bin],
+    [["examples/cli/Cargo.toml", rust + '[lib]\npath = "src/helper.rs"\n'], bin],
+    [["examples/cli/Cargo.toml", rust + '["lib"]\npath = "src/helper.rs"\n'], bin],
+    [["examples/cli/Cargo.toml", rust + '"build" = "src/helper.rs"\n'], bin],
+    [["examples/cli/Cargo.toml", rust + 'autobins = false\n'], bin],
+    [["examples/cli/Cargo.toml", rust], ["examples/cli/src/helper.rs", bin[1]]],
+    [["examples/cli/Cargo.toml", rust], ["examples/cli/src/lib.rs", "pub fn open() {}"], bin],
+    [["examples/browser/package.json", JSON.stringify(node)], script],
+    [["examples/browser/package.json", JSON.stringify(node)], ["examples/browser/run.test.mjs", ""],
+      ["examples/browser/src/client/package.json", '{"type":"module"}'], script],
+    [["examples/browser/package.json", JSON.stringify({ ...node, exports: "./src/keys.mjs" })],
+      ["examples/browser/run.test.mjs", ""], script],
+  ]) assert.throws(() => check(sources), /handwritten/u);
 });

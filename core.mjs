@@ -227,6 +227,7 @@ export function createReleaseReadinessContext(options) {
     assertReallyMeOperationBoundaryContract,
     assertGranularProviderBoundary,
   } = createProtobufPolicies({
+    readPackageModule,
     getGenerationEvidence: () => v10Policies.getGenerationEvidence(),
     root,
     fail,

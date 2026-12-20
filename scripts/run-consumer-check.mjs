@@ -123,10 +123,11 @@ const repositoryContext = createReleaseReadinessContext({
 });
 // A manifest can cover binary descriptors and WASM. Hash their original
 // bytes through the same repository containment checks as the source reader.
-const { assertRegularFile } = createRepositoryIo({ root: repositoryRoot, failurePrefix: "release readiness runner failed" });
+const { assertRegularFile, readPackageModule } = createRepositoryIo({ root: repositoryRoot, failurePrefix: "release readiness runner failed" });
 const sourceInputs = {
   trackedFiles,
   readText: repositoryContext.readText,
+  readPackageModule,
   readBytes: path => readFileSync(assertRegularFile(path)),
 };
 let toolingWorkflows;

@@ -26,6 +26,7 @@ import {
   joseActivity,
 } from "./protobuf-runtime.mjs";
 import { authorizeCapabilityTokens } from "./architecture-capabilities.mjs";
+import { privatePackageDeclaration } from "./protobuf-package-surface.mjs";
 import { codecPrimitives, storageBindings } from "./protobuf-json.mjs";
 import { bindFunctions, nativeDeclarations } from "./protobuf-rust.mjs";
 import {
@@ -140,6 +141,7 @@ function checkSource(path, tokens, language, contract, rejectAt, generatedModule
     if (javascript && value === "export" && before !== "." && !isAuthorized(i) &&
         !(nextFile && scopes.length === 0 && nextFrameworkExport(nextFile, staticRoute, tokens, i)) &&
         !(path === writerPath && contract.writerExport === i) &&
+        !(scopes.length === 0 && privatePackageDeclaration(tokens, i, contract.packagePrivate.get(path))) &&
         !(scopes.length === 0 && privateHelperExport(tokens, i, contract.helpers.get(path), operations)) &&
         !(scopes.length === 0 && privateCryptoHelperExport(tokens, i, contract.cryptoHelpers?.get(path), operations)) &&
         !(scopes.length === 0 && contract.scriptHelpers?.has(path) && privateScriptHelperExport(tokens, i))) {

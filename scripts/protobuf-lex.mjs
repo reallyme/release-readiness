@@ -97,6 +97,42 @@ function reject(fail, path, line, reason, collector = null) {
   fail(`${JSON.stringify(path)}:${line} violates protobuf-first policy: ${reason}`);
 }
 
+const EXPRESSION_PREFIX = new Set(["(", "[", "{", ",", ":", ";", "=", "?", "return", "throw", "case"]);
+
+// A slash is a regexp delimiter only at an unambiguous expression start.
+// A postfix TypeScript non-null assertion followed by division must leave
+// the divisor visible to the policy scanner.
+function regexpStart(tokens) {
+  let previous = tokens.length - 1;
+  while (tokens[previous]?.value === "!") previous--;
+  if (previous < 0) return true;
+  const value = tokens[previous].value;
+  const before = tokens[previous - 1]?.value;
+  return (value === ">" && before === "=") ||
+    (EXPRESSION_PREFIX.has(value) && before !== "." && !(value === "=" && before === "/"));
+}
+
+function regexpEnd(source, slash) {
+  let inClass = false;
+  for (let i = slash + 1; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029") return undefined;
+    if (ch === "\\") {
+      const escaped = source[++i];
+      if (!escaped || /[\r\n\u2028\u2029]/u.test(escaped)) return undefined;
+    } else if (ch === "[" && !inClass) {
+      inClass = true;
+    } else if (ch === "]") {
+      inClass = false;
+    } else if (ch === "/" && !inClass) {
+      WORD.lastIndex = i + 1;
+      WORD.exec(source);
+      return WORD.lastIndex || i + 1;
+    }
+  }
+  return undefined;
+}
+
 // Preserve literal boundaries and line numbers. Removing comments with a
 // substitution would turn split tokens into identifiers and expose quoted code.
 function tokenize(source, language, rejectAt) {
@@ -138,6 +174,14 @@ function tokenize(source, language, rejectAt) {
       }
       if (depth) rejectAt(line, "unterminated comment");
       continue;
+    }
+    if (javascript && ch === "/" && regexpStart(tokens)) {
+      const end = regexpEnd(source, i);
+      if (end !== undefined) {
+        tokens.push({ value: "<regexp>", line });
+        advance(end);
+        continue;
+      }
     }
     // Rust lifetime and label apostrophes are not character delimiters.
     if (rust && ch === "'" && source[i + 2] !== "'" && source[i + 1] !== "\\") {
@@ -219,7 +263,12 @@ function checkRecordShapes(tokens, shapes, rejectAt) {
   let declaration;
   for (let i = 0; i < tokens.length; i++) {
     const { value, line } = tokens[i];
-    if (TYPE_KEYWORDS.has(value)) declaration = line;
+    const next = tokens[i + 1];
+    // An object member called `type`, or a value named `record` or `union`,
+    // cannot introduce a declaration. Retain the candidate only when there
+    // is a declared name, rather than attributing the next object to it.
+    if (TYPE_KEYWORDS.has(value) && /^[A-Za-z_$][\w$]*$/u.test(next?.value ?? "") &&
+        tokens[i - 1]?.value !== "." && tokens[i - 1]?.value !== "import") declaration = line;
     if (value === ";" || value === "}") declaration = undefined;
     if (value === "{" || value === "(") {
       if (stack.length >= MAX_DEPTH) rejectAt(line, "source nesting limit exceeded");

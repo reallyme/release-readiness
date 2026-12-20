@@ -41,6 +41,7 @@ import {
   writerPath,
 } from "./protobuf-typescript.mjs";
 import { checkSource } from "./protobuf-declarations.mjs";
+import { packagePrivateExports, standaloneVerificationExamples } from "./protobuf-package-surface.mjs";
 
 const SOURCE = /\.(?:rs|[cm]?[jt]sx?|swift|kt|java|cs|go|py)$/iu;
 const GENERATED_DIRECTORY = /(?:^|\/)(?:gen|generated)(?:[._-][\w.-]+)?\//iu;
@@ -76,7 +77,7 @@ function indexGeneratedSources({ trackedFiles, readText, schemas, contract, gene
   const outputs = bufOutputDirectories(trackedFiles, readText);
   for (const path of trackedFiles) {
     if (!SOURCE.test(path)) continue;
-    if (isVerificationSource(path)) continue;
+    if (isVerificationSource(path) || contract.examplePrograms.has(path)) continue;
     authored.add(path);
     // A clean rebuild establishes an exact inventory. A header in another
     // file, even under a declared output directory, cannot extend that proof.
@@ -182,6 +183,7 @@ export function assertProtobufSources({
   readText,
   readBytes,
   fail: report,
+  readPackageModule,
   collector = null,
   provenanceEvidence = null,
   provenanceManifestPath = "gen/provenance.json",
@@ -200,6 +202,8 @@ export function assertProtobufSources({
   const contract = { joseSdkCodes: new Set(), names: new Set(), operations: new Set(), shapes: new Set(), fieldsByName: new Set(), native: new Map() };
   if (trackedFiles.has("fuzz/Cargo.toml")) contract.fuzzManifest = readText("fuzz/Cargo.toml");
   contract.nextApplications = nextApplications(trackedFiles, readText);
+  contract.examplePrograms = standaloneVerificationExamples(trackedFiles, readText);
+  contract.packagePrivate = packagePrivateExports({ trackedFiles, readText, readPackageModule });
   contract.checks = { generated: new Map(), sources: new Map() };
   contract.codec = codecEvidence(trackedFiles, readText);
   contract.references = generatedBindings(trackedFiles, readText, (path, source, language) => {

@@ -24,6 +24,7 @@ export function createProtobufRelease({
   requireTrackedFiles,
   loadTrackedFiles,
   readText,
+  readPackageModule,
   getGenerationEvidence,
   assertWorkflowUsesStep,
   assertWorkflowUsesStepPinnedTo,
@@ -42,7 +43,7 @@ export function createProtobufRelease({
   extractProtoBlocks,
 }) {
   const checkProtobufSources = () => assertProtobufSources({
-    trackedFiles: loadTrackedFiles(), readText, fail,
+    trackedFiles: loadTrackedFiles(), readText, readPackageModule, fail,
     readBytes: path => readFileSync(assertRegularFile(path)),
     provenanceEvidence: getGenerationEvidence(),
   });

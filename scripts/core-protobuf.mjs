@@ -11,6 +11,7 @@ import { createProvider } from "./core-provider.mjs";
 
 export function createProtobufPolicies({
   getGenerationEvidence,
+  readPackageModule,
   root,
   fail,
   requireTrackedFiles,
@@ -105,6 +106,7 @@ export function createProtobufPolicies({
     requireTrackedFiles,
     loadTrackedFiles,
     readText,
+    readPackageModule,
     getGenerationEvidence,
     assertWorkflowUsesStep,
     assertWorkflowUsesStepPinnedTo,
