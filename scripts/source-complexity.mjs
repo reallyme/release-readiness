@@ -62,6 +62,18 @@ export const DEFAULT_ACTION_VERBS = Object.freeze(new Set([
   "wrap", "write", "zero", "zeroize",
 ]));
 
+/** @typedef {Readonly<{requireLeadingVerb?: boolean, extraVerbs?: ReadonlyArray<string>,
+ * exemptStems?: ReadonlyArray<string>}>} Naming
+ * @typedef {Readonly<Record<string, number | undefined>>} Limits
+ */
+
+/** @param {unknown} value @returns {value is Readonly<Record<string, unknown>>} */
+function policyRecord(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === null || prototype === Object.prototype;
+}
+
 const COMPLEXITY_OPTION_KEYS = Object.freeze(new Set([
   "maxFunctionComplexity",
   "maxFunctionLines",
@@ -77,10 +89,11 @@ const NAMING_OPTION_KEYS = Object.freeze(new Set([
   "exemptStems",
 ]));
 
+/** @param {unknown} value @param {string} language @returns {Naming | null} */
 export function validateVerbNamingOptions(value, language) {
   if (value === null || value === undefined || value === false) return null;
   if (value === true) return {};
-  if (typeof value !== "object" || Array.isArray(value)) {
+  if (!policyRecord(value)) {
     throw new PolicyError(
       POLICY_ERROR_CODES.INVALID_POLICY_CONFIG,
       `${language} verbBasedNaming policy must be a boolean or configuration object`,
@@ -97,23 +110,34 @@ export function validateVerbNamingOptions(value, language) {
   if (value.requireLeadingVerb !== undefined && typeof value.requireLeadingVerb !== "boolean") {
     throw new PolicyError(POLICY_ERROR_CODES.INVALID_POLICY_CONFIG, `${language} verbBasedNaming.requireLeadingVerb must be a boolean`);
   }
-  for (const listKey of ["extraVerbs", "exemptStems"]) {
-    if (value[listKey] !== undefined &&
-        (!Array.isArray(value[listKey]) || value[listKey].some((v) => typeof v !== "string" || v.length === 0))) {
+  const naming = value;
+  /** @param {string} listKey @returns {ReadonlyArray<string> | undefined} */
+  function stringList(listKey) {
+    const items = naming[listKey];
+    if (items === undefined) return undefined;
+    if (!Array.isArray(items) || ![...items].every(v => typeof v === "string" && v.trim().length > 0)) {
       throw new PolicyError(POLICY_ERROR_CODES.INVALID_POLICY_CONFIG, `${language} verbBasedNaming.${listKey} must be an array of non-empty strings`);
     }
+    return Object.freeze([...items]);
   }
-  return value;
+  return Object.freeze({
+    requireLeadingVerb: value.requireLeadingVerb,
+    extraVerbs: stringList("extraVerbs"),
+    exemptStems: stringList("exemptStems"),
+  });
 }
 
+/** @param {unknown} value @param {string} language @returns {Limits | null} */
 export function validateComplexityOptions(value, language) {
   if (value === null || value === undefined) return null;
-  if (typeof value !== "object" || Array.isArray(value)) {
+  if (!policyRecord(value)) {
     throw new PolicyError(
       POLICY_ERROR_CODES.INVALID_POLICY_CONFIG,
       `${language} complexity policy must be an object`,
     );
   }
+  /** @type {Record<string, number>} */
+  const limits = Object.create(null);
   for (const [key, limit] of Object.entries(value)) {
     if (!COMPLEXITY_OPTION_KEYS.has(key)) {
       throw new PolicyError(
@@ -121,27 +145,30 @@ export function validateComplexityOptions(value, language) {
         `${language} complexity policy contains unknown option "${key}"`,
       );
     }
-    if (!Number.isSafeInteger(limit) || limit <= 0) {
+    if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit <= 0) {
       throw new PolicyError(
         POLICY_ERROR_CODES.INVALID_POLICY_CONFIG,
         `${language} complexity.${key} must be a positive safe integer`,
       );
     }
+    limits[key] = limit;
   }
-  return value;
+  return Object.freeze(limits);
 }
 
+/** @param {string} filePath */
 export function extractLeadingFilenameWord(filePath) {
   const base = posix.basename(filePath);
   const stem = base.replace(/\.(?:rs|ts|tsx|mts|cts|js|mjs|cjs|swift|kt|kts)$/u, "");
   const normalized = stem.replace(/^[_\-.]+/u, "");
   if (normalized.length === 0) return { stem: "", leadingWord: "" };
-  const snakeOrKebab = normalized.split(/[_-]/u)[0];
+  const snakeOrKebab = normalized.split(/[_-]/u)[0] ?? "";
   const camelMatch = /^([A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|$))/u.exec(snakeOrKebab);
-  const leadingWord = (camelMatch ? camelMatch[1] : snakeOrKebab).toLowerCase();
+  const leadingWord = (camelMatch?.[1] ?? snakeOrKebab).toLowerCase();
   return { stem: normalized.toLowerCase(), leadingWord };
 }
 
+/** @param {string} filePath @param {Naming & {isTest?: boolean, isFacade?: boolean}} [options] */
 export function checkVerbBasedFilename(filePath, options = {}) {
   const {
     isTest = false,
@@ -180,11 +207,12 @@ export function checkVerbBasedFilename(filePath, options = {}) {
   return null;
 }
 
+/** @type {Readonly<Record<string, RegExp>>} */
 const IMPORT_PATTERNS = Object.freeze({
   rust: /^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?use[ \t]+/gmu,
-  default: /^[ \t]*import\b/gmu,
 });
 
+/** @type {Readonly<Record<string, RegExp>>} */
 const PUBLIC_SYMBOL_PATTERNS = Object.freeze({
   rust: /^[ \t]*pub[ \t]+(?:async[ \t]+|unsafe[ \t]+|const[ \t]+)?(?:fn|struct|enum|trait|type|const|static)\b/gmu,
   typescript: /^[ \t]*export[ \t]+(?:default[ \t]+)?(?:async[ \t]+)?(?:function|class|interface|type|enum|const)\b/gmu,
@@ -193,6 +221,7 @@ const PUBLIC_SYMBOL_PATTERNS = Object.freeze({
   kotlin: /^[ \t]*public[ \t]+(?:sealed[ \t]+|data[ \t]+|value[ \t]+|inline[ \t]+)?(?:fun|class|interface|object|typealias|val|var)\b/gmu,
 });
 
+/** @param {string} source @param {number} openBraceEnd */
 function extractBraceBody(source, openBraceEnd) {
   let depth = 1;
   let cursor = openBraceEnd;
@@ -207,16 +236,20 @@ function extractBraceBody(source, openBraceEnd) {
 // Measure control-flow nesting depth inside a function body by tracking only
 // blocks opened by control-flow keywords (if/else/for/while/loop/match/switch/try/catch/when),
 // ignoring struct/object/array literals.
+/** @param {string} body */
 function measureControlFlowNesting(body) {
-  const controlFlowBeforeBrace = /\b(?:if|else|for|while|loop|match|when|switch|try|catch|finally)\b[^;{}]*$/u;
+  const controlFlowBeforeBrace = /\b(?:if|else|for|while|loop|match|when|switch|try|catch|finally)\b/u;
+  /** @type {boolean[]} */
   const stack = [];
   let maxDepth = 0;
   let controlDepth = 0;
+  let statementStart = 0;
   for (let i = 0; i < body.length; i++) {
     const ch = body[i];
     if (ch === "{") {
-      const lookback = body.slice(Math.max(0, i - 160), i);
-      const isControl = controlFlowBeforeBrace.test(lookback);
+      // Measure the whole condition. Whitespace and long expressions
+      // cannot move the control keyword outside a fixed lookback window.
+      const isControl = controlFlowBeforeBrace.test(body.slice(statementStart, i));
       stack.push(isControl);
       if (isControl) {
         controlDepth += 1;
@@ -225,10 +258,12 @@ function measureControlFlowNesting(body) {
     } else if (ch === "}" && stack.length > 0) {
       if (stack.pop()) controlDepth -= 1;
     }
+    if (ch === "{" || ch === "}" || ch === ";") statementStart = i + 1;
   }
   return maxDepth;
 }
 
+/** @param {string} scrubbedSource @param {string} language */
 function scanFunctions(scrubbedSource, language) {
   const patterns = [/\b(?:fn|function|func|fun)\s+([A-Za-z_][A-Za-z0-9_]*)[^{;]*\{/gu];
   if (language === "typescript" || language === "javascript") {
@@ -242,7 +277,7 @@ function scanFunctions(scrubbedSource, language) {
 
   for (const pattern of patterns) {
     for (const match of scrubbedSource.matchAll(pattern)) {
-      const name = match[1];
+      const name = match[1] ?? null;
       const body = extractBraceBody(scrubbedSource, match.index + match[0].length);
       const branches = (body.match(/\b(?:if|else\s+if|for|while|match|when|switch|case|catch)\b|&&|\|\|/gu) ?? []).length;
       const complexity = 1 + branches;
@@ -262,10 +297,11 @@ function scanFunctions(scrubbedSource, language) {
   return { maxFunctionComplexity, mostComplexFunction, maxFunctionLines, longestFunction, maxNestingDepth };
 }
 
+/** @param {string} scrubbedSource @param {string} language */
 export function measureSourceComplexity(scrubbedSource, language) {
-  const importPattern = IMPORT_PATTERNS[language] ?? IMPORT_PATTERNS.default;
-  const imports = (scrubbedSource.match(importPattern) ?? []).length;
-  const pubPattern = PUBLIC_SYMBOL_PATTERNS[language];
+  const importPattern = Object.hasOwn(IMPORT_PATTERNS, language) ? IMPORT_PATTERNS[language] : undefined;
+  const imports = (scrubbedSource.match(importPattern ?? /^[ \t]*import\b/gmu) ?? []).length;
+  const pubPattern = Object.hasOwn(PUBLIC_SYMBOL_PATTERNS, language) ? PUBLIC_SYMBOL_PATTERNS[language] : undefined;
   const publicSymbols = pubPattern ? (scrubbedSource.match(pubPattern) ?? []).length : 0;
   const responsibilities = (scrubbedSource.match(
     /^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+|export[ \t]+|public[ \t]+|internal[ \t]+)?(?:struct|enum|class|trait|interface|protocol|actor)\b/gmu,
@@ -279,9 +315,11 @@ export function measureSourceComplexity(scrubbedSource, language) {
   };
 }
 
+/** @param {string} filePath @param {string} scrubbedSource @param {string} language @param {Limits} [limits] */
 export function checkSourceComplexityLimits(filePath, scrubbedSource, language, limits = {}) {
   const diagnostics = [];
   const metrics = measureSourceComplexity(scrubbedSource, language);
+  /** @type {ReadonlyArray<readonly [string, number, string, string | null, string]>} */
   const checks = [
     ["maxFunctionComplexity", metrics.maxFunctionComplexity, "SOURCE-003", metrics.mostComplexFunction,
       `${filePath} function ${metrics.mostComplexFunction} has complexity ${metrics.maxFunctionComplexity}, exceeding ${limits.maxFunctionComplexity}`],
@@ -297,7 +335,8 @@ export function checkSourceComplexityLimits(filePath, scrubbedSource, language, 
       `${filePath} defines ${metrics.responsibilities} top-level types, exceeding maxResponsibilities ${limits.maxResponsibilities}`],
   ];
   for (const [key, observed, rule, symbol, message] of checks) {
-    if (Number.isSafeInteger(limits[key]) && observed > limits[key]) {
+    const limit = limits[key];
+    if (limit !== undefined && Number.isSafeInteger(limit) && observed > limit) {
       diagnostics.push({ rule, file: filePath, ...(symbol ? { symbol } : {}), message });
     }
   }

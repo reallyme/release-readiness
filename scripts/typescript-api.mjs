@@ -263,6 +263,50 @@ function publicDataFields(ts, checker, symbol) {
   return fields;
 }
 
+/** @param {typeof import("typescript")} ts @param {import("typescript").Expression} expression */
+function unwrapped(ts, expression) {
+  while (ts.isParenthesizedExpression(expression) || ts.isAsExpression(expression) ||
+         ts.isTypeAssertionExpression(expression) || ts.isNonNullExpression(expression) ||
+         ts.isSatisfiesExpression(expression)) {
+    expression = expression.expression;
+  }
+  return expression;
+}
+
+/** @param {typeof import("typescript")} ts @param {import("typescript").ThrowStatement} statement */
+function genericThrow(ts, statement) {
+  const value = unwrapped(ts, statement.expression);
+  if (ts.isStringLiteralLike(value) || ts.isTemplateExpression(value)) return true;
+  if (!ts.isNewExpression(value) && !ts.isCallExpression(value)) return false;
+  const target = unwrapped(ts, value.expression);
+  const generic = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "AggregateError"]);
+  if (ts.isIdentifier(target)) return generic.has(target.text);
+  if (!ts.isPropertyAccessExpression(target) && !ts.isElementAccessExpression(target)) return false;
+  if (!ts.isIdentifier(target.expression) || target.expression.text !== "globalThis") return false;
+  if (ts.isPropertyAccessExpression(target)) return generic.has(target.name.text);
+  return ts.isStringLiteralLike(target.argumentExpression) && generic.has(target.argumentExpression.text);
+}
+
+/** @param {typeof import("typescript")} ts @param {import("typescript").SourceFile} source */
+function moduleFacts(ts, source) {
+  let publicSymbols = 0;
+  let responsibilities = 0;
+  let wildcard = false;
+  for (const item of source.statements) {
+    if (ts.isClassDeclaration(item) || ts.isInterfaceDeclaration(item) || ts.isEnumDeclaration(item) ||
+        ts.isTypeAliasDeclaration(item)) responsibilities++;
+    if (ts.isExportDeclaration(item)) {
+      if (!item.exportClause) wildcard = true;
+      else publicSymbols += ts.isNamedExports(item.exportClause) ? item.exportClause.elements.length : 1;
+    } else if (ts.isExportAssignment(item)) {
+      publicSymbols++;
+    } else if (ts.canHaveModifiers(item) && ts.getModifiers(item)?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)) {
+      publicSymbols += ts.isVariableStatement(item) ? item.declarationList.declarations.length : 1;
+    }
+  }
+  return { publicSymbols, responsibilities, wildcard };
+}
+
 /**
  * Parse implementation modules with the same compiler used for public exports.
  * Nested callbacks have their own control flow, independent of their callers.
@@ -271,13 +315,15 @@ function publicDataFields(ts, checker, symbol) {
  */
 export function inspectJavaScript(path, text) {
   const ts = compiler();
-  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+  let throwsGenericError = false;
   /** @type {Set<string>} */
   const imports = new Set();
-  /** @type {Array<Readonly<{name: string, complexity: number, nesting: number}>>} */
+  /** @type {Array<Readonly<{name: string, complexity: number, nesting: number, lines: number}>>} */
   const functions = [];
   /** @param {import("typescript").Node} node */
   function inspect(node) {
+    if (ts.isThrowStatement(node) && genericThrow(ts, node)) throwsGenericError = true;
     if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier &&
         ts.isStringLiteral(node.moduleSpecifier)) imports.add(node.moduleSpecifier.text);
     if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword &&
@@ -301,10 +347,12 @@ export function inspectJavaScript(path, text) {
         ts.forEachChild(part, child => measure(child, depth));
       }
       ts.forEachChild(node, child => measure(child, 0));
-      functions.push({ name, complexity, nesting });
+      const start = source.getLineAndCharacterOfPosition(node.getStart(source)).line;
+      const end = source.getLineAndCharacterOfPosition(node.end).line;
+      functions.push({ name, complexity, nesting, lines: end - start + 1 });
     }
     ts.forEachChild(node, inspect);
   }
   inspect(source);
-  return { imports: [...imports], functions };
+  return { imports: [...imports], functions, throwsGenericError, ...moduleFacts(ts, source) };
 }

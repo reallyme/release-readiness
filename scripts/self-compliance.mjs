@@ -25,6 +25,13 @@ const FOUNDATION_MODULES = new Set([
   "scripts/core-scrub.mjs",
 ]);
 
+/** @typedef {Readonly<Record<string, unknown>>} Details
+ * @typedef {(rule: string, details: Details) => void} Report
+ * @typedef {NonNullable<ReturnType<typeof validateComplexityOptions>>} Limits
+ * @typedef {ReturnType<typeof inspectJavaScript>} Inspection
+ */
+
+/** @param {string} text */
 function countLines(text) {
   if (text.length === 0) return 0;
   const lines = text.split("\n").length;
@@ -34,16 +41,19 @@ function countLines(text) {
 // A legacy function may retain its current measured complexity. The record
 // expires as soon as it changes, including when the function shrinks. File
 // sizes, module direction and error handling never consult this inventory.
+/** @param {string} file @param {string} name @param {number} branches @param {number} nesting */
 function complexityKey(file, name, branches, nesting) {
   return [file, name, branches, nesting].join("\t");
 }
 
+/** @param {string} text @param {(message: string) => void} fail */
 function parseComplexityBaseline(text, fail) {
+  /** @type {Map<string, number>} */
   const baseline = new Map();
   for (const [index, raw] of text.split(/\r?\n/u).entries()) {
     if (!raw || raw.startsWith("#")) continue;
     const fields = raw.split("\t");
-    if (fields.length !== 4 || !fields[0].endsWith(".mjs") || !fields[1] ||
+    if (fields.length !== 4 || !fields[0]?.endsWith(".mjs") || !fields[1] ||
         fields.slice(2).some(field => !/^\d+$/u.test(field) || !Number.isSafeInteger(Number(field)))) {
       fail("invalid complexity baseline entry on line " + (index + 1));
       continue;
@@ -53,14 +63,26 @@ function parseComplexityBaseline(text, fail) {
   return baseline;
 }
 
-function checkStructure(path, text, baseline, limits, add) {
-  const { imports, functions } = inspectJavaScript(path, text);
-  if (imports.length > limits.maxImports) {
+/** @param {string} path @param {Inspection} inventory @param {Map<string, number>} baseline
+ * @param {Limits} limits @param {Report} add
+ */
+function checkStructure(path, inventory, baseline, limits, add) {
+  const { imports, functions, publicSymbols, responsibilities } = inventory;
+  if (limits.maxImports !== undefined && imports.length > limits.maxImports) {
     add("SOURCE-005", { file: path, message: path + " exceeds the dependency fan-out limit" });
   }
-  for (const { name, complexity, nesting } of functions) {
-    const tooComplex = complexity > limits.maxFunctionComplexity;
-    if (!tooComplex && !(nesting > limits.maxNestingDepth)) continue;
+  if (limits.maxPublicSymbols !== undefined && publicSymbols > limits.maxPublicSymbols) {
+    add("SOURCE-006", { file: path, message: path + " exceeds the public symbol limit" });
+  }
+  if (limits.maxResponsibilities !== undefined && responsibilities > limits.maxResponsibilities) {
+    add("SOURCE-006", { file: path, message: path + " exceeds the top-level type limit" });
+  }
+  for (const { name, complexity, nesting, lines } of functions) {
+    if (limits.maxFunctionLines !== undefined && lines > limits.maxFunctionLines) {
+      add("SOURCE-003", { file: path, symbol: name, message: path + " function " + name + " spans " + lines + " lines" });
+    }
+    const tooComplex = complexity > (limits.maxFunctionComplexity ?? Infinity);
+    if (!tooComplex && nesting <= (limits.maxNestingDepth ?? Infinity)) continue;
     const key = complexityKey(path, name, complexity, nesting);
     const count = baseline.get(key);
     if (count) {
@@ -78,23 +100,24 @@ function checkStructure(path, text, baseline, limits, add) {
     .map(specifier => posix.join(posix.dirname(path), specifier));
 }
 
-function checkImplementation(filePath, text, add) {
-  const commentFree = scrubJavaScriptCommentsAndStrings(text, { preserveStrings: true });
-  const scrubbed = scrubJavaScriptCommentsAndStrings(text);
+/** @param {string} filePath @param {string} text @param {Inspection} inventory @param {Report} add */
+function checkImplementation(filePath, text, inventory, add) {
   const directives = scrubJavaScriptCommentsAndStrings(text, { preserveComments: true });
   if (/\/\/[^\n]*(?:@ts-ignore|@ts-nocheck|eslint-disable)/u.test(directives) ||
       /\/\*[\s\S]*?(?:@ts-ignore|@ts-nocheck|eslint-disable)[\s\S]*?\*\//u.test(directives)) {
     add("SOURCE-003", { file: filePath, message: filePath + " contains a forbidden suppression directive" });
   }
-  if (/^[ \t]*export\s+\*\s+from\b/mu.test(scrubbed)) {
+  if (inventory.wildcard) {
     add("ARCH-005", { file: filePath, message: filePath + " must not use wildcard re-exports" });
   }
-  if (/\bthrow\s+["'\x60]/u.test(commentFree) ||
-      /\bthrow\s+new\s+(?:Error|TypeError|RangeError)\s*\(/u.test(scrubbed)) {
+  if (inventory.throwsGenericError) {
     add("SAFETY-001", { file: filePath, message: filePath + " must throw a domain-specific error" });
   }
 }
 
+/** @param {Readonly<{trackedFiles: ReadonlySet<string>, readText: (file: string) => string,
+ * baselinePath?: string | null, complexity?: unknown, collector?: {add: (entry: Details) => unknown} | null}>} input
+ */
 export function verifySelfCompliance({
   trackedFiles,
   readText,
@@ -102,14 +125,17 @@ export function verifySelfCompliance({
   complexity = null,
   collector = null,
 }) {
-  validateComplexityOptions(complexity, "JavaScript");
+  const limits = validateComplexityOptions(complexity, "JavaScript") ?? {};
+  /** @type {Details[]} */
   const diagnostics = [];
+  /** @type {Report} */
   const add = (rule, details) => {
     const entry = { rule, ...details };
     diagnostics.push(entry);
     collector?.add(entry);
   };
 
+  /** @type {Map<string, number>} */
   let baseline = new Map();
   if (baselinePath !== null) {
     let baselineText;
@@ -129,6 +155,7 @@ export function verifySelfCompliance({
   const mjsFiles = [...trackedFiles]
     .filter((path) => /\.(?:[cm]?js|[cm]?ts|py)$/u.test(path))
     .sort();
+  /** @type {Map<string, Set<string>>} */
   const adjacency = new Map();
 
   for (const filePath of mjsFiles) {
@@ -144,8 +171,9 @@ export function verifySelfCompliance({
     }
 
     if (!isTest && !filePath.endsWith(".py")) {
-      checkImplementation(filePath, text, add);
-      const deps = checkStructure(filePath, text, baseline, complexity ?? {}, add);
+      const inventory = inspectJavaScript(filePath, text);
+      checkImplementation(filePath, text, inventory, add);
+      const deps = checkStructure(filePath, inventory, baseline, limits, add);
       adjacency.set(filePath, new Set(deps));
 
       if (FOUNDATION_MODULES.has(filePath) && deps.length > 0) {

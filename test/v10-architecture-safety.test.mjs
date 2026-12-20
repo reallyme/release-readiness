@@ -37,6 +37,8 @@ import { verifySelfCompliance } from "../scripts/self-compliance.mjs";
 import {
   checkSourceComplexityLimits,
   checkVerbBasedFilename,
+  validateComplexityOptions,
+  validateVerbNamingOptions,
 } from "../scripts/source-complexity.mjs";
 import { verifyVerificationEvidencePolicy } from "../scripts/verification-evidence.mjs";
 
@@ -399,6 +401,38 @@ test("ecosystem differential regression classifies new rules, false-positive fix
   assert.equal(report.totals.byClassification["changed-evidence-requirement"], 1);
   assert.equal(report.totals.byClassification["new-rule"], 1);
   assert.match(formatEcosystemDifferentialSummary(report), /0\.9\.24 -> 0\.10\.0/u);
+});
+
+test("self-compliance checks JavaScript declarations and throw expressions in their syntax context", () => {
+  const inspect = (text, complexity) => verifySelfCompliance({
+    trackedFiles: new Set(["scripts/example.mjs"]), readText: () => text, complexity,
+  }).diagnostics;
+  assert.deepEqual(inspect('const literal = `throw Error("bad"); export * from "./module.mjs"`;'), []);
+  assert.deepEqual(inspect('function run() { throw new PolicyError("CODE"); }'), []);
+  for (const value of ['("message")', 'new (TypeError)("bad")', 'Error("bad")', 'new globalThis["Error"]()', '`bad ${value}`']) {
+    assert.deepEqual(inspect("function run() { throw " + value + "; }").map(d => d.rule), ["SAFETY-001"]);
+  }
+  assert.deepEqual(inspect('const x = 1; export /* comment */ * from "./other.mjs";').map(d => d.rule), ["ARCH-005"]);
+  const declarations = "export class One {}\nclass Two {}\nexport function read() {\n  return 1;\n}";
+  assert.deepEqual(inspect(declarations, { maxFunctionLines: 3, maxPublicSymbols: 2, maxResponsibilities: 2 }), []);
+  assert.deepEqual(inspect(declarations, { maxFunctionLines: 2, maxPublicSymbols: 1, maxResponsibilities: 1 })
+    .map(d => d.rule).sort(), ["SOURCE-003", "SOURCE-006", "SOURCE-006"]);
+});
+
+test("source complexity checks long conditions and validates policy options without inherited settings", () => {
+  const source = "fn read() { if " + " ".repeat(500) + "valid { if nested { run(); } } }";
+  const result = checkSourceComplexityLimits("src/read.rs", source, "rust", { maxNestingDepth: 1 });
+  assert.deepEqual(result.diagnostics.map(d => d.rule), ["SOURCE-004"]);
+  for (const invalid of [Object.create({ maxImports: 4 }), { maxImports: "1" }, { maxImports: 1.5 }]) {
+    assert.throws(() => validateComplexityOptions(invalid, "Rust"), { code: "INVALID_POLICY_CONFIG" });
+  }
+  for (const invalid of [Object.create({ exemptStems: ["misc"] }), { extraVerbs: [" "] }, { exemptStems: Array(2) }]) {
+    assert.throws(() => validateVerbNamingOptions(invalid, "Rust"), { code: "INVALID_POLICY_CONFIG" });
+  }
+  const policy = { extraVerbs: ["render"] };
+  const checked = validateVerbNamingOptions(policy, "Rust");
+  policy.extraVerbs.push("anything");
+  assert.deepEqual(checked.extraVerbs, ["render"]);
 });
 
 test("self-compliance enforces 500/800 limits, rejects circular imports, and protects foundation layers", () => {

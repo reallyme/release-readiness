@@ -18,7 +18,9 @@
     "scripts/npm-declarations.mjs",
     "scripts/protobuf-package-surface.mjs",
     "scripts/rustdoc-api.mjs",
+    "scripts/self-compliance.mjs",
     "scripts/semantic-analysis.mjs",
+    "scripts/source-complexity.mjs",
     "scripts/typescript-api.mjs"
   ]
 }
