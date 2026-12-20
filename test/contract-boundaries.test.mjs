@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { fromJson, toBinary, toJsonString } from "@bufbuild/protobuf";
 import { FileDescriptorSetSchema } from "@bufbuild/protobuf/wkt";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createTempRepo, initGit, runCoreSnippet } from "./core-improvement-fixtures.mjs";
 import { verifyArchitectureCapabilities } from "../scripts/architecture-capabilities.mjs";
@@ -14,6 +14,7 @@ import {
   buildCargoDependencyGraph, detectDependencyCycles, measureForwardingLayer, verifyArchitectureGraph,
 } from "../scripts/architecture-graph.mjs";
 import { extractProtoPrimitiveAnnotations, verifyNativePrimitiveMappings } from "../scripts/contract-primitives.mjs";
+import { resolveNpmReexports } from "../scripts/npm-declarations.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 import {
   compileProtoDescriptorSet, extractKotlinApiInventory, extractProtoDescriptorContract,
@@ -455,4 +456,44 @@ test("rustdoc resolves re-exports only through the checked owner and canonical p
   ]) assert.equal(inspect(inventories).diagnostics[0].rule, "EVIDENCE-002");
   client.index[1].inner.use.name = "Alias";
   assert.deepEqual(inspect([client, owner]).diagnostics.map(d => [d.rule, d.symbol]), [["CONTRACT-002", "Alias"]]);
+});
+
+test("offline npm evidence links actual declarations without granting a platform exemption", () => {
+  const lock = JSON.parse(readFileSync(new URL("../package-lock.json", import.meta.url), "utf8"));
+  const module = "@bufbuild/protobuf";
+  const target = "node_modules/" + module;
+  const entry = { ...lock.packages[target] };
+  delete entry.dev;
+  const pkg = { name: "fixture", type: "module", version: "1.0.0", dependencies: { [module]: entry.version } };
+  const pinned = { lockfileVersion: 3, packages: { "": pkg, [target]: entry } };
+  const api = extractTypeScriptPublishedApi({
+    packageJson: { ...pkg, types: "./index.d.ts" },
+    readText: path => path === "index.d.ts"
+      ? 'export { create as build, missing } from "@bufbuild/protobuf";' : undefined,
+  });
+  const inspect = lockfile => resolveNpmReexports(api, JSON.stringify(pkg), JSON.stringify(lockfile), JSON.parse);
+  const result = inspect(pinned);
+  const symbol = result.symbols.find(item => item.name === "build");
+  assert.equal(symbol.externalVersion, entry.version);
+  assert.equal(symbol.unresolvedExternal, false);
+  assert.equal(result.symbols.find(item => item.name === "missing").unresolvedExternal, true);
+  const verify = approvals => verifySemanticContracts({
+    protoContract: extractProtoDescriptorContract({ file: [{ name: "types.proto" }] }),
+    typescriptApis: [result], generatedFiles: new Set(["index.d.ts"]), approvedPlatformSymbols: new Set(approvals),
+  });
+  const approval = "TypeScript#index.d.ts#ExportSpecifier#build";
+  const failures = verify([approval]).diagnostics;
+  assert.deepEqual(failures.map(d => d.rule).sort(), ["CONTRACT-002", "EVIDENCE-002"]);
+  assert.deepEqual(verify([[approval, module, entry.version, "create"].join("#")]).diagnostics.map(d => d.symbol), ["missing"]);
+  for (const unsafe of [
+    { link: true }, { integrity: "missing" }, { resolved: "file:../../foreign" },
+    { dependencies: { other: "git+https://example.invalid/test" } }, { version: "1.0.0" },
+  ]) {
+    const invalid = structuredClone(pinned);
+    Object.assign(invalid.packages[target], unsafe);
+    assert.equal(inspect(invalid), api);
+  }
+  const mismatch = structuredClone(pinned);
+  mismatch.packages[""].dependencies[module] = "1.0.0";
+  assert.equal(inspect(mismatch), api);
 });

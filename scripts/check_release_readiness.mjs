@@ -117,6 +117,7 @@ if (
     "scripts/gradle-inventory.mjs",
     "scripts/guarded-json.mjs",
     "scripts/isolated-regeneration.mjs",
+    "scripts/npm-declarations.mjs",
     "scripts/jose-json.mjs",
     "scripts/jose-views.mjs",
     "scripts/protobuf-declarations.mjs",

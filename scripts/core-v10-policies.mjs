@@ -12,6 +12,8 @@ import { verifyNativePrimitiveMappings } from "./contract-primitives.mjs";
 import { resolveEnforcementStage, verifyDependencyResolutionSnapshot } from "./dependency-stages.mjs";
 import { createDiagnosticCollector } from "./diagnostics.mjs";
 import { buildEcosystemDifferentialReport } from "./ecosystem-regression.mjs";
+import { dependencyJson } from "./dependency-selection.mjs";
+import { resolveNpmReexports } from "./npm-declarations.mjs";
 import { verifyPublishedPackagePolicy } from "./package-verification.mjs";
 import { verifyPanicSafetyPolicy } from "./panic-safety.mjs";
 import { recheckProvenance, regeneratedPaths, verifyProvenanceManifest } from "./provenance.mjs";
@@ -112,11 +114,16 @@ export function createV10Policies({
     if (spec.packageDir !== undefined && spec.packageDir !== packageDir) {
       fail("TypeScript package directory must match its manifest");
     }
-    const packageJson = readJson(packageJsonPath);
-    return extractTypeScriptPublishedApi({
+    const manifest = readText(packageJsonPath);
+    const packageJson = dependencyJson(manifest, "TypeScript package");
+    const api = extractTypeScriptPublishedApi({
       packageJson, packageDir,
       readText: path => readPackageModule(path, packageDir, packageJson.files),
     });
+    const lockPath = posix.join(packageDir, "package-lock.json");
+    if (!api.symbols.some(symbol => symbol.unresolvedExternal) || !tracked.has(lockPath) ||
+        tracked.has(posix.join(packageDir, "npm-shrinkwrap.json"))) return api;
+    return resolveNpmReexports(api, manifest, readText(lockPath), dependencyJson);
   };
 
   const assertSemanticContractPolicy = (policy = {}) => {

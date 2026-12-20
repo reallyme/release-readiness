@@ -175,6 +175,16 @@ export function extractKotlinApiInventory(apiText, filePath = null) {
   return { symbols };
 }
 
+// A verified dependency is still a public platform decision. Bind its
+// approval to the package, version and original name, including aliases.
+function platformIdentity(lang, symbol) {
+  const identity = [lang, symbol.file, symbol.kind, symbol.name];
+  if (symbol.externalPackage) {
+    identity.push(symbol.externalPackage, symbol.externalVersion, symbol.originalName);
+  }
+  return identity.join("#");
+}
+
 export function verifySemanticContracts({
   protoContract,
   rustApis = [],
@@ -216,7 +226,8 @@ export function verifySemanticContracts({
       });
       return;
     }
-    if (sym.file && generatedFiles.has(sym.file) && (!sym.originalName || sym.originalName === sym.name)) return;
+    if (!sym.externalPackage && sym.file && generatedFiles.has(sym.file) &&
+        (!sym.originalName || sym.originalName === sym.name)) return;
     // A short name may occur in several packages or languages. Native
     // approvals belong only to the verified definition, never an alias.
     if (lang === "Rust" && sym.kind === "struct" && sym.name === sym.originalName && sym.crateName &&
@@ -252,7 +263,7 @@ export function verifySemanticContracts({
         return;
       }
     }
-    if (sym.file && approvedPlatformSymbols.has([lang, sym.file, sym.kind, sym.name].join("#"))) return;
+    if (sym.file && approvedPlatformSymbols.has(platformIdentity(lang, sym))) return;
     {
       report("CONTRACT-002", {
         file: sym.file,

@@ -39,6 +39,23 @@ function normalizeExportPath(target) {
   return local;
 }
 
+// Use the compiler's conditional exports resolution in the same ESM mode
+// as the consuming program. A dependency's legacy typesVersions entries
+// for unrelated subpaths do not determine the root import.
+/** @param {string} name @param {(path: string) => string | undefined} read */
+export function resolveImportDeclaration(name, read) {
+  const ts = compiler();
+  const prefix = "/node_modules/" + name + "/";
+  /** @param {string} path */
+  const readFile = path => path.startsWith(prefix) ? read(path.slice(prefix.length)) : undefined;
+  const result = ts.resolveModuleName(name, "/consumer.mts", {
+    moduleResolution: ts.ModuleResolutionKind.Bundler, module: ts.ModuleKind.ESNext,
+  }, { readFile, fileExists: path => readFile(path) !== undefined }, undefined, undefined, ts.ModuleKind.ESNext);
+  const file = result.resolvedModule?.resolvedFileName;
+  if (!file?.startsWith(prefix) || !/\.d\.m?ts$/u.test(file)) return undefined;
+  return "./" + normalizeExportPath(file.slice(prefix.length));
+}
+
 /** @param {Record<string, unknown>} manifest */
 function entrypoints(manifest) {
   /** @type {Set<string>} */
@@ -170,7 +187,8 @@ function publishedSymbols(ts, roots, host, packageDir, dependencies) {
           name: item.getName(), kind: "ExportSpecifier",
           file: posix.join(packageDir, origin.fileName.slice(5)),
           line: origin.getLineAndCharacterOfPosition(own.getStart()).line + 1,
-          reexport: true, unresolvedExternal: true, originalName: (own.propertyName ?? own.name).text, fields: [],
+          reexport: true, unresolvedExternal: true, externalPackage: external.get(own),
+          originalName: (own.propertyName ?? own.name).text, fields: [],
         });
         continue;
       }
@@ -203,8 +221,8 @@ function publishedSymbols(ts, roots, host, packageDir, dependencies) {
  * @param {Readonly<Record<string, unknown>>} dependencies
  */
 function externalSpecifiers(ts, program, checker, dependencies) {
-  /** @type {Set<import("typescript").ExportSpecifier>} */
-  const external = new Set();
+  /** @type {Map<import("typescript").ExportSpecifier, string>} */
+  const external = new Map();
   for (const source of program.getSourceFiles()) {
     for (const statement of source.statements) {
       if (!ts.isExportDeclaration(statement) || !statement.moduleSpecifier ||
@@ -216,7 +234,7 @@ function externalSpecifiers(ts, program, checker, dependencies) {
           typeof dependencies[moduleSpecifier.text] !== "string") {
         invalidInventory("TypeScript package contains a re-export outside the verified module inventory");
       }
-      for (const specifier of exportClause.elements) external.add(specifier);
+      for (const specifier of exportClause.elements) external.set(specifier, moduleSpecifier.text);
     }
   }
   return external;
