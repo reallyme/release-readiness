@@ -110,107 +110,7 @@ export function extractProtoDescriptorContract(input) {
   return state;
 }
 
-const RUST_PUBLIC_KINDS = Object.freeze(new Set([
-  "struct", "enum", "trait", "function", "type_alias", "constant", "union",
-]));
-
-function resolveRustStructFields(rustdocJson, inner) {
-  const fields = [];
-  if (!isPlainObject(inner.struct?.kind?.plain)) return fields;
-  for (const fieldId of inner.struct.kind.plain.fields ?? []) {
-    const fieldItem = rustdocJson.index[String(fieldId)];
-    if (typeof fieldItem?.name === "string") fields.push(fieldItem.name);
-  }
-  return fields;
-}
-
-// Extract resolved public Rust API symbols from rustdoc JSON (`cargo rustdoc --output-format json`),
-// including `pub use` re-exports that expose private submodule types at the crate root.
-export function extractRustdocPublicApi(rustdocJson) {
-  if (!isPlainObject(rustdocJson) || !isPlainObject(rustdocJson.index)) {
-    throw new PolicyError(
-      POLICY_ERROR_CODES.INVALID_COMPILER_INVENTORY,
-      "rustdoc JSON must contain an index object",
-    );
-  }
-  const symbols = [];
-  const seenIds = new Set();
-  const rootItem = rustdocJson.index[String(rustdocJson.root)];
-  const crateName = typeof rootItem?.name === "string" ? rootItem.name : null;
-
-  const pushItem = (id, item, exportedName = item.name, isReexport = false) => {
-    if (!isPlainObject(item) || !isPlainObject(item.inner)) return;
-    const [kind] = Object.keys(item.inner);
-    if (!RUST_PUBLIC_KINDS.has(kind)) return;
-    const key = `${id}:${exportedName}`;
-    if (seenIds.has(key)) return;
-    seenIds.add(key);
-    symbols.push({
-      crateName: item.crate_id === undefined || item.crate_id === (rootItem.crate_id ?? 0)
-        ? crateName : rustdocJson.external_crates?.[String(item.crate_id)]?.name ?? null,
-      name: exportedName,
-      kind,
-      originalName: item.name,
-      file: item.span?.filename ?? null,
-      line: item.span?.begin?.[0] ?? null,
-      reexport: isReexport,
-      fields: kind === "struct" ? resolveRustStructFields(rustdocJson, item.inner) : [],
-    });
-  };
-
-  visitRustExports(rustdocJson, rootItem, crateName, symbols, pushItem);
-  return { crateName, symbols };
-}
-
-function visitRustBinding({ binding, rustdocJson, item, symbols, invalid, work }) {
-  if (binding.id == null) invalid();
-  const target = rustdocJson.index[String(binding.id)];
-  if (target) {
-    work.push({ id: binding.id, exported: true, alias: binding.is_glob ? undefined : binding.name });
-  } else {
-    const path = rustdocJson.paths?.[String(binding.id)];
-    if (!path || binding.is_glob || !binding.name) invalid();
-    symbols.push({ name: binding.name, kind: path.kind, reexport: true, file: item.span?.filename ?? null });
-  }
-}
-
-function visitRustExports(rustdocJson, rootItem, crateName, symbols, pushItem) {
-  // Rustdoc indexes public declarations in private modules as well as
-  // dependency items. Visibility alone does not imply crate reachability.
-  const visited = new Set();
-  const invalid = () => {
-    throw new PolicyError(POLICY_ERROR_CODES.INVALID_COMPILER_INVENTORY, "invalid or unresolved rustdoc export graph");
-  };
-  if (!Array.isArray(rootItem?.inner?.module?.items) || !crateName) invalid();
-  const work = [{ id: rustdocJson.root, exported: true }];
-  while (work.length) {
-    const { id, exported, alias } = work.pop();
-    const item = rustdocJson.index[String(id)];
-    if (!isPlainObject(item?.inner)) invalid();
-    if (!exported && item.visibility !== "public") continue;
-    const key = String(id) + ":" + (alias ?? "");
-    if (visited.has(key)) continue;
-    visited.add(key);
-    const binding = item.inner.use ?? item.inner.import;
-    if (binding) {
-      visitRustBinding({ binding, rustdocJson, item, symbols, invalid, work });
-    } else if (item.inner.module) {
-      if (!Array.isArray(item.inner.module.items)) invalid();
-      for (const child of item.inner.module.items) work.push({ id: child, exported: false });
-    } else {
-      if (RUST_PUBLIC_KINDS.has(Object.keys(item.inner)[0]) && !item.name) invalid();
-      pushItem(id, item, alias || item.name, exported);
-      for (const implId of item.inner.struct?.impls ?? item.inner.enum?.impls ?? []) {
-        const impl = rustdocJson.index[String(implId)]?.inner?.impl;
-        if (impl && !impl.trait) {
-          if (!Array.isArray(impl.items)) invalid();
-          for (const method of impl.items) work.push({ id: method, exported: false });
-        }
-      }
-    }
-  }
-}
-
+export { extractRustdocPublicApi } from "./rustdoc-api.mjs";
 export { extractTypeScriptPublishedApi } from "./typescript-api.mjs";
 
 export function extractSwiftSymbolGraphApi(symbolGraphJson) {
@@ -306,12 +206,12 @@ export function verifySemanticContracts({
     }
     // Neither a generated barrel nor a platform waiver proves the origin
     // of a declaration in an external dependency.
-    if (lang === "TypeScript" && sym.kind === "ExportSpecifier") {
+    if (sym.unresolvedExternal === true) {
       report("EVIDENCE-002", {
         file: sym.file, line: sym.line, symbol: sym.name,
         classification: "insufficient-verification-evidence",
         rootCause: "unresolved-external-export",
-        message: `TypeScript re-export ${sym.name} requires verified dependency declarations`,
+        message: `${lang} re-export ${sym.name} requires verified dependency declarations`,
       });
       return;
     }

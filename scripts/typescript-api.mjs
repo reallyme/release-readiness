@@ -170,7 +170,7 @@ function publishedSymbols(ts, roots, host, packageDir, dependencies) {
           name: item.getName(), kind: "ExportSpecifier",
           file: posix.join(packageDir, origin.fileName.slice(5)),
           line: origin.getLineAndCharacterOfPosition(own.getStart()).line + 1,
-          reexport: true, originalName: (own.propertyName ?? own.name).text, fields: [],
+          reexport: true, unresolvedExternal: true, originalName: (own.propertyName ?? own.name).text, fields: [],
         });
         continue;
       }

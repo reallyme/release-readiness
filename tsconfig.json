@@ -14,6 +14,7 @@
     "scripts/descriptor-set.mjs",
     "scripts/diagnostics.mjs",
     "scripts/isolated-regeneration.mjs",
+    "scripts/rustdoc-api.mjs",
     "scripts/typescript-api.mjs"
   ]
 }

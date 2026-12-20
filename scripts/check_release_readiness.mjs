@@ -130,6 +130,7 @@ if (
     "scripts/rust-exports.mjs",
     "scripts/rust-signatures.mjs",
     "scripts/rust-visibility.mjs",
+    "scripts/rustdoc-api.mjs",
     "scripts/secondary-inputs.mjs",
     "scripts/tooling-inputs.mjs",
     "scripts/typescript-api.mjs",

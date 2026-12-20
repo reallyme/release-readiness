@@ -17,7 +17,7 @@ import { extractProtoPrimitiveAnnotations, verifyNativePrimitiveMappings } from 
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 import {
   compileProtoDescriptorSet, extractKotlinApiInventory, extractProtoDescriptorContract,
-  extractTypeScriptPublishedApi, verifySemanticContracts,
+  extractRustdocPublicApi, extractTypeScriptPublishedApi, verifySemanticContracts,
 } from "../scripts/semantic-analysis.mjs";
 
 const schema = `syntax = "proto3"; package sample;
@@ -315,4 +315,105 @@ test("named external exports remain visible and blocking without dependency evid
   for (const source of ['export * from "@sample/runtime";', 'export { read } from "./missing.js";']) {
     assert.throws(() => inspect(source), { code: "INVALID_COMPILER_INVENTORY" });
   }
+});
+
+test("Rust re-exports require their own declaration evidence even from a generated module", () => {
+  const external = {
+    root: 0,
+    index: {
+      0: { name: "adapter", inner: { module: { items: [1, 2] } } },
+      1: {
+        visibility: "public", span: { filename: "gen.rs", begin: [6, 1] },
+        inner: { use: { name: "Record", id: 3, is_glob: false } },
+      },
+      2: { name: "Local", visibility: "public", span: { filename: "gen.rs" }, inner: { struct: { kind: "unit" } } },
+    },
+    paths: { 3: { crate_id: 1, kind: "struct", path: ["other", "Record"] } },
+  };
+  const inspect = () => verifySemanticContracts({
+    protoContract: extractProtoDescriptorContract({ file: [{ name: "types.proto" }] }),
+    rustApis: [extractRustdocPublicApi(external)], generatedFiles: new Set(["gen.rs"]),
+    approvedPlatformSymbols: new Set(["Rust#gen.rs#struct#Record"]),
+  });
+  for (const indexed of [false, true]) {
+    if (indexed) external.index[3] = { ...external.index[2], name: "Record", crate_id: 1 };
+    const result = inspect();
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.diagnostics.map(d => [d.rule, d.symbol, d.line]), [["EVIDENCE-002", "Record", 6]]);
+  }
+  external.index[1].inner.use.is_glob = true;
+  assert.throws(inspect, { code: "INVALID_COMPILER_INVENTORY" });
+  external.index[1].inner.use.is_glob = false;
+  external.paths[3].crate_id = 0;
+  assert.throws(inspect, { code: "INVALID_COMPILER_INVENTORY" });
+});
+
+test("rustdoc follows public traits and inherent implementations while retaining private module boundaries", () => {
+  const input = {
+    root: 0,
+    index: {
+      0: { name: "adapter", inner: { module: { items: [1, 2, 3] } } },
+      1: { name: "private", visibility: "default", inner: { module: { items: [4, 5] } } },
+      2: { visibility: "public", inner: { use: { name: "Boundary", id: 4 } } },
+      3: { name: "Owned", visibility: "public", inner: { struct: { kind: { plain: { fields: [9, 10] } }, impls: [8] } } },
+      4: { name: "Boundary", visibility: "public", inner: { trait: { items: [6, 7] } } },
+      5: { name: "Hidden", visibility: "public", inner: { enum: {} } },
+      6: { name: "Input", visibility: "default", inner: { assoc_type: {} } },
+      7: { name: "verify", visibility: "default", inner: { function: {} } },
+      8: { inner: { impl: { trait: null, items: [11, 12] } } },
+      9: { name: "value", visibility: "public", inner: { struct_field: {} } },
+      10: { name: "private", visibility: "default", inner: { struct_field: {} } },
+      11: { name: "read", visibility: "public", inner: { function: {} } },
+      12: { name: "helper", visibility: "default", inner: { function: {} } },
+    },
+  };
+  const inspect = () => extractRustdocPublicApi(input);
+  const api = inspect();
+  assert.deepEqual(api.symbols.map(s => s.name).sort(), ["Boundary", "Input", "Owned", "read", "verify"]);
+  assert.deepEqual(api.symbols.find(s => s.name === "Owned").fields, ["value"]);
+  for (const id of [4, 6, 8, 9, 11]) {
+    const incomplete = structuredClone(input);
+    delete incomplete.index[id];
+    assert.throws(() => extractRustdocPublicApi(incomplete), { code: "INVALID_COMPILER_INVENTORY" });
+  }
+  delete input.index[2].visibility;
+  assert.throws(inspect, { code: "INVALID_COMPILER_INVENTORY" });
+});
+
+test("rustdoc module globs terminate on cycles and expose only public children", () => {
+  const input = {
+    root: 0,
+    index: {
+      0: { name: "api", inner: { module: { items: [1, 2] } } },
+      1: { visibility: "public", inner: { use: { is_glob: true, id: 2 } } },
+      2: { visibility: "default", inner: { module: { items: [1, 3, 4] } } },
+      3: { name: "PORT", visibility: "public", inner: { static: {} } },
+      4: { name: "internal", visibility: "default", inner: { function: {} } },
+    },
+  };
+  assert.deepEqual(extractRustdocPublicApi(input).symbols.map(s => s.name), ["PORT"]);
+  input.index[1].inner.use.id = 3;
+  assert.throws(() => extractRustdocPublicApi(input), { code: "INVALID_COMPILER_INVENTORY" });
+});
+
+test("Rust aliases preserve the original declaration and enum globs expose the variants", () => {
+  const input = {
+    root: 0,
+    index: {
+      0: { name: "api", inner: { module: { items: [1, 2, 3] } } },
+      1: { visibility: "public", inner: { use: { name: "Status", id: 4 } } },
+      2: { visibility: "public", inner: { use: { name: "State", id: 4 } } },
+      3: { visibility: "public", inner: { use: { is_glob: true, id: 4 } } },
+      4: { name: "Status", span: { filename: "types.rs" }, inner: { enum: { variants: [5] } } },
+      5: { name: "Ready", visibility: "default", span: { filename: "types.rs" }, inner: { variant: {} } },
+    },
+  };
+  const api = extractRustdocPublicApi(input);
+  assert.deepEqual(api.symbols.map(s => s.name).sort(), ["Ready", "State", "Status"]);
+  assert.equal(api.symbols.find(s => s.name === "State").originalName, "Status");
+  const result = verifySemanticContracts({
+    protoContract: extractProtoDescriptorContract({ file: [{ name: "types.proto" }] }),
+    rustApis: [api], generatedFiles: new Set(["types.rs"]),
+  });
+  assert.deepEqual(result.diagnostics.map(d => d.symbol), ["State"]);
 });
