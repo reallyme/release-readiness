@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readCargoResolution } from "./cargo-resolution.mjs";
 import { CARGO_TOML_ARGUMENTS } from "./cargo-manifests.mjs";
 import { compareVersions, crateVersion, record, reject, stableVersion } from "./dependency-versions.mjs";
 
@@ -86,49 +87,54 @@ export function readCargoLock(text, run) {
   return lock.package;
 }
 
-export function cargoGraph(metadata, locked) {
-  if (!record(metadata.resolve) || !Array.isArray(metadata.resolve.nodes)) reject("INVALID_CARGO_METADATA");
-  const packages = new Map();
-  const nodes = new Map();
-  const parents = new Map();
-  const states = new Map();
-  const members = new Set(metadata.workspace_members);
-  for (const pkg of metadata.packages) {
-    if (!record(pkg) || typeof pkg.id !== "string" || !namePattern.test(pkg.name ?? "") || !validVersion(pkg.version) ||
-        !Array.isArray(pkg.dependencies) || packages.has(pkg.id)) reject("INVALID_CARGO_METADATA");
-    if (pkg.source !== null && (typeof pkg.source !== "string" || !locked.some((entry) =>
-      entry.name === pkg.name && entry.version === pkg.version && entry.source === pkg.source))) reject("INVALID_CARGO_METADATA");
-    packages.set(pkg.id, pkg);
-    parents.set(pkg.id, []);
-    states.set(pkg.id, new Set());
-    for (const dep of pkg.dependencies) {
-      if (!record(dep) || !namePattern.test(dep.name ?? "") || typeof dep.req !== "string" || dep.req.length > 160 ||
-          !dependencyKind(dep.kind) || !validTarget(dep.target) ||
-          (dep.rename !== null && !namePattern.test(dep.rename ?? ""))) reject("INVALID_CARGO_METADATA");
-    }
+function validateCargoPackage(pkg, locked) {
+  if (!namePattern.test(pkg.name) || !validVersion(pkg.version) ||
+      !Array.isArray(pkg.dependencies)) reject("INVALID_CARGO_METADATA");
+  if (pkg.source !== null && (typeof pkg.source !== "string" || !locked.some((entry) =>
+    entry.name === pkg.name && entry.version === pkg.version && entry.source === pkg.source))) reject("INVALID_CARGO_METADATA");
+  for (const dep of pkg.dependencies) {
+    if (typeof dep.name !== "string" || !namePattern.test(dep.name) || typeof dep.req !== "string" || dep.req.length > 160 ||
+        !dependencyKind(dep.kind) || !validTarget(dep.target) ||
+        (dep.rename !== null && (typeof dep.rename !== "string" || !namePattern.test(dep.rename)))) reject("INVALID_CARGO_METADATA");
   }
-  for (const node of metadata.resolve.nodes) {
-    if (!record(node) || !packages.has(node.id) || nodes.has(node.id) || !Array.isArray(node.deps)) reject("INVALID_CARGO_METADATA");
-    nodes.set(node.id, node);
+}
+
+function parentEvidence(pkg, child, name, edge, workspace) {
+  if (!validTarget(edge.target)) reject("INVALID_CARGO_METADATA");
+  const declarations = pkg.dependencies.filter((entry) => entry.name === child.name &&
+    ((entry.rename ?? entry.name).replaceAll("-", "_") === name || (entry.rename === null &&
+    child.targets?.some((target) => target.name === name))) && entry.kind === edge.kind && entry.target === edge.target);
+  if (declarations.length !== 1) reject("INVALID_CARGO_METADATA");
+  return { name: pkg.name, version: pkg.version, requirement: declarations[0].req,
+    kind: edge.kind ?? "normal", target: edge.target, workspace };
+}
+
+function cargoParents({ members, packages, nodes }, locked) {
+  const parents = new Map();
+  for (const pkg of packages.values()) {
+    validateCargoPackage(pkg, locked);
+    parents.set(pkg.id, []);
+  }
+  for (const [id, node] of nodes) {
+    if (!Array.isArray(node.deps)) reject("INVALID_CARGO_METADATA");
     for (const dep of node.deps) {
-      if (!record(dep) || typeof dep.name !== "string" || !packages.has(dep.pkg) ||
+      if (typeof dep.name !== "string" || !dep.name ||
           !Array.isArray(dep.dep_kinds) || dep.dep_kinds.length === 0) reject("INVALID_CARGO_METADATA");
-      const pkg = packages.get(node.id);
-      const child = packages.get(dep.pkg);
       for (const edge of dep.dep_kinds) {
-        if (!record(edge) || !dependencyKind(edge.kind) || !validTarget(edge.target)) reject("INVALID_CARGO_METADATA");
-        const declarations = pkg.dependencies.filter((entry) => entry.name === child.name &&
-          ((entry.rename ?? entry.name).replaceAll("-", "_") === dep.name || (entry.rename === null &&
-            child.targets?.some((target) => target.name === dep.name))) && entry.kind === edge.kind && entry.target === edge.target);
-        if (declarations.length !== 1) reject("INVALID_CARGO_METADATA");
-        parents.get(dep.pkg).push({ name: pkg.name, version: pkg.version, requirement: declarations[0].req,
-          kind: edge.kind ?? "normal", target: edge.target, workspace: members.has(pkg.id) });
+        const evidence = parentEvidence(packages.get(id), packages.get(dep.pkg), dep.name, edge, members.has(id));
+        parents.get(dep.pkg).push(evidence);
       }
     }
   }
-  if ([...members].some((id) => !nodes.has(id)) || [...nodes.values()].some((node) => node.deps.some((dep) => !nodes.has(dep.pkg)))) {
-    reject("INVALID_CARGO_METADATA");
-  }
+  return parents;
+}
+
+export function cargoGraph(metadata, locked) {
+  const graph = readCargoResolution(metadata, () => reject("INVALID_CARGO_METADATA"));
+  const parents = cargoParents(graph, locked);
+  const { members, packages, nodes } = graph;
+  const states = new Map();
+  for (const id of packages.keys()) states.set(id, new Set());
   // Four states retain whether a path crosses a dev edge or target condition.
   // A dependency used normally anywhere must not become test-only merely
   // because another workspace member also uses it in a test.

@@ -2,7 +2,6 @@
 # Format: path<TAB>function<TAB>complexity<TAB>nesting. An entry expires when either measured value changes.
 scripts/android-publication.mjs	checkAndroidPublication	21	2
 scripts/android-runtime.mjs	main	30	2
-scripts/cargo-dependencies.mjs	cargoGraph	52	4
 scripts/cargo-dependencies.mjs	cargoUpdates	21	3
 scripts/codec-framing.mjs	codecEvidence	21	2
 scripts/codec-framing.mjs	index	23	3

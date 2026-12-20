@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { verifyCapabilityOwnership } from "../scripts/capability-ownership.mjs";
+import { extractCargoDependencyClosure, verifyCapabilityOwnership } from "../scripts/capability-ownership.mjs";
 
 function graph(edges) {
   return {
@@ -83,4 +83,61 @@ test("standalone oracle tooling cannot shelter production or publishable depende
   oracle.publish = [];
   metadata.resolve.nodes[0].dependencies.push("oracle");
   assert.equal(check(), false);
+});
+
+test("flat and named Cargo edges must agree before dev-only paths are excluded", () => {
+  const cargoMetadata = graph({ client: ["wrapper", "ring"], wrapper: [], ring: [] });
+  const root = cargoMetadata.resolve.nodes[0];
+  const dev = { pkg: "ring", name: "test_backend", dep_kinds: [{ kind: "dev" }] };
+  const normal = { pkg: "wrapper", dep_kinds: [{ kind: null }] };
+  const check = () => verifyCapabilityOwnership({ cargoMetadata });
+  root.deps = [dev, normal];
+  assert.equal(check().ok, true);
+  root.deps.push({ pkg: "ring", name: "platform_backend", dep_kinds: [{ kind: "build" }] });
+  assert.deepEqual(check().diagnostics.map(d => d.symbol), ["ring"]);
+  root.deps = [normal, { ...dev, dep_kinds: [{ kind: "dev" }, { kind: null }] }];
+  assert.equal(check().ok, false);
+  for (const deps of [null, [], [normal], [dev], [normal, { ...dev, pkg: "unknown" }]]) {
+    root.deps = deps;
+    assert.throws(check, { code: "INVALID_GRAPH_INPUT" });
+  }
+  root.deps = [dev, normal];
+  root.dependencies = ["wrapper"];
+  assert.throws(check, { code: "INVALID_GRAPH_INPUT" });
+});
+
+test("malformed graph evidence raises a domain error even for unreachable dev dependencies", () => {
+  const cargoMetadata = graph({ client: [], helper: [], ring: [] });
+  const helper = cargoMetadata.resolve.nodes[1];
+  const check = () => extractCargoDependencyClosure(cargoMetadata);
+  delete helper.dependencies;
+  for (const dep_kinds of [null, true, [null], [{}], [{ kind: "dev" }, { kind: "test" }]]) {
+    helper.deps = [{ pkg: "ring", dep_kinds }];
+    assert.throws(check, { code: "INVALID_GRAPH_INPUT" });
+  }
+  helper.deps = [{ pkg: "missing", dep_kinds: [{ kind: "dev" }] }];
+  assert.throws(check, { code: "INVALID_GRAPH_INPUT" });
+  helper.deps = [];
+  for (const patch of [
+    { workspace_members: ["client", "client"] }, { workspace_default_members: ["ring"] },
+    { workspace_default_members: "client" },
+  ]) assert.throws(() => extractCargoDependencyClosure({ ...cargoMetadata, ...patch }), { code: "INVALID_GRAPH_INPUT" });
+  for (const patch of [{ repository: {} }, { name: 1 }, { targets: [null] }, { dependencies: [null] }]) {
+    const packages = [{ ...cargoMetadata.packages[0], ...patch }, ...cargoMetadata.packages.slice(1)];
+    assert.throws(() => extractCargoDependencyClosure({ ...cargoMetadata, packages }), { code: "INVALID_GRAPH_INPUT" });
+  }
+});
+
+test("path reconstruction preserves shortest witnesses and handles deep dependency chains", () => {
+  const cargoMetadata = graph({ client: ["branch", "leaf"], branch: ["leaf"], leaf: ["client", "ring"], ring: [] });
+  const closure = extractCargoDependencyClosure(cargoMetadata);
+  assert.deepEqual(closure.get("ring"), ["client", "leaf", "ring"]);
+  assert.deepEqual(closure.get("client"), ["client", "leaf", "client"]);
+
+  const depth = 12_000;
+  const edges = { client: ["lib0"], ring: [] };
+  for (let i = 0; i < depth; i++) edges[`lib${i}`] = [i + 1 === depth ? "ring" : `lib${i + 1}`];
+  const { diagnostics } = verifyCapabilityOwnership({ cargoMetadata: graph(edges) });
+  assert.deepEqual(diagnostics.map(d => d.symbol), ["ring"]);
+  assert.match(diagnostics[0].message, /client -> lib0 -> .*lib11999 -> ring/u);
 });

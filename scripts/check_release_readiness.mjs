@@ -183,6 +183,7 @@ if (
     "scripts/secondary-dependencies.mjs",
     "scripts/cargo-dependencies.mjs",
     "scripts/cargo-manifests.mjs",
+    "scripts/cargo-resolution.mjs",
     "scripts/dependency-updates.mjs",
     "scripts/documentation-policy.mjs",
     "scripts/repository-privacy.mjs",

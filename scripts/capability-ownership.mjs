@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readCargoResolution } from "./cargo-resolution.mjs";
 import { codecEvidence } from "./codec-framing.mjs";
 import { secretVisitor } from "./guarded-json.mjs";
 import { tokenize, hasGeneratorHeader, hasSchemaOrigin, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
@@ -63,30 +64,6 @@ export const DEFAULT_CAPABILITY_OWNERSHIP_REGISTRY = Object.freeze({
 
 const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
-function buildResolveEdges(nodes) {
-  const edges = new Map();
-  for (const node of nodes) {
-    if (!isPlainObject(node) || typeof node.id !== "string" ||
-        !(Array.isArray(node.deps) || Array.isArray(node.dependencies))) invalidGraph();
-    const deps = [];
-    if (Array.isArray(node.deps) && node.deps.length > 0) {
-      for (const dep of node.deps) {
-        if (typeof dep?.pkg !== "string") invalidGraph();
-        const kinds = Array.isArray(dep.dep_kinds) ? dep.dep_kinds : [];
-        const allDev = kinds.length > 0 && kinds.every((entry) => entry.kind === "dev");
-        if (!allDev) deps.push(dep.pkg);
-      }
-    } else if (Array.isArray(node.dependencies)) {
-      for (const depId of node.dependencies) {
-        if (typeof depId !== "string") invalidGraph();
-        deps.push(depId);
-      }
-    }
-    edges.set(node.id, deps);
-  }
-  return edges;
-}
-
 function invalidGraph() {
   throw new PolicyError(POLICY_ERROR_CODES.INVALID_GRAPH_INPUT, "expected a complete resolved dependency graph");
 }
@@ -103,44 +80,43 @@ function conformanceTool(pkg, metadata) {
 }
 
 function cargoGraph(metadata) {
-  if (!Array.isArray(metadata?.packages) || !Array.isArray(metadata.resolve?.nodes) ||
-      !Array.isArray(metadata.workspace_members) || !metadata.workspace_members.length) invalidGraph();
-  const packages = new Map();
-  for (const pkg of metadata.packages) {
-    if (!pkg?.id || !pkg.name || packages.has(pkg.id)) invalidGraph();
-    packages.set(pkg.id, pkg);
-  }
-  const edges = buildResolveEdges(metadata.resolve.nodes);
-  if (edges.size !== metadata.resolve.nodes.length ||
-      metadata.workspace_members.some(id => !edges.has(id))) invalidGraph();
-  for (const [id, deps] of edges) {
-    if (!packages.has(id) || deps.some(dep => !edges.has(dep))) invalidGraph();
-  }
-  const roots = metadata.workspace_members.filter(id => !conformanceTool(packages.get(id), metadata));
+  const { members, packages, edges } = readCargoResolution(metadata, invalidGraph);
+  const roots = [...members].filter(id => !conformanceTool(packages.get(id), metadata));
   return { roots, packages, edges };
+}
+
+// Materialize paths only for requested names. Copying every prefix of a
+// long dependency chain would use quadratic space even with no findings.
+function dependencyPath(packages, parents, id, name) {
+  const path = [name];
+  for (let current = id; current !== null; current = parents.get(current)) {
+    path.push(packages.get(current).name);
+  }
+  return path.reverse();
 }
 
 // Prune authorized routes before recording visits. A second route to the same
 // package through an unrelated adapter must still be examined. Check every
 // incoming edge before deduplication so an exception stays local to its parent.
-function reachableCrates({ roots, packages, edges }, owns = () => false, approved = () => false) {
+function reachableCrates({ roots, packages, edges }, owns = () => false, approved = () => false, requested = null) {
   const reachable = new Map();
   const queue = [];
-  const seen = new Set();
+  const parents = new Map();
   for (const id of roots) {
     if (owns(packages.get(id))) continue;
-    seen.add(id);
-    queue.push([id, [packages.get(id).name]]);
+    parents.set(id, null);
+    queue.push(id);
   }
-  for (const [id, chain] of queue) {
+  for (const id of queue) {
     for (const next of edges.get(id)) {
       const pkg = packages.get(next);
       if (owns(pkg) || approved(pkg.name, packages.get(id))) continue;
-      const path = [...chain, pkg.name];
-      if (!reachable.has(pkg.name)) reachable.set(pkg.name, path);
-      if (seen.has(next)) continue;
-      seen.add(next);
-      queue.push([next, path]);
+      if ((!requested || requested.has(pkg.name)) && !reachable.has(pkg.name)) {
+        reachable.set(pkg.name, dependencyPath(packages, parents, id, pkg.name));
+      }
+      if (parents.has(next)) continue;
+      parents.set(next, id);
+      queue.push(next);
     }
   }
   return reachable;
@@ -192,12 +168,13 @@ function competingCargoPaths(graph, spec, approved) {
   if (!graph) return new Map();
   const results = new Map();
   const closures = new Map();
-  for (const name of spec.competingCargoCrates ?? []) {
+  const requested = new Set(spec.competingCargoCrates);
+  for (const name of requested) {
     const owners = [spec.owner, ...(spec.allowedTransitiveOwners?.[name] ?? [])];
     const key = owners.join(",");
     if (!closures.has(key)) {
       const owns = pkg => owners.some(owner => matchesOwner(pkg, owner));
-      closures.set(key, reachableCrates(graph, owns, approved));
+      closures.set(key, reachableCrates(graph, owns, approved, requested));
     }
     const chain = closures.get(key).get(name);
     if (chain) results.set(name, chain);
@@ -223,7 +200,7 @@ function indexedVisitorPolicy(trackedFiles, readText) {
 function verifiedBytesVisitor(pkg, workspace, trackedFiles, readText) {
   if (!workspace || pkg.manifest_path !== workspace + "/crates/proto/Cargo.toml" || !trackedFiles || !readText) return false;
   const deps = pkg.dependencies ?? [];
-  if (!deps.some(dep => dep.name === "base64" && !dep.rename && dep.optional) ||
+  if (!deps.some(dep => dep.name === "base64" && !dep.rename && dep.optional === true) ||
       !deps.some(dep => dep.name === "reallyme-buffa" && dep.rename === "buffa")) return false;
   const visitor = "crates/proto/src/secret_json_bytes.rs";
   if (!trackedFiles.has(visitor)) return false;
