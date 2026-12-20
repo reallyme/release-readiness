@@ -128,11 +128,12 @@ export function extractTypeScriptPublishedApi({ packageJson, readText, packageDi
   /** @param {string} path */
   const isRuntime = path => /\.[cm]?jsx?$/u.test(path);
   const symbols = [];
+  const dependencies = record(packageJson.dependencies) ? packageJson.dependencies : {};
   for (const runtime of [false, true]) {
     const roots = names.filter(name => isRuntime(name) === runtime).map(name => "/pkg/" + name);
     if (!roots.length) continue;
     const host = packageHost(ts, readText, packageDir, trackedFiles, runtime);
-    symbols.push(...publishedSymbols(ts, roots, host, packageDir));
+    symbols.push(...publishedSymbols(ts, roots, host, packageDir, dependencies));
   }
   return { packageName: packageJson.name, entrypoints: names, symbols };
 }
@@ -142,8 +143,9 @@ export function extractTypeScriptPublishedApi({ packageJson, readText, packageDi
  * @param {string[]} roots
  * @param {import("typescript").CompilerHost} host
  * @param {string} packageDir
+ * @param {Readonly<Record<string, unknown>>} dependencies
  */
-function publishedSymbols(ts, roots, host, packageDir) {
+function publishedSymbols(ts, roots, host, packageDir, dependencies) {
   const program = ts.createProgram(roots, {
     noEmit: true, noLib: true, strict: true, allowJs: true, types: [],
     module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
@@ -151,14 +153,7 @@ function publishedSymbols(ts, roots, host, packageDir) {
   if (program.getSyntacticDiagnostics().length) invalidInventory();
   const checker = program.getTypeChecker();
   const symbols = [];
-  for (const source of program.getSourceFiles()) {
-    for (const statement of source.statements) {
-      if (!ts.isExportDeclaration(statement) || !statement.moduleSpecifier) continue;
-      if (!checker.getSymbolAtLocation(statement.moduleSpecifier)) {
-        invalidInventory("TypeScript package contains a re-export outside the verified module inventory");
-      }
-    }
-  }
+  const external = externalSpecifiers(ts, program, checker, dependencies);
   for (const root of roots) {
     const source = program.getSourceFile(root);
     if (source?.fileName !== root) invalidInventory();
@@ -168,6 +163,17 @@ function publishedSymbols(ts, roots, host, packageDir) {
     if (!exports.length) invalidInventory();
     for (const item of exports) {
       const target = item.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(item) : item;
+      const own = item.declarations?.[0];
+      if (own && ts.isExportSpecifier(own) && external.has(own)) {
+        const origin = own.getSourceFile();
+        symbols.push({
+          name: item.getName(), kind: "ExportSpecifier",
+          file: posix.join(packageDir, origin.fileName.slice(5)),
+          line: origin.getLineAndCharacterOfPosition(own.getStart()).line + 1,
+          reexport: true, originalName: (own.propertyName ?? own.name).text, fields: [],
+        });
+        continue;
+      }
       const declaration = target.declarations?.[0];
       if (!declaration) invalidInventory();
       const origin = declaration.getSourceFile();
@@ -186,6 +192,34 @@ function publishedSymbols(ts, roots, host, packageDir) {
     }
   }
   return symbols;
+}
+
+// The compiler knows the exact public names in a named re-export even
+// when the external module is unavailable. Preserve those declarations as
+// unresolved evidence. A wildcard cannot provide a complete inventory.
+/** @param {typeof import("typescript")} ts
+ * @param {import("typescript").Program} program
+ * @param {import("typescript").TypeChecker} checker
+ * @param {Readonly<Record<string, unknown>>} dependencies
+ */
+function externalSpecifiers(ts, program, checker, dependencies) {
+  /** @type {Set<import("typescript").ExportSpecifier>} */
+  const external = new Set();
+  for (const source of program.getSourceFiles()) {
+    for (const statement of source.statements) {
+      if (!ts.isExportDeclaration(statement) || !statement.moduleSpecifier ||
+          checker.getSymbolAtLocation(statement.moduleSpecifier)) continue;
+      const { moduleSpecifier, exportClause } = statement;
+      if (!ts.isStringLiteral(moduleSpecifier) || !exportClause || !ts.isNamedExports(exportClause) ||
+          !/^(?:@[a-z0-9_-]+\/)?[a-z0-9][a-z0-9._-]*$/u.test(moduleSpecifier.text) ||
+          !Object.hasOwn(dependencies, moduleSpecifier.text) ||
+          typeof dependencies[moduleSpecifier.text] !== "string") {
+        invalidInventory("TypeScript package contains a re-export outside the verified module inventory");
+      }
+      for (const specifier of exportClause.elements) external.add(specifier);
+    }
+  }
+  return external;
 }
 
 /**

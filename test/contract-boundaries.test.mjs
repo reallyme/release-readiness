@@ -294,3 +294,25 @@ test("Buf targets must be local to the checked repository", t => {
     assert.match(result.error, /within the repository/u);
   }
 });
+
+test("named external exports remain visible and blocking without dependency evidence", () => {
+  const inspect = (text, dependencies = { "@sample/runtime": "1.0.0" }) => extractTypeScriptPublishedApi({
+    packageJson: { dependencies, types: "./index.d.ts" },
+    readText: path => path === "index.d.ts" ? text : undefined,
+  });
+  const statement = 'export { create, read as decode } from "@sample/runtime";';
+  const api = inspect(statement + "export interface Local {}");
+  assert.deepEqual(api.symbols.map(s => s.name).sort(), ["Local", "create", "decode"]);
+  assert.equal(api.symbols.find(s => s.name === "decode").originalName, "read");
+  const result = verifySemanticContracts({
+    protoContract: extractProtoDescriptorContract({ file: [{ name: "example.proto" }] }),
+    typescriptApis: [api], generatedFiles: new Set(["index.d.ts"]),
+    approvedPlatformSymbols: new Set(["TypeScript#index.d.ts#ExportSpecifier#decode"]),
+  });
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.diagnostics.map(d => d.rule), ["EVIDENCE-002", "EVIDENCE-002"]);
+  assert.throws(() => inspect(statement, {}), { code: "INVALID_COMPILER_INVENTORY" });
+  for (const source of ['export * from "@sample/runtime";', 'export { read } from "./missing.js";']) {
+    assert.throws(() => inspect(source), { code: "INVALID_COMPILER_INVENTORY" });
+  }
+});

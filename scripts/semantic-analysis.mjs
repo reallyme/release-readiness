@@ -304,6 +304,17 @@ export function verifySemanticContracts({
     if (!sym.name) {
       throw new PolicyError(POLICY_ERROR_CODES.INVALID_COMPILER_INVENTORY, "missing public symbol identity");
     }
+    // Neither a generated barrel nor a platform waiver proves the origin
+    // of a declaration in an external dependency.
+    if (lang === "TypeScript" && sym.kind === "ExportSpecifier") {
+      report("EVIDENCE-002", {
+        file: sym.file, line: sym.line, symbol: sym.name,
+        classification: "insufficient-verification-evidence",
+        rootCause: "unresolved-external-export",
+        message: `TypeScript re-export ${sym.name} requires verified dependency declarations`,
+      });
+      return;
+    }
     if (sym.file && generatedFiles.has(sym.file) && (!sym.originalName || sym.originalName === sym.name)) return;
     // A short name may occur in several packages or languages. Native
     // approvals belong only to the verified definition, never an alias.
