@@ -740,4 +740,3 @@ pub extern "C" fn jose_ffi_exec() -> i32 {
   assert.equal(capRes.diagnostics.length, 1);
   assert.equal(capRes.diagnostics[0].symbol, "buffa-codegen");
 });
-
