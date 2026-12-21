@@ -63,17 +63,23 @@ implements the behaviour. Adapters integrate the runtime.**
 
 ## Source checks
 
-Starting with `0.9.19`, the shared runner checks repositories with tracked
-`.proto` files before invoking the consumer checker. This also runs in workflow,
-dependency, and release checks. It covers tracked Rust, TypeScript, JavaScript,
-Swift, Kotlin, and Java sources. As of `0.9.20`, dedicated test targets,
-fixture directories, and repository tooling such as `scripts/` and `tools/`
-can use JSON for verification and diagnostics. Production adapters and
-wrappers remain subject to the contract checks.
+The shared runner checks tracked Rust, TypeScript, JavaScript, Swift, Kotlin,
+Java, C#, Go, and Python sources whenever the repository tracks protobuf
+schemas. The same gate runs for workflow, dependency, and release checks.
+Tooling and fixture directories confer no exemption. Dedicated tests may
+verify protocol examples. A module that also serves production code remains
+subject to production checks.
+
+Rust integration tests are identified from Cargo targets. Helpers must be
+reachable exclusively through tests or test-only module edges. A private
+module may contain native implementation types. The checker uses `rustc`
+diagnostics to establish effective visibility across supported feature
+combinations. Missing compiler evidence blocks an otherwise unverified
+public declaration. Duplicate contracts and handwritten codecs remain
+prohibited regardless of visibility.
 
 Rust C, JNI, and WebAssembly exports require matching top-level declarations
-in tracked Rust generator output. The generator header must identify a unique
-tracked schema with `// source: path/to/schema.proto`. Match the Rust name,
+in verified generator output. Match the Rust name,
 export name, ABI, safety, named lifetime parameters and their uses,
 parameter names and types, return type, and
 WebAssembly binding options. C and JNI declarations may use an `extern`
@@ -136,21 +142,37 @@ wiping. Swift and Kotlin public declarations must come from generated code.
 A TypeScript re-export cannot establish an implementation's parameter or
 return types. Keep internal validation helpers out of package entry points.
 
-For generated sources, use a `gen` or `generated` directory under a tracked
-Buf generator output (`out` in `buf.gen.yaml`) and retain the generator's
-header. A packaged copy in another generated directory may be renamed if
-its contents and file extension match a tracked Buf output exactly. Other
-files are checked as authored code. Starting in `0.10.0`, repositories may
-supply a tracked `gen/provenance.json` provenance manifest verified by
-recomputing schema descriptor, generator configuration, and artifact digests
-(including isolated empty-directory regeneration), declare strongly typed
-native invariant primitives via `assertNativePrimitiveMappingsPolicy`, replace
-repository-specific recognizers with declarative capability contracts in
-`.github/architecture-contract.json`, and run compiler-aware semantic
-verification with `assertSemanticContractPolicy`. Verify generated output by
-regenerating it in CI. Source checks inspect tokens and cannot prove
-generator provenance, resolve all aliases, or expand macros. Keep native
-compiler and lint checks in each SDK lane.
+### Generated source evidence
+
+Track `gen/provenance.json` with every schema, generator, configuration digest
+and output digest. Use `generateProvenanceManifest` to build the inventory.
+A banner, output directory, matching copy or manifest alone cannot establish
+origin. Include packaged copies in the verified generation process.
+
+The operator sets `RELEASE_READINESS_GENERATOR_POLICY` to the absolute path
+of a reviewed JSON file outside the checkout. The policy contains these fields.
+
+- `generators` maps each executable basename to `version`, `executablePath`,
+  `executableDigest`, `configPath` and `configDigest`. Use absolute executable
+  paths outside the checkout and repository-relative configuration paths.
+- `commands` is an ordered list of `[absoluteExecutablePath, arguments]` pairs.
+  Supply arguments as an array of strings.
+- `inputs` maps additional tracked inputs to lowercase SHA-256 hex digests.
+  Use `{}` when the schemas and generator configurations suffice.
+- `outputDirectories` lists the repository-relative output roots. Inventory
+  every file under each root, including files produced by packaging steps.
+
+Keep the policy, executables, interpreters and plugins under operator control.
+Pin the entire toolchain and review every argument. Commands run with the
+caller's privileges in a fresh directory containing the declared inputs.
+The checker compares the exact output paths and bytes. A mismatch or missing
+proof blocks generated status. Run `assertGeneratedProvenancePolicy` before
+using generated exclusions in a consumer checker.
+
+Declare schema-bound native invariants in `nativePrimitiveMappings` and
+verify them with `assertNativePrimitiveMappingsPolicy`. Use
+`assertSemanticContractPolicy` and the native compiler and lint checks for
+each SDK to verify the published API.
 
 ## Repository contract
 
