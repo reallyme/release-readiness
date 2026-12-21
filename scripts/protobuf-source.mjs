@@ -392,6 +392,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
   const graph = rustSourceGraph({ trackedFiles, readText, cargo },
     (path, reason) => reject(fail, path, 1, reason, collector, "EVIDENCE-004"));
   contract.rustTests = graph.tests;
+  contract.proofs = graph.proofs;
   contract.swiftTests = swiftTestExecutables({ trackedFiles, readText, cargo }, contract.rustTests);
   contract.examplePrograms = standaloneVerificationExamples(trackedFiles, readText, cargo);
   contract.packagePrivate = packagePrivateExports({ trackedFiles, readText, readPackageModule });

@@ -7,15 +7,16 @@ import { posix } from "node:path";
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
- * @typedef {Readonly<{parent: string, test: boolean, module?: string}>} Edge
+ * @typedef {Readonly<{parent: string, test: boolean, module?: string, proof?: boolean}>} Edge
  * @typedef {Map<string, Edge[]>} Graph
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readText: (path:string) => string,
  * cargo: ReturnType<typeof import("./cargo-manifests.mjs").cargoManifestReader>}>} Sources
  */
 
-/** @param {Graph} graph @param {string} path @param {string} parent @param {boolean} test @param {string} [module] */
-function connect(graph, path, parent, test, module) {
-  graph.get(path)?.push({ parent, test, module });
+/** @param {Graph} graph @param {string} path @param {string} parent @param {boolean} test
+ * @param {string} [module] @param {boolean} [proof] */
+function connect(graph, path, parent, test, module, proof) {
+  graph.get(path)?.push({ parent, test, module, proof });
 }
 
 // Track attributes and macro input as token trees. A macro may forward
@@ -56,6 +57,7 @@ function attributes(tokens, index) {
   if (tokens[cursor]?.value === "pub") cursor--;
   const attributed = tokens[cursor]?.value === "]";
   let test = false;
+  let proof = false;
   /** @type {string[]} */
   const conditional = [];
   let unresolved = false;
@@ -66,7 +68,9 @@ function attributes(tokens, index) {
     while (cursor >= 0 && tokens[cursor]?.value !== "[") cursor--;
     if (tokens[cursor - 1]?.value !== "#") break;
     const attr = tokens.slice(cursor + 1, end);
-    if (attr.map(t => t.value).join(" ") === "cfg ( test )") test = true;
+    const guard = attr.map(t => t.value).join(" ");
+    if (guard === "cfg ( test )") test = true;
+    if (guard === "cfg ( kani )") proof = true;
     if (attr[0]?.value === "path" && attr[1]?.value === "=") {
       if (path !== undefined || !attr[2]?.literal) unresolved = true;
       path = attr[2]?.literal;
@@ -76,7 +80,7 @@ function attributes(tokens, index) {
   }
   // Escaped literals may designate a different file after Rust decodes them.
   const unsafe = [...conditional, path].some(p => p && (posix.isAbsolute(p) || /[\\:\x00-\x1f\x7f]/u.test(p)));
-  return { test, path, conditional, attributed, unresolved: unresolved || unsafe };
+  return { test, proof, path, conditional, attributed, unresolved: unresolved || unsafe };
 }
 
 /** @param {Tokens} tokens @param {number} index */
@@ -135,8 +139,9 @@ function connectModule(graph, file, scope, name, attr, guarded, direct) {
     // Only direct, unconditional modules can prove the owner of a crate
     // import. Keep every conditional edge for reachability checks.
     const unique = direct && !attr.attributed && !(graph.has(flat) && graph.has(nested));
-    connect(graph, flat, file, guarded, unique ? name : undefined);
-    connect(graph, nested, file, guarded, unique ? name : undefined);
+    const proof = direct && attr.proof && !attr.conditional.length;
+    connect(graph, flat, file, guarded, unique ? name : undefined, proof);
+    connect(graph, nested, file, guarded, unique ? name : undefined, proof);
   }
 }
 
@@ -276,7 +281,9 @@ export function rustSourceGraph(sources, reject) {
     const unverified = { candidates: tests, file, line: dynamic.get(file) };
     return { tests: new Set(), shared, unverified, inclusions: graph };
   }
-  return { tests, shared, inclusions: graph };
+  // Proof-only reachability is narrower evidence than a test exemption.
+  // Keep these files subject to ordinary API, codec and size policies.
+  return { tests, shared, proofs: resolveTests(graph, true), inclusions: graph };
 }
 
 // A byte offset identifies one source location, not one instantiated item.
@@ -302,7 +309,7 @@ function sharedSources(graph, tests) {
 }
 
 /** @param {Graph} graph */
-function resolveTests(graph) {
+function resolveTests(graph, includeProofs = false) {
   /** @type {Map<string, string[]>} */
   const children = new Map();
   /** @type {Map<string, number>} */
@@ -312,7 +319,7 @@ function resolveTests(graph) {
     if (!parents.length) continue;
     let dependencies = 0;
     for (const edge of parents) {
-      if (edge.test) continue;
+      if (edge.test || (includeProofs && edge.proof)) continue;
       dependencies++;
       if (!children.has(edge.parent)) children.set(edge.parent, []);
       children.get(edge.parent)?.push(file);

@@ -201,13 +201,53 @@ function conflictingFields(record, name, owner) {
   return false;
 }
 
+// Symbolic inputs to an assertion can share field names with an unrelated
+// message. Bind the proof operations to the same inherent implementation.
+/** @param {Tokens} tokens */
+function proofWitnesses(tokens) {
+  const names = new Set();
+  let depth = 0;
+  let owner;
+  let symbolic = false;
+  let assertion = false;
+  for (const [i, { value }] of tokens.entries()) {
+    if (!depth && value === "impl" && tokens[i + 2]?.value === "{") {
+      owner = tokens[i + 1]?.value;
+      symbolic = assertion = false;
+    }
+    if (value === "{") depth++;
+    if (value === "}") depth--;
+    if (!owner) continue;
+    if (value === "kani" && tokens.slice(i, i + 5).map(t => t.value).join("") === "kani::any(") symbolic = true;
+    if (value === "assert" && tokens[i + 1]?.value === "!") assertion = true;
+    if (value === "}" && depth === 0) {
+      if (symbolic && assertion) names.add(owner);
+      owner = undefined;
+    }
+  }
+  return names;
+}
+
+/** @param {SourceRecord} record @param {Tokens} tokens @param {ReadonlySet<string>} witnesses
+ * @param {readonly Owner[]} owners */
+function unrelatedWitness(record, tokens, witnesses, owners) {
+  if (!witnesses.has(tokens[record.index + 1]?.value ?? "") ||
+      tokens[record.index]?.value !== "struct" || tokens[record.index - 1]?.value === "pub") return false;
+  // An integer scalar cannot be the generated storage for a byte sequence.
+  // Matching names, compatible types and ambiguous encodings stay governed.
+  return [...record.fields].every(([key, type]) => /^[ui](?:8|16|32|64|128)$/u.test(type) &&
+    owners.every(owner => owner.fields.get(key) === "bytes"));
+}
+
 /** @param {SourceRecord} record @param {Tokens} tokens @param {Ownership} contract
- * @param {string} language @param {Report} rejectAt @param {Map<number,RecordEvidence>} records */
-function compareRecord(record, tokens, contract, language, rejectAt, records) {
+ * @param {string} language @param {Report} rejectAt @param {Map<number,RecordEvidence>} records
+ * @param {ReadonlySet<string> | undefined} witnesses */
+function compareRecord(record, tokens, contract, language, rejectAt, records, witnesses) {
   const name = nameKey(tokens[record.index + 1]?.value ?? "");
   const named = contract.names.get(name);
   const matches = contract.shapes.get(shape(record.fields.keys()));
   if (matches) {
+    if (!named && witnesses && unrelatedWitness(record, tokens, witnesses, matches)) return;
     records.set(record.index, "shape");
     const different = language === "rs" && matches.every(owner => conflictingFields(record, name, owner));
     rejectAt(tokens[record.index]?.line ?? 1, "duplicate contract field set", different ? matches : undefined);
@@ -222,7 +262,8 @@ function fieldSeparator(tokens, i) {
 }
 
 /** @param {Tokens} tokens @param {Ownership} contract @param {string} language @param {Report} rejectAt */
-export function checkRecordShapes(tokens, contract, language, rejectAt) {
+export function checkRecordShapes(tokens, contract, language, rejectAt, proof = false) {
+  const witnesses = proof ? proofWitnesses(tokens) : undefined;
   /** @type {Map<number, RecordEvidence>} */
   const records = new Map();
   /** @type {Array<SourceRecord | null>} */
@@ -240,7 +281,7 @@ export function checkRecordShapes(tokens, contract, language, rejectAt) {
       declaration = undefined;
     } else if (value === "}" || value === ")") {
       const record = stack.pop();
-      if (record) compareRecord(record, tokens, contract, language, rejectAt, records);
+      if (record) compareRecord(record, tokens, contract, language, rejectAt, records, witnesses);
     } else if (fieldSeparator(tokens, i)) {
       const field = tokens[i - (tokens[i - 1]?.value === "?" ? 2 : 1)];
       if (field) stack.at(-1)?.fields.set(nameKey(field.literal ?? field.value), fieldType(tokens, i));

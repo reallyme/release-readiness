@@ -550,3 +550,36 @@ test("conflicting Rust and schema representations still require ownership eviden
   assert.equal(scan("pub " + settings)[0].classification, "policy-violation");
   assert.match(diagnostics("engine.rs", "#[derive(Serialize)] " + settings).join(), /handwritten JSON/u);
 });
+
+test("only an isolated symbolic proof witness can disambiguate incompatible protobuf fields", () => {
+  const guard = "#[cfg(kani)] mod witness;";
+  const proof = [
+    "pub(crate) struct Inputs { first: u8, second: u8 }",
+    "impl Inputs {",
+    "  fn symbolic() -> Self { let [first, second] = kani::any(); Self { first, second } }",
+    "  fn check(&self) { assert!(self.first <= self.second); }",
+    "}",
+  ].join("\n");
+  function scan(root = guard, body = proof, extra = []) {
+    const files = new Map([
+      ["schema.proto", "message Pair { bytes first = 1; bytes second = 2; }"],
+      ["src/lib.rs", root], ["src/witness.rs", body], ...extra,
+    ]);
+    const errors = [];
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: path => files.get(path),
+      fail: reason => errors.push(reason) });
+    return errors.join("\n");
+  }
+  assert.equal(scan(), "");
+  for (const root of [
+    "mod witness;", "#[cfg(any(kani, unix))] mod witness;", "wrap!{" + guard + "}",
+    guard + ' #[path = "witness.rs"] mod other;', guard + ' include!(env!("MODULE"));',
+  ]) assert.match(scan(root), /duplicate contract field set/u, root);
+  assert.match(scan(guard, proof, [["other/src/lib.rs", 'include!("../../src/witness.rs");']]), /duplicate contract field set/u);
+  for (const body of [
+    proof.replaceAll("Inputs", "Pair"), proof.replaceAll("u8", "Vec<u8>"),
+    proof.replace("kani::any", "read"), proof.replace("assert!", "consume!"),
+    proof.replace("impl Inputs", "impl Unrelated"), proof.replace("pub(crate)", "pub"),
+  ]) assert.match(scan(guard, body), /duplicate contract field set/u);
+  assert.match(scan(guard, proof + "\nfn store() { serde_json::to_string(&1); }"), /handwritten JSON/u);
+});

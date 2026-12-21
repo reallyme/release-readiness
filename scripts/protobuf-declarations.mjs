@@ -50,7 +50,7 @@ import {
  *   checks: {sources: ReadonlyMap<string, unknown>, methods?: ReadonlyMap<string, unknown>},
  *   references: ReturnType<typeof import("./protobuf-bindings.mjs").generatedBindings>,
  *   helpers: ReadonlyMap<string, unknown>, cryptoHelpers?: ReadonlyMap<string, unknown>,
- *   primitiveSites: FileIndices, scriptHelpers?: ReadonlySet<string>,
+ *   primitiveSites: FileIndices, scriptHelpers?: ReadonlySet<string>, proofs?: ReadonlySet<string>,
  *   stringData: ReturnType<typeof import("./rust-string-data.mjs").rustStringData>,
  *   visibility: {internal: FileIndices, unknown: ReadonlyMap<string, import("./rust-visibility.mjs").UnknownVisibility>},
  *   recordUnknownVisibility: (path: string, token: Token) => void,
@@ -130,7 +130,7 @@ function declarationEvidence(source) {
     : language === "rs" ? contract.rustProjections.get(path) : contract.sdkBindings.get(path);
   const capabilities = authorizeCapabilityTokens(path, tokens, language, contract.verifiedCapabilities);
   return {
-    records: checkRecordShapes(tokens, contract, language, rejectAt),
+    records: checkRecordShapes(tokens, contract, language, rejectAt, contract.proofs?.has(path)),
     diagnostics: javascript ? pathDiagnostics(path, tokens) : undefined,
     javascript, nextFile, staticRoute: nextFile && nextStaticRoute(nextFile.file, tokens),
     swift: language === "swift" ? contract.references.swift(tokens) : undefined,
