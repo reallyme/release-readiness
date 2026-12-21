@@ -348,3 +348,59 @@ test("only a literal regex argument to the imported compiler proves a counted ch
     pattern + "\nother = json.loads(text)",
   ]) assert.match(inspect("check.py", invalid).join(), /handwritten JSON/u);
 });
+
+test("Node helpers need parsed module edges, an actual runner and no production reachability", () => {
+  const helper = "apps/p/scripts/lib/check.mjs";
+  const root = "apps/p/scripts/build.mjs";
+  const source = "export const verifyText = (value) => value.trim();";
+  const workflow = commandWorkflow("node " + root);
+  const run = 'import { verifyText } from "./lib/check.mjs"; verifyText("input");';
+  const files = [[root, run], workflow];
+  const scan = (text = source, extra = []) => inspect(helper, text, [...files, ...extra]);
+  assert.deepEqual(scan(), []);
+  assert.deepEqual(inspect(helper, source, [[root, 'await import("./lib/check.mjs");'], workflow]), []);
+  assert.deepEqual(scan("export class VerificationError extends Error {}"), []);
+  for (const unproven of [
+    [], [[root, run]], [[root, "// " + run], workflow], [[root, 'const text = "./lib/check.mjs"'], workflow],
+    [[root, run + "\nconst ="], workflow], [[root, run], commandWorkflow("echo node " + root)],
+  ]) assert.ok(inspect(helper, source, unproven).length);
+  for (const other of [
+    'export * from "../scripts/lib/check.mjs";', 'import "../scripts/build.mjs";',
+    'import "../scripts/lib/%63heck.mjs?source";', 'require("../scripts/lib/check.mjs");',
+    'import("../scripts/lib/\\u0063heck.mjs")', 'await import(/* path */ computed);',
+    'const url = new URL("../scripts/lib/check.mjs", import.meta.url);',
+  ]) assert.ok(scan(source, [["apps/p/src/entry.ts", other]]).length, other);
+  for (const invalid of [
+    "export const Transfer = () => 1;", "export function send() {}", "export const send = () => 1;",
+    "export const value = 1, Transfer = 2;", "export { verifyText as Transfer };",
+    "export class Payload {}", "export const AccountRequest = () => 1;", "export * from '../dist/index.js';",
+    "module.exports = {};", 'module["exports"] = {};', 'module[key] = {};', "exports.model = 1;",
+    source + " JSON.parse(payload);", source + " class Transfer {}",
+  ]) assert.ok(scan(invalid).length, invalid);
+  assert.deepEqual(scan('const exports = "file"; assertNotContains(exports, "needle");'), []);
+  assert.deepEqual(scan("for (const [module] of rows) { consume(module[0]); }"), []);
+});
+
+test("a test hook and loader can reach a private fixture but cannot publish it", () => {
+  const fixture = "packages/p/test/fixture.mjs";
+  const source = 'export * from "../dist/index.js"; export const reset = () => false;';
+  const entry = 'import test from "node:test"; import "./hook.mjs"; test("check", () => {});';
+  const manifest = {
+    exports: { ".": { default: "./dist/index.js" } }, files: ["dist"], types: "./dist/index.d.ts",
+  };
+  const scan = (pkg, script, extra = []) => inspect(fixture, source, [
+    ["packages/p/package.json", JSON.stringify(pkg)], ["packages/p/test/unit.test.mjs", script],
+    ["packages/p/test/hook.mjs", 'import { register } from "node:module"; register("./loader.mjs", import.meta.url);'],
+    ["packages/p/test/loader.mjs", 'export const resolve = () => new URL("./fixture.mjs", import.meta.url);'],
+    ...extra,
+  ]);
+  assert.deepEqual(scan(manifest, entry), []);
+  for (const pkg of [
+    { files: ["dist", "test"] }, { exports: "./test/fixture.mjs" }, { exports: "./dist/../test/fixture.mjs" },
+    { main: "test/loader.mjs" }, { bin: "./test/hook.mjs" }, { imports: { "#leak": "./test/fixture.mjs" } },
+    { publishConfig: { directory: "test" } },
+  ]) assert.ok(scan({ ...manifest, ...pkg }, entry).length);
+  assert.ok(scan(manifest, 'import "./hook.mjs";').length);
+  assert.ok(scan(manifest, entry, [["packages/p/src/index.ts", 'import "../test/hook.mjs";']]).length);
+  assert.ok(scan(manifest, entry, [["packages/p/tsconfig.json", '{"compilerOptions":{"paths":{"a":["test/fixture.mjs"]}}}']]).length);
+});

@@ -57,6 +57,7 @@
     "scripts/protobuf-python.py",
     "scripts/protobuf_python_roles.py",
     "scripts/protobuf-framework.mjs",
+    "scripts/javascript-roles.mjs",
     "scripts/protobuf-lex.mjs",
     "scripts/protobuf-ownership.mjs",
     "scripts/protobuf-projections.mjs",

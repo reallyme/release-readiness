@@ -11,6 +11,7 @@ import {
   nameKey,
   CONTRACT_SUFFIX,
 } from "./protobuf-lex.mjs";
+import { localModuleName, roleExport } from "./javascript-roles.mjs";
 import { checkRecordShapes } from "./protobuf-ownership.mjs";
 export { addSchema, ownershipEvidence, outputEvidence } from "./protobuf-ownership.mjs";
 import { nextApplicationFile, nextStaticRoute, nextFrameworkExport } from "./protobuf-framework.mjs";
@@ -33,7 +34,6 @@ import { bindFunctions, nativeDeclarations } from "./protobuf-rust.mjs";
 import {
   privateCryptoHelperExport,
   privateHelperExport,
-  privateScriptHelperExport,
   writerPath,
 } from "./protobuf-typescript.mjs";
 
@@ -50,7 +50,7 @@ import {
  *   checks: {sources: ReadonlyMap<string, unknown>, methods?: ReadonlyMap<string, unknown>},
  *   references: ReturnType<typeof import("./protobuf-bindings.mjs").generatedBindings>,
  *   helpers: ReadonlyMap<string, unknown>, cryptoHelpers?: ReadonlyMap<string, unknown>,
- *   primitiveSites: FileIndices, scriptHelpers?: ReadonlySet<string>, proofs?: ReadonlySet<string>,
+ *   primitiveSites: FileIndices, scriptHelpers?: ReadonlyMap<string, "test" | "tool">, proofs?: ReadonlySet<string>,
  *   stringData: ReturnType<typeof import("./rust-string-data.mjs").rustStringData>,
  *   visibility: {internal: FileIndices, unknown: ReadonlyMap<string, import("./rust-visibility.mjs").UnknownVisibility>},
  *   recordUnknownVisibility: (path: string, token: Token) => void,
@@ -253,7 +253,7 @@ function approvedExport(source, { nextFile, staticRoute }, state, i) {
   return (nextFile && nextFrameworkExport(nextFile, staticRoute, tokens, i)) ||
     privateHelperExport(tokens, i, contract.helpers.get(path), contract.operations) ||
     privateCryptoHelperExport(tokens, i, contract.cryptoHelpers?.get(path), contract.operations) ||
-    (contract.scriptHelpers?.has(path) && privateScriptHelperExport(tokens, i));
+    roleExport(tokens, i, contract.scriptHelpers?.get(path), contract);
 }
 
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
@@ -264,6 +264,8 @@ function javascriptApi(source, evidence, state, { i, token, before, after, value
     return !approvedExport(source, evidence, state, i) && !directReExport(source, i);
   }
   if (value === "declare") return ["global", "module", "function", "class", "namespace"].includes(after ?? "");
+  if ((value === "exports" || value === "module") && source.contract.scriptHelpers?.has(source.path) &&
+      localModuleName(source.tokens, i)) return false;
   return value === "exports" || (before === "[" && token.literal === "exports") ||
     (value === "module" && after === "[") || (value === "public" && before !== "." && after !== ":");
 }

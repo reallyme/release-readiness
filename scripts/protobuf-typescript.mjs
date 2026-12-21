@@ -16,6 +16,7 @@ import {
   symbol,
   referencesWriter,
 } from "./typescript-entrypoints.mjs";
+import { javascriptRoles } from "./javascript-roles.mjs";
 import { posix } from "node:path";
 export { workflowCommands } from "./core-workflow-steps.mjs";
 export { writerPath } from "./typescript-entrypoints.mjs";
@@ -208,85 +209,6 @@ export function privateHelperExport(tokens, i, names, operations) {
   return false;
 }
 
-const forbiddenPrivateScriptFields = [
-  "main", "types", "typings", "typesVersions", "module", "browser", "bin", "publishConfig",
-];
-
-function closedPrivateScriptPackage(text) {
-  let pkg;
-  try {
-    pkg = JSON.parse(text);
-  } catch {
-    return false;
-  }
-  return pkg !== null && typeof pkg === "object" && !Array.isArray(pkg) &&
-    pkg.private === true &&
-    pkg.exports !== null && typeof pkg.exports === "object" && !Array.isArray(pkg.exports) &&
-    Object.keys(pkg.exports).length === 0 &&
-    !forbiddenPrivateScriptFields.some((key) => Object.hasOwn(pkg, key));
-}
-
-function owningPackageJson(path, trackedFiles) {
-  let dir = posix.dirname(path);
-  while (true) {
-    const candidate = dir === "." ? "package.json" : `${dir}/package.json`;
-    if (trackedFiles.has(candidate)) return candidate;
-    if (dir === ".") return undefined;
-    dir = posix.dirname(dir);
-  }
-}
-
-// Recognize build/contract script helpers inside a closed private package
-// (`private: true`, `exports: {}`, no alternate entrypoints) that are never
-// imported or referenced by non-verification code. Only the top-level export
-// keyword is authorized; the file body remains subject to JSON and contract checks.
-export function privateScriptHelpers({ trackedFiles, generated, readText, isVerificationSource }) {
-  const candidates = new Map();
-  for (const path of trackedFiles) {
-    if (!/(?:^|\/)scripts\/[^/]+\.[cm]?[jt]s$/u.test(path)) continue;
-    if (generated.has(path)) continue;
-    const pkgPath = owningPackageJson(path, trackedFiles);
-    if (!pkgPath || !closedPrivateScriptPackage(readText(pkgPath))) continue;
-    const stem = posix.basename(path).replace(/\.[cm]?[jt]s$/iu, "").toLowerCase();
-    const noExt = path.replace(/\.[cm]?[jt]s$/iu, "").toLowerCase();
-    candidates.set(path, { stem, noExt });
-  }
-  if (candidates.size === 0) return new Set();
-
-  for (const other of trackedFiles) {
-    if (!/\.[cm]?[jt]sx?$/iu.test(other) || isVerificationSource(other)) continue;
-    const source = readText(other);
-    if (source.length > 8 * 1024 * 1024) return new Set();
-    const decoded = decodeReference(source);
-    const otherDir = posix.dirname(other);
-    for (const [candidate, { stem, noExt }] of [...candidates]) {
-      if (other === candidate) continue;
-      if (!decoded.includes(stem)) continue;
-      // Reject any direct or relative reference from non-verification code.
-      for (const [, specifier] of decoded.matchAll(/["'`](\.{1,2}\/[^"'`\r\n]+)["'`]/gu)) {
-        const resolved = posix.join(otherDir, specifier).replace(/[?#].*$/u, "").replace(/\.[cm]?[jt]s$/iu, "").toLowerCase();
-        if (resolved === noExt) {
-          candidates.delete(candidate);
-          break;
-        }
-      }
-      if (candidates.has(candidate) && decoded.includes(noExt)) {
-        candidates.delete(candidate);
-      }
-    }
-  }
-  return new Set(candidates.keys());
-}
-
-export function privateScriptHelperExport(tokens, i) {
-  const next = tokens[i + 1]?.value;
-  if (next === "const" || next === "function") return true;
-  if (next === "async" && tokens[i + 2]?.value === "function") return true;
-  if (next === "{") {
-    for (let j = i + 2; j < tokens.length; j++) {
-      if (tokens[j].value === "}") return tokens[j + 1]?.value === ";";
-      if (tokens[j].value === ";" || tokens[j].value === "from") return false;
-    }
-  }
-  return false;
+export function privateScriptHelpers(sources) {
+  return javascriptRoles({ ...sources, decode: decodeReference });
 }

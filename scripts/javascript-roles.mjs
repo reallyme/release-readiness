@@ -1,0 +1,357 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { posix } from "node:path";
+import vm from "node:vm";
+import { CONTRACT_SUFFIX, MAX_SOURCE_BYTES, nameKey, tokenize } from "./protobuf-lex.mjs";
+import { scrubJavaScriptCommentsAndStrings } from "./core-scrub.mjs";
+import { dedicatedTest, verificationTool } from "./protobuf-package-surface.mjs";
+
+/** @typedef {import("./protobuf-lex.mjs").Token} Token
+ * @typedef {Readonly<Record<string, unknown>>} Manifest
+ * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, generated: ReadonlySet<string>,
+ *   commands: ReadonlySet<string>, readText: (path:string) => string,
+ *   decode: (source:string) => string}>} Sources
+ * @typedef {ReadonlyMap<string, ReadonlySet<string>>} Graph
+ */
+
+// Node's parser identifies real module requests, including re-exports and
+// escaped specifiers. Never link, instantiate or evaluate consumer modules.
+// The VM API requires a process flag. Do not inherit preload hooks.
+if (import.meta.main) {
+  /** @type {unknown} */
+  const input = JSON.parse(readFileSync(0, "utf8"));
+  if (!Array.isArray(input) || !input.every(source => typeof source === "string")) process.exitCode = 1;
+  else {
+    const requests = input.map(source =>
+      new vm.SourceTextModule(source).moduleRequests.map(request => request.specifier));
+    process.stdout.write(JSON.stringify(requests));
+  }
+}
+
+/** @param {string[]} sources @returns {string[][] | undefined} */
+function moduleRequests(sources) {
+  const result = spawnSync(process.execPath, ["--experimental-vm-modules", import.meta.filename], {
+    env: {}, input: JSON.stringify(sources), encoding: "utf8", timeout: 10_000, maxBuffer: MAX_SOURCE_BYTES,
+  });
+  if (result.status !== 0 || result.error) return;
+  try {
+    /** @type {unknown} */
+    const parsed = JSON.parse(result.stdout);
+    if (Array.isArray(parsed) && parsed.length === sources.length &&
+        parsed.every(row => Array.isArray(row) && row.every(s => typeof s === "string"))) return parsed;
+  } catch {
+    return;
+  }
+}
+
+/** @param {unknown} value @returns {value is Manifest} */
+function record(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** @param {unknown} value @param {number} [depth] @returns {boolean} */
+function distTarget(value, depth = 0) {
+  if (typeof value === "string") return /^\.\/dist\/(?:[\w-]+\/)*[\w-]+(?:\.[\w-]+)+$/u.test(value);
+  return depth < 8 && record(value) && Object.keys(value).length > 0 &&
+    Object.values(value).every(target => distTarget(target, depth + 1));
+}
+
+/** @param {Manifest} pkg */
+function packageScope(pkg) {
+  const alternate = ["bin", "browser", "typesVersions", "imports", "directories",
+    "react-native", "source", "unpkg", "jsdelivr", "bundledDependencies"];
+  if (Object.hasOwn(pkg, "publishConfig") && (!record(pkg.publishConfig) ||
+      Object.keys(pkg.publishConfig).some(key => !["access", "registry"].includes(key)))) return;
+  if (alternate.some(key => Object.hasOwn(pkg, key))) return;
+  const legacy = ["main", "module", "types", "typings"].filter(key => Object.hasOwn(pkg, key));
+  if (pkg.private === true && record(pkg.exports) && !Object.keys(pkg.exports).length && !legacy.length) {
+    return "private";
+  }
+  if (pkg.private === true && !Object.hasOwn(pkg, "exports") && !legacy.length) return "command";
+  if (Array.isArray(pkg.files) && pkg.files.includes("dist") &&
+      pkg.files.every(file => typeof file === "string" && /^(?:dist|LICENSE|NOTICE|README\.md)$/u.test(file)) &&
+      distTarget(pkg.exports) && legacy.every(key => distTarget(pkg[key]))) return "dist";
+}
+
+/** @param {string} path @param {Sources} sources */
+function packageBoundary(path, { trackedFiles, readText }) {
+  let dir = posix.dirname(path);
+  let scope;
+  let command = false;
+  while (true) {
+    const manifest = posix.join(dir, "package.json");
+    if (trackedFiles.has(manifest)) {
+      /** @type {unknown} */
+      let pkg;
+      try {
+        pkg = JSON.parse(readText(manifest));
+      } catch {
+        return;
+      }
+      if (!record(pkg)) return;
+      const kind = packageScope(pkg);
+      if (!kind) return;
+      const relative = posix.relative(dir, path);
+      if (kind === "dist" && !/^(?:scripts|tools|tests?|__tests__)\//u.test(relative)) return;
+      if (scope === undefined || kind === "command") scope = kind;
+      if (record(pkg.scripts)) command ||= Object.entries(pkg.scripts).some(([name, script]) =>
+        /^(?:test|build|lint|check|verify|pack|prepack)(?::[\w:-]+)?$/u.test(name) &&
+        typeof script === "string" && script.split(/ +&& +/u).some(part =>
+          part === "node " + relative || part === "node ./" + relative));
+    }
+    if (dir === ".") return { scope, command };
+    dir = posix.dirname(dir);
+  }
+}
+
+/** @param {string} path */
+function testPath(path) {
+  return /(?:^|\/)(?:tests?|__tests__)\//u.test(path) || /\.(?:test|spec)\.mjs$/u.test(path);
+}
+
+/** @param {string} path */
+function eligible(path) {
+  return path.endsWith(".mjs") && (verificationTool(path) || testPath(path)) &&
+    !/(?:^|\/)(?:src|sources|dist|adapters?|facades?|wrappers?)\//iu.test(path);
+}
+
+/** @param {readonly Token[]} tokens @param {readonly string[]} requests */
+function processEntry(tokens, requests) {
+  const code = tokens.map(t => t.value).join(" ");
+  const guarded = code.includes("if ( import . meta . main )") || (requests.includes("node:url") &&
+    code.includes("fileURLToPath ( import . meta . url ) = = = process . argv [ 1 ]"));
+  if (guarded && code.includes("process . exitCode =")) return true;
+  // A process script can consume arguments and terminate. An exporting
+  // module needs an independent entry point or an actual caller.
+  if (tokens.some(t => t.value === "export")) return false;
+  if (code.includes("process . stdin") && code.includes("fromBinary ( CodeGeneratorRequestSchema ,") &&
+      code.includes("process . stdout . write ( toBinary ( CodeGeneratorResponseSchema ,")) return true;
+  if (!code.includes("process . argv")) return false;
+  return /\bprocess \. (?:exit \(|exitCode =|stdout \. write \()/u.test(code) ||
+    (requests.includes("node:fs") && code.includes("writeFileSync (") && code.includes("readFileSync (")) ||
+    (requests.includes("node:assert/strict") && code.includes("assert .") && code.includes("readFileSync (")) ||
+    (code.includes("import ( process . env . RELEASE_READINESS_CORE_URL )") &&
+      code.includes("= createReleaseReadinessContext ("));
+}
+
+/** @param {readonly Token[]} tokens @param {readonly string[]} requests */
+function localRequests(tokens, requests) {
+  const edges = new Set(requests);
+  for (const [i, token] of tokens.entries()) {
+    if (!token.literal || token.quote === "`" || tokens[i - 1]?.value !== "(") continue;
+    const method = tokens[i - 2]?.value;
+    if (method === "import" && tokens[i + 1]?.value === ")") edges.add(token.literal);
+    if (method !== "URL" && !(method === "register" && requests.includes("node:module"))) continue;
+    if (method === "URL" && tokens[i - 3]?.value !== "new") continue;
+    if (tokens.slice(i + 1, i + 8).map(t => t.value).join("") === ",import.meta.url)") edges.add(token.literal);
+  }
+  return edges;
+}
+
+/** @param {Iterable<string>} roots @param {Graph} edges */
+function reachable(roots, edges) {
+  const reached = new Set(roots);
+  for (const file of reached) {
+    for (const destination of edges.get(file) ?? []) reached.add(destination);
+  }
+  return reached;
+}
+
+/** @param {string} path @param {string} source @param {string[]} imports @param {readonly Token[]} tokens */
+function testEntry(path, source, imports, tokens) {
+  if (!testPath(path)) return false;
+  if (imports.includes("node:test") && dedicatedTest(path, source)) return true;
+  // Some conformance executables use assertions directly. Keep checking the
+  // entire body, including any codecs, even when tracing their imports.
+  if (!imports.includes("node:assert/strict") || tokens.some(t => t.value === "export")) return false;
+  return tokens.some((token, i) => token.value === "assert" && tokens[i + 1]?.value === "." &&
+    tokens[i + 3]?.value === "(");
+}
+
+/** @param {string} path @param {string} reference */
+function resolveRequest(path, reference) {
+  if (!/^\.{1,2}\//u.test(reference)) return;
+  if (/[\\%]/u.test(reference)) return;
+  return posix.join(posix.dirname(path), reference.split(/[?#]/u)[0] ?? "");
+}
+
+/** @param {string} path @param {readonly Token[]} tokens @param {readonly string[]} imports
+ * @param {ReadonlySet<string>} files */
+function childModules(path, tokens, imports, files) {
+  const children = new Set();
+  for (const ref of localRequests(tokens, imports)) {
+    const child = resolveRequest(path, ref);
+    if (child && files.has(child)) children.add(child);
+  }
+  return children;
+}
+
+/** @param {Sources} sources @param {string[]} paths @param {string[][]} requests @param {ReadonlySet<string>} closed */
+function invocationGraph(sources, paths, requests, closed) {
+  const { commands, readText } = sources;
+  const edges = new Map();
+  const tests = new Set();
+  const tools = new Set();
+  const files = new Set([...paths, ...closed]);
+  if (new Set([...files].map(path => path.toLowerCase())).size !== files.size) return;
+  for (const [index, path] of paths.entries()) {
+    const imports = requests[index];
+    const boundary = packageBoundary(path, sources);
+    if (!boundary || !imports) continue;
+    const source = readText(path);
+    let valid = true;
+    const tokens = tokenize(source, "mjs", () => { valid = false; });
+    if (!valid || (boundary.scope === "command" &&
+        (!boundary.command || tokens.some(token => token.value === "export")))) continue;
+    if (testEntry(path, source, imports, tokens)) tests.add(path);
+    if (verificationTool(path) && (commands.has(path) || boundary.command || processEntry(tokens, imports))) {
+      tools.add(path);
+    }
+    const children = childModules(path, tokens, imports, files);
+    // A closed private package can also have unregistered build callers.
+    // Keep the caller in the graph so a production import invalidates both.
+    if (children.size && [...children].every(child => closed.has(child)) &&
+        !tokens.some(t => t.value === "export")) tools.add(path);
+    edges.set(path, children);
+  }
+  return classifyModules(tests, tools, edges, closed);
+}
+
+/** @param {ReadonlySet<string>} tests @param {ReadonlySet<string>} tools @param {Graph} edges
+ * @param {ReadonlySet<string>} closed */
+function classifyModules(tests, tools, edges, closed) {
+  const testOnly = reachable(tests, edges);
+  const building = reachable(tools, edges);
+  for (const path of building) testOnly.delete(path);
+  const roles = new Set([...building, ...testOnly].filter(p => edges.has(p)));
+  for (const path of closed) {
+    if (!path.endsWith(".mjs") || edges.has(path)) roles.add(path);
+  }
+  return { roles, testOnly, edges };
+}
+
+// Positive edges require parser or literal call evidence. For exclusion,
+// consider even ambiguous references from outside the closed graph. A
+// production caller of a wrapper also disqualifies every transitive helper.
+/** @param {Sources} sources @param {ReadonlySet<string>} roles @param {Graph} edges */
+function exposedModules({ trackedFiles, readText, decode }, roles, edges) {
+  const exposed = new Set();
+  const byName = new Map();
+  for (const path of roles) {
+    const key = posix.basename(path, posix.extname(path)).toLowerCase();
+    if (!byName.has(key)) byName.set(key, new Set());
+    byName.get(key).add(path);
+  }
+  for (const path of trackedFiles) {
+    if (roles.has(path)) continue;
+    if (/(?:^|\/)[tj]sconfig(?:\.[^/]+)?\.json$/iu.test(path) &&
+        /"(?:paths|plugins)"\s*:/u.test(readText(path))) return roles;
+    if (!/\.(?:[cm]?[jt]sx?|vue|svelte|astro)$/iu.test(path)) continue;
+    const source = readText(path);
+    if (source.length > MAX_SOURCE_BYTES) return roles;
+    const decoded = decode(scrubJavaScriptCommentsAndStrings(source, { preserveStrings: true }));
+    if (/\b(?:import|require)\s*\(\s*(?!\s*['"][^'"\r\n]+['"]\s*(?:[,)]))/u.test(decoded)) return roles;
+    for (const [, key] of decoded.matchAll(/(?:["'`/])([\w.-]+?)(?:\.[cm]?[jt]s)?(?=["'`?#])/gu)) {
+      for (const file of byName.get(key) ?? []) exposed.add(file);
+    }
+  }
+  return reachable(exposed, edges);
+}
+
+/** @param {Sources} sources @returns {ReadonlyMap<string, "test" | "tool">} */
+export function javascriptRoles(sources) {
+  const paths = [];
+  const closed = new Set();
+  let bytes = 0;
+  for (const path of sources.trackedFiles) {
+    if (sources.generated.has(path)) continue;
+    if (verificationTool(path) && /\.[cm]?[jt]s$/u.test(path) &&
+        packageBoundary(path, sources)?.scope === "private") closed.add(path);
+    if (!eligible(path)) continue;
+    const size = Buffer.byteLength(sources.readText(path));
+    bytes += size;
+    if (size > MAX_SOURCE_BYTES || bytes > MAX_SOURCE_BYTES * 4) return new Map();
+    paths.push(path);
+  }
+  if (!paths.length && !closed.size) return new Map();
+  const requests = paths.length ? moduleRequests(paths.map(path => sources.readText(path))) : [];
+  if (!requests) return new Map();
+  const graph = invocationGraph(sources, paths, requests, closed);
+  if (!graph) return new Map();
+  const exposed = exposedModules(sources, graph.roles, graph.edges);
+  const selected = new Map();
+  for (const path of graph.roles) {
+    if (!exposed.has(path)) selected.set(path, graph.testOnly.has(path) ? "test" : "tool");
+  }
+  return selected;
+}
+
+/** @typedef {Readonly<{names: ReadonlyMap<string, unknown>, operations: ReadonlySet<string>}>} Schema */
+
+/** @param {string | undefined} name @param {Schema} schema */
+function helperName(name, schema) {
+  if (!name || !/^[\w$]+$/u.test(name)) return false;
+  const key = nameKey(name);
+  return !schema.names.has(key) && !schema.operations.has(key) &&
+    !(/^[A-Z]/u.test(name) && CONTRACT_SUFFIX.test(name));
+}
+
+/** @param {readonly Token[]} tokens @param {number} start @param {Schema} schema */
+function localList(tokens, start, schema) {
+  for (let i = start; i < tokens.length; i += 2) {
+    if (!helperName(tokens[i]?.value, schema)) return false;
+    if (tokens[i + 1]?.value === "}") return tokens[i + 2]?.value === ";";
+    if (tokens[i + 1]?.value !== ",") return false;
+  }
+  return false;
+}
+
+/** @param {readonly Token[]} tokens @param {number} start */
+function singleConstant(tokens, start) {
+  if (tokens[start]?.value !== "=") return false;
+  let depth = 0;
+  for (let j = start + 1; j < tokens.length; j++) {
+    const value = tokens[j]?.value ?? "";
+    if (["(", "[", "{"].includes(value)) depth++;
+    if ([")", "]", "}"].includes(value)) depth--;
+    if (depth < 0 || !depth && [",", "export"].includes(value)) return false;
+    if (!depth && value === ";") return true;
+  }
+  return false;
+}
+
+// This decision applies only to an export token. A local helper can still
+// duplicate a contract, provide an RPC or construct a prohibited wire format.
+/** @param {readonly Token[]} tokens @param {number} i @param {"test" | "tool" | undefined} role
+ * @param {Schema} schema */
+export function roleExport(tokens, i, role, schema) {
+  if (!role) return false;
+  const kind = tokens[i + 1]?.value;
+  if (kind === "{") return localList(tokens, i + 2, schema);
+  if (kind === "*") return role === "test" && tokens[i + 2]?.value === "from" &&
+    /^\.\.\/dist\/(?:[\w-]+\/)*[\w-]+\.js(?:\?[\w-]+)?$/u.test(tokens[i + 3]?.literal ?? "");
+  const index = kind === "async" ? i + 2 : i + 1;
+  const name = tokens[index + 1]?.value;
+  if (!helperName(name, schema)) return false;
+  if (tokens[index]?.value === "function") return true;
+  if (kind === "class") return name?.endsWith("Error") && tokens[i + 3]?.value === "extends" &&
+    tokens[i + 4]?.value === "Error" && tokens[i + 5]?.value === "{";
+  return kind === "const" && singleConstant(tokens, i + 3);
+}
+
+/** @param {readonly Token[]} tokens @param {number} i */
+export function localModuleName(tokens, i) {
+  const before = tokens[i - 1]?.value;
+  // An integer subscript cannot select the CommonJS exports property.
+  if (tokens[i]?.value === "module") {
+    return /^\d+$/u.test(tokens[i + 2]?.value ?? "") && tokens[i + 3]?.value === "]";
+  }
+  if (before === "const" && tokens[i + 1]?.value === "=") return tokens[i + 2]?.literal !== undefined;
+  if (before === "." || tokens[i + 1]?.value !== ",") return false;
+  return tokens.slice(0, i).some((t, j) => t.value === "exports" &&
+    tokens[j - 1]?.value === "const" && tokens[j + 1]?.value === "=" && tokens[j + 2]?.literal !== undefined);
+}
