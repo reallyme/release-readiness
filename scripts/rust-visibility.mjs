@@ -14,6 +14,7 @@ import { tokenize, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
  * @typedef {Readonly<Record<string,unknown>>} RecordValue
  * @typedef {import("./rust-targets.mjs").Sources} Sources
  * @typedef {Map<string,Set<number>>} Sites
+ * @typedef {Readonly<{crateRoot: string, crateName: string, reason: string}>} UnknownVisibility
  */
 
 const MAX_FEATURES = 5;
@@ -69,7 +70,9 @@ function supported(tokens, features, path, files) {
       if (!name || !/^[A-Za-z0-9_+.-]+$/u.test(name)) return false;
       features.add(name);
     }
-    if (["cfg", "cfg_attr"].includes(token.value) && next === "(" && !knownConfiguration(tokens, i + 1)) return false;
+    if (depth && ["cfg", "cfg_attr"].includes(token.value) && next === "(" && !knownConfiguration(tokens, i + 1)) {
+      return false;
+    }
   }
   return features.size <= MAX_FEATURES;
 }
@@ -140,14 +143,17 @@ function compileConfigurations(dir, root, files, features, edition) {
       cwd: dir, timeout: 10_000, maxBuffer: MAX_SOURCE_BYTES, encoding: "utf8",
       env: { PATH: process.env.PATH, HOME: process.env.HOME, RUSTUP_HOME: process.env.RUSTUP_HOME },
     });
-    if (result.status !== 0 || result.error) return null;
+    if (result.error) return { sites: null, reason: "rustc unavailable or resource limit reached" };
+    if (result.status !== 0) {
+      return { sites: null, reason: "standalone rustc could not compile the crate" };
+    }
     const sites = unreachableSites(result.stderr, files);
-    if (!sites) return null;
+    if (!sites) return { sites: null, reason: "rustc reported errors or malformed diagnostics" };
     if (privateSites === null) privateSites = sites;
     else for (const site of privateSites) if (!sites.has(site)) privateSites.delete(site);
     if (!privateSites.size) break;
   }
-  return privateSites;
+  return { sites: privateSites, reason: null };
 }
 
 /** @param {string} root @param {Files} files @param {string} edition */
@@ -159,16 +165,20 @@ function inspectCrate(root, files, edition) {
     for (const [path, source] of files) {
       const size = Buffer.byteLength(source);
       total += size;
-      if (!isSafeRepoPath(path) || size > MAX_SOURCE_BYTES || total > MAX_CRATE_BYTES) return null;
+      if (!isSafeRepoPath(path) || size > MAX_SOURCE_BYTES || total > MAX_CRATE_BYTES) {
+        return { sites: null, reason: "crate source exceeds verification size limit" };
+      }
       let valid = true;
       const tokens = tokenize(source, "rs", () => { valid = false; });
-      if (!valid || !supported(tokens, features, path, files)) return null;
+      if (!valid || !supported(tokens, features, path, files)) {
+        return { sites: null, reason: "unsupported cfg, macro, or external include" };
+      }
       mkdirSync(join(dir, posix.dirname(path)), { recursive: true });
       writeFileSync(join(dir, path), source, { flag: "wx" });
     }
     return compileConfigurations(dir, root, files, [...features], edition);
   } catch {
-    return null;
+    return { sites: null, reason: "standalone rustc inspection failed" };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -213,20 +223,24 @@ function libraryEdition(dir, manifests) {
 
 /** @param {Sources} sources */
 function libraryRoots({ trackedFiles, cargo }) {
-  /** @type {Map<string, string | null>} */
+  /** @type {Map<string, {edition: string | null, crateName: string}>} */
   const roots = new Map();
   const manifests = cargo();
   for (const path of trackedFiles) {
     if (!/(?:^|\/)src\/lib\.rs$/u.test(path)) continue;
     const dir = posix.dirname(posix.dirname(path));
-    if (!trackedFiles.has(posix.join(dir, "Cargo.toml"))) roots.set(path, "2024");
-    else if (!manifests.has(dir)) roots.set(path, null);
+    if (manifests.has(dir)) continue;
+    const edition = trackedFiles.has(posix.join(dir, "Cargo.toml")) ? null : "2024";
+    roots.set(path, { edition, crateName: path });
   }
   for (const [dir, manifest] of manifests) {
     const path = record(manifest.lib) ? manifest.lib.path ?? "src/lib.rs" : "src/lib.rs";
     if (!isSafeRepoPath(path)) continue;
     const root = posix.join(dir, path);
-    if (trackedFiles.has(root)) roots.set(root, libraryEdition(dir, manifests));
+    if (!trackedFiles.has(root)) continue;
+    const name = record(manifest.package) ? manifest.package.name : null;
+    const crateName = typeof name === "string" && /^[A-Za-z0-9_-]+$/u.test(name) ? name : root;
+    roots.set(root, { edition: libraryEdition(dir, manifests), crateName });
   }
   return roots;
 }
@@ -248,20 +262,26 @@ function crateSourceFiles(root, prefixes, { trackedFiles, readText }) {
 export function rustVisibility(sources, authored, shared) {
   /** @type {Sites} */
   const internal = new Map();
-  /** @type {Set<string>} */
-  const unknown = new Set();
+  /** @type {Map<string, UnknownVisibility>} */
+  const unknown = new Map();
   const roots = libraryRoots(sources);
   const prefixes = [...roots.keys()].map(root => posix.dirname(root) === "." ? "" : posix.dirname(root) + "/");
-  for (const [root, edition] of roots) {
+  for (const [root, { edition, crateName }] of roots) {
     const files = crateSourceFiles(root, prefixes, sources);
     if (!/\bmod\b/u.test(sources.readText(root)) ||
-        ![...files.keys()].some(path => authored.has(path) && /\bpub\b/u.test(files.get(path)))) continue;
-    const sites = edition ? inspectCrate(root, files, edition) : null;
+        ![...files].some(([path, text]) => authored.has(path) && /\bpub\b/u.test(text))) continue;
+    // A diagnostic from one Cargo invocation cannot prove privacy across
+    // feature combinations or source revisions. Use only our fresh builds.
+    const { sites, reason } = edition ? inspectCrate(root, files, edition)
+      : { sites: null, reason: "missing or invalid edition in Cargo.toml" };
     for (const [path, source] of files) {
       if (!authored.has(path)) continue;
       if (!sites || shared.has(path)) {
         internal.delete(path);
-        unknown.add(path);
+        const detail = shared.has(path)
+          ? "shared across multiple module inclusions"
+          : (reason ?? "standalone rustc could not verify crate");
+        unknown.set(path, { crateRoot: root, crateName, reason: detail });
         continue;
       }
       if (unknown.has(path)) continue;
@@ -272,4 +292,52 @@ export function rustVisibility(sources, authored, shared) {
     }
   }
   return { internal, unknown };
+}
+
+/** @param {ReadonlyMap<string, UnknownVisibility>} unknown @param {ReadonlySet<string>} pending */
+export function createUnknownVisibilityTracker(unknown, pending) {
+  /** @type {Map<string, {crateName: string, reasons: Set<string>, files: Set<string>,
+   * sites: import("./diagnostics.mjs").FindingLocation[]}>} */
+  const groups = new Map();
+  return {
+    /** @param {string} path @param {import("./protobuf-lex.mjs").Token} token */
+    record(path, token) {
+      // The blocking regeneration prerequisite already owns this uncertainty.
+      if (pending.has(path)) return;
+      const meta = unknown.get(path);
+      if (!meta) return;
+      let group = groups.get(meta.crateRoot);
+      if (!group) {
+        group = { crateName: meta.crateName, reasons: new Set(), files: new Set(), sites: [] };
+        groups.set(meta.crateRoot, group);
+      }
+      group.reasons.add(meta.reason);
+      group.files.add(path);
+      group.sites.push({ file: path, line: token.line, column: token.column ?? 1 });
+    },
+    /** @param {ReturnType<typeof import("./diagnostics.mjs").createDiagnosticCollector> | null} collector
+     * @param {(file: string, line: number, message: string) => void} report
+     */
+    flush(collector, report) {
+      for (const crateRoot of [...groups.keys()].sort()) {
+        const info = groups.get(crateRoot);
+        if (!info) continue;
+        const sites = info.sites.sort((a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 :
+          a.line - b.line || a.column - b.column);
+        const preview = sites.slice(0, 10).map(site => site.file + ":" + site.line + ":" + site.column);
+        const more = sites.length > preview.length ? " (+" + (sites.length - preview.length) + " more)" : "";
+        const declarations = sites.length === 1 ? "1 declaration" : sites.length + " declarations";
+        const files = info.files.size === 1 ? "1 file" : info.files.size + " files";
+        const message = "insufficient compiler evidence to exclude handwritten public APIs in " + info.crateName +
+          " (" + [...info.reasons].sort().join(", ") + "). Verify " + declarations + " across " + files +
+          " in all supported builds, including " + preview.join(", ") + more;
+        collector?.add({
+          rule: "EVIDENCE-004", file: crateRoot, line: 1, authoritativeSource: crateRoot,
+          relatedFindings: sites.length, relatedLocations: sites, classification: "insufficient-verification-evidence",
+          remediation: "verify-rust-visibility-across-supported-builds", message,
+        });
+        report(crateRoot, 1, message);
+      }
+    },
+  };
 }

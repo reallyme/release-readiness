@@ -398,7 +398,7 @@ test("Rust source policy rejects panic shortcuts and dynamic error surfaces", ()
   }
 });
 
-test("unverified Buf banners cannot authorize generatedPrefixes or bypass the production ceiling", () => {
+test("an unchanged Buf output after a no-op freshness command cannot bypass the production ceiling", () => {
   const root = createTrackedFixture();
   mkdirSync(join(root, "crates", "proto", "src", "generated"), { recursive: true });
   writeFileSync(
@@ -416,7 +416,11 @@ test("unverified Buf banners cannot authorize generatedPrefixes or bypass the pr
   assert.equal(gitAdd.status, 0, gitAdd.stderr);
   const result = runFixtureScript(
     root,
-    'context.assertRustSourcePolicy({ roots: ["crates"], generatedPrefixes: ["crates/proto/src/generated"] });',
+    `context.assertGeneratedArtifactsFresh({
+       generatedPaths: ["crates/proto/src/generated"],
+       commands: [[process.execPath, ["--eval", "process.exit(0)"]]],
+     });
+     context.assertRustSourcePolicy({ roots: ["crates"], generatedPrefixes: ["crates/proto/src/generated"] });`,
   );
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /PROVENANCE-005.*verified regeneration/u);

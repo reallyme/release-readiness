@@ -92,3 +92,28 @@ test("individual and grouped finding counts must be exact positive integers", ()
   assert.throws(collector.toJsonReport, { code: POLICY_ERROR_CODES.INVALID_DIAGNOSTIC_FIELD });
   assert.throws(collector.formatHuman, PolicyError);
 });
+
+test("related locations are immutable, validated and included in deduplication", () => {
+  const collector = createDiagnosticCollector();
+  const site = { file: "src/api.rs", line: 1, column: 2 };
+  for (const relatedLocations of [
+    null, [], [site, site], [Object.create(site)], [null], [[site]], new Array(1),
+    [{ ...site, column: 0 }], [{ ...site, column: 1.2 }], [{ ...site, line: "2" }],
+    [{ ...site, file: " " }], [{ ...site, file: { toString: () => assert.fail("unexpected conversion") } }],
+  ]) {
+    assert.throws(() => collector.add({ ...finding, relatedLocations }), {
+      code: POLICY_ERROR_CODES.INVALID_DIAGNOSTIC_FIELD,
+    });
+  }
+  const relatedLocations = [site];
+  const first = collector.add({ ...finding, relatedLocations });
+  collector.add({ ...finding, relatedLocations: [{ column: 2, file: site.file, line: 1 }] });
+  site.column = 17;
+  collector.add({ ...finding, relatedLocations });
+  relatedLocations.length = 0;
+  assert.ok(first.relatedLocations);
+  assert.ok(Object.isFrozen(first.relatedLocations) && Object.isFrozen(first.relatedLocations[0]));
+  assert.deepEqual(collector.grouped()[0]?.locations.map(loc => loc.column), [2, 17]);
+  assert.equal(collector.toJsonReport().summary.errors, 2);
+  assert.match(collector.formatHuman(), /src\/api\.rs:1:17/u);
+});

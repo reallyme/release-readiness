@@ -106,6 +106,31 @@ function knownRule(value) {
   return typeof value === "string" && Object.hasOwn(RULE_CATALOG, value);
 }
 
+/** @typedef {Readonly<{file: string, line: number, column: number}>} FindingLocation */
+
+// Summaries can abbreviate their message. Machine-readable reports must
+// retain each occurrence, including declarations on the same line.
+/** @param {unknown} value @param {number} count @returns {readonly FindingLocation[] | undefined} */
+function relatedLocations(value, count) {
+  if (value === undefined) return;
+  if (!Array.isArray(value) || value.length !== count) {
+    throw new PolicyError(POLICY_ERROR_CODES.INVALID_DIAGNOSTIC_FIELD, "invalid diagnostic locations");
+  }
+  const result = [];
+  for (const location of value) {
+    if (!location || typeof location !== "object" || Array.isArray(location) ||
+        !Object.hasOwn(location, "file") || !Object.hasOwn(location, "line") || !Object.hasOwn(location, "column")) {
+      throw new PolicyError(POLICY_ERROR_CODES.INVALID_DIAGNOSTIC_FIELD, "invalid diagnostic location");
+    }
+    const { file, line, column } = location;
+    if (typeof file !== "string" || !file.trim() || !positiveInteger(line) || !positiveInteger(column)) {
+      throw new PolicyError(POLICY_ERROR_CODES.INVALID_DIAGNOSTIC_FIELD, "invalid diagnostic coordinates");
+    }
+    result.push(Object.freeze({ file, line, column }));
+  }
+  return Object.freeze(result);
+}
+
 /** @param {Readonly<Record<string, unknown>>} input */
 export function createDiagnostic(input) {
   if (input === null || typeof input !== "object" || Array.isArray(input)) {
@@ -137,6 +162,7 @@ export function createDiagnostic(input) {
   if (!positiveInteger(relatedFindings)) {
     throw new PolicyError(POLICY_ERROR_CODES.INVALID_DIAGNOSTIC_FIELD, "invalid diagnostic count");
   }
+  const locations = relatedLocations(input.relatedLocations, relatedFindings);
   return Object.freeze({
     rule: input.rule,
     category: spec.category,
@@ -148,6 +174,7 @@ export function createDiagnostic(input) {
     rootCause: typeof input.rootCause === "string" ? input.rootCause : spec.rootCause,
     classification,
     relatedFindings,
+    ...(locations ? { relatedLocations: locations } : {}),
     remediation: typeof input.remediation === "string" ? input.remediation : spec.remediation,
     message: typeof input.message === "string" && input.message.length > 0 ? input.message : spec.summary,
   });
@@ -158,7 +185,7 @@ export function groupDiagnosticsByRootCause(diagnostics) {
   /** @type {Map<string, {
    * rule: string, category: string, severity: string, symbol: string | null, authoritativeSource: string | null,
    * rootCause: string, classification: string, remediation: string, relatedFindings: number,
-   * locations: Array<{file: string, line: number | null}>, message: string
+   * locations: Array<{file: string, line: number | null, column?: number}>, message: string
    * }>} */
   const groups = new Map();
   for (const item of diagnostics) {
@@ -196,7 +223,9 @@ export function groupDiagnosticsByRootCause(diagnostics) {
       throw new PolicyError(POLICY_ERROR_CODES.INVALID_DIAGNOSTIC_FIELD, "diagnostic count overflow");
     }
     group.relatedFindings = total;
-    if (item.file !== null) group.locations.push({ file: item.file, line: item.line });
+    if (item.relatedLocations) {
+      for (const location of item.relatedLocations) group.locations.push(location);
+    } else if (item.file !== null) group.locations.push({ file: item.file, line: item.line });
   }
   return [...groups.values()].sort((a, b) =>
     b.relatedFindings - a.relatedFindings || a.rule.localeCompare(b.rule),
@@ -210,7 +239,7 @@ export function createDiagnosticCollector({ version = "0.10.0" } = {}) {
   /** @param {Readonly<Record<string, unknown>>} input */
   const add = (input) => {
     const diagnostic = createDiagnostic(input);
-    // createDiagnostic emits a fixed field order and only primitive values.
+    // createDiagnostic fixes the field order, including nested locations.
     // A warning at the same location must never absorb a later error.
     const fingerprint = JSON.stringify(diagnostic);
     if (dedupe.has(fingerprint)) return diagnostic;
@@ -249,9 +278,14 @@ export function createDiagnosticCollector({ version = "0.10.0" } = {}) {
 /** @param {ReturnType<typeof createDiagnostic>} item */
 function buildSarifResult(item) {
   const level = item.severity === "error" ? "error" : item.severity === "warning" ? "warning" : "note";
+  const related = item.relatedLocations?.map(({ file, line, column }, index) => ({
+    id: index + 1,
+    physicalLocation: { artifactLocation: { uri: file }, region: { startLine: line, startColumn: column } },
+  }));
   const result = {
     ruleId: item.rule,
     level,
+    ...(related ? { relatedLocations: related } : {}),
     message: { text: item.message },
     properties: {
       category: item.category,
@@ -300,7 +334,8 @@ export function formatHumanDiagnostics(diagnostics) {
     if (group.authoritativeSource !== null) lines.push(`  authoritativeSource: ${group.authoritativeSource}`);
     lines.push(`  classification: ${group.classification} | remediation: ${group.remediation}`);
     for (const loc of group.locations.slice(0, 5)) {
-      lines.push(`  at ${loc.file}${loc.line !== null ? `:${loc.line}` : ""}`);
+      const position = loc.line === null ? "" : ":" + loc.line + (loc.column ? ":" + loc.column : "");
+      lines.push(`  at ${loc.file}${position}`);
     }
     if (group.locations.length > 5) {
       lines.push(`  ... and ${group.locations.length - 5} more location(s)`);

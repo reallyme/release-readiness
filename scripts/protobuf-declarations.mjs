@@ -49,7 +49,9 @@ import {
  *   checks: {sources: ReadonlyMap<string, unknown>, methods?: ReadonlyMap<string, unknown>},
  *   references: ReturnType<typeof import("./protobuf-bindings.mjs").generatedBindings>,
  *   helpers: ReadonlyMap<string, unknown>, cryptoHelpers?: ReadonlyMap<string, unknown>,
- *   primitiveSites: FileIndices, scriptHelpers?: ReadonlySet<string>, visibility: {internal: FileIndices, unknown: ReadonlySet<string>},
+ *   primitiveSites: FileIndices, scriptHelpers?: ReadonlySet<string>,
+ *   visibility: {internal: FileIndices, unknown: ReadonlyMap<string, import("./rust-visibility.mjs").UnknownVisibility>},
+ *   recordUnknownVisibility: (path: string, token: Token) => void,
  *   python: ReturnType<typeof import("./protobuf-package-surface.mjs").pythonScopes>,
  *   writerExport?: number, launcher: boolean, joseFixture: boolean
  * }>} Contract
@@ -381,8 +383,8 @@ export function checkSource(path, tokens, language, contract, rejectAt, generate
     if (language === "rs" && !rustScope(source, state, site)) continue;
     inspectType(source, evidence, state, site);
     if (publicApi(source, evidence, state, site)) {
-      rejectAt(token.line, contract.visibility.unknown.has(path)
-        ? "insufficient compiler evidence to exclude a handwritten public API" : PUBLIC_API);
+      if (contract.visibility.unknown.has(path)) contract.recordUnknownVisibility(path, token);
+      else rejectAt(token.line, PUBLIC_API);
     }
     inspectOperation(source, evidence, state, site);
     if (language === "kt" && KOTLIN_DECLARATIONS.has(value)) {

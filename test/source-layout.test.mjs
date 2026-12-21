@@ -3,6 +3,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import test from "node:test";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
 import assert from "node:assert/strict";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 
@@ -198,4 +203,135 @@ test("a private Swift test executable requires an exclusive Cargo test compiler 
   assert.ok(scan(compiler, program + "\npublic struct Contract {}").length);
   assert.ok(scan(compiler, program, [["crate/src/main.rs", compiler]]).length);
   assert.ok(scan(compiler, program, [["crate/Package.swift", ""]]).length);
+});
+
+test("incomplete Rust visibility produces one blocker per library with every declaration retained", () => {
+  const files = new Map([["contract.proto", "message Transfer {}"]]);
+  for (const name of ["one", "two"]) {
+    files.set(name + "/Cargo.toml", '[package]\nname="' + name + '"\nversion="1.0.0"\nedition="2021"\n');
+    files.set(name + "/src/lib.rs", "mod a; mod b;");
+    files.set(name + "/src/a.rs", "use absent::Pool;\n" +
+      Array.from({ length: 12 }, (_, i) => "pub fn open_" + i + "(_: Pool) {}").join("\n"));
+    files.set(name + "/src/b.rs", "pub fn left() {} pub fn right() {}");
+  }
+  const messages = [];
+  const collector = createDiagnosticCollector();
+  assertProtobufSources({
+    trackedFiles: new Set(files.keys()), readText: p => files.get(p), collector, fail: m => messages.push(m),
+  });
+  assert.equal(messages.length, 2);
+  assert.match(messages[0], /one\/src\/lib\.rs.*insufficient compiler evidence.*14 declarations across 2 files/u);
+  const json = collector.toJsonReport();
+  assert.equal(json.summary.errors, 2);
+  assert.deepEqual(json.rootCauses.map(item => item.locations.length), [14, 14]);
+  for (const report of json.diagnostics) {
+    assert.equal(report.rule, "EVIDENCE-004");
+    assert.equal(report.relatedFindings, 14);
+    const file = report.file.replace("lib.rs", "b.rs");
+    assert.deepEqual(report.relatedLocations.slice(-2), [{ file, line: 1, column: 1 }, { file, line: 1, column: 18 }]);
+  }
+  for (const result of collector.toSarifReport().runs[0].results) {
+    assert.equal(result.relatedLocations.length, 14);
+    assert.equal(result.relatedLocations.at(-1).physicalLocation.region.startColumn, 18);
+  }
+});
+
+test("a private build cannot hide a feature-gated re-export from a compiled consumer", t => {
+  const root = mkdtempSync(join(tmpdir(), "feature-visibility-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const files = new Map([
+    ["contract.proto", "message Transfer {}"],
+    ["Cargo.toml", '[package]\nname="stage"\nversion="0.1.0"\nedition="2021"\n[features]\nexpose=[]'],
+    ["src/lib.rs", 'mod item;\n#[cfg(feature="expose")]\npub use item::endpoint;'],
+    ["src/item.rs", "pub fn endpoint() -> u32 { 42 }"],
+    ["src/main.rs", "fn main() { assert_eq!(stage::endpoint(), 42); }"],
+  ]);
+  mkdirSync(join(root, "src"));
+  for (const [path, contents] of files) writeFileSync(join(root, path), contents);
+  const cargo = (...args) => execFileSync("cargo", ["build", "--offline", "--message-format=json", ...args], {
+    cwd: root, encoding: "utf8", timeout: 60_000, env: { ...process.env, CARGO_TARGET_DIR: join(root, "target"),
+      RUSTFLAGS: "--force-warn unreachable-pub" },
+  });
+  const hidden = cargo("--lib");
+  const exposed = cargo("--features", "expose");
+  assert.match(hidden, /unreachable_pub/u);
+  execFileSync(join(root, "target", "debug", "stage"), { timeout: 10_000 });
+  const input = join(root, "diagnostics.json");
+  const previous = process.env.RELEASE_READINESS_RUST_VISIBILITY_JSON;
+  t.after(() => {
+    if (previous === undefined) delete process.env.RELEASE_READINESS_RUST_VISIBILITY_JSON;
+    else process.env.RELEASE_READINESS_RUST_VISIBILITY_JSON = previous;
+  });
+  process.env.RELEASE_READINESS_RUST_VISIBILITY_JSON = input;
+  for (const cargoDiagnostics of [hidden, hidden + exposed, hidden + '{"reason":"build-finished","success":false}\n']) {
+    writeFileSync(input, cargoDiagnostics);
+    const messages = [];
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: p => files.get(p),
+      cargoDiagnostics, fail: m => messages.push(m) });
+    assert.ok(messages.some(m => m.includes("src/item.rs") && m.includes("handwritten public API")));
+  }
+});
+
+test("unpublished Rust libraries retain public boundary checks and allow private implementation helpers", () => {
+  const schema = 'syntax = "proto3";\nmessage Transfer { string account_id = 1; uint64 amount = 2; }\nservice Ledger { rpc SendFunds(Transfer) returns (Transfer); }';
+  const scan = (entries) => {
+    const files = new Map([["contract.proto", schema], ...entries]);
+    const errors = [];
+    assertProtobufSources({
+      trackedFiles: new Set(files.keys()), readText: p => files.get(p), fail: m => errors.push(m),
+    });
+    return errors;
+  };
+  const internalManifest = '[package]\nname = "store-runtime"\nversion = "0.1.0"\nedition = "2024"\npublish = false\n';
+  assert.deepEqual(scan([
+    ["crates/store/Cargo.toml", internalManifest],
+    ["crates/store/src/lib.rs", "mod pool;\npub(crate) fn connect_pool() {}\n"],
+    ["crates/store/src/pool.rs", "pub struct ConnectionPool { limit: usize }\npub trait PoolGuard { fn release(&self); }\n"],
+  ]), []);
+
+  const exported = scan([
+    ["Cargo.toml", '[workspace]\nmembers=["inner","outer"]\nresolver="2"'],
+    ["inner/Cargo.toml", internalManifest],
+    ["inner/src/lib.rs", "pub fn connect_pool() {}"],
+    ["outer/Cargo.toml", '[package]\nname="outer"\nversion="1.0.0"\nedition="2021"\n[dependencies]\nstore-runtime={path="../inner"}'],
+    ["outer/src/lib.rs", "pub use store_runtime::connect_pool;"],
+  ]);
+  assert.ok(exported.some(m => m.includes("inner/src/lib.rs") && m.includes("handwritten public API")));
+  for (const [bad, pattern] of [
+    ["pub trait KeyProvider { fn fetch(&self) -> u32; }", /handwritten public API/u],
+    ["pub struct Settings { pub timeout: u32 }", /handwritten public API/u],
+    ["pub struct TransferRequest { id: u64 }", /contract type/u],
+    ["pub struct Transfer { id: u64 }", /contract type/u],
+    ["pub struct Mirror { account_id: String, amount: u64 }", /field set/u],
+    ["pub fn send_funds() {}", /parallel protobuf operation/u],
+    ["pub fn encode(v: &u64) { let _ = serde_json::to_string(v); }", /handwritten JSON/u],
+  ]) {
+    const issues = scan([
+      ["crates/store/Cargo.toml", internalManifest],
+      ["crates/store/src/lib.rs", bad],
+    ]);
+    assert.match(issues.join("\n"), pattern, bad);
+  }
+
+  // Publishable crates, cdylib/staticlib, FFI/WASM paths, and ABI exports remain strictly governed.
+  for (const [label, entries] of [
+    ["publishable", [
+      ["crates/store/Cargo.toml", '[package]\nname = "store"\nversion = "0.1.0"\nedition = "2024"\n'],
+      ["crates/store/src/lib.rs", "pub fn connect_pool() {}"],
+    ]],
+    ["cdylib", [
+      ["crates/store/Cargo.toml", internalManifest + '[lib]\ncrate-type = ["cdylib"]\n'],
+      ["crates/store/src/lib.rs", "pub fn connect_pool() {}"],
+    ]],
+    ["ffi-path", [
+      ["crates/ffi/Cargo.toml", internalManifest],
+      ["crates/ffi/src/lib.rs", "pub fn connect_pool() {}"],
+    ]],
+    ["extern-c", [
+      ["crates/store/Cargo.toml", internalManifest],
+      ["crates/store/src/lib.rs", '#[no_mangle] pub extern "C" fn bridge() {}\npub fn connect_pool() {}'],
+    ]],
+  ]) {
+    assert.ok(scan(entries).some(m => /handwritten public API/u.test(m)), label);
+  }
 });

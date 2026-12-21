@@ -730,9 +730,10 @@ test("ordinary Rust bindings preserve compiler evidence while metadata and inclu
     return errors;
   }
   const local = `
+    fn cfg(input: usize) -> usize { input }
     pub fn check() {
       let path = "../other";
-      let mut feature = path.len();
+      let mut feature = cfg(path.len());
       feature = feature.saturating_sub(1);
       assert!(path == "../other" && feature == 7);
     }

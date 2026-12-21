@@ -74,9 +74,11 @@ Rust integration tests are identified from Cargo targets. Helpers must be
 reachable exclusively through tests or test-only module edges. A private
 module may contain native implementation types. The checker uses `rustc`
 diagnostics to establish effective visibility across supported feature
-combinations. Missing compiler evidence blocks an otherwise unverified
-public declaration. Duplicate contracts and handwritten codecs remain
-prohibited regardless of visibility.
+combinations. Missing compiler evidence produces one blocking `EVIDENCE-004`
+per library. JSON and SARIF reports list the affected declarations in
+`relatedLocations`. A single Cargo build or `publish = false` cannot
+establish that a declaration stays internal. Duplicate contracts and
+handwritten codecs remain prohibited regardless of visibility.
 
 Rust C, JNI, and WebAssembly exports require matching top-level declarations
 in verified generator output. Match the Rust name,
@@ -151,6 +153,7 @@ origin. Include packaged copies in the verified generation process.
 
 The checker groups marked files in declared Buf output directories under
 one blocking `PROVENANCE-005` finding when regeneration evidence is missing.
+Use `relatedLocations` in JSON or SARIF for the full list of affected files.
 It still checks duplicate contracts, security policies and source limits.
 Successful regeneration also covers outputs without a generator header.
 

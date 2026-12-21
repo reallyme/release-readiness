@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-/** @typedef {Readonly<{ value: string, line: number, offset?: number, literal?: string, quote?: string }>} Token
+/** @typedef {Readonly<{ value: string, line: number, column?: number, offset?: number, literal?: string, quote?: string }>} Token
  * @typedef {readonly Token[]} Tokens
  * @typedef {(line: number, reason: string) => void} RejectAt
  */
@@ -169,13 +169,17 @@ function tokenize(source, language, rejectAt) {
   const tokens = [];
   let i = 0;
   let line = 1;
+  let lineStart = 0;
   const javascript = /^[cm]?[jt]sx?$/u.test(language);
   const nested = ["rs", "swift", "kt"].includes(language);
   /** @param {number} end */
   function advance(end) {
     while (i < end) {
       const ch = source[i];
-      if (ch === "\n" || (ch === "\r" && source[i + 1] !== "\n") || ch === "\u2028" || ch === "\u2029") line++;
+      if (ch === "\n" || (ch === "\r" && source[i + 1] !== "\n") || ch === "\u2028" || ch === "\u2029") {
+        line++;
+        lineStart = i + 1;
+      }
       i++;
     }
   }
@@ -238,7 +242,7 @@ function tokenize(source, language, rejectAt) {
     pattern.lastIndex = i;
     const value = pattern.exec(source)?.[0] ?? source.charAt(i);
     const positioned = language === "py" || (language === "rs" && value === "pub");
-    tokens.push(positioned ? { value, line, offset: i } : { value, line });
+    tokens.push(positioned ? { value, line, offset: i, column: i - lineStart + 1 } : { value, line });
     i += value.length;
     return true;
   }

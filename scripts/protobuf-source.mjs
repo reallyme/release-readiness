@@ -27,6 +27,7 @@ import { coseSdkBindings } from "./protobuf-cose-sdk.mjs";
 import { joseSdkBindings } from "./protobuf-jose-sdk.mjs";
 import {
   checkedFunctions,
+  createUnknownVisibilityTracker,
   indexFunctionChecks,
   indexGeneratedRust,
   joseRustBindings,
@@ -84,6 +85,7 @@ function reportPrerequisite(paths, manifest, collector, fail, detail) {
     " candidate output(s) including " + preview + more + (detail ? ". " + detail : "");
   collector?.add({
     rule: "PROVENANCE-005", file: manifest, line: 1, authoritativeSource: manifest,
+    relatedLocations: affected.map(file => ({ file, line: 1, column: 1 })),
     relatedFindings: affected.length, classification: "insufficient-verification-evidence", message,
   });
   reject(fail, manifest, 1, message);
@@ -416,6 +418,8 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
   });
   contract.scriptHelpers = privateScriptHelpers({ trackedFiles, generated, readText, isVerificationSource });
   contract.visibility = rustVisibility({ trackedFiles, readText, cargo }, authored, graph.shared);
+  const visibilityTracker = createUnknownVisibilityTracker(contract.visibility.unknown, pending);
+  contract.recordUnknownVisibility = visibilityTracker.record;
   for (const path of schemas) {
     const source = readText(path);
     const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);
@@ -442,8 +446,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
     // Keep structural validation and duplicate ownership checks independent.
     // A pending artifact never establishes the origin of any declaration.
     const report = pending.has(path) ? (line, reason) => {
-      if (sourceRule(reason) === "CONTRACT-003" || reason === "handwritten public API" ||
-          reason === "insufficient compiler evidence to exclude a handwritten public API") return;
+      if (sourceRule(reason) === "CONTRACT-003" || reason === "handwritten public API") return;
       rejectAt(line, reason);
     } : rejectAt;
     checkSource(path, tokens, language, contract, report, (specifier) => {
@@ -452,4 +455,5 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
       return generated.has(target) || generated.has(target.replace(/\.js$/u, ".ts"));
     });
   }
+  visibilityTracker.flush(collector, (file, line, message) => reject(fail, file, line, message));
 }

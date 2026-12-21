@@ -8,6 +8,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
 import { assertProtobufSources, generatorPolicy } from "../scripts/protobuf-source.mjs";
 import { buildGeneratorPolicy, generateProvenanceManifest, verifyProvenanceManifest } from "../scripts/provenance.mjs";
 import { provisionGenerator } from "./generator-fixtures.mjs";
@@ -202,8 +203,7 @@ fs.writeFileSync("out/model.rs", "pub struct Record;\\n");
   }), /invalid generator pin/u);
 });
 
-test("missing Buf evidence groups potential artifacts but cannot authorize duplicates or unmarked siblings", async () => {
-  const { createDiagnosticCollector } = await import("../scripts/diagnostics.mjs");
+test("missing Buf evidence groups potential artifacts but cannot authorize duplicates or unmarked siblings", () => {
   const files = new Map([
     ["schema.proto", "message Transfer {}"],
     ["pkg/buf.gen.yaml", "version: v2\nplugins:\n  - local: tool\n    out: bindings\n"],
@@ -230,6 +230,20 @@ test("missing Buf evidence groups potential artifacts but cannot authorize dupli
   assert.ok(entries.some(entry => entry.file === "pkg/bindings/two.ts" && entry.rule === "CONTRACT-001"));
   assert.ok(entries.some(entry => entry.file === "pkg/bindings/manual.ts" && entry.rule === "CONTRACT-003"));
   assert.ok(entries.some(entry => entry.file === "pkg/manual.ts" && entry.rule === "CONTRACT-002"));
+  // Keep the console preview short without truncating the affected file list.
+  for (let i = 0; i < 15; i++) files.set("pkg/bindings/helper" + i + ".ts", "// @generated\nexport const x = 1;");
+  const report = createDiagnosticCollector();
+  assertProtobufSources({
+    trackedFiles: new Set(files.keys()), readText: p => files.get(p), collector: report, fail: m => issues.push(m),
+  });
+  const expected = [...files.keys()].filter(path => files.get(path).startsWith("// @generated") &&
+    path.startsWith("pkg/bindings/")).sort();
+  const [group] = report.toJsonReport().diagnostics.filter(d => d.rule === "PROVENANCE-005");
+  assert.match(group.message, /\(\+7 more\)/u);
+  assert.deepEqual(group.relatedLocations.map(site => site.file), expected);
+  const sarif = report.toSarifReport().runs[0].results.find(result => result.ruleId === "PROVENANCE-005");
+  assert.deepEqual(sarif.relatedLocations.map(site => site.physicalLocation.artifactLocation.uri), expected);
+  assert.ok(report.all().some(d => d.file === "pkg/bindings/two.ts" && d.rule === "CONTRACT-001"));
   files.delete("schema.proto");
   assert.throws(() => assertProtobufSources({
     trackedFiles: new Set(files.keys()), readText: p => files.get(p), fail: assert.fail,
