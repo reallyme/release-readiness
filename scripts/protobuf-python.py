@@ -395,8 +395,8 @@ def source_quotes(tree, program, validators):
         if not (isinstance(call, ast.Call) and call.func == attr and dotted(attr) == "json.dumps"
                 and quoted_scalar(call, parents, tree, validators)):
             return positions
-    alias = imports[0].names[0]
-    positions.append((alias.lineno, alias.col_offset))
+    # Python 3.9 records positions on Import but not on its alias nodes.
+    positions.append((imports[0].end_lineno, imports[0].end_col_offset - len("json")))
     for use in uses:
         attr = parents[use]
         positions.append((attr.end_lineno, attr.end_col_offset - len(attr.attr)))
