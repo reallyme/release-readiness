@@ -404,3 +404,33 @@ test("a test hook and loader can reach a private fixture but cannot publish it",
   assert.ok(scan(manifest, entry, [["packages/p/src/index.ts", 'import "../test/hook.mjs";']]).length);
   assert.ok(scan(manifest, entry, [["packages/p/tsconfig.json", '{"compilerOptions":{"paths":{"a":["test/fixture.mjs"]}}}']]).length);
 });
+
+test("only the bound source assertion can consume exact tracked text", () => {
+  const path = "scripts/check.mjs";
+  const needle = '"strict": true';
+  const run = `const { createReleaseReadinessContext } = await import(process.env.RELEASE_READINESS_CORE_URL);
+const context = createReleaseReadinessContext({scriptUrl: import.meta.url, requireTrackedFiles: true});
+const { assertContains } = context;
+assertContains("tsconfig.json", '${needle}');`;
+  const files = [commandWorkflow("node " + path), ["tsconfig.json", "{" + needle + "}"]];
+  assert.deepEqual(inspect(path, run, files), []);
+  assert.deepEqual(inspect(path, run.replace("const context =", "const { assertContains } =")
+    .replace("const { assertContains } = context;", ""), files), []);
+  for (const invalid of [
+    run.replace("context;", "transport;"), run.replace("true'", "false'"),
+    run.replace("process.env.RELEASE_READINESS_CORE_URL", '"./proxy.mjs"'),
+    'const process = proxy;\n' + run, 'process.env.RELEASE_READINESS_CORE_URL = other;\n' + run,
+    run.replace("assertContains(", "send("), run.replace("assertContains(", "transport.assertContains("),
+    run.replace("true'", "true' + suffix"), run.replace("tsconfig.json", "untracked.json"),
+    run + "\nJSON.stringify(data);", run + "\nfunction wrap(assertContains) { return assertContains; }",
+  ]) assert.match(inspect(path, invalid, files).join(), /handwritten JSON/u, invalid);
+});
+
+test("unrelated terminal messages do not turn escaped stderr paths into a wire codec", () => {
+  const source = 'console.log("checked"); console.error(`missing ${count}`); console.error(JSON.stringify(path));';
+  assert.deepEqual(inspect("scripts/check.mjs", source), []);
+  for (const invalid of [
+    'const console = transport; ' + source, source.replace("log(", "send("),
+    source.replace("path", "payload"), source.replace("count", "JSON.stringify(payload)"),
+  ]) assert.match(inspect("scripts/check.mjs", invalid).join(), /handwritten JSON/u);
+});

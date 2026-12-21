@@ -33,8 +33,6 @@ import { codecPrimitives, storageBindings } from "./protobuf-json.mjs";
 import { bindFunctions, nativeDeclarations } from "./protobuf-rust.mjs";
 import {
   privateCryptoHelperExport,
-  privateHelperExport,
-  writerPath,
 } from "./protobuf-typescript.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Token} Token
@@ -49,16 +47,20 @@ import {
  *   fuzzManifest?: string, schemaNative: ReadonlyMap<string, unknown>, native: unknown,
  *   checks: {sources: ReadonlyMap<string, unknown>, methods?: ReadonlyMap<string, unknown>},
  *   references: ReturnType<typeof import("./protobuf-bindings.mjs").generatedBindings>,
- *   helpers: ReadonlyMap<string, unknown>, cryptoHelpers?: ReadonlyMap<string, unknown>,
- *   primitiveSites: FileIndices, scriptHelpers?: ReadonlyMap<string, "test" | "tool">, proofs?: ReadonlySet<string>,
+ *   typescript: ReturnType<typeof import("./protobuf-typescript.mjs").typescriptBindings>,
+ *   cryptoHelpers?: ReadonlyMap<string, unknown>,
+ *   primitiveSites: FileIndices, scriptHelpers?: Readonly<{
+ *     roles: ReadonlyMap<string, "test" | "tool">,
+ *     assertions: (path: string, tokens: Tokens) => Indices | undefined
+ *   }>, proofs?: ReadonlySet<string>,
  *   stringData: ReturnType<typeof import("./rust-string-data.mjs").rustStringData>,
  *   visibility: {internal: FileIndices, unknown: ReadonlyMap<string, import("./rust-visibility.mjs").UnknownVisibility>},
  *   recordUnknownVisibility: (path: string, token: Token) => void,
  *   python: ReturnType<typeof import("./protobuf-package-surface.mjs").pythonScopes>,
- *   writerExport?: number, launcher: boolean, joseFixture: boolean
+ *   launcher: boolean, joseFixture: boolean
  * }> & import("./protobuf-ownership.mjs").Ownership} Contract
  * @typedef {Readonly<{path: string, tokens: Tokens, language: string, contract: Contract,
- *   rejectAt: Reject, generatedModule: (specifier?: string) => boolean}>} Source
+ *   rejectAt: Reject}>} Source
  * @typedef {{scopes: string[], parens: number, restricted: boolean, override: boolean, pending?: string}} Scope
  * @typedef {Readonly<{i: number, token: Token, value: string, before?: string, after?: string, authorized: boolean,
  *   rustImport: boolean}>} Site
@@ -113,6 +115,8 @@ function pathDiagnostics(path, tokens) {
     if (["export", "exports", "module"].includes(token.value)) return new Set();
     if (token.value !== "console") continue;
     if (i && ![";", "{", "}", ")"].includes(tokens[i - 1].value)) return new Set();
+    const output = tokens.slice(i, i + 7).map(part => part.value).join("");
+    if (output === "console.log(<literal>);" || output === "console.error(<literal>);") continue;
     const call = tokens.slice(i, i + 11).map(part => part.value).join("");
     if (call !== "console.error(JSON.stringify(path))" || tokens[i + 11]?.value !== ";") return new Set();
     sites.add(i + 4);
@@ -131,6 +135,8 @@ function declarationEvidence(source) {
   const capabilities = authorizeCapabilityTokens(path, tokens, language, contract.verifiedCapabilities);
   return {
     records: checkRecordShapes(tokens, contract, language, rejectAt, contract.proofs?.has(path)),
+    writer: javascript ? contract.typescript.writer(path, tokens, (/** @type {string} */ text) => tokenize(text, "ts", rejectAt)) : undefined,
+    assertions: javascript ? contract.scriptHelpers?.assertions(path, tokens) : undefined,
     diagnostics: javascript ? pathDiagnostics(path, tokens) : undefined,
     javascript, nextFile, staticRoute: nextFile && nextStaticRoute(nextFile.file, tokens),
     swift: language === "swift" ? contract.references.swift(tokens) : undefined,
@@ -149,7 +155,7 @@ function inspectSerialization({ path, contract, language, tokens, rejectAt }, ev
   const { rust, unreboundTomllib } = evidence;
   if (authorized || rust?.primitives?.has(i) || rust?.fixtures?.has(i)) return;
   if (rust?.stringData?.has(i)) return;
-  if (evidence.diagnostics?.has(i)) return;
+  if (evidence.diagnostics?.has(i) || evidence.assertions?.has(i)) return;
   if (language === "py" && token.offset !== undefined && contract.python.get(path)?.quotes.has(token.offset)) return;
   if (value === "serde_json" && rust?.fuzz?.(i)) return;
   if (contract.joseFixture && fixtureJson(path, tokens, i)) return;
@@ -235,25 +241,35 @@ function rustApi({ path, tokens, contract }, { rust }, { scopes, parens }, { i, 
 }
 
 /** @param {Source} source @param {number} index */
-function directReExport({ tokens, generatedModule }, index) {
+function directReExport({ path, tokens, contract }, index) {
   let j = index + 1;
   if (tokens[j]?.value === "type") j++;
   if (tokens[j]?.value === "{") {
     while (j < tokens.length && !["}", "as", "export", ";"].includes(tokens[j]?.value ?? "")) j++;
     if (tokens[j]?.value !== "}") return false;
   } else if (tokens[j]?.value !== "*") return false;
-  return tokens[j + 1]?.value === "from" && generatedModule(tokens[j + 2]?.literal);
+  return tokens[j + 1]?.value === "from" && contract.typescript.module(path, tokens[j + 2]?.literal);
 }
 
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {number} i */
 function approvedExport(source, { nextFile, staticRoute }, state, i) {
   const { path, tokens, contract } = source;
-  if (path === writerPath && contract.writerExport === i) return true;
   if (state.scopes.length) return false;
   return (nextFile && nextFrameworkExport(nextFile, staticRoute, tokens, i)) ||
-    privateHelperExport(tokens, i, contract.helpers.get(path), contract.operations) ||
     privateCryptoHelperExport(tokens, i, contract.cryptoHelpers?.get(path), contract.operations) ||
-    roleExport(tokens, i, contract.scriptHelpers?.get(path), contract);
+    roleExport(tokens, i, contract.scriptHelpers?.roles.get(path), contract);
+}
+
+/** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {number} i @param {Token} token */
+function unverifiedExport(source, evidence, state, i, token) {
+  if (approvedExport(source, evidence, state, i)) return false;
+  const { path, contract, tokens } = source;
+  const binding = directReExport(source, i) ||
+    (!state.scopes.length && contract.typescript.helper(path, tokens, i, evidence.writer, contract.operations));
+  if (binding === true) return false;
+  if (!binding) return true;
+  source.rejectAt(token.line, PUBLIC_API, binding);
+  return false;
 }
 
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
@@ -261,10 +277,10 @@ function javascriptApi(source, evidence, state, { i, token, before, after, value
   if (value === "export" && before !== "." && !authorized) {
     // An empty module marker exports no declarations.
     if (after === "{" && source.tokens[i + 2]?.value === "}" && source.tokens[i + 3]?.value !== "from") return false;
-    return !approvedExport(source, evidence, state, i) && !directReExport(source, i);
+    return unverifiedExport(source, evidence, state, i, token);
   }
   if (value === "declare") return ["global", "module", "function", "class", "namespace"].includes(after ?? "");
-  if ((value === "exports" || value === "module") && source.contract.scriptHelpers?.has(source.path) &&
+  if ((value === "exports" || value === "module") && source.contract.scriptHelpers?.roles.has(source.path) &&
       localModuleName(source.tokens, i)) return false;
   return value === "exports" || (before === "[" && token.literal === "exports") ||
     (value === "module" && after === "[") || (value === "public" && before !== "." && after !== ":");
@@ -393,10 +409,10 @@ function inspectOperation(source, evidence, state, site) {
 }
 
 /** @param {string} path @param {Tokens} tokens @param {string} language @param {Contract} contract
- * @param {Reject} rejectAt @param {(specifier?: string) => boolean} generatedModule
+ * @param {Reject} rejectAt
  */
-export function checkSource(path, tokens, language, contract, rejectAt, generatedModule) {
-  const source = { path, tokens, language, contract, rejectAt, generatedModule };
+export function checkSource(path, tokens, language, contract, rejectAt) {
+  const source = { path, tokens, language, contract, rejectAt };
   const evidence = declarationEvidence(source);
   /** @type {Scope} */
   const state = { scopes: [], parens: 0, restricted: false, override: false };

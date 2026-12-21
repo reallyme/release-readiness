@@ -39,11 +39,9 @@ import { posix } from "node:path";
 import { smokeRoot, joseFixture } from "./protobuf-runtime.mjs";
 import {
   privateCryptoHelpers,
-  privateHelpers,
+  typescriptBindings,
   privateScriptHelpers,
   workflowCommands,
-  privateWriterExport,
-  writerPath,
 } from "./protobuf-typescript.mjs";
 import { addSchema, checkSource, ownershipEvidence, outputEvidence } from "./protobuf-declarations.mjs";
 import { rustSourceGraph, swiftTestExecutables } from "./rust-targets.mjs";
@@ -427,9 +425,9 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
     /<activity\s+android:name="\.ConsumerR8RuntimeActivity"\s+android:exported="true">/u.test(
       readText(manifest).replace(/<!--[\s\S]*?-->/gu, ""));
   contract.joseFixture = contract.launcher && joseFixture(trackedFiles, readText);
-  contract.helpers = privateHelpers({ trackedFiles, generated, readText });
   const isVerificationSource = path => verificationTool(path) ||
     /\.(?:test|spec)\.[cm]?[jt]sx?$/iu.test(path) || dedicatedTest(path, readText(path));
+  contract.typescript = typescriptBindings({ trackedFiles, generated, pending, readText, isVerificationSource });
   contract.cryptoHelpers = privateCryptoHelpers({
     trackedFiles, generated, readText, isVerificationSource,
     lex: (text) => tokenize(text, "ts", () => {}),
@@ -457,12 +455,6 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
     if (!validSource(source, rejectAt)) continue;
     const language = posix.extname(path).slice(1).toLowerCase();
     const tokens = tokenize(source, language, rejectAt);
-    if (path === writerPath) {
-      contract.writerExport = privateWriterExport({
-        tokens, trackedFiles, generated, readText, isVerificationSource,
-        lex: (text) => tokenize(text, "ts", rejectAt),
-      });
-    }
     // Keep structural validation and duplicate ownership checks independent.
     // A pending artifact never establishes the origin of any declaration.
     const unresolved = graph.unverified?.candidates.has(path) ? graph.unverified : undefined;
@@ -488,11 +480,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
       });
       reject(fail, path, line, evidence.message, null, rule);
     };
-    checkSource(path, tokens, language, contract, report, (specifier) => {
-      if (!specifier?.startsWith(".")) return false;
-      const target = posix.join(posix.dirname(path), specifier);
-      return generated.has(target) || generated.has(target.replace(/\.js$/u, ".ts"));
-    });
+    checkSource(path, tokens, language, contract, report);
   }
   visibilityTracker.flush(collector, (file, line, message) => reject(fail, file, line, message));
   if (pending.size && !reported) reportPrerequisite(pending, provenanceManifestPath, collector, fail, generationFailure);

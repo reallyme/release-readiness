@@ -209,6 +209,120 @@ export function privateHelperExport(tokens, i, names, operations) {
   return false;
 }
 
+// Keep verified grants distinct from candidate matches. Only the former
+// can authorize a declaration. The latter identify the missing prerequisite.
+export function typescriptBindings(sources) {
+  const { generated, pending } = sources;
+  const waiting = !generated.has(descriptor) && pending.has(descriptor);
+  const inventory = waiting ? { ...sources, generated: new Set([...generated, ...pending]) } : sources;
+  const helpers = privateHelpers(inventory);
+  return {
+    writer(path, tokens, lex) {
+      if (path !== writerPath) return;
+      return privateWriterExport({ ...inventory, tokens, lex });
+    },
+    helper(path, tokens, i, writer, operations) {
+      if (writer !== i && !privateHelperExport(tokens, i, helpers.get(path), operations)) return;
+      return waiting ? { dependency: descriptor } : true;
+    },
+    module(path, specifier) {
+      if (!specifier?.startsWith(".")) return;
+      const target = posix.join(posix.dirname(path), specifier);
+      for (const file of new Set([target, target.replace(/\.js$/u, ".ts")])) {
+        if (generated.has(file)) return true;
+        if (pending.has(file)) return { dependency: file };
+        if (sources.trackedFiles.has(file)) return;
+      }
+    },
+  };
+}
+
 export function privateScriptHelpers(sources) {
-  return javascriptRoles({ ...sources, decode: decodeReference });
+  const roles = javascriptRoles({ ...sources, decode: decodeReference });
+  return {
+    roles,
+    assertions: (path, tokens) => roles.get(path) === "tool" ? sourceAssertions(tokens, sources) : undefined,
+  };
+}
+
+// A source assertion is evidence only when it uses the shared runner's
+// binding. Follow plain top-level constants, never aliases supplied by an
+// object, a wrapper or a user-defined function of the same name.
+function assertionBinding(tokens) {
+  const urls = new Set(["process.env.RELEASE_READINESS_CORE_URL"]);
+  const contexts = new Set();
+  let depth = 0;
+  let imported = false;
+  let binding;
+  for (const [i, { value }] of tokens.entries()) {
+    if (["{", "(", "["].includes(value)) depth++;
+    if (["}", ")", "]"].includes(value)) depth--;
+    if (depth || value !== "const") continue;
+    const target = tokens[i + 1]?.value;
+    if (tokens[i + 2]?.value === "=") {
+      const expression = tokens.slice(i + 3, i + 9).map(t => t.value).join("");
+      if (expression === "process.env.RELEASE_READINESS_CORE_URL;") urls.add(target);
+      if (imported && contextCreation(tokens, i + 3)) contexts.add(target);
+    } else if (target === "{") {
+      const end = namedBindings(tokens, i + 2);
+      if (!end) continue;
+      const start = end + 2;
+      const names = tokens.slice(i + 2, end).map(t => t.value);
+      if (names.includes("createReleaseReadinessContext") && runnerImport(tokens, start, urls)) imported = true;
+      if (names.includes("assertContains") && imported &&
+          (contextCreation(tokens, start) || contexts.has(tokens[start]?.value) && tokens[start + 1]?.value === ";")) {
+        binding = i + 2 + names.indexOf("assertContains");
+      }
+    }
+  }
+  return binding;
+}
+
+function namedBindings(tokens, start) {
+  for (let i = start; i < start + 256; i += 2) {
+    if (tokens[i]?.value === "}") return tokens[i + 1]?.value === "=" ? i : undefined;
+    if (!/^[\w$]+$/u.test(tokens[i]?.value ?? "")) return;
+    if (tokens[i + 1]?.value === "}") return tokens[i + 2]?.value === "=" ? i + 1 : undefined;
+    if (tokens[i + 1]?.value !== ",") return;
+  }
+}
+
+function runnerImport(tokens, start, urls) {
+  if (tokens.slice(start, start + 3).map(t => t.value).join(" ") !== "await import (") return false;
+  return [1, 5].some(length => {
+    const end = start + 3 + length;
+    return tokens[end]?.value === ")" && tokens[end + 1]?.value === ";" &&
+      urls.has(tokens.slice(start + 3, end).map(t => t.value).join(""));
+  });
+}
+
+function contextCreation(tokens, start) {
+  const code = tokens.slice(start, start + 18).map(t => t.value).join("");
+  return /^createReleaseReadinessContext\(\{scriptUrl:import\.meta\.url,requireTrackedFiles:true,?\}\);/u.test(code);
+}
+
+function staticNeedle(tokens, i, { trackedFiles, readText }) {
+  const file = tokens[i + 2];
+  const needle = tokens[i + 4];
+  if (tokens[i + 3]?.value !== "," || tokens[i + 5]?.value !== ")" || tokens[i + 6]?.value !== ";") return false;
+  if (!file?.literal || !needle?.literal || file.quote === "`" || needle.quote === "`") return false;
+  if (!trackedFiles.has(file.literal) || !/^\s*(?:"|\[")/u.test(needle.literal)) return false;
+  const text = needle.literal.replace(/\\([\\'"])/gu, "$1");
+  return readText(file.literal).includes(text);
+}
+
+function sourceAssertions(tokens, sources) {
+  const sites = new Set();
+  if (!tokens.some(t => t.value === "assertContains")) return sites;
+  const binding = assertionBinding(tokens);
+  if (binding === undefined) return sites;
+  for (const [i, { value }] of tokens.entries()) {
+    if (value === "process" && tokens[i + 1]?.value !== ".") return new Set();
+    if (["env", "RELEASE_READINESS_CORE_URL"].includes(value) && tokens[i + 1]?.value === "=" &&
+        tokens[i + 2]?.value !== "=") return new Set();
+    if (value !== "assertContains" || i === binding) continue;
+    if (tokens[i + 1]?.value !== "(" || [".", "function", "new"].includes(tokens[i - 1]?.value)) return new Set();
+    if ([";", "{", "}"].includes(tokens[i - 1]?.value) && staticNeedle(tokens, i, sources)) sites.add(i + 4);
+  }
+  return sites;
 }

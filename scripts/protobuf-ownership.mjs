@@ -8,7 +8,7 @@ import { MAX_DEPTH, TYPE_KEYWORDS, nameKey } from "./protobuf-lex.mjs";
  * @typedef {Readonly<{path: string, line: number, kind: string, name: string, fields: Map<string,string>}>} Owner
  * @typedef {Readonly<{names: Map<string, Owner[]>, shapes: Map<string, Owner[]>}>} Ownership
  * @typedef {readonly Owner[] | "shape"} RecordEvidence
- * @typedef {readonly Owner[] | "service" | "options" | "codec-import" | "codec-receiver" | "codec-fragment" | Readonly<{derive: string}>} Conflict
+ * @typedef {readonly Owner[] | "service" | "options" | "codec-import" | "codec-receiver" | "codec-fragment" | Readonly<{derive: string}> | Readonly<{dependency: string}>} Conflict
  * @typedef {(line: number, reason: string, conflict?: Conflict) => void} Report
  */
 
@@ -34,6 +34,14 @@ export function outputEvidence(rule, reason, manifest) {
 // Neither a name nor an impl block proves ownership of a contract.
 /** @param {string} reason @param {Conflict} conflict */
 export function ownershipEvidence(reason, conflict) {
+  if (typeof conflict === "object" && "dependency" in conflict) {
+    return {
+      message: "TypeScript export depends on an unverified generated module. " +
+        "Prove clean regeneration before deciding whether the binding is a " + reason + ".",
+      authoritativeSource: conflict.dependency, rootCause: "unverified-typescript-binding",
+      remediation: "verify-generated-typescript-binding",
+    };
+  }
   if (conflict === "codec-fragment") {
     return {
       message: "possible " + reason + ". Trace the quoted fragment to its consumer and verify whether it " +
