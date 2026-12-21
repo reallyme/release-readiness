@@ -11,6 +11,8 @@ import {
 import {
   lineCount, MAX_FACADE_LINES, MAX_PRODUCTION_SOURCE_LINES, MAX_SEPARATE_TEST_SOURCE_LINES, verifySourceExclusions,
 } from "./core-source-limits.mjs";
+import { cargoManifestReader } from "./cargo-manifests.mjs";
+import { rustTestTargets } from "./rust-targets.mjs";
 import { relative } from "node:path";
 import { scrubRustCommentsAndStrings } from "./core-scrub.mjs";
 
@@ -319,6 +321,8 @@ export function createRustSource({
         fail(`${path} baseline is stale because the file is now within target ${target}`);
       }
     };
+    const trackedFiles = loadTrackedFiles();
+    const tests = rustTestTargets({ trackedFiles, readText, cargo: cargoManifestReader(trackedFiles, readText) });
     for (const path of [...sourceFiles].sort()) {
       const text = readText(path);
       const executableSource = scrubRustCommentsAndStrings(text);
@@ -328,9 +332,7 @@ export function createRustSource({
       const lines = lineCount(text);
       const fileName = path.slice(path.lastIndexOf("/") + 1);
       const isFacade = fileName === "lib.rs" || fileName === "mod.rs";
-      const isTest = !isFacade && testAttribute.test(executableSource) &&
-        (/(?:^|\/)tests\//u.test(path) || /(?:^|_)tests?\.rs$/u.test(fileName)) &&
-        !/\bpub\s+(?!mod\b|use\b)/u.test(executableSource);
+      const isTest = !isFacade && tests.has(path);
       if (validatedVerbNaming !== null) {
         const namingIssue = checkVerbBasedFilename(path, { isTest, isFacade, ...validatedVerbNaming });
         if (namingIssue !== null) fail(`[${namingIssue.rule}] ${namingIssue.message}`);

@@ -188,7 +188,8 @@ test("Rust source policy allows 800 lines only in separate test files", () => {
   const sourcePath = "crates/example/tests/integration.rs";
   mkdirSync(join(root, sourcePath, ".."), { recursive: true });
   writeFileSync(join(root, sourcePath), "#[test]\nfn example() {}\n" + "// line\n".repeat(798));
-  let gitAdd = spawnSync("git", ["add", sourcePath], {
+  writeFileSync(join(root, "crates/example/Cargo.toml"), '[package]\nname = "example"\nversion = "1.0.0"\n');
+  let gitAdd = spawnSync("git", ["add", sourcePath, "crates/example/Cargo.toml"], {
     cwd: root,
     encoding: "utf8",
   });
@@ -254,6 +255,7 @@ mod commented_out_tests {
 pub fn implementation() {}
 
 #[cfg(test)]
+#[path = "tests.rs"]
 mod tests;
 `,
   );
@@ -279,6 +281,9 @@ fn implementation_works() {}
     join(root, "crates", "example", "src", "implementation.rs"),
     `pub fn implementation() {}
 
+#[cfg(test)]
+#[path = "tests.rs"]
+mod basic;
 #[cfg(test)]
 #[path = "implementation_tests.rs"]
 mod tests;

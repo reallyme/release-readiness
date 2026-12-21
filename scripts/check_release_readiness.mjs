@@ -138,6 +138,7 @@ if (
     "scripts/release-workflows.mjs",
     "scripts/rust-exports.mjs",
     "scripts/rust-signatures.mjs",
+    "scripts/rust-targets.mjs",
     "scripts/rust-visibility.mjs",
     "scripts/rustdoc-api.mjs",
     "scripts/secondary-inputs.mjs",
