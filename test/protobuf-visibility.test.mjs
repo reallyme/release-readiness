@@ -18,6 +18,7 @@ test("restricted Rust visibility with qualifiers is recognized for RPC-named hel
     "pub(self) const unsafe fn send_funds() {}",
     "pub(in crate::internal) async fn send_funds() {}",
     "pub(in super::buffers) unsafe fn send_funds() {}",
+    "#[cfg_attr(feature = \"trace\", inline)] pub(in crate::nested::helpers) fn send_funds() {}",
   ]) {
     check([["crates/ffi/src/signature_buffers.rs", allowed]]);
   }
@@ -29,6 +30,10 @@ test("restricted Rust visibility with qualifiers is recognized for RPC-named hel
     "#[no_mangle] fn send_funds() {}",
     '#[unsafe(export_name = "send_funds")] unsafe fn send_funds() {}',
     '#[no_mangle] pub(super) extern "C" fn send_funds() {}',
+    '#[cfg_attr(feature = "ffi", unsafe(no_mangle))] pub(crate) fn send_funds() {}',
+    '#[cfg_attr(feature = "ffi", export_name = "public")] fn send_funds() {}',
+    "pub(in crate::) fn send_funds() {}",
+    "pub(in unrelated) fn send_funds() {}",
     "pub trait Api { fn send_funds(&self); }",
   ]) {
     assert.throws(

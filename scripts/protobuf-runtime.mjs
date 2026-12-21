@@ -4,6 +4,11 @@
 
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 
+/** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
+ * @typedef {import("./protobuf-lex.mjs").RejectAt} RejectAt
+ * @typedef {(index: number, parts: readonly string[]) => boolean} Matches
+ */
+
 // Android must instantiate this launcher by its manifest name. Authorize only
 // its exact top-level declaration, leaving every member subject to the scan.
 const smokeRoot = "packages/kotlin-android/consumer-r8-runtime/src/main/";
@@ -13,6 +18,7 @@ const joseSmoke = smokeRoot + "java/me/really/jose/consumer/r8/";
 const joseActivity = joseSmoke + "ConsumerR8RuntimeActivity.java";
 const joseVectors = joseSmoke + "AndroidConformanceVectorRunner.java";
 
+/** @param {ReadonlySet<string>} files @param {(path: string) => string} readText */
 function joseFixture(files, readText) {
   const build = "packages/kotlin-android/consumer-r8-runtime/build.gradle.kts";
   if (![build, joseActivity, joseVectors, "vectors/schema-operations.json"].every(path => files.has(path))) return false;
@@ -26,6 +32,7 @@ function joseFixture(files, readText) {
   const activity = readText(joseActivity);
   if (Math.max(fixture.length, activity.length) > MAX_SOURCE_BYTES) return false;
   let valid = true;
+  /** @param {string} source */
   const words = source => tokenize(source, "java", () => { valid = false; }).map(token => token.value).join(" ");
   const runner = words(fixture);
   const entry = words(activity);
@@ -42,15 +49,17 @@ function joseFixture(files, readText) {
 
 // Only the minified application reads the cross-language fixture corpus.
 // Keep checking public members, other codecs and dynamic JSON fragments.
+/** @param {string} path @param {Tokens} tokens @param {number} i */
 function fixtureJson(path, tokens, i) {
   if (path !== joseActivity && path !== joseVectors) return false;
   const token = tokens[i];
+  if (!token) return false;
   const after = tokens[i + 1]?.value;
   if (path === joseVectors && ["JSONObject", "JSONArray"].includes(token.value)) {
     if (tokens[i - 1]?.value !== "new") return true;
     const call = tokens.slice(i, i + 12).map(part => part.value).join(" ");
     return /^JSONObject \( new String \( (?:encoded|actualBytes) , StandardCharsets \. UTF_8 \) \)$/u.test(call) ||
-      (call.startsWith("JSONObject ( ) . put ( <literal> , ") && ["jwtDecodeUnsigned", "compact"].includes(tokens[i + 6]?.literal));
+      (call.startsWith("JSONObject ( ) . put ( <literal> , ") && ["jwtDecodeUnsigned", "compact"].includes(tokens[i + 6]?.literal ?? ""));
   }
   if (after !== "." || token.literal === undefined) return false;
   const literal = token.literal.replace(/\\"/gu, '"');
@@ -58,6 +67,7 @@ function fixtureJson(path, tokens, i) {
   return path === joseVectors && literal === '{"jwtDecodeUnsigned":';
 }
 
+/** @param {Tokens} tokens @param {number} index @param {string} product */
 function launcher(tokens, index, product) {
   const values = tokens.slice(0, index).map((token) => token.value).join(" ");
   return values.startsWith("package me . really . " + product + " . consumer . r8 ; ") &&
@@ -68,108 +78,172 @@ function launcher(tokens, index, product) {
 
 const RUST_EXPORT_ATTRS = new Set(["no_mangle", "export_name", "wasm_bindgen", "link_name"]);
 
+const VISIBILITY_ROOTS = new Set(["crate", "super", "self"]);
+
+/** @param {readonly string[]} path */
+function restrictedPath(path) {
+  if (path.length === 1) return VISIBILITY_ROOTS.has(path[0] ?? "");
+  if (path[0] !== "in" || !VISIBILITY_ROOTS.has(path[1] ?? "")) return false;
+  for (let i = 2; i < path.length; i += 3) {
+    if (path[i] !== ":" || path[i + 1] !== ":" || !/^[A-Za-z_]\w*$/u.test(path[i + 2] ?? "")) return false;
+  }
+  return true;
+}
+
+/** @param {Tokens} tokens @param {number} close */
+function beforeRestrictedVisibility(tokens, close) {
+  for (let open = close - 1; open > 0; open--) {
+    const value = tokens[open]?.value;
+    if (!value || [";", "{", "}", ")"].includes(value)) return null;
+    if (value !== "(") continue;
+    if (tokens[open - 1]?.value !== "pub") return null;
+    const path = tokens.slice(open + 1, close).map(token => token.value);
+    return restrictedPath(path) ? open - 2 : null;
+  }
+  return null;
+}
+
+// Export attributes can give an otherwise private item an external name,
+// including when nested inside unsafe(...) or cfg_attr(...).
+/** @param {Tokens} tokens @param {number} index */
+function beforeAttributes(tokens, index) {
+  while (tokens[index]?.value === "]") {
+    let depth = 1;
+    index--;
+    while (index >= 0 && depth > 0) {
+      const value = tokens[index]?.value;
+      if (!value || RUST_EXPORT_ATTRS.has(value)) return null;
+      if (value === "]") depth++;
+      if (value === "[") depth--;
+      index--;
+    }
+    if (depth !== 0 || tokens[index]?.value !== "#") return null;
+    index--;
+  }
+  return index;
+}
+
+/** @param {Tokens} tokens @param {number} itemIndex
+ * @param {{allowQualifiers?: boolean, allowOpenBrace?: boolean}} [options] */
 function hasRestrictedRustVisibility(tokens, itemIndex, { allowQualifiers = true, allowOpenBrace = false } = {}) {
   let k = itemIndex - 1;
   if (allowQualifiers) {
-    while (k >= 0 && ["const", "async", "unsafe"].includes(tokens[k].value)) k--;
+    while (["const", "async", "unsafe"].includes(tokens[k]?.value ?? "")) k--;
   }
-  if (tokens[k]?.value === "pub") return false;
-  if (tokens[k]?.value === ")") {
-    let open = k - 1;
-    while (open >= 0 && tokens[open].value !== "(") {
-      if ([";", "{", "}", ")"].includes(tokens[open].value)) return false;
-      open--;
-    }
-    if (open < 1 || tokens[open]?.value !== "(" || tokens[open - 1]?.value !== "pub") return false;
-    const inner = tokens.slice(open + 1, k).map((token) => token.value);
-    if (inner.length === 1) {
-      if (!["crate", "super", "self"].includes(inner[0])) return false;
-    } else {
-      if (inner.length < 2 || inner[0] !== "in" || !["crate", "super", "self"].includes(inner[1])) return false;
-      for (let idx = 2; idx < inner.length; idx += 3) {
-        if (inner[idx] !== ":" || inner[idx + 1] !== ":" || !/^[A-Za-z_]\w*$/u.test(inner[idx + 2] ?? "")) return false;
-      }
-    }
-    k = open - 2;
-  }
-  while (k >= 0 && tokens[k].value === "]") {
-    let depth = 1;
-    let open = k - 1;
-    while (open >= 0 && depth > 0) {
-      if (tokens[open].value === "]") depth++;
-      else if (tokens[open].value === "[") depth--;
-      else if (RUST_EXPORT_ATTRS.has(tokens[open].value)) return false;
-      open--;
-    }
-    if (depth !== 0 || open < 0 || tokens[open].value !== "#") return false;
-    k = open - 1;
-  }
-  return k < 0 || tokens[k].value === ";" || tokens[k].value === "}" || (allowOpenBrace && tokens[k].value === "{");
+  const visibility = tokens[k]?.value === ")" ? beforeRestrictedVisibility(tokens, k) : k;
+  if (visibility === null) return false;
+  const before = beforeAttributes(tokens, visibility);
+  if (before === null) return false;
+  const boundary = tokens[before]?.value;
+  return before === -1 || boundary === ";" || boundary === "}" || (allowOpenBrace && boundary === "{");
 }
 
 const RUST_ITEM_KEYWORDS = new Set([
   "fn", "struct", "enum", "trait", "type", "const", "static", "unsafe", "async", "extern", "union", "macro", "impl", "mod", "use",
 ]);
 
+/** @param {Tokens} tokens @param {number} pubIndex @param {readonly string[]} scopes @param {number} parens */
 function isPrivateRustStructField(tokens, pubIndex, scopes, parens) {
   if (scopes.at(-1) !== "privateStruct" || parens !== 0) return false;
   const field = tokens[pubIndex + 1]?.value;
   if (!field || !/^[A-Za-z_]\w*$/u.test(field) || RUST_ITEM_KEYWORDS.has(field)) return false;
   if (tokens[pubIndex + 2]?.value !== ":") return false;
-  let k = pubIndex - 1;
-  while (k >= 0 && tokens[k].value === "]") {
-    let depth = 1;
-    let open = k - 1;
-    while (open >= 0 && depth > 0) {
-      if (tokens[open].value === "]") depth++;
-      else if (tokens[open].value === "[") depth--;
-      open--;
+  const before = beforeAttributes(tokens, pubIndex - 1);
+  return before !== null && (tokens[before]?.value === "{" || tokens[before]?.value === ",");
+}
+
+/** @param {Tokens} tokens @param {Matches} matches */
+function fuzzBody(tokens, matches) {
+  const start = tokens.findIndex((_, i) => matches(i, [
+    "fuzz_target", "!", "(", "|", "data", ":", "&", "[", "u8", "]", "|", "{",
+  ]));
+  if (start < 0) return undefined;
+  const first = start + 12;
+  /** @type {Set<string>} */
+  const calls = new Set();
+  let depth = 1;
+  for (let i = first; i < tokens.length; i++) {
+    const value = tokens[i]?.value;
+    if (!value || value === "fn" || value === "fuzz_target") return undefined;
+    if (value === "{") depth++;
+    if (value === "}" && --depth === 0) {
+      if (!matches(i, ["}", ")", ";"])) return undefined;
+      return { start, first, end: i, calls };
     }
-    if (depth !== 0 || open < 0 || tokens[open].value !== "#") return false;
-    k = open - 1;
+    if (tokens[i + 1]?.value === "(" && [";", "{", "}"].includes(tokens[i - 1]?.value ?? "")) {
+      calls.add(value);
+    }
   }
-  return k >= 0 && (tokens[k].value === "{" || tokens[k].value === ",");
+  return undefined;
+}
+
+// A wire probe can share an operation helper between binary and JSON lanes.
+// Limit this to private functions called directly by the harness, and require
+// the very same local to be encoded in both formats in the same scope.
+/** @param {Tokens} tokens @param {Matches} matches @param {ReadonlySet<string>} calls */
+function pairedEncoders(tokens, matches, calls) {
+  /** @type {Set<number>} */
+  const encoders = new Set();
+  /** @type {Set<string>} */
+  const encoded = new Set();
+  let depth = 0;
+  let helper = false;
+  for (const [i, { value }] of tokens.entries()) {
+    if (depth === 0 && value === "fn") {
+      helper = calls.has(tokens[i + 1]?.value ?? "") && tokens[i + 2]?.value === "(" &&
+        hasRestrictedRustVisibility(tokens, i, { allowQualifiers: false });
+    }
+    if (value === "{") depth++;
+    if (value === "}" && --depth === 0) {
+      helper = false;
+      encoded.clear();
+    }
+    if (!helper || depth !== 1) continue;
+    if (value === "let") {
+      const name = tokens[i + 1]?.value === "mut" ? tokens[i + 2]?.value : tokens[i + 1]?.value;
+      if (name) encoded.delete(name);
+    }
+    if (matches(i + 1, [".", "encode_to_vec", "(", ")"])) encoded.add(value);
+    if (value === "serde_json" && encoded.has(tokens[i + 6]?.value ?? "") &&
+        matches(i - 7, ["if", "let", "Ok", "("]) && matches(i - 2, [")", "="])) encoders.add(i);
+  }
+  return encoders;
 }
 
 // A dedicated cargo-fuzz binary can serialize a generated message for
 // round-trip verification. Keep the rest of the source under normal policy.
+/** @param {string} path @param {Tokens} tokens @param {string | undefined} manifest
+ * @returns {((index: number) => boolean) | undefined} */
 function fuzzJsonUse(path, tokens, manifest) {
   const name = /^fuzz\/fuzz_targets\/([a-zA-Z0-9_]+)\.rs$/u.exec(path)?.[1];
   if (!name || !manifest || /"{3}|'{3}/u.test(manifest)) return undefined;
   // Do not accept keys in other tables or strings that look like tables.
   const tables = manifest.split(/^(?=\[)/mu).map((table) => table.split(/\r?\n/u));
+  /** @param {string} header @param {string} field */
   const contains = (header, field) => tables.some(([first, ...fields]) =>
     first === header && fields.includes(field));
   if (!contains("[package]", "publish = false") ||
       !contains("[package.metadata]", "cargo-fuzz = true") ||
       !contains("[[bin]]", 'path = "fuzz_targets/' + name + '.rs"')) return undefined;
+  /** @type {Matches} */
   const matches = (i, parts) => parts.every((part, n) => tokens[i + n]?.value === part);
   if (!matches(0, ["#", "!", "[", "no_main", "]"]) ||
-      !tokens.some((_, i) => matches(i, ["use", "libfuzzer_sys", ":", ":", "fuzz_target", ";"])) ||
-      !tokens.some((_, i) => matches(i, ["fuzz_target", "!", "("]))) return undefined;
+      !tokens.some((_, i) => matches(i, ["use", "libfuzzer_sys", ":", ":", "fuzz_target", ";"]))) return undefined;
   // A fuzz target may exercise an existing decoder directly against the
   // fuzzer's input. Never grant the same allowance to a helper in the file.
-  const start = tokens.findIndex((_, i) => matches(i, [
-    "fuzz_target", "!", "(", "|", "data", ":", "&", "[", "u8", "]", "|", "{",
-  ]));
-  const body = new Set();
-  if (start >= 0) {
-    let depth = 1;
-    for (let i = start + 12; i < tokens.length && depth; i++) {
-      if (tokens[i].value === "{") depth++;
-      if (tokens[i].value === "}") depth--;
-      if (depth) body.add(i);
-    }
-  }
+  const body = fuzzBody(tokens, matches);
+  if (!body) return undefined;
+  const encoders = pairedEncoders(tokens, matches, body.calls);
+  /** @param {number} i */
   const identifier = i => /^[a-zA-Z_]\w*$/u.test(tokens[i]?.value ?? "");
   return i => {
+    const direct = i >= body.first && i < body.end;
     if (matches(i, ["serde_json", ":", ":", "to_string", "(", "&"]) &&
-        identifier(i + 6) && tokens[i + 7]?.value === ")") return true;
-    if (start < 0) return false;
+        identifier(i + 6) && tokens[i + 7]?.value === ")") return direct || encoders.has(i);
     if (matches(i - 1, ["use", "serde_json", ":", ":", "{", "Map", ",", "Number", ",", "Value", "}", ";"])) {
-      return i < start;
+      return i < body.start;
     }
-    if (!body.has(i)) return false;
+    if (!direct) return false;
     if (matches(i - 5, ["let", "_", ":", "Result", "<", "serde_json", ":", ":", "Value", ",", "_", ">", "="])) {
       return true;
     }
@@ -181,13 +255,15 @@ function fuzzJsonUse(path, tokens, manifest) {
 // An internal Kotlin object can group filesystem or runtime checks without
 // representing a policy value. Reject state exposed to callers, inheritance,
 // nested types and serialization. Keep scanning all method bodies as usual.
+/** @param {Tokens} tokens @param {number} start */
 function internalPolicyObject(tokens, start) {
-  if (tokens[start].value !== "object" || !["internal", "private"].includes(tokens[start - 1]?.value) ||
+  if (tokens[start]?.value !== "object" || !["internal", "private"].includes(tokens[start - 1]?.value ?? "") ||
       !tokens[start + 1]?.value.endsWith("Policy") || tokens[start + 2]?.value !== "{") return false;
   let depth = 1;
   let methods = 0;
   for (let j = start + 3; j < tokens.length; j++) {
-    const word = tokens[j].value;
+    const word = tokens[j]?.value;
+    if (!word) return false;
     if (word === "{") depth++;
     if (word === "}" && --depth === 0) return methods > 0;
     if (depth !== 1) continue;
@@ -197,7 +273,7 @@ function internalPolicyObject(tokens, start) {
       if (tokens[modifier]?.value !== "private") return false;
     }
     if (word === "fun") {
-      if (!["private", "internal"].includes(tokens[j - 1]?.value)) return false;
+      if (!["private", "internal"].includes(tokens[j - 1]?.value ?? "")) return false;
       methods++;
     }
   }
@@ -207,7 +283,9 @@ function internalPolicyObject(tokens, start) {
 // A sealed JVM exception hierarchy is a local projection of SDK error
 // discriminators. Require a closed constructor, fixed messages and no
 // independent branch parameter that could disagree with the reason.
+/** @param {Tokens} tokens @param {ReadonlySet<string>} codes @param {RejectAt} rejectAt */
 function kotlinJoseExceptions(tokens, codes, rejectAt) {
+  /** @type {ReadonlyArray<readonly [string, string, string]>} */
   const variants = [
     ["JoseFailure", "JOSE_FAILURE", "JOSE operation failed"],
     ["InvalidInput", "INVALID_INPUT", "invalid input"],
@@ -227,6 +305,7 @@ function kotlinJoseExceptions(tokens, codes, rejectAt) {
     "internal typealias ReallyMeJoseExceptionBase = RuntimeException " +
     "public sealed class ReallyMeJoseException private constructor(message: String, public val code: JoseSdkErrorCode) " +
     ": ReallyMeJoseExceptionBase(message) { " + declarations.join(" ") + " }", "kt", rejectAt);
+  /** @type {Set<number>} */
   const allowed = new Set();
   let j = 0;
   for (const [i, token] of tokens.entries()) {
@@ -241,15 +320,18 @@ function kotlinJoseExceptions(tokens, codes, rejectAt) {
 // Rust permits unit tests beside the implementation. Restrict the
 // exception to literals inside a private top-level test-only module.
 // Continue checking declarations and codec calls within the module.
+/** @param {Tokens} tokens */
 function rustTestLiteralIndices(tokens) {
   const prefix = ["#", "[", "cfg", "(", "test", ")", "]", "mod", "tests", "{"];
+  /** @type {Set<number>} */
   const literals = new Set();
   let depth = 0;
   let inTests = false;
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
+    if (!token) return undefined;
     if (depth === 0 && token.value === "#" &&
-        (i === 0 || [";", "}"].includes(tokens[i - 1].value)) &&
+        (i === 0 || [";", "}"].includes(tokens[i - 1]?.value ?? "")) &&
         prefix.every((part, offset) => tokens[i + offset]?.value === part)) {
       i += prefix.length - 1;
       depth = 1;

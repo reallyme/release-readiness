@@ -430,6 +430,26 @@ test("only declared cargo-fuzz binaries may serialize a borrowed value for verif
   assert.throws(() => verify(body + "pub fn manual() {}"), /public API/u);
 });
 
+test("a private fuzz helper may exercise both encodings only for the same local", () => {
+  const manifest = '[package]\npublish = false\n[package.metadata]\ncargo-fuzz = true\n[[bin]]\npath = "fuzz_targets/wire.rs"';
+  const harness = "#![no_main]\nuse libfuzzer_sys::fuzz_target;\nfuzz_target!(|data: &[u8]| { probe(data); });";
+  const encode = "if let Ok(json) = serde_json::to_string(&request) { consume(json); }";
+  const helper = "fn probe(data: &[u8]) { let request = build(data); let bytes = request.encode_to_vec(); " + encode + " }";
+  const verify = (source) => check([["fuzz/Cargo.toml", manifest], ["fuzz/fuzz_targets/wire.rs", source]]);
+  verify(harness + helper);
+  for (const source of [
+    harness + "fn unrelated() { " + encode + " }",
+    harness + helper.replace("fn probe", "fn unrelated"),
+    harness + helper.replace("request.encode_to_vec", "other.encode_to_vec"),
+    harness + helper.replace(encode, "let request = other(); " + encode),
+    harness + helper.replace(encode, "let mut request = other(); " + encode),
+    harness + helper.replace(encode, "fn nested() { " + encode + " }"),
+    harness.replace("probe(data);", "fn nested() { " + encode + " }"),
+    harness.replace("probe(data);", "other.probe(data);") + helper,
+    harness.replace("|data:", "|other:") + helper,
+  ]) assert.throws(() => verify(source), /JSON/u);
+});
+
 test("cargo-fuzz permits direct decoder probes and JSON fixture types only", () => {
   const manifest = '[package]\npublish = false\n[package.metadata]\ncargo-fuzz = true\n[[bin]]\npath = "fuzz_targets/wire.rs"';
   const source = "#![no_main]\nuse libfuzzer_sys::fuzz_target;\nuse serde_json::{Map, Number, Value};\n" +
