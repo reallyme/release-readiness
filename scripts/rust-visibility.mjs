@@ -8,14 +8,14 @@ import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 import { tokenize, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
-import { testModuleBody } from "./rust-targets.mjs";
+import { metadataDepth, testModuleBody } from "./rust-targets.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
  * @typedef {ReadonlyMap<string,string>} Files
  * @typedef {Readonly<Record<string,unknown>>} RecordValue
  * @typedef {import("./rust-targets.mjs").Sources} Sources
  * @typedef {Map<string,Set<number>>} Sites
- * @typedef {Readonly<{crateRoot: string, crateName: string, reason: string}>} UnknownVisibility
+ * @typedef {Readonly<{crateRoot: string, crateName: string, reason: string, unresolved?: string}>} UnknownVisibility
  */
 
 const MAX_FEATURES = 5;
@@ -27,31 +27,29 @@ function record(value) {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-// Track attributes and macro input as token trees. A macro may forward
-// metadata into an attribute, even when the invocation uses braces.
-const OPEN = new Set(["[", "(", "{"]);
-const CLOSE = new Set(["]", ")", "}"]);
-
-/** @param {Tokens} tokens @param {number} i @param {number} depth */
-function metadataDepth(tokens, i, depth) {
-  const value = tokens[i]?.value ?? "";
-  if (CLOSE.has(value)) return Math.max(0, depth - 1);
-  if (!OPEN.has(value)) return depth;
-  const previous = tokens[i - 1]?.value;
-  const definition = tokens[i - 3]?.value === "macro_rules" && tokens[i - 2]?.value === "!";
-  return depth || definition || previous === "!" || previous === "#" ? depth + 1 : 0;
-}
-
 // Only resolve parent segments when the literal is relative to a known
 // invocation site and the normalized target is part of the staged crate.
-/** @param {Tokens} tokens @param {number} i @param {string} path @param {Files} files @param {number} depth */
-function supportedInclude(tokens, i, path, files, depth) {
-  const literal = tokens[i + 3]?.literal;
-  if (!literal || tokens[i + 2]?.value !== "(" || tokens[i + 4]?.value !== ")") return false;
+/** @param {string | undefined} literal @param {string} path @param {Files} files @param {boolean} direct */
+function stagedPath(literal, path, files, direct) {
+  if (!literal) return false;
   if (isSafeRepoPath(literal)) return true;
-  if (depth || posix.isAbsolute(literal) || /[\\:\x00-\x1f\x7f]/u.test(literal)) return false;
+  if (!direct || posix.isAbsolute(literal) || /[\\:\x00-\x1f\x7f]/u.test(literal)) return false;
   const target = posix.join(posix.dirname(path), literal);
   return isSafeRepoPath(target) && files.has(target);
+}
+
+/** @param {Tokens} tokens @param {number} i @param {string} path @param {Files} files
+ * @param {number} depth @param {number} braces */
+function supportedPath(tokens, i, path, files, depth, braces) {
+  if (tokens[i]?.value === "path") {
+    // Inline modules change the base directory. A macro can relocate its
+    // input. Only a direct, file-scope attribute has this known anchor.
+    const direct = depth === 1 && !braces && tokens[i - 2]?.value === "#" &&
+      tokens[i - 1]?.value === "[" && tokens[i + 3]?.value === "]";
+    return stagedPath(tokens[i + 2]?.literal, path, files, direct);
+  }
+  return tokens[i + 2]?.value === "(" && tokens[i + 4]?.value === ")" &&
+    stagedPath(tokens[i + 3]?.literal, path, files, depth === 0);
 }
 
 // A cfg(test) module is absent from every production build. Keep its tokens
@@ -82,15 +80,16 @@ function inlineTests(tokens) {
  * @param {ReadonlySet<number>} tests */
 function supported(tokens, features, path, files, tests) {
   let depth = 0;
+  let braces = 0;
   for (const [i, token] of tokens.entries()) {
+    if (token.value === "{") braces++;
+    if (token.value === "}") braces--;
     if (tests.has(i)) continue;
     depth = metadataDepth(tokens, i, depth);
     const next = tokens[i + 1]?.value;
-    if (["include", "include_bytes", "include_str"].includes(token.value) && next === "!") {
-      if (!supportedInclude(tokens, i, path, files, depth)) return false;
-    }
+    const include = ["include", "include_bytes", "include_str"].includes(token.value) && next === "!";
     const assignment = depth > 0 && next === "=" && tokens[i + 2]?.value !== "=";
-    if (token.value === "path" && assignment && !isSafeRepoPath(tokens[i + 2]?.literal)) return false;
+    if ((include || token.value === "path" && assignment) && !supportedPath(tokens, i, path, files, depth, braces)) return false;
     if (token.value === "feature" && assignment) {
       const name = tokens[i + 2]?.literal;
       if (!name || !/^[A-Za-z0-9_+.-]+$/u.test(name)) return false;
@@ -370,12 +369,16 @@ function crateSourceFiles(root, prefixes, { trackedFiles, readText }, tests) {
 
 /** @param {Sources} sources @param {ReadonlySet<string>} authored
  * @param {ReturnType<typeof import("./rust-targets.mjs").rustSourceGraph>} graph */
-export function rustVisibility(sources, authored, { shared, tests }) {
+export function rustVisibility(sources, authored, { shared, tests, unverified }) {
   /** @type {Sites} */
   const internal = new Map();
   /** @type {Map<string, UnknownVisibility>} */
   const unknown = new Map();
   const roots = libraryRoots(sources);
+  // An unresolved inclusion may add a route into any crate. It invalidates
+  // a negative visibility proof without establishing a second inclusion.
+  const unresolved = unverified &&
+    "unresolved Rust module or inclusion at " + JSON.stringify(unverified.file) + ":" + unverified.line;
   const prefixes = [...roots.keys()].map(root => posix.dirname(root) === "." ? "" : posix.dirname(root) + "/");
   for (const [root, { edition, crateName }] of roots) {
     const files = crateSourceFiles(root, prefixes, sources, tests);
@@ -387,12 +390,11 @@ export function rustVisibility(sources, authored, { shared, tests }) {
       : { sites: null, reason: "missing or invalid edition in Cargo.toml" };
     for (const [path, source] of files) {
       if (!authored.has(path)) continue;
-      if (!sites || shared.has(path)) {
+      if (!sites || shared.has(path) || unresolved) {
         internal.delete(path);
-        const detail = shared.has(path)
-          ? "shared across multiple module inclusions"
-          : (reason ?? "standalone rustc could not verify crate");
-        unknown.set(path, { crateRoot: root, crateName, reason: detail });
+        const detail = shared.has(path) ? "shared across multiple module inclusions" :
+          (reason ?? unresolved ?? "standalone rustc could not verify crate");
+        unknown.set(path, { crateRoot: root, crateName, reason: detail, unresolved });
         continue;
       }
       if (unknown.has(path)) continue;
@@ -423,6 +425,7 @@ export function createUnknownVisibilityTracker(unknown, pending) {
         groups.set(meta.crateRoot, group);
       }
       group.reasons.add(meta.reason);
+      if (meta.unresolved) group.reasons.add(meta.unresolved);
       group.files.add(path);
       group.sites.push({ file: path, line: token.line, column: token.column ?? 1 });
     },

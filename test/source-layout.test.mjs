@@ -99,6 +99,13 @@ test("test-only Rust modules follow Cargo targets, guarded edges and their helpe
   assert.match(scan(guarded, cargo + 'autotests = false\n').join(), /api\.rs.*handwritten JSON/u);
   assert.deepEqual(scan(guarded, cargo + 'autotests = false\n[[test]]\nname = "api"\n'), []);
   assert.deepEqual(scan(guarded + '\ninclude!(concat!(env!("OUT_DIR"), "/generated.rs"));'), []);
+  const testInclude = '#[cfg(test)] mod tools { include!(env!("HARNESS")); }';
+  assert.deepEqual(scan(guarded + testInclude), []);
+  for (const input of [
+    "wrapper!{" + testInclude + "}", "wrapper!{" + guarded + "}",
+    guarded + ' #[path="adapters/tests/\\x6eested.rs"] pub mod other;',
+    guarded + ' #[cfg_attr(unix, path="adapters/tests/\\x6eested.rs")] mod other;',
+  ]) assert.match(scan(input).join(), /nested\.rs.*handwritten JSON/u);
   assert.match(scan(guarded + '\ninclude!(concat!(env!("OUT_DIR"), "/../tests/api.rs"));').join(), /api\.rs.*handwritten JSON/u);
   assert.match(scan(guarded, cargo + '[[bin]]\nname="prod"\npath="tests/api.rs"').join(), /api\.rs.*handwritten JSON/u);
   assert.match(scan(guarded, cargo, [["src/orphan_tests.rs", child]]).join(), /orphan_tests\.rs.*handwritten JSON/u);
@@ -425,6 +432,20 @@ test("inactive Rust items are distinct from exports in every feature combination
   // An inactive first configuration must not hide a broken second build.
   assert.match(libraryFindings(ship + "mod engine;", "pub fn check(_: Unknown) {}"),
     /insufficient compiler evidence/u);
+});
+
+test("unresolved Rust paths block privacy proofs without inventing shared inclusions", () => {
+  const dynamic = ['other/src/lib.rs', 'macro_rules! inputs { () => {\ninclude!(env!("SOURCE")); }; }'];
+  const root = "mod engine;";
+  const candidate = "pub struct Engine;";
+  const reason = /unresolved Rust module or inclusion at "other\/src\/lib\.rs":2/u;
+  const uncertain = libraryFindings(root, candidate, [dynamic]);
+  assert.match(uncertain, reason);
+  assert.doesNotMatch(uncertain, /shared across multiple/u);
+  const both = libraryFindings(root + ' #[path="engine.rs"] pub mod api;', candidate, [dynamic]);
+  assert.match(both, reason);
+  assert.match(both, /shared across multiple/u);
+  assert.equal(libraryFindings(root, candidate), "");
 });
 
 test("test-only Rust modules cannot change the visibility of production code", () => {

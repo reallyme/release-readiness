@@ -18,6 +18,32 @@ function connect(graph, path, parent, test) {
   graph.get(path)?.push({ parent, test });
 }
 
+// Track attributes and macro input as token trees. A macro may forward
+// metadata into an attribute, even when the invocation uses braces.
+const OPEN = new Set(["[", "(", "{"]);
+const CLOSE = new Set(["]", ")", "}"]);
+
+/** @param {Tokens} tokens @param {number} i @param {number} depth */
+export function metadataDepth(tokens, i, depth) {
+  const value = tokens[i]?.value ?? "";
+  if (CLOSE.has(value)) return Math.max(0, depth - 1);
+  if (!OPEN.has(value)) return depth;
+  const previous = tokens[i - 1]?.value;
+  const definition = tokens[i - 3]?.value === "macro_rules" && tokens[i - 2]?.value === "!";
+  return depth || definition || previous === "!" || previous === "#" ? depth + 1 : 0;
+}
+
+/** @param {Tokens} attr @param {string[]} conditional */
+function conditionalPaths(attr, conditional) {
+  for (const [i, part] of attr.entries()) {
+    if (part.value !== "path" || attr[i + 1]?.value !== "=") continue;
+    const target = attr[i + 2]?.literal;
+    if (!target) return false;
+    conditional.push(target);
+  }
+  return true;
+}
+
 // Only an unconditional test guard proves that this edge is absent in
 // production. cfg(any(test, feature = ...)) and cfg_attr cannot do so.
 /** @param {Tokens} tokens @param {number} index */
@@ -29,7 +55,9 @@ function attributes(tokens, index) {
   }
   if (tokens[cursor]?.value === "pub") cursor--;
   let test = false;
+  /** @type {string[]} */
   const conditional = [];
+  let unresolved = false;
   /** @type {string | undefined} */
   let path;
   while (cursor >= 0 && tokens[cursor]?.value === "]") {
@@ -38,16 +66,16 @@ function attributes(tokens, index) {
     if (tokens[cursor - 1]?.value !== "#") break;
     const attr = tokens.slice(cursor + 1, end);
     if (attr.map(t => t.value).join(" ") === "cfg ( test )") test = true;
-    if (attr[0]?.value === "path" && attr[1]?.value === "=") path = attr[2]?.literal;
-    if (attr[0]?.value === "cfg_attr") {
-      for (const [i, part] of attr.entries()) {
-        const target = attr[i + 2]?.literal;
-        if (part.value === "path" && attr[i + 1]?.value === "=" && target) conditional.push(target);
-      }
+    if (attr[0]?.value === "path" && attr[1]?.value === "=") {
+      if (path !== undefined || !attr[2]?.literal) unresolved = true;
+      path = attr[2]?.literal;
     }
+    if (attr[0]?.value === "cfg_attr" && !conditionalPaths(attr, conditional)) unresolved = true;
     cursor -= 2;
   }
-  return { test, path, conditional };
+  // Escaped literals may designate a different file after Rust decodes them.
+  const unsafe = [...conditional, path].some(p => p && (posix.isAbsolute(p) || /[\\:\x00-\x1f\x7f]/u.test(p)));
+  return { test, path, conditional, unresolved: unresolved || unsafe };
 }
 
 /** @param {Tokens} tokens @param {number} index */
@@ -93,6 +121,19 @@ function connectInclude(graph, file, test, target) {
   }
 }
 
+/** @typedef {{base: string, dir: string, test: boolean}} ModuleScope */
+
+/** @param {Graph} graph @param {string} file @param {ModuleScope} scope @param {string} name
+ * @param {ReturnType<typeof attributes>} attr @param {boolean} guarded */
+function connectModule(graph, file, scope, name, attr, guarded) {
+  for (const path of attr.conditional) connect(graph, posix.join(scope.dir, path), file, guarded);
+  if (attr.path) connect(graph, posix.join(scope.dir, attr.path), file, guarded);
+  else {
+    connect(graph, posix.join(scope.base, name + ".rs"), file, guarded);
+    connect(graph, posix.join(scope.base, name, "mod.rs"), file, guarded);
+  }
+}
+
 // Track inline modules as well as file modules. The base for a path
 // attribute changes at an inline module boundary, while include! remains
 // relative to the file containing the invocation.
@@ -104,7 +145,9 @@ function collectEdges(graph, file, tokens, root) {
   const scopes = [outer];
   let child;
   let unresolved;
+  let metadata = 0;
   for (const [i, token] of tokens.entries()) {
+    metadata = metadataDepth(tokens, i, metadata);
     const scope = scopes.at(-1) ?? outer;
     if (token.value === "{") {
       scopes.push(child ?? scope);
@@ -116,26 +159,21 @@ function collectEdges(graph, file, tokens, root) {
       // Later literal inclusions still establish production use even when
       // an earlier dynamic expression leaves other paths unresolved.
       if (resolved) connectInclude(graph, file, scope.test, resolved);
-      else unresolved ??= token.line;
+      else if (!scope.test) unresolved ??= token.line;
     }
     if (token.value !== "mod") continue;
     const name = tokens[i + 1]?.value;
     const delimiter = tokens[i + 2]?.value;
-    if (!name || (delimiter !== ";" && delimiter !== "{")) continue;
+    if (!name || ![";", "{"].includes(delimiter ?? "")) continue;
     const attr = attributes(tokens, i);
-    const guarded = scope.test || attr.test;
+    // A macro can emit a different guard or discard it entirely.
+    const guarded = scope.test || (!metadata && attr.test);
+    if (!guarded && attr.unresolved) unresolved ??= token.line;
     if (delimiter === "{") {
       if (attr.conditional.length) unresolved ??= token.line;
       const location = attr.path ? posix.join(scope.dir, attr.path) : posix.join(scope.base, name);
       child = { base: location, dir: location, test: guarded };
-    } else {
-      for (const path of attr.conditional) connect(graph, posix.join(scope.dir, path), file, guarded);
-      if (attr.path) connect(graph, posix.join(scope.dir, attr.path), file, guarded);
-      else {
-        connect(graph, posix.join(scope.base, name + ".rs"), file, guarded);
-        connect(graph, posix.join(scope.base, name, "mod.rs"), file, guarded);
-      }
-    }
+    } else connectModule(graph, file, scope, name, attr, guarded);
   }
   return unresolved;
 }
@@ -222,6 +260,7 @@ export function rustSourceGraph(sources, reject) {
     if (unresolved !== undefined) dynamic.set(path, unresolved);
   }
   const tests = resolveTests(graph);
+  const shared = sharedSources(graph, tests);
   // Only production inclusions can turn a test helper into a runtime
   // dependency. A test harness may itself load files from its build output.
   for (const file of [...dynamic.keys()].sort()) {
@@ -229,9 +268,9 @@ export function rustSourceGraph(sources, reject) {
     // Keep every production check active. Candidate paths provide diagnostic
     // context only and must never authorize test limits or exemptions.
     const unverified = { candidates: tests, file, line: dynamic.get(file) };
-    return { tests: new Set(), shared: new Set(graph.keys()), unverified };
+    return { tests: new Set(), shared, unverified };
   }
-  return { tests, shared: sharedSources(graph, tests) };
+  return { tests, shared };
 }
 
 // A byte offset identifies one source location, not one instantiated item.

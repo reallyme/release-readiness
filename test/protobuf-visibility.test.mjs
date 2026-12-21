@@ -740,12 +740,21 @@ test("ordinary Rust bindings preserve compiler evidence while metadata and inclu
   `;
   const literal = 'include!("../implementation.rs");';
   assert.deepEqual(inspect(literal + local), []);
+  const relative = '#[path="../implementation.rs"] mod details;';
+  assert.deepEqual(inspect(relative + local), []);
+  const exported = inspect(relative + "pub use details::run;", [["src/lib.rs", "pub mod nested;"]]);
+  assert.match(exported.join(), /implementation\.rs.*handwritten public API/u);
+  const repeated = relative + ' #[path="../implementation.rs"] pub mod exposed;';
+  assert.match(inspect(repeated).join(), /shared across multiple module inclusions/u);
   for (const directive of [
     'include!("../../../outside.rs");', 'include!("/outside.rs");',
     'include!(concat!("../", "implementation.rs"));',
     '#[path = "../../../outside.rs"] mod other;',
     '#[cfg_attr(feature = "other", path = "../../../outside.rs")] mod other;',
     'macro_rules! load { () => { include!("../implementation.rs"); } } load!();',
+    'macro_rules! load { () => { ' + relative + ' } } load!();',
+    '#[path="../missing.rs"] mod missing;',
+    'mod inline { ' + relative + ' }',
   ]) {
     const errors = inspect(directive + local);
     assert.ok(errors.some(m => m.includes("src/nested/mod.rs") && m.includes("insufficient compiler evidence")), directive);
