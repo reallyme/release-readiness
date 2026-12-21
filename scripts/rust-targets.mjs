@@ -50,6 +50,11 @@ function attributes(tokens, index) {
   return { test, path, conditional };
 }
 
+/** @param {Tokens} tokens @param {number} index */
+export function testModuleBody(tokens, index) {
+  return tokens[index]?.value === "mod" && tokens[index + 2]?.value === "{" && attributes(tokens, index).test;
+}
+
 const CARGO_INCLUDE = ["concat", "!", "(", "env", "!", "(", "<literal>", ")", ","];
 
 /** @param {Tokens} tokens @param {number} index @param {string} close */

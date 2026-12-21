@@ -335,3 +335,77 @@ test("unpublished Rust libraries retain public boundary checks and allow private
     assert.ok(scan(entries).some(m => /handwritten public API/u.test(m)), label);
   }
 });
+
+function libraryFindings(root, implementation, extra = []) {
+  const files = new Map([
+    ["schema.proto", "message Transfer { string account_id = 1; uint64 amount = 2; }"],
+    ["Cargo.toml", '[package]\nname="store"\nversion="0.1.0"\nedition="2024"\n[features]\nship=[]\ntrace=[]'],
+    ["src/lib.rs", root],
+    ["src/engine.rs", implementation],
+    ...extra,
+  ]);
+  const messages = [];
+  assertProtobufSources({
+    trackedFiles: new Set(files.keys()), readText: path => files.get(path), fail: m => messages.push(m),
+  });
+  return messages.join("\n");
+}
+
+test("inactive Rust items are distinct from exports in every feature combination", () => {
+  const policy = "/* π */ pub struct RetryPolicy { pub attempts: u32 }";
+  const ship = '#[cfg(feature = "ship")] ';
+  const local = '#[cfg(not(feature = "ship"))] ';
+  for (const condition of [ship, local]) {
+    assert.equal(libraryFindings(condition + "mod engine;", policy), "");
+    assert.equal(libraryFindings("mod engine;", condition + policy), "");
+    assert.equal(libraryFindings("mod engine;", "pub struct Engine; impl Engine { " +
+      condition + "pub fn attempt(&self) {} }"), "");
+    const expose = condition + '#[cfg(feature="trace")] pub use engine::RetryPolicy;';
+    for (const [root, item] of [["mod engine; " + expose, condition + policy],
+      [condition + "mod engine; " + expose, policy]]) {
+      const report = libraryFindings(root, item);
+      assert.match(report, /engine\.rs.*handwritten public API/u);
+      assert.doesNotMatch(report, /insufficient compiler evidence/u);
+    }
+    assert.match(libraryFindings("mod engine;", condition + "pub struct Transfer;"), /contract type/u);
+    assert.match(libraryFindings("mod engine;", condition +
+      "pub struct Copy { account_id: String, amount: u64 }"), /field set/u);
+  }
+  const mixed = ship + "pub fn gated() {} pub fn permanent() {}";
+  assert.match(libraryFindings("mod engine; " + local + "pub use engine::permanent;", mixed),
+    /engine\.rs.*handwritten public API/u);
+  // Rewriting a visibility inside macro input can select a different arm.
+  // Neither a missing item nor a private expansion certifies that other arm.
+  for (const macro of [
+    "macro_rules! api { (pub) => {pub fn run() {}}; ($v:vis) => {} } api!(pub);",
+    "macro_rules! api { ($v:vis) => {$v fn run() {}}; } api!(pub);",
+  ]) {
+    assert.match(libraryFindings("mod engine; " + ship + "pub use engine::run;", macro),
+      /insufficient compiler evidence/u);
+  }
+  // An inactive first configuration must not hide a broken second build.
+  assert.match(libraryFindings(ship + "mod engine;", "pub fn check(_: Unknown) {}"),
+    /insufficient compiler evidence/u);
+});
+
+test("test-only Rust modules cannot change the visibility of production code", () => {
+  const policy = "pub struct RetryPolicy { pub attempts: u32 }";
+  const support = '#[cfg(unix)] pub fn setup() { let _ = include_str!("../../fixture.txt"); }';
+  const helper = [["src/checks.rs", support]];
+  const test = "mod engine; #[cfg(test)] mod checks";
+  assert.equal(libraryFindings(test + ";", policy, helper), "");
+  assert.equal(libraryFindings(test + " { " + support + " }", policy), "");
+  assert.equal(libraryFindings("mod engine;", policy + " #[cfg(test)] mod cases { pub struct Stub; }"), "");
+  for (const root of [
+    'mod engine; #[cfg(any(test, feature = "ship"))] mod checks;',
+    test + '; #[path="checks.rs"] pub mod runtime;',
+  ]) assert.match(libraryFindings(root, policy, helper), /insufficient compiler evidence/u);
+  assert.match(libraryFindings(test + " { pub struct Transfer; }", policy), /contract type/u);
+  assert.match(libraryFindings(test + " { fn parse() { serde_json::from_slice(bytes); } }", policy),
+    /handwritten JSON/u);
+  assert.match(libraryFindings(test + " { pub fn stub() {} } pub fn endpoint() {}", policy),
+    /handwritten public API/u);
+  const wrapper = "macro_rules! api { (#[$m:meta] mod $name:ident $body:tt) => { pub mod $name $body }; }";
+  const invocation = "api!(#[cfg(test)] mod service { pub fn endpoint() {} });";
+  assert.match(libraryFindings("mod engine; " + wrapper + invocation, policy), /handwritten public API/u);
+});

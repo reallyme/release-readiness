@@ -417,7 +417,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
     lex: (text) => tokenize(text, "ts", () => {}),
   });
   contract.scriptHelpers = privateScriptHelpers({ trackedFiles, generated, readText, isVerificationSource });
-  contract.visibility = rustVisibility({ trackedFiles, readText, cargo }, authored, graph.shared);
+  contract.visibility = rustVisibility({ trackedFiles, readText, cargo }, authored, graph);
   const visibilityTracker = createUnknownVisibilityTracker(contract.visibility.unknown, pending);
   contract.recordUnknownVisibility = visibilityTracker.record;
   for (const path of schemas) {

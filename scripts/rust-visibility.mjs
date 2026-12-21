@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 import { tokenize, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
+import { testModuleBody } from "./rust-targets.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
  * @typedef {ReadonlyMap<string,string>} Files
@@ -19,6 +20,7 @@ import { tokenize, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
 
 const MAX_FEATURES = 5;
 const MAX_CRATE_BYTES = 32 * 1024 * 1024;
+const MAX_VISIBILITY_PROBES = 32;
 
 /** @param {unknown} value @returns {value is RecordValue} */
 function record(value) {
@@ -52,12 +54,36 @@ function supportedInclude(tokens, i, path, files, depth) {
   return isSafeRepoPath(target) && files.has(target);
 }
 
+// A cfg(test) module is absent from every production build. Keep its tokens
+// for the independent contract and codec checks. A macro can consume a
+// module as data and re-emit its contents without the guard.
+/** @param {Tokens} tokens */
+function inlineTests(tokens) {
+  const indices = new Set();
+  let depth = 0;
+  let braces = 0;
+  let test = false;
+  for (const [i, token] of tokens.entries()) {
+    depth = metadataDepth(tokens, i, depth);
+    if (!depth && !braces && testModuleBody(tokens, i)) test = true;
+    if (token.value === "{") braces++;
+    if (token.value === "}") {
+      braces--;
+      if (!braces) test = false;
+    }
+    if (test) indices.add(i);
+  }
+  return indices;
+}
+
 // No Cargo execution, build scripts, proc-macro dependencies or arbitrary
 // filesystem inputs. Incomplete compilations cannot certify private items.
-/** @param {Tokens} tokens @param {Set<string>} features @param {string} path @param {Files} files */
-function supported(tokens, features, path, files) {
+/** @param {Tokens} tokens @param {Set<string>} features @param {string} path @param {Files} files
+ * @param {ReadonlySet<number>} tests */
+function supported(tokens, features, path, files, tests) {
   let depth = 0;
   for (const [i, token] of tokens.entries()) {
+    if (tests.has(i)) continue;
     depth = metadataDepth(tokens, i, depth);
     const next = tokens[i + 1]?.value;
     if (["include", "include_bytes", "include_str"].includes(token.value) && next === "!") {
@@ -129,29 +155,110 @@ function unreachableSites(output, files) {
   return sites;
 }
 
+/** @param {string} source @param {number} offset */
+function directVisibility(source, offset) {
+  const bytes = Buffer.from(source);
+  if (bytes.toString("utf8", offset, offset + 3) !== "pub") return false;
+  const position = bytes.toString("utf8", 0, offset).length;
+  const tokens = tokenize(source, "rs", () => {});
+  let depth = 0;
+  for (const [i, token] of tokens.entries()) {
+    if (token.value === "pub" && token.offset === position) return depth === 0;
+    depth = metadataDepth(tokens, i, depth);
+  }
+  return false;
+}
+
+/** @param {string} dir @param {string[]} args */
+function runCompiler(dir, args) {
+  return spawnSync("rustc", args, {
+    cwd: dir, timeout: 10_000, maxBuffer: MAX_SOURCE_BYTES, encoding: "utf8",
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, RUSTUP_HOME: process.env.RUSTUP_HOME },
+  });
+}
+
+// An unrelated compilation failure is never evidence that the item exists.
+/** @param {string} output @param {string} path @param {number} start */
+function reportsInvalidRestriction(output, path, start) {
+  for (const line of output.trim().split("\n")) {
+    if (!line) continue;
+    /** @type {unknown} */
+    const diagnostic = JSON.parse(line);
+    if (!record(diagnostic) || diagnostic.level !== "error" ||
+        !record(diagnostic.code) || diagnostic.code.code !== "E0433" ||
+        !Array.isArray(diagnostic.spans)) continue;
+    for (const span of diagnostic.spans) {
+      if (record(span) && span.is_primary === true && typeof span.file_name === "string" &&
+          posix.normalize(span.file_name) === path && span.byte_start === start &&
+          span.byte_end === start + "super".length) return true;
+    }
+  }
+  return false;
+}
+
+// A missing unreachable_pub warning can mean either an exported item or an
+// item compiled out of this build. Ask rustc to distinguish them on a staged
+// copy. The restriction parses as a visibility, but `super` cannot resolve
+// after `crate::`. An inactive item is removed before name resolution.
+/** @param {string} dir @param {string[]} args @param {Files} files @param {string} site */
+function activeInBuild(dir, args, files, site) {
+  const split = site.lastIndexOf(":");
+  const path = site.slice(0, split);
+  const offset = Number(site.slice(split + 1));
+  const source = files.get(path);
+  if (!source || !Number.isSafeInteger(offset) || offset < 0) return null;
+  // A visibility captured by a macro could select a different match arm.
+  if (!directVisibility(source, offset)) return null;
+  const bytes = Buffer.from(source);
+  const prefix = "pub(in crate::";
+  const changed = Buffer.concat([bytes.subarray(0, offset), Buffer.from(prefix + "super)"), bytes.subarray(offset + 3)]);
+  const staged = join(dir, path);
+  try {
+    writeFileSync(staged, changed);
+    const result = runCompiler(dir, args);
+    if (result.error || result.status === null) return null;
+    if (result.status === 0) return unreachableSites(result.stderr, files) === null ? null : false;
+    return reportsInvalidRestriction(result.stderr, path, offset + prefix.length) ? true : null;
+  } finally {
+    writeFileSync(staged, bytes);
+  }
+}
+
 /** @param {string} dir @param {string} root @param {Files} files @param {string[]} features @param {string} edition */
 function compileConfigurations(dir, root, files, features, edition) {
-  /** @type {Set<string> | null} */
-  let privateSites = null;
+  const builds = [];
+  /** @type {Set<string>} */
+  const privateSites = new Set();
   for (let bits = 0; bits < 2 ** features.length; bits++) {
     const cfg = features.flatMap((name, index) => bits & (1 << index) ? ["--cfg", `feature="${name}"`] : []);
-    const result = spawnSync("rustc", [
+    const args = [
       "--edition=" + edition, "--crate-name=visibility_check", "--crate-type=lib", "--emit=metadata",
       "--error-format=json", "--force-warn=unreachable-pub", "--force-warn=unnameable-types",
       "--allow=dead-code", ...cfg, root,
-    ], {
-      cwd: dir, timeout: 10_000, maxBuffer: MAX_SOURCE_BYTES, encoding: "utf8",
-      env: { PATH: process.env.PATH, HOME: process.env.HOME, RUSTUP_HOME: process.env.RUSTUP_HOME },
-    });
+    ];
+    const result = runCompiler(dir, args);
     if (result.error) return { sites: null, reason: "rustc unavailable or resource limit reached" };
     if (result.status !== 0) {
       return { sites: null, reason: "standalone rustc could not compile the crate" };
     }
     const sites = unreachableSites(result.stderr, files);
     if (!sites) return { sites: null, reason: "rustc reported errors or malformed diagnostics" };
-    if (privateSites === null) privateSites = sites;
-    else for (const site of privateSites) if (!sites.has(site)) privateSites.delete(site);
-    if (!privateSites.size) break;
+    builds.push({ args, sites });
+    for (const site of sites) privateSites.add(site);
+  }
+  let remaining = MAX_VISIBILITY_PROBES;
+  for (const site of privateSites) {
+    for (const { args, sites } of builds) {
+      if (sites.has(site)) continue;
+      if (!remaining) return { sites: null, reason: "conditional visibility verification limit reached" };
+      remaining--;
+      const active = activeInBuild(dir, args, files, site);
+      if (active === null) return { sites: null, reason: "rustc could not verify conditional item visibility" };
+      if (active) {
+        privateSites.delete(site);
+        break;
+      }
+    }
   }
   return { sites: privateSites, reason: null };
 }
@@ -170,7 +277,7 @@ function inspectCrate(root, files, edition) {
       }
       let valid = true;
       const tokens = tokenize(source, "rs", () => { valid = false; });
-      if (!valid || !supported(tokens, features, path, files)) {
+      if (!valid || !supported(tokens, features, path, files, inlineTests(tokens))) {
         return { sites: null, reason: "unsupported cfg, macro, or external include" };
       }
       mkdirSync(join(dir, posix.dirname(path)), { recursive: true });
@@ -188,10 +295,11 @@ function inspectCrate(root, files, edition) {
 // several declarations share a line or a comment contains non-ASCII text.
 /** @param {string} path @param {string} source @param {ReadonlySet<string>} sites */
 function privateIndices(path, source, sites) {
-  const result = new Set();
+  const tokens = tokenize(source, "rs", () => {});
+  const result = inlineTests(tokens);
   let previous = 0;
   let bytes = 0;
-  for (const [index, token] of tokenize(source, "rs", () => {}).entries()) {
+  for (const [index, token] of tokens.entries()) {
     if (token.value !== "pub" || token.offset === undefined) continue;
     bytes += Buffer.byteLength(source.slice(previous, token.offset));
     previous = token.offset;
@@ -245,21 +353,24 @@ function libraryRoots({ trackedFiles, cargo }) {
   return roots;
 }
 
-/** @param {string} root @param {ReadonlyArray<string>} prefixes @param {Sources} sources */
-function crateSourceFiles(root, prefixes, { trackedFiles, readText }) {
+/** @param {string} root @param {ReadonlyArray<string>} prefixes @param {Sources} sources @param {ReadonlySet<string>} tests */
+function crateSourceFiles(root, prefixes, { trackedFiles, readText }, tests) {
   const prefix = posix.dirname(root) === "." ? "" : posix.dirname(root) + "/";
   const nested = prefixes.filter(other => other !== prefix && other.startsWith(prefix));
   const files = new Map();
   for (const path of trackedFiles) {
-    if (!path.endsWith(".rs") || !path.startsWith(prefix)) continue;
+    // A test-only module cannot supply production evidence. If rustc still
+    // needs it, compilation fails closed instead of granting privacy.
+    if (!path.endsWith(".rs") || !path.startsWith(prefix) || tests.has(path)) continue;
     if (nested.some(other => path.startsWith(other))) continue;
     files.set(path, readText(path));
   }
   return files;
 }
 
-/** @param {Sources} sources @param {ReadonlySet<string>} authored @param {ReadonlySet<string>} shared */
-export function rustVisibility(sources, authored, shared) {
+/** @param {Sources} sources @param {ReadonlySet<string>} authored
+ * @param {ReturnType<typeof import("./rust-targets.mjs").rustSourceGraph>} graph */
+export function rustVisibility(sources, authored, { shared, tests }) {
   /** @type {Sites} */
   const internal = new Map();
   /** @type {Map<string, UnknownVisibility>} */
@@ -267,7 +378,7 @@ export function rustVisibility(sources, authored, shared) {
   const roots = libraryRoots(sources);
   const prefixes = [...roots.keys()].map(root => posix.dirname(root) === "." ? "" : posix.dirname(root) + "/");
   for (const [root, { edition, crateName }] of roots) {
-    const files = crateSourceFiles(root, prefixes, sources);
+    const files = crateSourceFiles(root, prefixes, sources, tests);
     if (!/\bmod\b/u.test(sources.readText(root)) ||
         ![...files].some(([path, text]) => authored.has(path) && /\bpub\b/u.test(text))) continue;
     // A diagnostic from one Cargo invocation cannot prove privacy across
