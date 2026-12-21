@@ -16,7 +16,7 @@ export { addSchema, ownershipEvidence } from "./protobuf-ownership.mjs";
 import { nextApplicationFile, nextStaticRoute, nextFrameworkExport } from "./protobuf-framework.mjs";
 import {
   kotlinJoseExceptions,
-  rustTestLiteralIndices,
+  rustTestFixtureIndices,
   fuzzJsonUse,
   fixtureJson,
   hasRestrictedRustVisibility,
@@ -116,7 +116,7 @@ function rustEvidence({ path, tokens, contract, rejectAt }) {
   contract.references.constants(path, tokens, bindings);
   bindFunctions(tokens, contract.checks.sources.get(path), bindings, contract.checks.methods?.get(path));
   storageBindings(path, tokens, contract, lex, bindings);
-  return { primitives, bindings, literals: rustTestLiteralIndices(tokens), stringConstant: rustStringConstant(tokens),
+  return { primitives, bindings, fixtures: rustTestFixtureIndices(tokens), stringConstant: rustStringConstant(tokens),
     fuzz: fuzzJsonUse(path, tokens, contract.fuzzManifest) };
 }
 
@@ -165,7 +165,7 @@ function declarationEvidence(source) {
 function inspectSerialization({ path, contract, language, tokens, rejectAt }, evidence, site) {
   const { i, token, value, before, after, authorized } = site;
   const { rust, unreboundTomllib } = evidence;
-  if (authorized || rust?.primitives?.has(i) || rust?.literals?.has(i)) return;
+  if (authorized || rust?.primitives?.has(i) || rust?.fixtures?.has(i)) return;
   if (value === "JSON" && rust?.stringConstant) return;
   if (evidence.diagnostics?.has(i)) return;
   if (language === "py" && token.offset !== undefined && contract.python.get(path)?.quotes.has(token.offset)) return;

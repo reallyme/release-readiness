@@ -317,40 +317,142 @@ function kotlinJoseExceptions(tokens, codes, rejectAt) {
   return j === expected.length ? allowed : undefined;
 }
 
-// Rust permits unit tests beside the implementation. Restrict the
-// exception to literals inside a private top-level test-only module.
-// Continue checking declarations and codec calls within the module.
-/** @param {Tokens} tokens */
-function rustTestLiteralIndices(tokens) {
-  const prefix = ["#", "[", "cfg", "(", "test", ")", "]", "mod", "tests", "{"];
-  /** @type {Set<number>} */
-  const literals = new Set();
+const FIXTURE_CALLS = new Set(["from_slice", "from_str", "to_value", "to_string", "to_vec"]);
+const NESTED_ITEMS = new Set(["#", "fn", "impl", "struct", "union", "enum", "trait", "mod", "extern",
+  "pub", "static", "type", "macro_rules", "macro", "include"]);
+
+/** @param {Tokens} tokens @param {number} open @param {number} limit */
+function fixtureBodyEnd(tokens, open, limit) {
+  let depth = 1;
+  let asserted = false;
+  for (let i = open + 1; i < limit; i++) {
+    const value = tokens[i]?.value ?? "";
+    if (NESTED_ITEMS.has(value)) return undefined;
+    if (value === "{") depth++;
+    if (value === "}" && --depth === 0) return asserted ? i : undefined;
+    if (["assert", "assert_eq", "assert_ne"].includes(value) && tokens[i + 1]?.value === "!") asserted = true;
+  }
+  return undefined;
+}
+
+/** @param {Tokens} tokens @param {number} i */
+function fixtureCall(tokens, i) {
+  const name = tokens[i]?.value;
+  if (name === "json") return tokens[i + 1]?.value === "!";
+  if (name !== "serde_json" || tokens[i + 1]?.value !== ":" || tokens[i + 2]?.value !== ":") return false;
+  const operation = tokens[i + 3]?.value ?? "";
+  if (operation === "json") return tokens[i + 4]?.value === "!";
+  if (!FIXTURE_CALLS.has(operation)) return false;
+  return tokens[i + 4]?.value === "(" || [":", ":", "<"].every((v, n) => tokens[i + 4 + n]?.value === v);
+}
+
+/** @param {Tokens} tokens @param {number} i */
+function fixtureImport(tokens, i) {
+  if (tokens[i + 1]?.value !== "serde_json") return false;
+  return [
+    [":", ":", "json", ";"], [":", ":", "Value", ";"],
+    [":", ":", "{", "Value", ",", "json", "}", ";"],
+    [":", ":", "{", "json", ",", "Value", "}", ";"],
+  ].some(parts => parts.every((value, n) => tokens[i + 2 + n]?.value === value));
+}
+
+/** @param {Tokens} tokens @param {number} start */
+function fixtureCase(tokens, start) {
+  /** @type {Matches} */
+  const matches = (i, parts) => parts.every((part, n) => tokens[i + n]?.value === part);
+  let i = start;
+  if (matches(i, ["#", "[", "cfg", "(", "feature", "=", "<literal>", ")", "]"])) i += 9;
+  if (matches(i, ["#", "[", "test", "]", "fn"])) i += 5;
+  else if (matches(i, ["#", "[", "tokio", ":", ":", "test", "]", "async", "fn"])) i += 9;
+  else return undefined;
+  return matches(i + 1, ["(", ")", "{"]) ? i + 3 : undefined;
+}
+
+// An unrelated item can contain what looks like a test, especially inside
+// a macro. Resume at a direct sibling, never within the item's token tree.
+/** @param {Tokens} tokens @param {number} start @param {number} limit */
+function afterItem(tokens, start, limit) {
   let depth = 0;
-  let inTests = false;
+  for (let i = start; i < limit; i++) {
+    const value = tokens[i]?.value ?? "";
+    if (["(", "[", "{"].includes(value)) depth++;
+    if ([")", "]", "}"].includes(value)) depth--;
+    if (!depth && (value === ";" || value === "}" && tokens[i + 1]?.value !== ";")) return i + 1;
+  }
+  return limit;
+}
+
+// Only private, assertion-bearing unit tests may construct expected values
+// and decode actual results. A sibling helper keeps its own checks and
+// prevents the tests from authorizing imports shared across the module.
+/** @param {Tokens} tokens @param {number} start @param {number} end @param {Set<number>} allowed */
+function fixtureCalls(tokens, start, end, allowed) {
+  const imports = [];
+  let closed = true;
+  const before = allowed.size;
+  let i = start;
+  while (i < end) {
+    if (tokens[i]?.value === "#" && tokens[i + 1]?.value === "!" && tokens[i + 2]?.value === "[" &&
+        tokens[i + 3]?.value === "allow") {
+      while (i < end && tokens[i]?.value !== "]") i++;
+      i++;
+      continue;
+    }
+    const open = fixtureCase(tokens, i);
+    const close = open === undefined ? undefined : fixtureBodyEnd(tokens, open, end);
+    if (open === undefined || close === undefined) {
+      if (tokens[i]?.value !== "use") closed = false;
+      else if (fixtureImport(tokens, i)) imports.push(i + 1);
+      i = afterItem(tokens, i, end);
+      continue;
+    }
+    for (let j = open + 1; j < close; j++) {
+      if (fixtureCall(tokens, j)) allowed.add(j);
+    }
+    i = close + 1;
+  }
+  if (closed && allowed.size > before) {
+    for (const index of imports) allowed.add(index);
+  }
+}
+
+// Match a direct module at file scope. A macro can accept a guarded module
+// as input and emit an unguarded item, so never treat its tokens as proof.
+/** @param {Tokens} tokens */
+function rustTestFixtureIndices(tokens) {
+  const prefix = ["#", "[", "cfg", "(", "test", ")", "]", "mod"];
+  /** @type {Set<number>} */
+  const allowed = new Set();
+  let depth = 0;
+  let body = -1;
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
     if (!token) return undefined;
-    if (depth === 0 && token.value === "#" &&
+    if (depth === 0 && token.value === "#" && tokens[i + 9]?.value === "{" &&
+        /^[\p{ID_Start}_][\p{ID_Continue}]*$/u.test(tokens[i + 8]?.value ?? "") &&
         (i === 0 || [";", "}"].includes(tokens[i - 1]?.value ?? "")) &&
         prefix.every((part, offset) => tokens[i + offset]?.value === part)) {
-      i += prefix.length - 1;
+      i += 9;
       depth = 1;
-      inTests = true;
+      body = i + 1;
       continue;
     }
     if (["(", "[", "{"].includes(token.value)) depth++;
     if ([")", "]", "}"].includes(token.value)) {
       if (--depth < 0) return undefined;
-      if (depth === 0) inTests = false;
+      if (!depth && body >= 0) {
+        fixtureCalls(tokens, body, i, allowed);
+        body = -1;
+      }
     }
-    if (inTests && token.value === "<literal>") literals.add(i);
+    if (body >= 0 && token.literal !== undefined) allowed.add(i);
   }
-  return depth === 0 ? literals : undefined;
+  return depth === 0 ? allowed : undefined;
 }
 
 export {
   kotlinJoseExceptions,
-  rustTestLiteralIndices,
+  rustTestFixtureIndices,
   fuzzJsonUse,
   fixtureJson,
   hasRestrictedRustVisibility,

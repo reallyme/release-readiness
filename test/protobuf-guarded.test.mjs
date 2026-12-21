@@ -573,6 +573,38 @@ test("inline Rust fixture literals stay confined to test-only modules", () => {
   ]) assert.throws(() => verify(source), /handwritten/u);
 });
 
+test("inline Rust unit tests may compare JSON fixtures without licensing a production codec", () => {
+  const verify = source => check([["src/engine.rs", source]]);
+  const imports = "use serde_json::{Value, json};";
+  const body = 'let sample = serde_json::to_vec(&json!({"ok":true})).unwrap();' +
+    'assert_eq!(serde_json::from_slice::<Value>(&sample).unwrap(), json!({"ok":true}));';
+  const unit = "#[test] fn checks_wire() { " + body + " }";
+  const suite = "#[cfg(test)] mod cases { #![allow(dead_code)] use super::*; " + imports + unit + " }";
+  verify(suite);
+  verify("mod production {} " + suite.replace("cases", "contract_tests"));
+  verify(suite.replace(imports, "").replaceAll("json!", "serde_json::json!"));
+  const mixed = suite.replace(imports, "fn unrelated() {} ").replaceAll("json!", "serde_json::json!");
+  verify(mixed);
+  verify(mixed.replace("#[test] fn", '#[cfg(feature="wire")] #[tokio::test] async fn'));
+  const manual = "fn encode() { serde_json::to_vec(&1); }";
+  for (const bad of [
+    suite.replace("#[cfg(test)]", ""), suite.replace("test)", "any(test, unix))"),
+    suite.replace("mod cases", "pub mod cases"), suite.replace("#[test]", ""),
+    suite.replace("fn checks_wire", "pub fn checks_wire"), suite.replace("assert_eq!", "consume!"),
+    suite.replace(unit, unit + manual), suite.replace(body, body + manual),
+    mixed.replace("fn unrelated() {}", manual), suite.replace(unit, "fn unrelated() {} " + unit),
+    mixed.replace("#[test]", "#[wrapper] #[test]"), mixed.replace("#[test]", "#[custom::test]"),
+    mixed.replace(unit.replaceAll("json!", "serde_json::json!"), "wrap!{" + unit + "}"),
+    suite.replace(imports, "use serde_json::from_str as decode;"),
+    suite.replace(body, body + " serde_json::Deserializer::from_slice(bytes);"),
+    suite.replace(body, body + " #[derive(Serialize)] struct Payload;"),
+    suite.replace(body, body + " fn helper() { json!({}); }"),
+    suite.replace(body, body + " macro_rules! helper { () => { json!({}) } }"),
+    "wrapper!{" + suite + "}", suite + manual, manual + suite,
+  ]) assert.throws(() => verify(bad), /handwritten/u, bad);
+  assert.throws(() => verify(suite.replace(body, body + "struct Transfer;")), /contract|handwritten/u);
+});
+
 test("JOSE bounded JSON serialization verifies SecretBytes limit checks and rejects unguarded codecs", () => {
   const valid = `use std::io::{self, Write};
 use reallyme_jose_proto::SecretBytes;
