@@ -203,6 +203,38 @@ fs.writeFileSync("out/model.rs", "pub struct Record;\\n");
   }), /invalid generator pin/u);
 });
 
+test("named Buf templates can target the project or repository without trusting unrelated output keys", () => {
+  const template = [
+    "version: v2", "plugins:", "  - local: tool", "    out: './bindings/' # package",
+    "    opt:", "      out: nested", "  - local: tool", "    out: ../escape",
+    "  - local: tool", "    out: /absolute", "  - local: tool", "    out: .",
+    "  - local: tool", "    out: 'broken", "inputs:", "  - directory: .", "    out: unrelated",
+  ].join("\r\n");
+  const files = new Map([
+    ["schema.proto", "message Transfer {}"],
+    ["contract/buf.gen.http.yml", template],
+    ["contract/buf.gen.worker-mcp.yaml", template.replace("bindings", "other")],
+    ["contract/config.yaml", template.replace("bindings", "unlisted")],
+    ["bindings/manual.ts", "export const data = JSON.parse(input);"],
+  ]);
+  const candidates = ["bindings/api.ts", "contract/bindings/api.ts", "other/api.ts"];
+  const authored = ["bindings-shadow", "contract", "nested", "escape", "absolute", "broken", "unrelated", "unlisted"]
+    .map(dir => dir + "/api.ts");
+  for (const path of [...candidates, ...authored]) files.set(path, "// @generated\nexport const x = JSON.parse(input);");
+  const collector = createDiagnosticCollector();
+  const errors = [];
+  assertProtobufSources({
+    trackedFiles: new Set(files.keys()), readText: p => files.get(p), collector, fail: m => errors.push(m),
+  });
+  const proof = collector.all().filter(d => d.rule === "PROVENANCE-005");
+  assert.equal(proof.length, 1);
+  assert.equal(proof[0].severity, "error");
+  assert.deepEqual(proof[0].relatedLocations.map(d => d.file), candidates);
+  assert.ok(errors.some(m => m.includes("clean regeneration is required")));
+  assert.deepEqual(collector.all().filter(d => d.rule === "CONTRACT-003").map(d => d.file).sort(),
+    [...authored, "bindings/manual.ts"].sort());
+});
+
 test("missing Buf evidence groups potential artifacts but cannot authorize duplicates or unmarked siblings", () => {
   const files = new Map([
     ["schema.proto", "message Transfer {}"],

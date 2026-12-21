@@ -14,6 +14,7 @@ import {
   tokenize,
   hasNativeChecks,
   hasGeneratorHeader,
+  bufPluginOutputs,
   sourceRule,
   MAX_DEPTH,
 } from "./protobuf-lex.mjs";
@@ -55,11 +56,14 @@ function bufOutputDirectories(trackedFiles, readText) {
   /** @type {Set<string>} */
   const outputs = new Set();
   for (const path of trackedFiles) {
-    if (!/(?:^|\/)buf\.gen\.ya?ml$/u.test(path)) continue;
-    for (const [, out] of readText(path).matchAll(/^ +out:\s*["']?([\w./-]+)["']?[ \t]*(?:#.*)?$/gmu)) {
-      if (out.split("/").includes("..") || posix.isAbsolute(out)) continue;
-      const resolved = posix.join(posix.dirname(path), out);
-      if (resolved !== ".") outputs.add(resolved);
+    if (!/(?:^|\/)buf\.gen(?:\.[\w-]+)*\.ya?ml$/u.test(path)) continue;
+    for (const out of bufPluginOutputs(readText(path))) {
+      // Buf can run beside the template or target the repository root via
+      // --output. Both locations require independent evidence.
+      const relative = posix.join(out, ".");
+      if (relative === ".") continue;
+      outputs.add(relative);
+      outputs.add(posix.join(posix.dirname(path), relative));
     }
   }
   return outputs;
@@ -268,12 +272,28 @@ function positiveEnumDiscriminators(tokens, name) {
   return depth === 0 ? codes : new Set();
 }
 
-function indexNativeProjections({ trackedFiles, readText, contract, generated, fail, collector }) {
-  /** @param {string} message */
-  const projectionError = message => reject(fail, coseInventory, 1, message, collector, "PROVENANCE-004");
-  for (const path of coseProjections(trackedFiles, readText, projectionError)) {
-    if (!generated.has(path)) projectionError("COSE projection inventory lacks verified regeneration for " + path);
+function checkProjectionInventories({ trackedFiles, readText, contract, generated, fail, collector,
+  pending, provenanceManifestPath, generationFailure }) {
+  // Only schema-bound JOSE projections may participate in the JOSE reader
+  // and value checks. Cleanly generated files from other tools are unrelated.
+  const inventory = verifiedProjections(trackedFiles, readText,
+    message => reject(fail, projectionInventory, 1, message, collector, "PROVENANCE-004"));
+  contract.projections = new Set([...inventory].filter(path => generated.has(path)));
+  const cose = coseProjections(trackedFiles, readText,
+    message => reject(fail, coseInventory, 1, message, collector, "PROVENANCE-004"));
+  const missing = [...inventory, ...cose].filter(path => !generated.has(path));
+  for (const path of missing) {
+    // Even a correctly hashed inventory cannot excuse authored declarations
+    // prepended to an output. Keep checking unmarked files as authored.
+    if (hasGeneratorHeader(readText(path), true)) pending.add(path);
   }
+  if (pending.size || missing.length) {
+    const detail = [generationFailure, missing.length && "projection inventory lacks verified regeneration"];
+    reportPrerequisite(new Set([...pending, ...missing]), provenanceManifestPath, collector, fail, detail.filter(Boolean).join(". "));
+  }
+}
+
+function indexNativeProjections({ trackedFiles, readText, contract, generated, fail, collector }) {
   const abiInventory = trackedFiles.has(coseInventory) ? coseInventory : "gen/projections/jose.json";
   /** @param {string} reason */
   const abiError = reason => reject(fail, abiInventory, 1, reason, collector, "CONTRACT-005");
@@ -332,7 +352,8 @@ export function assertProtobufSources({
   const schemas = [...trackedFiles].filter((path) => path.endsWith(".proto"));
   if (schemas.length === 0) {
     const pending = pendingOutputs(trackedFiles, readText, new Set());
-    if (provenanceEvidence !== null || trackedFiles.has(provenanceManifestPath) || pending.size) {
+    if (provenanceEvidence !== null || trackedFiles.has(provenanceManifestPath) || pending.size ||
+        trackedFiles.has(coseInventory) || trackedFiles.has(projectionInventory)) {
       const message = "generated provenance requires tracked protobuf schemas";
       collector?.add({ rule: "PROVENANCE-002", file: provenanceManifestPath, message });
       reject(fail, provenanceManifestPath, 1, message);
@@ -345,7 +366,6 @@ export function assertProtobufSources({
     provenanceEvidence, provenanceManifestPath, architectureContractPath, fail, collector });
   analyzeProtobufBindings({ trackedFiles, readText, readPackageModule, fail, collector },
     generated, contract);
-  if (contract.pending.size) reportPrerequisite(contract.pending, provenanceManifestPath, collector, fail, contract.generationFailure);
 }
 
 function validSource(source, rejectAt) {
@@ -357,7 +377,8 @@ function validSource(source, rejectAt) {
 // Analyze the bound declarations separately from the proof of origin. The
 // public source gate above always obtains its inventory from a fresh receipt.
 export function analyzeProtobufBindings({ trackedFiles, readText, readPackageModule, fail, collector },
-  generated, { verifiedCapabilities = null, mappings, buffaVersion, pending = new Set(), provenanceManifestPath } = {}) {
+  generated, { verifiedCapabilities = null, mappings, buffaVersion, pending = new Set(),
+    provenanceManifestPath = "gen/provenance.json", generationFailure } = {}) {
   const schemas = [...trackedFiles].filter(path => path.endsWith(".proto"));
   const contract = {
     verifiedCapabilities, joseSdkCodes: new Set(), names: new Map(), operations: new Set(),
@@ -385,16 +406,8 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
     return tokenize(source, language, rejectAt);
   });
   const authored = new Set();
-  // Only schema-bound JOSE projections may participate in the JOSE reader
-  // and value checks. Cleanly generated files from other tools are unrelated.
-  const inventory = verifiedProjections(trackedFiles, readText,
-    message => reject(fail, projectionInventory, 1, message, collector, "PROVENANCE-004"));
-  contract.projections = new Set();
-  for (const path of inventory) {
-    if (generated.has(path)) contract.projections.add(path);
-    else reject(fail, projectionInventory, 1, "JOSE projection inventory lacks verified regeneration for " + path,
-      collector, "PROVENANCE-005");
-  }
+  checkProjectionInventories({ trackedFiles, readText, contract, generated, fail, collector,
+    pending, provenanceManifestPath, generationFailure });
   indexNativeProjections({ trackedFiles, readText, contract, generated, fail, collector });
   indexSources({ trackedFiles, readText, contract, generated, authored, fail, collector });
   // Index inclusions before checking declarations so file iteration order

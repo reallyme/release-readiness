@@ -4,6 +4,7 @@
 
 import test from "node:test";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
+import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
 import {
   check,
   candidate,
@@ -27,6 +28,36 @@ test("COSE projections bind schema, generator, output and CI evidence", () => {
   const files = candidate(fixture());
   files.set(root + "extra.rs", header + "pub fn untracked_api() {}");
   assert.throws(() => check(files), /handwritten public API/u);
+});
+
+test("missing clean projection and Buf evidence is one prerequisite with every output, distinct from drift", () => {
+  const data = fixture();
+  data.inputs.set("buf.gen.yaml", "plugins:\n  - local: tool\n    out: sdk\n");
+  const files = candidate(data);
+  files.set("sdk/index.ts", "// @generated\nexport const x = JSON.parse(input);");
+  function collect() {
+    const collector = createDiagnosticCollector();
+    const failures = [];
+    assertProtobufSources({
+      trackedFiles: new Set(files.keys()), readText: p => files.get(p), collector, fail: m => failures.push(m),
+    });
+    assert.ok(failures.length);
+    return collector.all();
+  }
+  const entries = collect();
+  assert.ok(!entries.some(d => d.rule === "PROVENANCE-004" || d.rule === "CONTRACT-002"));
+  const proof = entries.filter(d => d.rule === "PROVENANCE-005");
+  assert.equal(proof.length, 1);
+  assert.equal(proof[0].severity, "error");
+  assert.equal(proof[0].classification, "insufficient-verification-evidence");
+  assert.deepEqual(proof[0].relatedLocations.map(d => d.file), [...data.outputs.keys(), "sdk/index.ts"].sort());
+  files.set(root + "key_info.rs", header + "pub struct Invented {}");
+  const stale = collect();
+  assert.ok(stale.some(d => d.rule === "PROVENANCE-004" && d.file === inventory));
+  assert.ok(stale.some(d => d.rule === "CONTRACT-002" && d.file === root + "key_info.rs"));
+  files.delete(schema);
+  files.delete("sdk/index.ts");
+  assert.ok(collect().some(d => d.rule === "PROVENANCE-002"));
 });
 
 test("recomputed hashes cannot authorize arbitrary destinations or linkage", () => {

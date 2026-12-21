@@ -31,15 +31,42 @@ function headerLines(source) {
   return lines;
 }
 
-/** @param {string} source */
-function hasGeneratorHeader(source) {
+// These annotations only describe candidates inside a validated projection
+// inventory. They are never proof that a generator produced the file.
+const PROJECTION = /^\/\/\s*(?:Generated from .*\.proto\b|Derived from the protobuf contract\.)/u;
+
+/** @param {string} source @param {boolean} [projection] */
+function hasGeneratorHeader(source, projection = false) {
   for (const line of headerLines(source)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     if (!trimmed.startsWith("//") && !trimmed.startsWith("#")) return false;
-    if (GENERATOR.test(trimmed)) return true;
+    if (GENERATOR.test(trimmed) || (projection && PROJECTION.test(trimmed))) return true;
   }
   return false;
+}
+
+// Read direct plugin outputs in block templates. Nested options and unrelated
+// keys named "out" must not change how authored files are diagnosed.
+/** @param {string} template */
+export function* bufPluginOutputs(template) {
+  let plugins = false;
+  let keyColumn = -1;
+  for (const line of template.split(/\r?\n/u)) {
+    if (/^ *(?:#|$)/u.test(line)) continue;
+    if (/^[^\s-]/u.test(line)) {
+      plugins = /^plugins: *(?:#.*)?$/u.test(line);
+      keyColumn = -1;
+      continue;
+    }
+    if (!plugins) continue;
+    const item = /^ *- +/u.exec(line);
+    if (item && (keyColumn < 0 || item[0].length <= keyColumn)) keyColumn = item[0].length;
+    if (keyColumn < 0 || (item?.[0].length ?? line.search(/\S/u)) !== keyColumn) continue;
+    const match = /^out: +(["']?)([\w./-]+)\1 *(?:#.*)?$/u.exec(line.slice(keyColumn));
+    const output = match?.[2];
+    if (output && !output.startsWith("/") && !output.split("/").includes("..")) yield output;
+  }
 }
 
 // Buffa emits anonymous closures to check wipe ownership. They cannot bind
