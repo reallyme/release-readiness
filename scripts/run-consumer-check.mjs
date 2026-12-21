@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { createReleaseReadinessContext, RELEASE_READINESS_VERSION } from "../core.mjs";
 import { createRepositoryIo } from "./core-repository-io.mjs";
-import { assertProtobufSources, coseInventory, generatorPolicy, projectionInventory } from "./protobuf-source.mjs";
+import { assertProtobufSources, coseInventory, projectionInventory } from "./protobuf-source.mjs";
 import { readPublicCiConfig, renderPublicCi } from "./public-ci.mjs";
 import {
   assertOnMain, assertPublicCiRun, assertPublicPreflightDispatch, assertPublicPreflightRun, assertPublicToolingRuns,
@@ -125,12 +125,8 @@ const repositoryContext = createReleaseReadinessContext({
 // A manifest can cover binary descriptors and WASM. Hash their original
 // bytes through the same repository containment checks as the source reader.
 const { assertRegularFile, readPackageModule } = createRepositoryIo({ root: repositoryRoot, failurePrefix: "release readiness runner failed" });
-const regeneration = trackedFiles.has("gen/provenance.json") ? generatorPolicy(repositoryRoot) : null;
 const sourceInputs = {
-  provenanceEvidence: regeneration && repositoryContext.assertGeneratedProvenancePolicy({
-    expectedGenerators: regeneration.expectedGenerators,
-    isolatedRegeneration: regeneration.isolatedRegeneration,
-  }),
+  root: repositoryRoot,
   trackedFiles,
   readText: repositoryContext.readText,
   readPackageModule,

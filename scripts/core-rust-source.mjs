@@ -322,7 +322,8 @@ export function createRustSource({
       }
     };
     const trackedFiles = loadTrackedFiles();
-    const tests = rustTestTargets({ trackedFiles, readText, cargo: cargoManifestReader(trackedFiles, readText) });
+    const tests = rustTestTargets({ trackedFiles, readText, cargo: cargoManifestReader(trackedFiles, readText) },
+      (path, reason) => fail(`[EVIDENCE-004] ${path}: ${reason}`));
     for (const path of [...sourceFiles].sort()) {
       const text = readText(path);
       const executableSource = scrubRustCommentsAndStrings(text);

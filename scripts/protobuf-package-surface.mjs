@@ -41,6 +41,108 @@ body = [s for s in tree.body if not isinstance(s, (ast.Import, ast.ImportFrom))]
 sys.exit(0 if body and all(map(case, body)) else 1)
 `;
 
+const JS_LANGUAGES = new Set(["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"]);
+const JS_TEST_MEMBERS = new Set([
+  "describe", "only", "skip", "todo", "each", "concurrent", "sequential",
+  "beforeEach", "afterEach", "beforeAll", "afterAll", "use", "step",
+  "fixme", "fail", "slow", "extend", "serial", "parallel",
+]);
+const JVM_TEST_ANNOTATIONS = new Set([
+  "Test", "ParameterizedTest", "RepeatedTest", "TestFactory", "TestTemplate", "RunWith",
+]);
+const CSHARP_TEST_ATTRIBUTES = new Set([
+  "Test", "TestCase", "Fact", "Theory", "TestMethod", "DataTestMethod",
+]);
+const JVM_TEST_SOURCE_SET = /(?:^|\/)src\/(?:test|androidTest|commonTest|[A-Za-z0-9_]+Test)\//u;
+
+/** @param {ReadonlyArray<{readonly value: string}>} tokens @param {number} i */
+function exposesJsApi(tokens, i) {
+  const value = tokens[i]?.value ?? "";
+  const before = tokens[i - 1]?.value;
+  const after = tokens[i + 1]?.value;
+  if (value === "export" && before !== ".") {
+    return !(after === "{" && tokens[i + 2]?.value === "}" && tokens[i + 3]?.value !== "from");
+  }
+  if (value === "exports") return before !== "." || tokens[i - 2]?.value === "module";
+  if (value === "module") return after === "[";
+  if (value === "declare") return ["global", "module", "function", "class", "namespace"].includes(after ?? "");
+  return (value === "public" || value === "protected") && before !== "." && after !== ":";
+}
+
+/** @param {string} value @param {string | undefined} before @param {string | undefined} after */
+function exposesSwiftApi(value, before, after) {
+  if (before === ".") return false;
+  if (["public", "_cdecl", "_silgen_name"].includes(value)) return true;
+  return ["package", "open"].includes(value) && /^[A-Za-z_]/u.test(after ?? "");
+}
+
+/** @param {string} value @param {string | undefined} before @param {string | undefined} after @param {boolean} jvmSourceSet */
+function exposesKotlinApi(value, before, after, jvmSourceSet) {
+  if (before === ".") return false;
+  // Kotlin permits soft keywords as variable names and member references.
+  if (["external", "expect", "actual"].includes(value)) return /^[A-Za-z_@]/u.test(after ?? "");
+  if (jvmSourceSet) return false;
+  return ["public", "protected"].includes(value) || (value === "open" && /^[A-Za-z_]/u.test(after ?? ""));
+}
+
+/** @param {string} value @param {string | undefined} before @param {boolean} jvmSourceSet */
+function exposesJavaApi(value, before, jvmSourceSet) {
+  if (before === ".") return false;
+  return value === "native" || (!jvmSourceSet && (value === "public" || value === "protected"));
+}
+
+/** @param {string} value @param {string | undefined} before @param {boolean} suite */
+function exposesCSharpApi(value, before, suite) {
+  if (before === ".") return false;
+  if (["extern", "DllImport", "UnmanagedCallersOnly"].includes(value)) return true;
+  return !suite && (value === "public" || value === "protected");
+}
+
+/** @param {ReadonlyArray<{readonly value: string}>} tokens @param {string} language @param {string} path @param {boolean} suite */
+function exposesTestApi(tokens, language, path, suite) {
+  const jvmSourceSet = JVM_TEST_SOURCE_SET.test(path);
+  return tokens.some(({ value }, i) => {
+    const before = tokens[i - 1]?.value;
+    const after = tokens[i + 1]?.value;
+    if (JS_LANGUAGES.has(language)) return exposesJsApi(tokens, i);
+    if (language === "swift") return exposesSwiftApi(value, before, after);
+    if (language === "kt") return exposesKotlinApi(value, before, after, jvmSourceSet);
+    if (language === "java") return exposesJavaApi(value, before, jvmSourceSet);
+    if (language === "cs") return exposesCSharpApi(value, before, suite);
+    return ["pub", "public", "export", "exports", "protected"].includes(value) && before !== ".";
+  });
+}
+
+/** @param {ReadonlyArray<{readonly value: string}>} tokens @param {number} i */
+function isJsTestCall(tokens, i) {
+  const value = tokens[i]?.value ?? "";
+  const before = tokens[i - 1]?.value;
+  const after = tokens[i + 1]?.value;
+  if (before === ".") return false;
+  if (value === "assert") return after === ".";
+  if (!["test", "describe", "it"].includes(value)) return false;
+  return after === "(" ||
+    (after === "." && JS_TEST_MEMBERS.has(tokens[i + 2]?.value ?? "") && tokens[i + 3]?.value === "(");
+}
+
+/** @param {string} value @param {string | undefined} before */
+function isSwiftTestToken(value, before) {
+  return value === "XCTestCase" || /^XCTAssert/u.test(value) ||
+    ((value === "Test" || value === "Suite") && before === "@") ||
+    ((value === "expect" || value === "require") && before === "#");
+}
+
+/** @param {ReadonlyArray<{readonly value: string}>} tokens @param {string} language */
+function hasTestMarker(tokens, language) {
+  return tokens.some(({ value }, i) => {
+    const before = tokens[i - 1]?.value;
+    if (JS_LANGUAGES.has(language)) return isJsTestCall(tokens, i);
+    if (language === "swift") return isSwiftTestToken(value, before);
+    if (language === "kt" || language === "java") return JVM_TEST_ANNOTATIONS.has(value) && before === "@";
+    return language === "cs" && CSHARP_TEST_ATTRIBUTES.has(value) && before === "[";
+  });
+}
+
 /** @param {string} path @param {string} source */
 export function dedicatedTest(path, source) {
   if (Buffer.byteLength(source) > MAX_SOURCE_BYTES || /[\0\uFFFD]/u.test(source)) return false;
@@ -50,19 +152,16 @@ export function dedicatedTest(path, source) {
   const suite = /(?:^|\/)(?:[Tt]ests?|__tests__|[A-Za-z0-9_-]+Tests?|testFixtures)\//u.test(path);
   const named = /(?:^|\/)(?:test_[^/]+|[^/]+(?:\.(?:test|spec)|_tests?))\.\w+$/u.test(path);
   if (!suite && !named) return false;
-  const language = path.slice(path.lastIndexOf(".") + 1);
+  const language = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
+  if ((language === "kt" || language === "java") && /(?:^|\/)src\/main\//u.test(path)) return false;
+  if (language === "swift" && /(?:^|\/)Sources\//u.test(path)) return false;
   if (language === "py") {
     return named && spawnSync("python3", ["-I", "-S", "-c", PYTHON_TEST], {
       input: source, timeout: 5_000, maxBuffer: 4096,
     }).status === 0;
   }
   const tokens = tokenize(source, language, () => {});
-  const words = new Set(tokens.map(token => token.value));
-  if (tokens.some(token => ["pub", "public", "export", "exports", "protected", "open"].includes(token.value))) return false;
-  return words.has("XCTestCase") || tokens.some(({ value }, i) =>
-    (["test", "describe", "it"].includes(value) && tokens[i + 1]?.value === "(") ||
-    (value === "assert" && tokens[i + 1]?.value === ".") ||
-    (value === "Test" && (tokens[i - 1]?.value === "@" || (language === "cs" && tokens[i - 1]?.value === "["))));
+  return !exposesTestApi(tokens, language, path, suite) && hasTestMarker(tokens, language);
 }
 
 const sourceExtension = /\.(?:d\.)?[cm]?[jt]sx?$/u;

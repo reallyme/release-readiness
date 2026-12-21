@@ -16,10 +16,11 @@ import {
   MAX_DEPTH,
   addSchema,
 } from "./protobuf-lex.mjs";
-import { regeneratedPaths, recheckProvenance } from "./provenance.mjs";
+import { regeneratedPaths, recheckProvenance, verifyProvenanceManifest } from "./provenance.mjs";
 import { coseInventory, coseProjections, coseRustBindings } from "./protobuf-cose.mjs";
 export { coseInventory, projectionInventory };
-export { generatorPolicy } from "./isolated-regeneration.mjs";
+import { generatorPolicy } from "./isolated-regeneration.mjs";
+export { generatorPolicy };
 import { coseSdkBindings } from "./protobuf-cose-sdk.mjs";
 import { joseSdkBindings } from "./protobuf-jose-sdk.mjs";
 import {
@@ -72,16 +73,20 @@ function indexSources({ trackedFiles, readText, contract, generated, authored, f
   }
 }
 
-function verifySourceEvidence({ trackedFiles, readText, readBytes, contract, generated,
+function verifySourceEvidence({ root, trackedFiles, readText, readBytes, contract, generated,
   provenanceEvidence, provenanceManifestPath, architectureContractPath, fail, collector }) {
   if (provenanceEvidence !== null || trackedFiles.has(provenanceManifestPath)) {
-    const provenance = recheckProvenance(provenanceEvidence, {
-      manifestPath: provenanceManifestPath,
-      trackedFiles,
-      readText,
-      readBytes,
-      collector,
-    });
+    const inputs = { manifestPath: provenanceManifestPath, trackedFiles, readText, readBytes, collector };
+    // Report-mode callers collect all failures. Regeneration errors must
+    // reach their JSON and SARIF reports even if no receipt can be issued.
+    const policy = root && !provenanceEvidence ? generatorPolicy(root) : null;
+    let provenance;
+    if (policy) {
+      const result = verifyProvenanceManifest({ ...inputs, root, ...policy });
+      provenanceEvidence = result;
+      if (result.diagnostics.length) provenance = result;
+    }
+    provenance ??= recheckProvenance(provenanceEvidence, inputs);
     for (const issue of provenance.diagnostics) {
       reject(fail, issue.file ?? provenanceManifestPath, 1, issue.message);
     }
@@ -226,9 +231,10 @@ function indexNativeProjections({ trackedFiles, readText, contract, generated, f
  * readBytes?: import("./provenance.mjs").ReadBytes,
  * readPackageModule?: import("./protobuf-package-surface.mjs").ReadModule,
  * fail: (message: string) => void, collector?: ReturnType<typeof import("./diagnostics.mjs").createDiagnosticCollector> | null,
- * provenanceEvidence?: object | null, provenanceManifestPath?: string, architectureContractPath?: string
+ * root?: string, provenanceEvidence?: object | null, provenanceManifestPath?: string, architectureContractPath?: string
  * }>} input */
 export function assertProtobufSources({
+  root,
   trackedFiles,
   readText: readSource,
   readBytes,
@@ -267,7 +273,7 @@ export function assertProtobufSources({
   }
   const contract = {};
   const generated = new Set();
-  verifySourceEvidence({ trackedFiles, readText, readBytes, contract, generated,
+  verifySourceEvidence({ root, trackedFiles, readText, readBytes, contract, generated,
     provenanceEvidence, provenanceManifestPath, architectureContractPath, fail, collector });
   analyzeProtobufBindings({ trackedFiles, readText, readPackageModule, fail, collector },
     generated, contract);
@@ -283,7 +289,8 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
   contract.nextApplications = nextApplications(trackedFiles, readText);
   const cargo = cargoManifestReader(trackedFiles, readText);
   verifyPrimitives({ trackedFiles, readText, fail, collector }, contract, mappings, schemas, generated, cargo);
-  contract.rustTests = rustTestTargets({ trackedFiles, readText, cargo });
+  contract.rustTests = rustTestTargets({ trackedFiles, readText, cargo },
+    (path, reason) => reject(fail, path, 1, reason, collector, "EVIDENCE-004"));
   contract.examplePrograms = standaloneVerificationExamples(trackedFiles, readText, cargo);
   contract.packagePrivate = packagePrivateExports({ trackedFiles, readText, readPackageModule });
   contract.checks = { generated: new Map(), sources: new Map() };

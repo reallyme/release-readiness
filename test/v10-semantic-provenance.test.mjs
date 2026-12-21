@@ -246,7 +246,9 @@ message Attestation {
     readText: (p) => weakenedFiles.get(p),
   });
   assert.equal(weakened.ok, false);
-  assert.match(weakened.diagnostics[0].message, /weakens fixed-length:32/u);
+  const issues = weakened.diagnostics.map(issue => issue.message).join("\n");
+  assert.match(issues, /weakens fixed-length:32/u);
+  assert.match(issues, /storage must be private/u);
 
   // Unowned crate must be rejected!
   const unowned = verifyNativePrimitiveMappings({

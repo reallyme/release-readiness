@@ -72,6 +72,16 @@ test("test-only Rust modules follow Cargo targets, guarded edges and their helpe
   const guarded = '#[cfg(test)] #[path = "adapters/tests.rs"] mod cases;';
   assert.deepEqual(scan(guarded), []);
   assert.deepEqual(scan("#[cfg(test)] mod adapters { mod tests; }"), []);
+  const harness = 'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/api.rs"));';
+  assert.deepEqual(scan(guarded, cargo, [["tests/harness.rs", harness]]), []);
+  assert.deepEqual(scan(guarded + harness), []);
+  const mixed = guarded + harness.replace("/fixtures/api.rs", "/src/adapters/tests/nested.rs");
+  assert.match(scan(mixed).join(), /nested\.rs.*handwritten JSON/u);
+  // A single malformed input blocks verification without attributing
+  // unrelated diagnostics to confirmed test targets.
+  const errors = scan(guarded, cargo, [["other/src/lib.rs", "mod invalid; /*"]]);
+  assert.ok(errors.length);
+  assert.ok(errors.every(error => error.includes("other/src/lib.rs")), errors.join("\n"));
   for (const source of [
     guarded.replace("cfg(test)", 'cfg(any(test, feature = "live"))'),
     guarded.replace("#[cfg(test)]", ""), guarded + ' include!("adapters/tests/nested.rs");',
@@ -82,6 +92,41 @@ test("test-only Rust modules follow Cargo targets, guarded edges and their helpe
     "// " + guarded,
   ]) assert.match(scan(source).join(), /nested\.rs.*handwritten JSON/u);
   assert.match(scan(guarded, cargo + 'autotests = false\n').join(), /api\.rs.*handwritten JSON/u);
+  assert.deepEqual(scan(guarded, cargo + 'autotests = false\n[[test]]\nname = "api"\n'), []);
+  assert.deepEqual(scan(guarded + '\ninclude!(concat!(env!("OUT_DIR"), "/generated.rs"));'), []);
+  assert.match(scan(guarded + '\ninclude!(concat!(env!("OUT_DIR"), "/../tests/api.rs"));').join(), /api\.rs.*handwritten JSON/u);
   assert.match(scan(guarded, cargo + '[[bin]]\nname="prod"\npath="tests/api.rs"').join(), /api\.rs.*handwritten JSON/u);
   assert.match(scan(guarded, cargo, [["src/orphan_tests.rs", child]]).join(), /orphan_tests\.rs.*handwritten JSON/u);
+});
+
+test("dedicated tests use language-specific visibility and runner markers without broad exemptions", () => {
+  for (const [path, source] of [
+    ["apps/web/e2e/login.spec.ts", 'test.describe("login", () => { const state = { open: true, public: false }; window.open(); JSON.stringify(state); });'],
+    ["apps/web/tests/modal.test.ts", 'export {}; it.each([1, 2])("opens", () => { dialog.open(); JSON.parse("{}"); });'],
+    ["apps/ios/AppTests/StoreTests.swift", 'import Testing\n@Suite struct StoreTests { @Test func opens() { store.open(); #expect(true); _ = JSONEncoder() } }'],
+    ["apps/ios/AppUITests/Helpers.swift", 'func check() { db.open(); XCTAssertTrue(true); _ = JSONDecoder() }'],
+    ["apps/android/src/test/java/me/really/AppTest.java", 'public class AppTest { @Test public void opens() { db.open(); new JSONObject("{}"); } }'],
+    ["apps/android/src/test/kotlin/ComparisonTest.kt", 'class ComparisonTest { @Test fun run() { val actual = Json.parseToJsonElement(input); assertEquals(expected, actual) } }'],
+    ["apps/android/src/androidTest/kotlin/me/really/FlowTest.kt", 'open class BaseTest { @ParameterizedTest fun opens() { db.open(); Json.parseToJsonElement("{}") } }'],
+    ["sdk/dotnet/ClientTests/ClientTests.cs", 'public class ClientTests { [Fact] public void Opens() { db.open(); JsonSerializer.Deserialize<object>("{}"); } }'],
+  ]) {
+    assert.deepEqual(diagnostics(path, source), [], path);
+  }
+  for (const [path, source] of [
+    ["apps/web/tests/leak.test.ts", 'export const leak = () => JSON.stringify({}); test("x", () => {});'],
+    ["apps/ios/AppTests/LeakTests.swift", 'public struct Payment { func check() { XCTAssertTrue(true) } }'],
+    ["apps/ios/AppTests/OpenLeakTests.swift", 'open class Leak: XCTestCase { func testX() {} }'],
+    ["apps/ios/Sources/ReallyMe/fake_test.swift", 'struct Payment { func check() { XCTAssertTrue(true) } }'],
+    ["apps/android/src/main/java/me/really/AppTest.java", 'public class AppTest { @Test public void run() {} }'],
+    ["apps/android/src/main/java/me/really/fake_test.java", 'class Payment { @Test void run() {} }'],
+    ["apps/android/src/main/kotlin/me/really/fake_test.kt", 'class Payment { @Test fun run() {} }'],
+    ["apps/android/scripts/fake_test.java", 'public class FakeTest { @Test public void run() {} }'],
+    ["apps/android/src/test/java/me/really/NoMarker.java", 'public class NoMarker { public void run() { new JSONObject("{}"); } }'],
+    ["apps/android/src/test/kotlin/me/really/ActualLeak.kt", 'actual fun leak() { Json.parseToJsonElement(input) } @Test fun x() {}'],
+    ["apps/android/src/test/kotlin/me/really/NativeLeak.kt", 'external fun leak() { @Test fun x() {} }'],
+    ["sdk/dotnet/src/fake.test.cs", 'public class Fake { [Fact] public void Run() {} }'],
+    ["sdk/dotnet/ClientTests/AbiLeakTests.cs", 'public class AbiLeakTests { [Fact] [DllImport("x")] public static extern void Leak(); }'],
+  ]) {
+    assert.ok(diagnostics(path, source).length > 0, path);
+  }
 });

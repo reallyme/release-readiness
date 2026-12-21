@@ -105,7 +105,8 @@ export function createSdkSource({
       inferredFacadePath: isTypeScriptFacade,
     });
     const wildcardSurface = /(?:^|\n)[ \t]*(?:export[ \t]+\*(?:[ \t]+from)?|import[ \t]+\*[ \t]+as\b)/mu;
-    const inlineTest = /(?:^|[^A-Za-z0-9_$.])(?:describe|it|test)[ \t\n]*\(/u;
+    const inlineTest =
+      /(?:^|[^A-Za-z0-9_$.])(?:describe|it|test)(?:\.(?:describe|only|skip|todo|each|concurrent|sequential|beforeEach|afterEach|beforeAll|afterAll|use|step|fixme|fail|slow|extend|serial|parallel))?[ \t\n]*\(/u;
     const substantiveFacade = /(?:^|\n)[ \t]*(?:export[ \t]+)?(?:async[ \t]+)?(?:function|class|enum|namespace|const|let|var)\b/mu;
     const nonNullAssertion = /[A-Za-z0-9_)\]}][ \t]*!(?!=)/u;
     const unsafeAssertion = /\bas[ \t\n]+(?:any|unknown|never)\b/u;
@@ -279,7 +280,8 @@ export function createSdkSource({
     // the unsafe-operation gate without rejecting ordinary Boolean conditions.
     const unsafeOperation = /\b(?:try|as)[ \t]*!|[A-Za-z0-9_)\]}]!(?!=)/u;
     const crashOperation = /\b(?:fatalError|preconditionFailure|assertionFailure)[ \t\n]*\(/u;
-    const inlineTest = /\bXCTestCase\b|@[A-Za-z0-9_.]*Test\b|\bfunc[ \t]+test[A-Z_]/u;
+    const inlineTest =
+      /\bXCTestCase\b|@[A-Za-z0-9_.]*(?:Test|Suite)\b|#(?:expect|require)[ \t]*\(|\bXCTAssert[A-Za-z0-9_]*[ \t]*\(|\bfunc[ \t]+test[A-Z_]/u;
     const genericError = /\bthrow[ \t\n]+NSError[ \t\n]*\(|\bResult[ \t\n]*<[^>]+,[ \t\n]*(?:any[ \t\n]+)?Error[ \t\n]*>/u;
     const untypedThrows = /\bthrows\b(?![ \t\n]*\()/u;
     // Passing a SwiftProtobuf computed property (such as a oneof case or

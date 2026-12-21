@@ -605,21 +605,21 @@ test("cross-language source limits preserve the 500 and 800 line ceilings", () =
     staticAnalysis: typeScriptStaticAnalysis,
     verification: verificationPolicy(["typecheck", "lint", "test"]),
   };
-  let result = runFixtureScript(
-    root,
-    `context.assertTypeScriptSourcePolicy(${JSON.stringify(policy)});`,
-  );
+  const run = () => runFixtureScript(root, `context.assertTypeScriptSourcePolicy(${JSON.stringify(policy)});`);
+  let result = run();
   assert.equal(result.status, 1);
   assert.match(result.stderr, /create\.ts has 501 lines, exceeding its hard limit 500/u);
 
   writeFileSync(join(root, "src", "create.ts"), "export type Value = number;\n");
   writeFileSync(join(root, "src", "create.test.ts"), 'test("value", () => {});\n' + "// line\n".repeat(800));
-  result = runFixtureScript(
-    root,
-    `context.assertTypeScriptSourcePolicy(${JSON.stringify(policy)});`,
-  );
+  result = run();
   assert.equal(result.status, 1);
   assert.match(result.stderr, /create\.test\.ts has 801 lines, exceeding its hard limit 800/u);
+  const mixed = 'export function run() {}\ntest("value", () => {});\n' + "// line\n".repeat(499);
+  writeFileSync(join(root, "src", "create.test.ts"), mixed);
+  result = run();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /create\.test\.ts has 501 lines, exceeding its hard limit 500/u);
 });
 
 test("cross-language source policies cannot raise the contract ceilings", () => {

@@ -12,6 +12,7 @@ import {
   lineCount, MAX_FACADE_LINES, MAX_PRODUCTION_SOURCE_LINES, MAX_SEPARATE_TEST_SOURCE_LINES, verifySourceExclusions,
 } from "./core-source-limits.mjs";
 import { relative } from "node:path";
+import { dedicatedTest } from "./protobuf-package-surface.mjs";
 
 export function createSourceState({
   fail,
@@ -255,7 +256,9 @@ export function createSourceState({
     const assertFileLimits = (path, text, testImplementation) => {
       const lines = lineCount(text);
       const isFacade = normalizedFacadeFiles.has(path) || inferredFacadePath(path);
-      const isTest = !isFacade && isTestPath(path) && testImplementation;
+      // A mixed module still ships its public surface, even when it also
+      // invokes a test runner. Apply the same boundary as the contract gate.
+      const isTest = !isFacade && isTestPath(path) && testImplementation && dedicatedTest(path, text);
       if (isFacade && lines > facadeHardLines) {
         fail(`${path} has ${lines} lines, exceeding the facade hard limit ${facadeHardLines}`);
       }

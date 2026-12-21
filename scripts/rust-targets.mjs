@@ -50,6 +50,44 @@ function attributes(tokens, index) {
   return { test, path, conditional };
 }
 
+const CARGO_INCLUDE = ["concat", "!", "(", "env", "!", "(", "<literal>", ")", ","];
+
+/** @param {Tokens} tokens @param {number} index @param {string} close */
+function cargoInclude(tokens, index, close) {
+  for (const [offset, expected] of CARGO_INCLUDE.entries()) {
+    if (tokens[index + 3 + offset]?.value !== expected) return null;
+  }
+  const variable = tokens[index + 9]?.literal;
+  const suffix = tokens[index + 12]?.literal;
+  const end = tokens[index + 13]?.value === "," ? index + 14 : index + 13;
+  if (!suffix?.startsWith("/") || /[\\\0]/u.test(suffix) || suffix.split("/").includes("..") ||
+      tokens[end]?.value !== ")" || tokens[end + 1]?.value !== close) return null;
+  if (variable === "OUT_DIR") return { kind: "output", path: "" };
+  return variable === "CARGO_MANIFEST_DIR" ? { kind: "manifest", path: posix.normalize(suffix) } : null;
+}
+
+/** @param {Tokens} tokens @param {number} index */
+function includeTarget(tokens, index) {
+  const open = tokens[index + 2]?.value;
+  const close = open === "(" ? ")" : open === "{" ? "}" : open === "[" ? "]" : "";
+  if (!close) return null;
+  const target = tokens[index + 3]?.literal;
+  if (target && tokens[index + 4]?.value === close && !posix.isAbsolute(target) && !target.includes("\\")) return { kind: "repo", path: target };
+  return cargoInclude(tokens, index, close);
+}
+
+/** @param {Graph} graph @param {string} file @param {boolean} test
+ * @param {NonNullable<ReturnType<typeof includeTarget>>} target */
+function connectInclude(graph, file, test, target) {
+  if (target.kind === "repo") connect(graph, posix.join(posix.dirname(file), target.path), file, test);
+  if (target.kind !== "manifest") return;
+  // A source can be included by multiple crates. A matching suffix can
+  // veto a test classification but cannot prove one on its own.
+  for (const candidate of graph.keys()) {
+    if (("/" + candidate).endsWith(target.path)) connect(graph, candidate, "", false);
+  }
+}
+
 // Track inline modules as well as file modules. The base for a path
 // attribute changes at an inline module boundary, while include! remains
 // relative to the file containing the invocation.
@@ -68,9 +106,9 @@ function collectEdges(graph, file, tokens, root) {
     }
     if (token.value === "}") scopes.pop();
     if (token.value === "include" && tokens[i + 1]?.value === "!") {
-      const target = tokens[i + 3]?.literal;
-      if (!target || target.includes("\\")) return false;
-      connect(graph, posix.join(dir, target), file, scope.test);
+      const resolved = includeTarget(tokens, i);
+      if (!resolved) return false;
+      connectInclude(graph, file, scope.test, resolved);
     }
     if (token.value !== "mod") continue;
     const name = tokens[i + 1]?.value;
@@ -99,20 +137,35 @@ function record(value) {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
+/** @param {Graph} graph @param {Set<string>} roots @param {ReadonlySet<string>} trackedFiles
+ * @param {string} dir @param {string} key @param {unknown} item
+ */
+function addTarget(graph, roots, trackedFiles, dir, key, item) {
+  if (!record(item)) return;
+  if (typeof item.path === "string") {
+    const path = posix.join(dir, item.path);
+    roots.add(path);
+    connect(graph, path, "", key === "test");
+    return;
+  }
+  if (key !== "test" || typeof item.name !== "string" || !/^[A-Za-z0-9_-]+$/u.test(item.name)) return;
+  const stem = posix.join(dir, "tests", item.name);
+  for (const candidate of [stem + ".rs", posix.join(stem, "main.rs")]) {
+    if (!trackedFiles.has(candidate)) continue;
+    roots.add(candidate);
+    connect(graph, candidate, "", true);
+  }
+}
+
 /** @param {Graph} graph @param {Sources} sources */
 function targets(graph, { cargo, trackedFiles }) {
   const roots = new Set();
   for (const [dir, manifest] of cargo()) {
     if (!record(manifest.package)) continue;
     for (const key of ["test", "lib", "bin", "example", "bench"]) {
-      const targets = key === "lib" ? [manifest.lib] : manifest[key];
-      if (!Array.isArray(targets)) continue;
-      for (const item of targets) {
-        if (!record(item) || typeof item.path !== "string") continue;
-        const path = posix.join(dir, item.path);
-        roots.add(path);
-        connect(graph, path, "", key === "test");
-      }
+      const entries = key === "lib" ? [manifest.lib] : manifest[key];
+      if (!Array.isArray(entries)) continue;
+      for (const item of entries) addTarget(graph, roots, trackedFiles, dir, key, item);
     }
     const build = manifest.package.build;
     if (typeof build === "string") connect(graph, posix.join(dir, build), "", false);
@@ -129,24 +182,34 @@ function targets(graph, { cargo, trackedFiles }) {
 
 // A helper is test-only if every incoming edge is guarded or originates
 // in another test-only file. Unattached files and cycles default to governed.
-/** @param {Sources} sources */
-export function rustTestTargets(sources) {
+/** @param {Sources} sources @param {(path: string, reason: string) => void} reject */
+export function rustTestTargets(sources, reject) {
   /** @type {Graph} */
   const graph = new Map();
   for (const path of sources.trackedFiles) if (path.endsWith(".rs")) graph.set(path, []);
   if (!graph.size) return new Set();
   const roots = targets(graph, sources);
+  const dynamic = new Set();
   for (const path of graph.keys()) {
     if (/(?:^|\/)(?:src\/(?:lib|main|bin\/[^/]+(?:\/main)?)|build)\.rs$/u.test(path)) connect(graph, path, "", false);
     const text = sources.readText(path);
     if (!/\b(?:mod|include)\b/u.test(text)) continue;
-    if (Buffer.byteLength(text) > MAX_SOURCE_BYTES) return new Set();
-    let valid = true;
-    const tokens = tokenize(text, "rs", () => { valid = false; });
-    // A dynamic include may refer to an otherwise test-only file. Without
-    // a complete graph there is no basis for relaxing production checks.
-    if (!valid || !collectEdges(graph, path, tokens, roots.has(path))) return new Set();
+    if (Buffer.byteLength(text) > MAX_SOURCE_BYTES) {
+      reject(path, "oversized Rust source prevents module verification");
+      continue;
+    }
+    const tokens = tokenize(text, "rs", (_line, reason) => reject(path, reason));
+    if (!collectEdges(graph, path, tokens, roots.has(path))) dynamic.add(path);
   }
+  const tests = resolveTests(graph);
+  // Only production inclusions can turn a test helper into a runtime
+  // dependency. A test harness may itself load files from its build output.
+  for (const file of dynamic) if (!tests.has(file)) return new Set();
+  return tests;
+}
+
+/** @param {Graph} graph */
+function resolveTests(graph) {
   /** @type {Map<string, string[]>} */
   const children = new Map();
   /** @type {Map<string, number>} */

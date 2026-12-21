@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -115,6 +115,16 @@ test("the offline npm artifact loads in an independent consumer and runs the sou
   for (const [file, text] of files) writeFileSync(join(consumer, file), text);
   run("git", ["add", "--", ...files.keys()], consumer);
   assert.deepEqual(checkConsumer(), new Set(["src/index.ts"]));
+  // Digest agreement with a substituted artifact cannot replace a clean
+  // rebuild. Even a failed rebuild must return structured diagnostics.
+  writeFileSync(join(consumer, "bindings/message.ts"), "export interface Forged {}\n");
+  const forged = generateProvenanceManifest({
+    schemas: ["sdk.proto"], generators: [generator], artifacts: [{ path: "bindings/message.ts" }],
+    readBytes: path => readFileSync(join(consumer, path)),
+  });
+  writeFileSync(join(consumer, "gen/provenance.json"), JSON.stringify(forged));
+  assert.deepEqual(checkConsumer(), new Set(["src/index.ts", "gen/provenance.json", "bindings/message.ts"]));
+  for (const [file, text] of files) writeFileSync(join(consumer, file), text);
   delete process.env.RELEASE_READINESS_GENERATOR_POLICY;
   assert.deepEqual(checkConsumer(), new Set(["src/index.ts", "gen/provenance.json", "bindings/message.ts"]));
 });
