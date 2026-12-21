@@ -474,7 +474,7 @@ def main():
     for filename, source in sources:
         path = PurePosixPath(filename)
         if path not in modules or any(re.fullmatch("adapters?|wrappers?|facades?", p, re.I) for p in path.parts):
-            evidence.append([[], [], []])
+            evidence.append([[], [], [], []])
             continue
         ignored, private, quotes = classify(path, modules, tests, plugins, drivers, users, shapes, closed)
         lines = source.split("\n")
@@ -486,7 +486,11 @@ def main():
             prefix = "\n".join(lines[:line - 1]) + ("\n" if line > 1 else "")
             prefix += lines[line - 1].encode()[:column].decode()
             offsets.append(len(prefix.encode("utf-16-le")) // 2)
-        evidence.append([ignored, private, offsets])
+        annotations = [[node.lineno, dotted(arg.annotation).split(".")[-1]]
+                       for node in ast.walk(modules[path]) if isinstance(node, functions)
+                       for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+                       if isinstance(arg.annotation, (ast.Name, ast.Attribute))]
+        evidence.append([ignored, private, offsets, annotations])
     json.dump(evidence, sys.stdout)
 
 

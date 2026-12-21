@@ -356,7 +356,10 @@ function validSource(source, rejectAt) {
 export function analyzeProtobufBindings({ trackedFiles, readText, readPackageModule, fail, collector },
   generated, { verifiedCapabilities = null, mappings, buffaVersion, pending = new Set() } = {}) {
   const schemas = [...trackedFiles].filter(path => path.endsWith(".proto"));
-  const contract = { verifiedCapabilities, joseSdkCodes: new Set(), names: new Set(), operations: new Set(), shapes: new Set(), fieldsByName: new Set(), native: new Map() };
+  const contract = {
+    verifiedCapabilities, joseSdkCodes: new Set(), names: new Set(), operations: new Set(),
+    requests: new Set(), shapes: new Set(), fieldsByName: new Set(), native: new Map(),
+  };
   if (trackedFiles.has("fuzz/Cargo.toml")) contract.fuzzManifest = readText("fuzz/Cargo.toml");
   contract.nextApplications = nextApplications(trackedFiles, readText);
   const cargo = cargoManifestReader(trackedFiles, readText);

@@ -4,6 +4,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 
 function inspect(path, source, others = []) {
@@ -18,6 +19,38 @@ function inspect(path, source, others = []) {
   });
   return failures.filter(message => message.includes(JSON.stringify(path)));
 }
+
+test("Python RPC ownership distinguishes a matching request from an unresolved name collision", () => {
+  const files = new Map([
+    ["service.proto", `package api;
+      message Item {} message Receipt {}
+      service Ledger {
+        rpc Verify(stream .api.Item) returns (Receipt);
+        rpc Multiply(Receipt) returns (Item);
+      }`],
+    ["helper.py", [
+      "def verify(item): return bool(item)",
+      "def multiply(count, width): return count * width",
+      "def _verify(item: Receipt): pass",
+      "def _multiply(item: Item): pass",
+      "async def _verify_item(item: Item): pass",
+    ].join("\n")],
+    ["private.py", "async def _verify(item: service_pb2.Item, /): pass\ndef _multiply(*, item: Receipt): pass"],
+  ]);
+  const collector = createDiagnosticCollector();
+  const errors = [];
+  assertProtobufSources({
+    trackedFiles: new Set(files.keys()), readText: path => files.get(path), collector, fail: m => errors.push(m),
+  });
+  const findings = collector.all();
+  const lines = (path, rule) => findings.filter(d => d.file === path && d.rule === rule).map(d => d.line).sort();
+  assert.deepEqual(lines("helper.py", "CONTRACT-001"), []);
+  assert.deepEqual(lines("helper.py", "CONTRACT-002"), [1, 2]);
+  assert.deepEqual(lines("helper.py", "EVIDENCE-004"), [1, 2, 3, 4]);
+  assert.deepEqual(lines("private.py", "CONTRACT-001"), [1, 2]);
+  assert.equal(errors.length, 8);
+  assert.ok(findings.every(d => d.severity === "error"));
+});
 
 const plugin = `import sys
 from google.protobuf.compiler import plugin_pb2 as pb

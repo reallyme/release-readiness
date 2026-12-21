@@ -274,10 +274,19 @@ function shape(fields) {
   return [...fields].sort().join(",");
 }
 
+/** @param {Tokens} tokens @param {number} start */
+function requestName(tokens, start) {
+  let cursor = start;
+  if (tokens[cursor]?.value === "stream" && tokens[cursor + 1]?.value !== ")") cursor++;
+  if (tokens[cursor]?.value === ".") cursor++;
+  while (tokens[cursor + 1]?.value === ".") cursor += 2;
+  return tokens[cursor + 1]?.value === ")" ? tokens[cursor]?.value : undefined;
+}
+
 /** @param {Tokens} tokens
- * @param {{ names: Set<string>, operations: Set<string>, shapes: Set<string>, fieldsByName: Set<string> }} schema
+ * @param {{ names: Set<string>, operations: Set<string>, requests: Set<string>, shapes: Set<string>, fieldsByName: Set<string> }} schema
  */
-function addSchema(tokens, { names, operations, shapes, fieldsByName }) {
+function addSchema(tokens, { names, operations, requests, shapes, fieldsByName }) {
   /** @type {Array<Set<string> | null>} */
   const bodies = [];
   // The last token often closes the final message. Its fields must enter
@@ -299,7 +308,11 @@ function addSchema(tokens, { names, operations, shapes, fieldsByName }) {
       }
     }
     if (["message", "enum", "service"].includes(kind) && tokens[i + 2]?.value === "{") names.add(name);
-    if (kind === "rpc" && tokens[i + 2]?.value === "(") operations.add(name);
+    if (kind === "rpc" && tokens[i + 2]?.value === "(") {
+      operations.add(name);
+      const request = requestName(tokens, i + 3);
+      if (request) requests.add(name + ":" + request);
+    }
   }
 }
 

@@ -46,7 +46,8 @@ export function verificationTool(path) {
     !/(?:^|\/)(?:src|Sources|adapters?|wrappers?|facades?)\//iu.test(path);
 }
 
-/** @typedef {Readonly<{source:string, implementation:ReadonlySet<number>, quotes:ReadonlySet<number>}>} PythonScope */
+/** @typedef {Readonly<{source:string, implementation:ReadonlySet<number>, quotes:ReadonlySet<number>,
+ * parameters:ReadonlyMap<number,ReadonlySet<string>>}>} PythonScope */
 
 /** @param {unknown} values @param {number} limit @returns {values is number[]} */
 function positions(values, limit) {
@@ -55,13 +56,23 @@ function positions(values, limit) {
 
 /** @param {string} source @param {unknown} data @returns {PythonScope | undefined} */
 function pythonScope(source, data) {
-  if (!Array.isArray(data) || data.length !== 3) return;
-  const [excluded, implementation, quotes] = data;
+  if (!Array.isArray(data) || data.length !== 4) return;
+  const [excluded, implementation, quotes, annotations] = data;
   const lines = source.split("\n");
   if (!positions(excluded, lines.length + 1) || !positions(implementation, lines.length + 1) ||
       !positions(quotes, source.length) || excluded.includes(0) || implementation.includes(0)) return;
+  if (!Array.isArray(annotations)) return;
+  /** @type {Map<number, Set<string>>} */
+  const parameters = new Map();
+  for (const entry of annotations) {
+    if (!Array.isArray(entry) || entry.length !== 2) return;
+    const [line, name] = entry;
+    if (!Number.isSafeInteger(line) || line < 1 || line > lines.length || typeof name !== "string") return;
+    if (!parameters.has(line)) parameters.set(line, new Set());
+    parameters.get(line)?.add(name);
+  }
   for (const line of excluded) lines[line - 1] = "";
-  return { source: lines.join("\n"), implementation: new Set(implementation), quotes: new Set(quotes) };
+  return { source: lines.join("\n"), implementation: new Set(implementation), quotes: new Set(quotes), parameters };
 }
 
 // Analyze the tracked Python graph in one isolated process. No imported user

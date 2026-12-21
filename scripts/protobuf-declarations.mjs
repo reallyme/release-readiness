@@ -42,7 +42,7 @@ import {
  * @typedef {ReadonlySet<number>} Indices
  * @typedef {ReadonlyMap<string, Indices>} FileIndices
  * @typedef {Readonly<{
- *   names: ReadonlySet<string>, operations: ReadonlySet<string>, shapes: ReadonlySet<string>,
+ *   names: ReadonlySet<string>, operations: ReadonlySet<string>, requests: ReadonlySet<string>, shapes: ReadonlySet<string>,
  *   nextApplications: unknown, joseSdkCodes: ReadonlySet<string>, rustProjections: FileIndices,
  *   sdkBindings: FileIndices, verifiedCapabilities?: unknown, packagePrivate: ReadonlyMap<string, ReadonlySet<string>>,
  *   fuzzManifest?: string, schemaNative: ReadonlyMap<string, unknown>, native: unknown,
@@ -332,8 +332,22 @@ function publicApi(source, evidence, state, site) {
   }
 }
 
+// A common verb alone cannot identify a Python RPC. Keep unresolved
+// ownership blocking even for private or unannotated declarations.
+/** @param {Source} source @param {string} operation @param {number} line */
+function operationFinding({ path, language, contract }, operation, line) {
+  if (language === "py") {
+    const parameters = contract.python.get(path)?.parameters.get(line);
+    if (!parameters || ![...parameters].some(type => contract.requests.has(operation + ":" + type))) {
+      return "insufficient evidence to exclude a parallel protobuf operation";
+    }
+  }
+  return "parallel protobuf operation";
+}
+
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
-function inspectOperation({ tokens, rejectAt, language, contract }, evidence, state, site) {
+function inspectOperation(source, evidence, state, site) {
+  const { tokens, rejectAt, language, contract } = source;
   const { value, i, after, authorized, token } = site;
   if (!(FUNCTION_KEYWORDS.has(value) || (language === "py" && value === "def")) || !after || authorized) return;
   if (!evidence.rust?.primitives?.has(i) &&
@@ -343,7 +357,7 @@ function inspectOperation({ tokens, rejectAt, language, contract }, evidence, st
   if (!evidence.rust?.bindings.has(i) && contract.operations.has(nameKey(after)) &&
       !state.override && !state.scopes.length && !state.restricted &&
       !(language === "rs" && hasRestrictedRustVisibility(tokens, i))) {
-    rejectAt(token.line, "parallel protobuf operation");
+    rejectAt(token.line, operationFinding(source, nameKey(after), token.line));
   }
 }
 
