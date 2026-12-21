@@ -6,7 +6,7 @@ import { posix } from "node:path";
 import { detectDependencyCycles } from "./architecture-graph.mjs";
 import { scrubJavaScriptCommentsAndStrings } from "./core-scrub.mjs";
 import { createDiagnosticCollector } from "./diagnostics.mjs";
-import { inspectJavaScript } from "./typescript-api.mjs";
+import { inspectJavaScript, registersNodeTests } from "./typescript-api.mjs";
 import { validateComplexityOptions } from "./source-complexity.mjs";
 import { lineCount, MAX_PRODUCTION_SOURCE_LINES, MAX_SEPARATE_TEST_SOURCE_LINES } from "./core-source-limits.mjs";
 
@@ -152,9 +152,9 @@ export function verifySelfCompliance({
   const adjacency = new Map();
 
   for (const filePath of mjsFiles) {
-    const isTest = /^test\/[^/]+\.test\.mjs$/u.test(filePath);
     const text = readText(filePath);
     const lines = lineCount(text);
+    const isTest = /^test\/[^/]+\.test\.mjs$/u.test(filePath) && registersNodeTests(filePath, text);
     const hardLimit = isTest ? SELF_TEST_HARD_LINES : SELF_PRODUCTION_HARD_LINES;
     if (lines > hardLimit) {
       add("SOURCE-001", {

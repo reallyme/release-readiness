@@ -459,12 +459,14 @@ test("self-compliance counts every supported source language and mixed line endi
     ["scripts/view.tsx", "//\r\n".repeat(501)],
     ["tools/verify.py", "#\n".repeat(501)],
     ["test/helper.mjs", "//\n".repeat(501)],
-    ["test/large.test.mjs", "//\n".repeat(801)],
-    ["test/within.test.mjs", "//\n".repeat(800)],
+    ["test/renamed.test.mjs", "//\n".repeat(500) + "export function run() {}\n"],
+    ["test/pretend.test.mjs", "//\n".repeat(500) + "test('name', () => {});\n"],
+    ["test/large.test.mjs", "//\n".repeat(800) + 'import test from "node:test"; test("case", () => {});\n'],
+    ["test/within.test.mjs", "//\n".repeat(799) + 'import { test } from "node:test"; test("case", () => {});\n'],
   ]);
   const result = verifySelfCompliance({ trackedFiles: new Set(files.keys()), readText: p => files.get(p) });
   assert.deepEqual(new Set(result.diagnostics.filter(d => d.rule === "SOURCE-001").map(d => d.file)),
-    new Set([...files.keys()].slice(0, 5)));
+    new Set([...files.keys()].filter(path => path !== "test/within.test.mjs")));
 });
 
 test("core context enforces v0.10.0 version, offline CI/release stage separation, and verb-based naming", (t) => {

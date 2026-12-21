@@ -307,6 +307,34 @@ function moduleFacts(ts, source) {
   return { publicSymbols, responsibilities, wildcard };
 }
 
+// The test directory also contains reusable helpers. Only a module that
+// actually registers cases with the Node test runner gets the test ceiling.
+/** @param {string} path @param {string} text */
+export function registersNodeTests(path, text) {
+  const ts = compiler();
+  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+  const facts = moduleFacts(ts, source);
+  if (facts.publicSymbols || facts.wildcard) return false;
+  const runners = new Set();
+  for (const statement of source.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) ||
+        statement.moduleSpecifier.text !== "node:test") continue;
+    const clause = statement.importClause;
+    if (clause?.name) runners.add(clause.name.text);
+    const bindings = clause?.namedBindings;
+    if (!bindings || !ts.isNamedImports(bindings)) continue;
+    for (const binding of bindings.elements) {
+      if ((binding.propertyName ?? binding.name).text === "test") runners.add(binding.name.text);
+    }
+  }
+  return source.statements.some(statement => {
+    if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) return false;
+    const call = statement.expression;
+    return ts.isIdentifier(call.expression) && runners.has(call.expression.text) &&
+      call.arguments.some(arg => ts.isArrowFunction(arg) || ts.isFunctionExpression(arg));
+  });
+}
+
 /**
  * Parse implementation modules with the same compiler used for public exports.
  * Nested callbacks have their own control flow, independent of their callers.
