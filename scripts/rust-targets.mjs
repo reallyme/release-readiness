@@ -103,6 +103,7 @@ function collectEdges(graph, file, tokens, root) {
   const outer = { base, dir, test: false };
   const scopes = [outer];
   let child;
+  let unresolved;
   for (const [i, token] of tokens.entries()) {
     const scope = scopes.at(-1) ?? outer;
     if (token.value === "{") {
@@ -112,8 +113,10 @@ function collectEdges(graph, file, tokens, root) {
     if (token.value === "}") scopes.pop();
     if (token.value === "include" && tokens[i + 1]?.value === "!") {
       const resolved = includeTarget(tokens, i);
-      if (!resolved) return false;
-      connectInclude(graph, file, scope.test, resolved);
+      // Later literal inclusions still establish production use even when
+      // an earlier dynamic expression leaves other paths unresolved.
+      if (resolved) connectInclude(graph, file, scope.test, resolved);
+      else unresolved ??= token.line;
     }
     if (token.value !== "mod") continue;
     const name = tokens[i + 1]?.value;
@@ -122,7 +125,7 @@ function collectEdges(graph, file, tokens, root) {
     const attr = attributes(tokens, i);
     const guarded = scope.test || attr.test;
     if (delimiter === "{") {
-      if (attr.conditional.length) return false;
+      if (attr.conditional.length) unresolved ??= token.line;
       const location = attr.path ? posix.join(scope.dir, attr.path) : posix.join(scope.base, name);
       child = { base: location, dir: location, test: guarded };
     } else {
@@ -134,7 +137,7 @@ function collectEdges(graph, file, tokens, root) {
       }
     }
   }
-  return true;
+  return unresolved;
 }
 
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
@@ -199,7 +202,8 @@ export function rustSourceGraph(sources, reject) {
   for (const path of sources.trackedFiles) if (path.endsWith(".rs")) graph.set(path, []);
   if (!graph.size) return { tests: new Set(), shared: new Set() };
   const roots = targets(graph, sources);
-  const dynamic = new Set();
+  /** @type {Map<string, number>} */
+  const dynamic = new Map();
   for (const path of graph.keys()) {
     if (/(?:^|\/)(?:src\/(?:lib|main|bin\/[^/]+(?:\/main)?)|build|(?:examples|benches)\/[^/]+(?:\/main)?)\.rs$/u.test(path)) {
       // An explicit [[test]] may reuse the default library or binary root.
@@ -214,13 +218,18 @@ export function rustSourceGraph(sources, reject) {
       continue;
     }
     const tokens = tokenize(text, "rs", (_line, reason) => reject(path, reason));
-    if (!collectEdges(graph, path, tokens, roots.has(path))) dynamic.add(path);
+    const unresolved = collectEdges(graph, path, tokens, roots.has(path));
+    if (unresolved !== undefined) dynamic.set(path, unresolved);
   }
   const tests = resolveTests(graph);
   // Only production inclusions can turn a test helper into a runtime
   // dependency. A test harness may itself load files from its build output.
-  for (const file of dynamic) {
-    if (!tests.has(file)) return { tests: new Set(), shared: new Set(graph.keys()) };
+  for (const file of [...dynamic.keys()].sort()) {
+    if (tests.has(file)) continue;
+    // Keep every production check active. Candidate paths provide diagnostic
+    // context only and must never authorize test limits or exemptions.
+    const unverified = { candidates: tests, file, line: dynamic.get(file) };
+    return { tests: new Set(), shared: new Set(graph.keys()), unverified };
   }
   return { tests, shared: sharedSources(graph, tests) };
 }

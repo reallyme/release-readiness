@@ -104,6 +104,46 @@ test("test-only Rust modules follow Cargo targets, guarded edges and their helpe
   assert.match(scan(guarded, cargo, [["src/orphan_tests.rs", child]]).join(), /orphan_tests\.rs.*handwritten JSON/u);
 });
 
+test("unresolved Rust inclusions block candidate tests without declaring their production use proven", () => {
+  const dynamic = '#[macro_export]\nmacro_rules! load { ($name:literal) => {\n' +
+    '    include!(concat!(env!("OUT_DIR"), "/", $name));\n}; }';
+  function scan(root) {
+    const files = new Map([
+      ["contract.proto", "message Transfer {}"],
+      ["Cargo.toml", '[package]\nname = "sample"\nversion = "1.0.0"\n'],
+      ["src/lib.rs", root],
+      ["tests/route.rs", 'mod support; fn check() { json!({}); }'],
+      ["tests/support.rs", 'struct Transfer;\nfn sample() { serde_json::to_string(&1); }'],
+      ["src/runtime.rs", 'fn run() { serde_json::to_string(&1); }'],
+    ]);
+    const collector = createDiagnosticCollector();
+    const failures = [];
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: file => files.get(file),
+      fail: message => failures.push(message), collector });
+    const findings = collector.all();
+    assert.equal(failures.length, findings.length);
+    assert.ok(findings.every(d => d.severity === "error"));
+    assert.ok(findings.some(d => d.file === "src/runtime.rs" && d.rootCause === "handwritten-wire-codec"));
+    return findings;
+  }
+  const findings = scan(dynamic);
+  const uncertain = findings.filter(d => d.rootCause === "unverified-test-reachability");
+  assert.equal(uncertain.length, 2);
+  for (const item of uncertain) {
+    assert.equal(item.rule, "CONTRACT-003");
+    assert.equal(item.classification, "insufficient-verification-evidence");
+    assert.equal(item.authoritativeSource, "src/lib.rs");
+    assert.match(item.message, /"src\/lib\.rs":3/u);
+  }
+  assert.ok(findings.some(d => d.rule === "CONTRACT-001" && d.classification === "policy-violation"));
+  for (const literal of ['include!("../tests/route.rs");', '#[path="../tests/route.rs"] mod active;']) {
+    for (const source of [literal + dynamic, dynamic + literal]) {
+      assert.ok(scan(source).every(d => d.classification === "policy-violation"));
+    }
+  }
+  assert.deepEqual(scan('include!(concat!(env!("OUT_DIR"), "/model.rs"));').map(d => d.file), ["src/runtime.rs"]);
+});
+
 test("dedicated tests use language-specific visibility and runner markers without broad exemptions", () => {
   for (const [path, source] of [
     ["apps/web/e2e/login.spec.ts", 'test.describe("login", () => { const state = { open: true, public: false }; window.open(); JSON.stringify(state); });'],
