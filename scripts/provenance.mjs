@@ -4,9 +4,10 @@
 
 import { mappingShape } from "./contract-primitives.mjs";
 import { createHash } from "node:crypto";
-import { buildGeneratorPolicy, generatorPolicy, isSafeRepoPath, verifyIsolatedRegeneration } from "./isolated-regeneration.mjs";
+import { isSafeRepoPath, verifyIsolatedRegeneration } from "./isolated-regeneration.mjs";
 
-export { buildGeneratorPolicy, generatorPolicy, isSafeRepoPath, sha256String as sha256Hex, verifyIsolatedRegeneration };
+export { buildGeneratorPolicy } from "./isolated-regeneration.mjs";
+export { verifyIsolatedRegeneration };
 import { tokenize, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
 import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
 

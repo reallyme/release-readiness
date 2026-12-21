@@ -200,103 +200,6 @@ function libraryRoots({ trackedFiles, cargo }) {
   return roots;
 }
 
-/** @param {Tokens} tokens @param {number} index */
-function modulePathAttributes(tokens, index) {
-  let cursor = index - 1;
-  if (tokens[cursor]?.value === ")") {
-    while (cursor >= 0 && tokens[cursor]?.value !== "(") cursor--;
-    cursor--;
-  }
-  if (tokens[cursor]?.value === "pub") cursor--;
-  const paths = [];
-  while (cursor >= 0 && tokens[cursor]?.value === "]") {
-    const end = cursor;
-    while (cursor >= 0 && tokens[cursor]?.value !== "[") cursor--;
-    if (tokens[cursor - 1]?.value !== "#") break;
-    const attr = tokens.slice(cursor + 1, end);
-    for (const [i, part] of attr.entries()) {
-      const literal = attr[i + 2]?.literal;
-      if (part.value === "path" && attr[i + 1]?.value === "=" && literal) paths.push(literal);
-    }
-    cursor -= 2;
-  }
-  return paths;
-}
-
-/** @param {Map<string, Set<string>>} references @param {string} target @param {string} site */
-function recordReference(references, target, site) {
-  if (!references.has(target)) references.set(target, new Set());
-  references.get(target)?.add(site);
-}
-
-/** @param {string} file @param {Tokens} tokens @param {ReadonlySet<string>} trackedFiles @param {Map<string, Set<string>>} references @param {boolean} isRoot */
-function scanModuleReferences(file, tokens, trackedFiles, references, isRoot) {
-  const dir = posix.dirname(file);
-  const base = isRoot || /(?:^|\/)(?:main|lib|mod)\.rs$/u.test(file) ? dir : file.slice(0, -3);
-  const outer = { base, dir };
-  const scopes = [outer];
-  let child;
-  for (const [i, token] of tokens.entries()) {
-    const scope = scopes.at(-1) ?? outer;
-    if (token.value === "{") {
-      scopes.push(child ?? scope);
-      child = undefined;
-    }
-    if (token.value === "}") scopes.pop();
-    if (token.value === "include" && tokens[i + 1]?.value === "!") {
-      const target = tokens[i + 3]?.literal;
-      if (!target) {
-        // Dynamic include! outside OUT_DIR could pull any file into another crate.
-        if (tokens[i + 9]?.literal !== "OUT_DIR") return false;
-      } else {
-        const resolved = posix.join(dir, target);
-        if (trackedFiles.has(resolved)) recordReference(references, resolved, `${file}:${token.line}:include`);
-      }
-    }
-    if (token.value !== "mod") continue;
-    const name = tokens[i + 1]?.value;
-    const delimiter = tokens[i + 2]?.value;
-    if (!name || (delimiter !== ";" && delimiter !== "{")) continue;
-    const paths = modulePathAttributes(tokens, i);
-    if (delimiter === "{") {
-      const location = paths[0] ? posix.join(scope.dir, paths[0]) : posix.join(scope.base, name);
-      child = { base: location, dir: location };
-      continue;
-    }
-    const site = `${file}:${token.line}:mod:${name}`;
-    const candidates = paths.length
-      ? paths.map(p => posix.join(scope.dir, p))
-      : [posix.join(scope.base, name + ".rs"), posix.join(scope.base, name, "mod.rs")];
-    for (const candidate of candidates) {
-      if (trackedFiles.has(candidate)) recordReference(references, candidate, site);
-    }
-  }
-  return true;
-}
-
-// Collect every module and include! reference across the repository so a
-// file included by two crates or twice in one crate never inherits privacy.
-/** @param {Sources} sources @param {ReadonlyMap<string, string | null>} roots */
-function repositoryReferences({ trackedFiles, readText }, roots) {
-  /** @type {Map<string, Set<string>>} */
-  const references = new Map();
-  let complete = true;
-  for (const path of trackedFiles) {
-    if (!path.endsWith(".rs")) continue;
-    const text = readText(path);
-    if (!/\b(?:mod|include)\b/u.test(text)) continue;
-    if (Buffer.byteLength(text) > MAX_SOURCE_BYTES) {
-      complete = false;
-      continue;
-    }
-    let valid = true;
-    const tokens = tokenize(text, "rs", () => { valid = false; });
-    const isRoot = roots.has(path) || /(?:^|\/)(?:src\/(?:main|bin\/[^/]+(?:\/main)?)|tests\/[^/]+(?:\/main)?|build)\.rs$/u.test(path);
-    if (!valid || !scanModuleReferences(path, tokens, trackedFiles, references, isRoot)) complete = false;
-  }
-  return { references, complete };
-}
-
 /** @param {string} root @param {ReadonlyArray<string>} prefixes @param {Sources} sources */
 function crateSourceFiles(root, prefixes, { trackedFiles, readText }) {
   const prefix = posix.dirname(root) === "." ? "" : posix.dirname(root) + "/";
@@ -310,26 +213,14 @@ function crateSourceFiles(root, prefixes, { trackedFiles, readText }) {
   return files;
 }
 
-/** @param {string} path @param {ReadonlyMap<string, string>} files @param {ReadonlyMap<string, Set<string>>} references @param {boolean} complete */
-function uniquelyOwnedByCrate(path, files, references, complete) {
-  if (!complete) return false;
-  const refs = references.get(path);
-  if (!refs || refs.size === 0) return true;
-  if (refs.size > 1) return false;
-  const [site] = refs;
-  const owner = site?.split(":")[0] ?? "";
-  return files.has(owner);
-}
-
-/** @param {Sources} sources @param {ReadonlySet<string>} authored */
-export function rustVisibility(sources, authored) {
+/** @param {Sources} sources @param {ReadonlySet<string>} authored @param {ReadonlySet<string>} shared */
+export function rustVisibility(sources, authored, shared) {
   /** @type {Sites} */
   const internal = new Map();
   /** @type {Set<string>} */
   const unknown = new Set();
   const roots = libraryRoots(sources);
   const prefixes = [...roots.keys()].map(root => posix.dirname(root) === "." ? "" : posix.dirname(root) + "/");
-  const { references, complete } = repositoryReferences(sources, roots);
   for (const [root, edition] of roots) {
     const files = crateSourceFiles(root, prefixes, sources);
     if (!/\bmod\b/u.test(sources.readText(root)) ||
@@ -337,7 +228,7 @@ export function rustVisibility(sources, authored) {
     const sites = edition ? inspectCrate(root, files, edition) : null;
     for (const [path, source] of files) {
       if (!authored.has(path)) continue;
-      if (!sites || !uniquelyOwnedByCrate(path, files, references, complete)) {
+      if (!sites || shared.has(path)) {
         internal.delete(path);
         unknown.add(path);
         continue;

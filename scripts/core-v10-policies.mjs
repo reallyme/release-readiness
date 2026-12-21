@@ -16,7 +16,7 @@ import { dependencyJson } from "./dependency-selection.mjs";
 import { resolveNpmReexports } from "./npm-declarations.mjs";
 import { verifyPublishedPackagePolicy } from "./package-verification.mjs";
 import { verifyPanicSafetyPolicy } from "./panic-safety.mjs";
-import { assertProtobufSources, discoverBufGenerated, generatorPolicy } from "./protobuf-source.mjs";
+import { assertProtobufSources, generatorPolicy } from "./protobuf-source.mjs";
 import { recheckProvenance, regeneratedPaths, verifyProvenanceManifest } from "./provenance.mjs";
 import { verifyResourceGuaranteesPolicy } from "./resource-guarantees.mjs";
 import { verifySelfCompliance } from "./self-compliance.mjs";
@@ -78,13 +78,9 @@ export function createV10Policies({
     return generationEvidence;
   };
   const generatedInventory = () => {
-    const tracked = loadTrackedFiles();
-    if (sourceEvidence() === null) {
-      if (tracked.has("gen/provenance.json")) return { generatedFiles: new Set() };
-      return { generatedFiles: discoverBufGenerated({ trackedFiles: tracked, readText }).generated };
-    }
+    if (sourceEvidence() === null) return { generatedFiles: new Set() };
     const current = recheckProvenance(generationEvidence, {
-      trackedFiles: tracked, readText, readBytes, collector: diagnosticCollector,
+      trackedFiles: loadTrackedFiles(), readText, readBytes, collector: diagnosticCollector,
     });
     failOnDiagnostics("generated provenance check failed", current.diagnostics);
     const paths = regeneratedPaths(generationEvidence, current);

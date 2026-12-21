@@ -655,7 +655,7 @@ test("multi-inclusion, binary sharing, and cross-crate module paths fail closed 
   // Same file included twice inside one crate: one private mod, one public mod.
   const dual = run([
     ["Cargo.toml", '[package]\nname="dual"\nversion="1.0.0"\nedition="2024"\n'],
-    ["src/lib.rs", 'mod priv_a { #[path = "shared.rs"] mod shared; }\npub mod pub_b { #[path = "shared.rs"] pub mod shared; }\n'],
+    ["src/lib.rs", 'mod shared; #[path = "shared.rs"] pub mod published;'],
     ["src/shared.rs", "pub struct Internal { pub count: u8 }\n"],
   ]);
   assert.ok(dual.some(msg => msg.includes("src/shared.rs") && msg.includes("insufficient compiler evidence")), dual.join("\n"));
@@ -678,6 +678,29 @@ test("multi-inclusion, binary sharing, and cross-crate module paths fail closed 
     ["src/inner.rs", "pub struct State { pub value: u8 }\n"],
   ]);
   assert.ok(binLib.some(msg => msg.includes("src/inner.rs") && msg.includes("insufficient compiler evidence")), binLib.join("\n"));
+
+  const testAlias = run([
+    ["Cargo.toml", '[package]\nname="app"\nversion="1.0.0"\n[[test]]\nname="integration"\npath="src/lib.rs"'],
+    ["src/lib.rs", "pub mod request;"],
+    ["src/request.rs", "pub struct Transfer {}"],
+  ]);
+  assert.ok(testAlias.some(msg => msg.includes("src/request.rs") && msg.includes("contract type")), testAlias.join("\n"));
+
+  const helper = ["src/shared.rs", "pub fn size() -> usize { 5 }"];
+  const shared = [
+    [["src/lib.rs", 'mod a { include!("shared.rs"); } pub mod b { include!("shared.rs"); }']],
+    [["src/lib.rs", "mod shared;"], ["other/src/lib.rs", 'include!("../../src/shared.rs");']],
+    [["src/lib.rs", "mod shared;"], ["src/entry.rs", "pub mod shared; fn main() {}"],
+      ["Cargo.toml", '[package]\nname="app"\nversion="1.0.0"\n[[bin]]\nname="app"\npath="src/entry.rs"']],
+    [["src/lib.rs", "mod inner;"], ["src/inner/mod.rs", "pub mod shared;"],
+      ["other/src/lib.rs", '#[path = "../../src/inner/mod.rs"] pub mod inner;']],
+  ];
+  for (const [i, entries] of shared.entries()) {
+    const target = i === 3 ? "src/inner/shared.rs" : helper[0];
+    const messages = run([...entries, [target, helper[1]]]);
+    assert.ok(messages.some(message => message.includes(target) && message.includes("insufficient compiler evidence")),
+      JSON.stringify(entries));
+  }
 
   // Root lib.rs must not swallow or overwrite a nested crate's internal modules.
   const nested = run([

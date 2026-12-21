@@ -12,17 +12,17 @@ import {
   reject,
   MAX_SOURCE_BYTES,
   tokenize,
-  hasGeneratorHeader,
-  hasSchemaOrigin,
   hasNativeChecks,
+  hasGeneratorHeader,
+  sourceRule,
   MAX_DEPTH,
   addSchema,
 } from "./protobuf-lex.mjs";
-import {
-  generatorPolicy, isSafeRepoPath, regeneratedPaths, recheckProvenance, sha256Hex, verifyProvenanceManifest,
-} from "./provenance.mjs";
+import { regeneratedPaths, recheckProvenance, verifyProvenanceManifest } from "./provenance.mjs";
 import { coseInventory, coseProjections, coseRustBindings } from "./protobuf-cose.mjs";
-export { coseInventory, generatorPolicy, projectionInventory };
+export { coseInventory, projectionInventory };
+import { generatorPolicy } from "./isolated-regeneration.mjs";
+export { generatorPolicy };
 import { coseSdkBindings } from "./protobuf-cose-sdk.mjs";
 import { joseSdkBindings } from "./protobuf-jose-sdk.mjs";
 import {
@@ -43,12 +43,11 @@ import {
   writerPath,
 } from "./protobuf-typescript.mjs";
 import { checkSource } from "./protobuf-declarations.mjs";
-import { rustTestTargets, swiftTestExecutables } from "./rust-targets.mjs";
+import { rustSourceGraph, swiftTestExecutables } from "./rust-targets.mjs";
 import { cargoManifestReader } from "./cargo-manifests.mjs";
 import { dedicatedTest, vendoredPolicyCore, pythonScopes, verificationTool, packagePrivateExports, standaloneVerificationExamples } from "./protobuf-package-surface.mjs";
 
 const SOURCE = /\.(?:rs|[cm]?[jt]sx?|swift|kt|java|cs|go|py)$/iu;
-const GENERATED_DIRECTORY = /(?:^|\/)(?:gen|generated)(?:[._-][\w.-]+)?\//iu;
 
 /** @param {ReadonlySet<string>} trackedFiles @param {(path: string) => string} readText */
 function bufOutputDirectories(trackedFiles, readText) {
@@ -65,65 +64,29 @@ function bufOutputDirectories(trackedFiles, readText) {
   return outputs;
 }
 
-// Discover generated outputs produced by Buf (configured buf.gen.yaml output
-// directories with generator headers, identical packaged copies under a
-// gen/generated folder, and verified COSE/JOSE projection inventories).
-/** @param {Readonly<{trackedFiles: ReadonlySet<string>, readText: (path: string) => string}>} input */
-export function discoverBufGenerated({ trackedFiles, readText }) {
-  const outputs = bufOutputDirectories(trackedFiles, readText);
-  /** @type {Set<string>} */
-  const generated = new Set();
-  /** @type {Set<string>} */
-  const direct = new Set();
-  /** @type {Set<string>} */
-  const fingerprints = new Set();
-  /** @type {Map<string, string>} */
-  const copies = new Map();
+// A marker in a declared Buf output is a reason to request evidence.
+// Never feed a candidate into binding, capability or size authorization.
+function pendingOutputs(trackedFiles, readText, generated) {
+  const roots = [...bufOutputDirectories(trackedFiles, readText)];
+  const pending = new Set();
   for (const path of trackedFiles) {
-    if (!SOURCE.test(path)) continue;
-    const isDirect = [...outputs].some(out => path.startsWith(out + "/"));
-    if (!isDirect && !GENERATED_DIRECTORY.test(path)) continue;
-    const source = readText(path);
-    if (!hasGeneratorHeader(source)) continue;
-    const fingerprint = posix.extname(path) + ":" + sha256Hex(source);
-    if (isDirect) {
-      direct.add(path);
-      generated.add(path);
-      fingerprints.add(fingerprint);
-    } else {
-      copies.set(path, fingerprint);
-    }
+    if (!SOURCE.test(path) || generated.has(path)) continue;
+    if (roots.some(root => path.startsWith(root + "/")) && hasGeneratorHeader(readText(path))) pending.add(path);
   }
-  for (const [path, fingerprint] of copies) {
-    if (fingerprints.has(fingerprint)) generated.add(path);
-  }
-  for (const path of verifiedProjections(trackedFiles, readText, () => {})) generated.add(path);
-  for (const path of coseProjections(trackedFiles, readText, () => {})) generated.add(path);
-  return { generated, direct };
+  return pending;
 }
 
-/** @param {ReadonlySet<string>} trackedFiles @param {(path: string) => string} readText @param {string} manifestPath */
-function declaredManifestArtifacts(trackedFiles, readText, manifestPath) {
-  if (!trackedFiles.has(manifestPath)) return [];
-  try {
-    /** @type {unknown} */
-    const parsed = JSON.parse(readText(manifestPath));
-    if (!parsed || typeof parsed !== "object" || !Array.isArray(/** @type {{artifacts?: unknown}} */ (parsed).artifacts)) return [];
-    const paths = [];
-    for (const entry of /** @type {{artifacts: unknown[]}} */ (parsed).artifacts) {
-      const path = entry && typeof entry === "object" ? /** @type {{path?: unknown}} */ (entry).path : undefined;
-      if (isSafeRepoPath(path) && trackedFiles.has(path)) paths.push(path);
-    }
-    return [...new Set(paths)].sort();
-  } catch {
-    return [];
-  }
-}
-
-/** @param {string[]} affected */
-function formatMissingProvenance(affected) {
-  const preview = affected.slice(0, 10).join(", ") + (affected.length > 10 ? ` (+${affected.length - 10} more)` : "");
-  return `independent clean regeneration is required for ${affected.length} declared generated file(s): ${preview}`;
+function reportPrerequisite(paths, manifest, collector, fail, detail) {
+  const affected = [...paths].sort();
+  const preview = affected.slice(0, 10).map(path => JSON.stringify(path)).join(", ");
+  const more = affected.length > 10 ? " (+" + (affected.length - 10) + " more)" : "";
+  const message = "independent clean regeneration is required for " + affected.length +
+    " candidate output(s) including " + preview + more + (detail ? ". " + detail : "");
+  collector?.add({
+    rule: "PROVENANCE-005", file: manifest, line: 1, authoritativeSource: manifest,
+    relatedFindings: affected.length, classification: "insufficient-verification-evidence", message,
+  });
+  reject(fail, manifest, 1, message);
 }
 
 function indexContractSource(path, source, contract, fail, collector) {
@@ -140,16 +103,13 @@ function indexContractSource(path, source, contract, fail, collector) {
   }
 }
 
-function indexSources({ trackedFiles, readText, schemas, contract, generated, authored, fail, collector }) {
+function indexSources({ trackedFiles, readText, contract, generated, authored, fail, collector }) {
   for (const path of trackedFiles) {
     if (!SOURCE.test(path)) continue;
-    if (contract.unverifiedArtifacts?.has(path)) continue;
     const source = readText(path);
     if (generated.has(path)) {
       if (source.includes("\uFFFD") || source.includes("\0")) reject(fail, path, 1, "invalid generated source", collector);
-      const canIndex = contract.strictProvenance || contract.projections?.has(path) ||
-        contract.coseOutputs?.has(path) || (contract.bufDirect?.has(path) && hasSchemaOrigin(source, schemas));
-      if (canIndex) indexContractSource(path, source, contract, fail, collector);
+      indexContractSource(path, source, contract, fail, collector);
     } else if (!vendoredPolicyCore(path, source) &&
         !contract.examplePrograms.has(path) && !contract.rustTests.has(path) &&
         !dedicatedTest(path, source, contract.swiftTests.has(path))) {
@@ -158,12 +118,22 @@ function indexSources({ trackedFiles, readText, schemas, contract, generated, au
   }
 }
 
+function reportGenerationIssues(provenance, contract, provenanceManifestPath, collector, fail) {
+  for (const issue of provenance.diagnostics) {
+    if (issue.rule === "PROVENANCE-005" && provenance.manifest?.artifacts?.length) {
+      contract.generationFailure ??= issue.message;
+      continue;
+    }
+    collector?.add(issue);
+    reject(fail, issue.file ?? provenanceManifestPath, 1, issue.message);
+  }
+}
+
 function verifySourceEvidence({ root, trackedFiles, readText, readBytes, contract, generated,
   provenanceEvidence, provenanceManifestPath, architectureContractPath, fail, collector }) {
-  contract.strictProvenance = provenanceEvidence !== null || trackedFiles.has(provenanceManifestPath);
-  contract.unverifiedArtifacts = new Set();
-  if (contract.strictProvenance) {
-    const inputs = { manifestPath: provenanceManifestPath, trackedFiles, readText, readBytes, collector };
+  let inventory = [];
+  if (provenanceEvidence !== null || trackedFiles.has(provenanceManifestPath)) {
+    const inputs = { manifestPath: provenanceManifestPath, trackedFiles, readText, readBytes };
     // Report-mode callers collect all failures. Regeneration errors must
     // reach their JSON and SARIF reports even if no receipt can be issued.
     const policy = root && !provenanceEvidence ? generatorPolicy(root) : null;
@@ -174,33 +144,25 @@ function verifySourceEvidence({ root, trackedFiles, readText, readBytes, contrac
       if (result.diagnostics.length) provenance = result;
     }
     provenance ??= recheckProvenance(provenanceEvidence, inputs);
-    for (const issue of provenance.diagnostics) {
-      reject(fail, issue.file ?? provenanceManifestPath, 1, issue.message);
-    }
+    reportGenerationIssues(provenance, contract, provenanceManifestPath, collector, fail);
     for (const artifact of regeneratedPaths(provenanceEvidence, provenance)) generated.add(artifact);
     if (generated.size) {
       contract.mappings = provenance.manifest.nativePrimitiveMappings;
       contract.buffaVersion = provenance.manifest.generators.find(gen => gen.id === "protoc-gen-reallyme-buffa")?.version;
-    } else {
-      const affected = declaredManifestArtifacts(trackedFiles, readText, provenanceManifestPath);
-      for (const artifact of affected) contract.unverifiedArtifacts.add(artifact);
-      if (affected.length) {
-        const message = formatMissingProvenance(affected);
-        collector?.add({
-          rule: "PROVENANCE-005", file: provenanceManifestPath, line: 1,
-          authoritativeSource: provenanceManifestPath, relatedFindings: affected.length,
-          classification: "insufficient-verification-evidence", message,
-        });
-        reject(fail, provenanceManifestPath, 1, message);
-      } else if (!provenance.diagnostics.length) {
+    }
+    if (!generated.size) {
+      inventory = provenance.manifest?.artifacts ?? [];
+      if (!inventory.length && !provenance.diagnostics.length) {
         reject(fail, provenanceManifestPath, 1, "independent clean regeneration is required", collector, "PROVENANCE-005");
       }
     }
-  } else {
-    const discovered = discoverBufGenerated({ trackedFiles, readText });
-    contract.bufDirect = discovered.direct;
-    for (const path of discovered.generated) generated.add(path);
   }
+  const pending = pendingOutputs(trackedFiles, readText, generated);
+  for (const { path } of inventory) if (trackedFiles.has(path)) pending.add(path);
+  if (!pending.size && contract.generationFailure) {
+    reject(fail, provenanceManifestPath, 1, contract.generationFailure, collector, "PROVENANCE-005");
+  }
+  contract.pending = pending;
   contract.verifiedCapabilities = null;
   if (trackedFiles.has(architectureContractPath)) {
     try {
@@ -306,14 +268,8 @@ function positiveEnumDiscriminators(tokens, name) {
 function indexNativeProjections({ trackedFiles, readText, contract, generated, fail, collector }) {
   /** @param {string} message */
   const projectionError = message => reject(fail, coseInventory, 1, message, collector, "PROVENANCE-004");
-  contract.coseOutputs = new Set();
   for (const path of coseProjections(trackedFiles, readText, projectionError)) {
-    if (contract.strictProvenance && !generated.has(path)) {
-      projectionError("COSE projection inventory lacks verified regeneration for " + path);
-      continue;
-    }
-    generated.add(path);
-    contract.coseOutputs.add(path);
+    if (!generated.has(path)) projectionError("COSE projection inventory lacks verified regeneration for " + path);
   }
   const abiInventory = trackedFiles.has(coseInventory) ? coseInventory : "gen/projections/jose.json";
   /** @param {string} reason */
@@ -372,7 +328,8 @@ export function assertProtobufSources({
   };
   const schemas = [...trackedFiles].filter((path) => path.endsWith(".proto"));
   if (schemas.length === 0) {
-    if (provenanceEvidence !== null || trackedFiles.has(provenanceManifestPath)) {
+    const pending = pendingOutputs(trackedFiles, readText, new Set());
+    if (provenanceEvidence !== null || trackedFiles.has(provenanceManifestPath) || pending.size) {
       const message = "generated provenance requires tracked protobuf schemas";
       collector?.add({ rule: "PROVENANCE-002", file: provenanceManifestPath, message });
       reject(fail, provenanceManifestPath, 1, message);
@@ -385,6 +342,7 @@ export function assertProtobufSources({
     provenanceEvidence, provenanceManifestPath, architectureContractPath, fail, collector });
   analyzeProtobufBindings({ trackedFiles, readText, readPackageModule, fail, collector },
     generated, contract);
+  if (contract.pending.size) reportPrerequisite(contract.pending, provenanceManifestPath, collector, fail, contract.generationFailure);
 }
 
 function validSource(source, rejectAt) {
@@ -396,20 +354,16 @@ function validSource(source, rejectAt) {
 // Analyze the bound declarations separately from the proof of origin. The
 // public source gate above always obtains its inventory from a fresh receipt.
 export function analyzeProtobufBindings({ trackedFiles, readText, readPackageModule, fail, collector },
-  generated, {
-    verifiedCapabilities = null, mappings, buffaVersion, strictProvenance = true, bufDirect, unverifiedArtifacts,
-  } = {}) {
+  generated, { verifiedCapabilities = null, mappings, buffaVersion, pending = new Set() } = {}) {
   const schemas = [...trackedFiles].filter(path => path.endsWith(".proto"));
-  const contract = {
-    verifiedCapabilities, strictProvenance, bufDirect, unverifiedArtifacts,
-    joseSdkCodes: new Set(), names: new Set(), operations: new Set(), shapes: new Set(), fieldsByName: new Set(), native: new Map(),
-  };
+  const contract = { verifiedCapabilities, joseSdkCodes: new Set(), names: new Set(), operations: new Set(), shapes: new Set(), fieldsByName: new Set(), native: new Map() };
   if (trackedFiles.has("fuzz/Cargo.toml")) contract.fuzzManifest = readText("fuzz/Cargo.toml");
   contract.nextApplications = nextApplications(trackedFiles, readText);
   const cargo = cargoManifestReader(trackedFiles, readText);
   verifyPrimitives({ trackedFiles, readText, fail, collector }, contract, mappings, schemas, generated, cargo);
-  contract.rustTests = rustTestTargets({ trackedFiles, readText, cargo },
+  const graph = rustSourceGraph({ trackedFiles, readText, cargo },
     (path, reason) => reject(fail, path, 1, reason, collector, "EVIDENCE-004"));
+  contract.rustTests = graph.tests;
   contract.swiftTests = swiftTestExecutables({ trackedFiles, readText, cargo }, contract.rustTests);
   contract.examplePrograms = standaloneVerificationExamples(trackedFiles, readText, cargo);
   contract.packagePrivate = packagePrivateExports({ trackedFiles, readText, readPackageModule });
@@ -430,16 +384,12 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
     message => reject(fail, projectionInventory, 1, message, collector, "PROVENANCE-004"));
   contract.projections = new Set();
   for (const path of inventory) {
-    if (contract.strictProvenance && !generated.has(path)) {
-      reject(fail, projectionInventory, 1, "JOSE projection inventory lacks verified regeneration for " + path,
-        collector, "PROVENANCE-005");
-      continue;
-    }
-    generated.add(path);
-    contract.projections.add(path);
+    if (generated.has(path)) contract.projections.add(path);
+    else reject(fail, projectionInventory, 1, "JOSE projection inventory lacks verified regeneration for " + path,
+      collector, "PROVENANCE-005");
   }
   indexNativeProjections({ trackedFiles, readText, contract, generated, fail, collector });
-  indexSources({ trackedFiles, readText, schemas, contract, generated, authored, fail, collector });
+  indexSources({ trackedFiles, readText, contract, generated, authored, fail, collector });
   // Index inclusions before checking declarations so file iteration order
   // cannot change the result. Never accept a match in an unrelated crate.
   for (const path of authored) {
@@ -462,7 +412,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
     lex: (text) => tokenize(text, "ts", () => {}),
   });
   contract.scriptHelpers = privateScriptHelpers({ trackedFiles, generated, readText, isVerificationSource });
-  contract.visibility = rustVisibility({ trackedFiles, readText, cargo }, authored);
+  contract.visibility = rustVisibility({ trackedFiles, readText, cargo }, authored, graph.shared);
   for (const path of schemas) {
     const source = readText(path);
     const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);
@@ -486,7 +436,14 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
         lex: (text) => tokenize(text, "ts", rejectAt),
       });
     }
-    checkSource(path, tokens, language, contract, rejectAt, (specifier) => {
+    // Keep structural validation and duplicate ownership checks independent.
+    // A pending artifact never establishes the origin of any declaration.
+    const report = pending.has(path) ? (line, reason) => {
+      if (sourceRule(reason) === "CONTRACT-003" || reason === "handwritten public API" ||
+          reason === "insufficient compiler evidence to exclude a handwritten public API") return;
+      rejectAt(line, reason);
+    } : rejectAt;
+    checkSource(path, tokens, language, contract, report, (specifier) => {
       if (!specifier?.startsWith(".")) return false;
       const target = posix.join(posix.dirname(path), specifier);
       return generated.has(target) || generated.has(target.replace(/\.js$/u, ".ts"));

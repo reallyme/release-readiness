@@ -168,7 +168,7 @@ function targets(graph, { cargo, trackedFiles }) {
       for (const item of entries) addTarget(graph, roots, trackedFiles, dir, key, item);
     }
     const build = manifest.package.build;
-    if (typeof build === "string") connect(graph, posix.join(dir, build), "", false);
+    if (typeof build === "string") addTarget(graph, roots, trackedFiles, dir, "build", { path: build });
     if (manifest.package.autotests === false) continue;
     const prefix = posix.join(dir, "tests") + "/";
     for (const path of trackedFiles) {
@@ -184,14 +184,24 @@ function targets(graph, { cargo, trackedFiles }) {
 // in another test-only file. Unattached files and cycles default to governed.
 /** @param {Sources} sources @param {(path: string, reason: string) => void} reject */
 export function rustTestTargets(sources, reject) {
+  return rustSourceGraph(sources, reject).tests;
+}
+
+/** @param {Sources} sources @param {(path: string, reason: string) => void} reject */
+export function rustSourceGraph(sources, reject) {
   /** @type {Graph} */
   const graph = new Map();
   for (const path of sources.trackedFiles) if (path.endsWith(".rs")) graph.set(path, []);
-  if (!graph.size) return new Set();
+  if (!graph.size) return { tests: new Set(), shared: new Set() };
   const roots = targets(graph, sources);
   const dynamic = new Set();
   for (const path of graph.keys()) {
-    if (/(?:^|\/)(?:src\/(?:lib|main|bin\/[^/]+(?:\/main)?)|build)\.rs$/u.test(path)) connect(graph, path, "", false);
+    if (/(?:^|\/)(?:src\/(?:lib|main|bin\/[^/]+(?:\/main)?)|build|(?:examples|benches)\/[^/]+(?:\/main)?)\.rs$/u.test(path)) {
+      // An explicit [[test]] may reuse the default library or binary root.
+      // It cannot remove the production target or protect its descendants.
+      if (!graph.get(path)?.some(edge => !edge.parent && !edge.test)) connect(graph, path, "", false);
+      roots.add(path);
+    }
     const text = sources.readText(path);
     if (!/\b(?:mod|include)\b/u.test(text)) continue;
     if (Buffer.byteLength(text) > MAX_SOURCE_BYTES) {
@@ -204,8 +214,32 @@ export function rustTestTargets(sources, reject) {
   const tests = resolveTests(graph);
   // Only production inclusions can turn a test helper into a runtime
   // dependency. A test harness may itself load files from its build output.
-  for (const file of dynamic) if (!tests.has(file)) return new Set();
-  return tests;
+  for (const file of dynamic) {
+    if (!tests.has(file)) return { tests: new Set(), shared: new Set(graph.keys()) };
+  }
+  return { tests, shared: sharedSources(graph, tests) };
+}
+
+// A byte offset identifies one source location, not one instantiated item.
+// Every use, even a second invocation on the same line, can change visibility.
+// Children inherit every route to their parent, including cross-crate paths.
+/** @param {Graph} graph @param {ReadonlySet<string>} tests */
+function sharedSources(graph, tests) {
+  /** @type {Map<string,string[]>} */
+  const children = new Map();
+  const shared = new Set();
+  for (const [file, parents] of graph) {
+    const live = parents.filter(edge => !edge.test && !tests.has(edge.parent));
+    if (live.length > 1) shared.add(file);
+    for (const { parent } of live) {
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent)?.push(file);
+    }
+  }
+  for (const parent of shared) {
+    for (const child of children.get(parent) ?? []) shared.add(child);
+  }
+  return shared;
 }
 
 /** @param {Graph} graph */

@@ -131,6 +131,10 @@ test("the offline npm artifact loads in an independent consumer and runs the sou
   for (const [file, text] of files) writeFileSync(join(consumer, file), text);
   delete process.env.RELEASE_READINESS_GENERATOR_POLICY;
   reportJson = checkConsumerReport();
-  assert.deepEqual(new Set(reportJson.diagnostics.map(item => item.file)), new Set(["src/index.ts", "gen/provenance.json"]));
+  // Independent type ownership remains mandatory even if an unverified
+  // manifest names the exact file containing the duplicate.
+  assert.ok(reportJson.diagnostics.some(item => item.file === "bindings/message.ts" && item.rule === "CONTRACT-001"));
+  assert.ok(reportJson.diagnostics.some(item => item.file === "src/index.ts"));
+  assert.equal(reportJson.diagnostics.filter(item => item.rule === "PROVENANCE-005").length, 1);
   assert.ok(reportJson.diagnostics.some(item => item.rule === "PROVENANCE-005" && item.message.includes("bindings/message.ts")));
 });
