@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { scrubJavaScriptCommentsAndStrings } from "../scripts/core-scrub.mjs";
 
 test("TypeScript source policy accepts strict, typed, separately tested code", () => {
   const root = createTrackedFixture();
@@ -68,6 +69,10 @@ export const create = (input: unknown): Readonly<{ value: unknown }> => ({ value
 test("TypeScript source policy rejects unsafe and structurally weak production code", () => {
   const cases = [
     ["export const value: any = 1;\n", /forbidden TypeScript any/u],
+    ['const f = (x: string) => /"/.test(x); const value: any = 1;', /forbidden TypeScript any/u],
+    ['function f(x: string) { return /* pattern */ /"/.test(x); } const value: any = 1;', /forbidden TypeScript any/u],
+    ['if (Boolean(true)) /"/.test(""); const value: any = 1;', /forbidden TypeScript any/u],
+    ["// comment\u2028const value: any = 1;", /forbidden TypeScript any/u],
     ['export * from "./internal.js";\n', /wildcard import or export/u],
     ["test(\"embedded\", () => undefined);\n", /separate test file/u],
     ["export const value = candidate!;\n", /unsafe TypeScript assertion/u],
@@ -98,6 +103,36 @@ test("TypeScript source policy rejects unsafe and structurally weak production c
     assert.equal(result.status, 1);
     assert.match(result.stderr, expected);
   }
+});
+
+test("JavaScript expressions distinguish regular expressions from division across comments and control flow", () => {
+  for (const prefix of [
+    "x => ", "return /* note */ ", "throw ", "if (ready(x)) ", "while (ready()) ",
+    "for (;;) ", "else ", "x && ", "x / ", "x + ", "x ?? ", "case ", "yield* ",
+    "if (ready()) {} ", "for await (const value of stream) ", "send(...", "x || !",
+  ]) {
+    const source = prefix + '/["/🦀]any/iu.test(x); visible(); // note';
+    const result = scrubJavaScriptCommentsAndStrings(source);
+    assert.equal(result.length, source.length, prefix);
+    assert.equal(result.indexOf("visible"), source.indexOf("visible"), prefix);
+    assert.doesNotMatch(result, /any|note|🦀/u, prefix);
+    const literals = scrubJavaScriptCommentsAndStrings(source, { preserveStrings: true });
+    assert.match(literals, /any/u, prefix);
+    assert.doesNotMatch(literals, /note/u, prefix);
+  }
+  const jsx = "const view = <div><span></span>{data as any}</div>;";
+  assert.equal(scrubJavaScriptCommentsAndStrings(jsx), jsx);
+  for (const value of ["obj.return", "obj.if()", "fn(x)", "x++", "x--", "x!", "list[0]", "({})", "2", "π", "`text`"]) {
+    const source = value + " /* note */ / visible / divisor";
+    assert.ok(scrubJavaScriptCommentsAndStrings(source).endsWith("/ visible / divisor"), value);
+  }
+  for (const end of ["\n", "\r", "\r\n", "\u2028", "\u2029"]) {
+    const source = "// 🦀" + end + "visible()";
+    assert.equal(scrubJavaScriptCommentsAndStrings(source), " ".repeat(5) + end + "visible()");
+  }
+  const malformed = "/[".repeat(20_000) + "visible();\n";
+  const recovered = scrubJavaScriptCommentsAndStrings(malformed + 'return /"/.test(input);');
+  assert.equal(recovered, malformed + "return    .test(input);");
 });
 
 test("TypeScript source policy requires explicit strict compiler options and thin facades", () => {

@@ -12,22 +12,107 @@ export const escapeRegExpLiteral = (value) => value.replace(/[.*+?^${}()|[\]\\]/
  */
 
 const JS_REGEX_PREFIX_KEYWORDS = new Set([
-  "await", "case", "delete", "do", "else", "in", "instanceof", "new",
-  "of", "return", "throw", "typeof", "void", "yield",
+  "await", "case", "default", "delete", "in", "instanceof",
+  "new", "return", "throw", "typeof", "void", "yield",
 ]);
+const JS_CONTROL_HEADERS = new Set(["catch", "for", "if", "switch", "while", "with"]);
+const JS_STATEMENT_PREFIXES = new Set([";", "do", "else", "finally", "try"]);
+const JS_LINE_TERMINATOR = /[\n\r\u2028\u2029]/u;
 
 /** @param {string} source @param {number} start */
-function javascriptSlashStartsRegex(source, start) {
-  let cursor = start - 1;
-  while (cursor >= 0 && /\s/u.test(source.charAt(cursor))) cursor -= 1;
-  if (cursor < 0 || "=(:,[!&|?;{".includes(source.charAt(cursor))) return true;
-  if (!/[A-Za-z0-9_$]/u.test(source.charAt(cursor))) return false;
-  const wordEnd = cursor + 1;
-  while (cursor >= 0 && /[A-Za-z0-9_$]/u.test(source.charAt(cursor))) cursor -= 1;
-  let before = cursor;
-  while (before >= 0 && /\s/u.test(source.charAt(before))) before -= 1;
-  if (before >= 0 && source.charAt(before) === ".") return false;
-  return JS_REGEX_PREFIX_KEYWORDS.has(source.slice(cursor + 1, wordEnd));
+function javascriptLineEnd(source, start) {
+  let cursor = start;
+  while (cursor < source.length && !JS_LINE_TERMINATOR.test(source.charAt(cursor))) cursor += 1;
+  return cursor;
+}
+
+/** @typedef {"statement" | "expression" | "value" | "property" | "control"} JavaScriptGoal */
+
+/** @param {string} value @param {JavaScriptGoal} previous @param {string | undefined} header
+ * @returns {JavaScriptGoal} */
+function javascriptTokenGoal(value, previous, header) {
+  if (value === "." || value === "#") return "property";
+  if (previous === "property") return "value";
+  if (JS_CONTROL_HEADERS.has(value)) return "control";
+  if (JS_STATEMENT_PREFIXES.has(value)) return "statement";
+  if (value === "of" && header === "for") return "expression";
+  // Postfix updates and TypeScript non-null assertions still end a value.
+  if (value === "++" || value === "--" || value === "!") return previous === "value" ? "value" : "expression";
+  if (value === "..." || JS_REGEX_PREFIX_KEYWORDS.has(value)) return "expression";
+  return /^[=:\[,&|?+*/%~^<>-]$/u.test(value) ? "expression" : "value";
+}
+
+// Comments and whitespace leave the lexical goal unchanged. A control header
+// can be followed by a statement starting with a regex, while a call or a
+// parenthesized value can be followed by division. Track nesting iteratively.
+function javascriptScanner() {
+  // Consume the slash of a closing JSX tag with its opener. It must never
+  // start a pattern that masks the expressions between two closing tags.
+  const token = /[\p{ID_Continue}$\u200c\u200d]+|\+\+|--|\.\.\.|<\/(?=[\p{ID_Continue}$.:~-]*\s*>)|\s+|./uy;
+  /** @type {string[]} */
+  const parentheses = [];
+  /** @type {boolean[]} */
+  const blocks = [];
+  /** @type {number[]} */
+  const templateBraces = [];
+  /** @type {JavaScriptGoal} */
+  let goal = "statement";
+  let header = "";
+  let retryRegexAt = 0;
+
+  /** @param {string} value */
+  function advanceGoal(value) {
+    if (value === "(") {
+      parentheses.push(goal === "control" ? header : "");
+      goal = "expression";
+    } else if (value === ")") {
+      goal = parentheses.pop() ? "statement" : "value";
+    } else if (value === "{") {
+      const block = goal === "statement" || goal === "control";
+      blocks.push(block);
+      goal = block ? "statement" : "expression";
+    } else if (value === "}") {
+      goal = blocks.pop() ? "statement" : "value";
+    } else {
+      if (goal === "control" && header === "for" && value === "await") return;
+      goal = javascriptTokenGoal(value, goal, parentheses.at(-1));
+      if (goal === "control") header = value;
+    }
+  }
+
+  /** @param {string} source @param {number} start */
+  function advance(source, start) {
+    token.lastIndex = start;
+    const value = token.exec(source)?.[0];
+    if (!value) return start + 1;
+    if (!/^\s/u.test(value)) advanceGoal(value);
+    return token.lastIndex;
+  }
+
+  /** @param {string} source @param {number} start */
+  function literal(source, start) {
+    const template = advanceTemplate(source, start, templateBraces);
+    if (template) {
+      goal = template.opensExpr ? "expression" : "value";
+      return template.end;
+    }
+    const first = source.charAt(start);
+    const regex = first === "/" && start >= retryRegexAt && (goal === "expression" || goal === "statement");
+    if (!regex && first !== "'" && first !== '"') return start;
+    let end = quotedEnd(source, start);
+    if (end === start) {
+      // An unterminated pattern has already scanned the rest of this line.
+      // Keep those tokens visible without rescanning every nested slash.
+      retryRegexAt = javascriptLineEnd(source, start);
+      return start;
+    }
+    if (regex) {
+      while (/[dgimsuvy]/u.test(source.charAt(end))) end += 1;
+    }
+    goal = "value";
+    return end;
+  }
+  return { advance, literal };
 }
 
 /** @param {string} source @param {number} start @param {boolean} nested */
@@ -60,9 +145,9 @@ function quotedEnd(source, start) {
   let characterClass = false;
   for (let cursor = start + 1; cursor < source.length; cursor += 1) {
     const current = source.charAt(cursor);
-    if (delimiter === "/" && /[\n\r\u2028\u2029]/u.test(current)) return start;
+    if (delimiter === "/" && JS_LINE_TERMINATOR.test(current)) return start;
     if (current === "\\") {
-      if (delimiter === "/" && /[\n\r\u2028\u2029]/u.test(source.charAt(cursor + 1))) return start;
+      if (delimiter === "/" && JS_LINE_TERMINATOR.test(source.charAt(cursor + 1))) return start;
       cursor += 1;
       continue;
     }
@@ -95,17 +180,17 @@ function advanceTemplate(source, cursor, templateBraces) {
   const top = templateBraces.length - 1;
   if (top >= 0 && current === "{") {
     templateBraces[top] = (templateBraces[top] ?? 0) + 1;
-    return cursor;
+    return null;
   }
   if (top >= 0 && current === "}" && (templateBraces[top] ?? 0) > 0) {
     templateBraces[top] = (templateBraces[top] ?? 0) - 1;
-    return cursor;
+    return null;
   }
-  if (current !== "`" && !(top >= 0 && current === "}")) return cursor;
+  if (current !== "`" && !(top >= 0 && current === "}")) return null;
   if (current === "}") templateBraces.pop();
   const { end, opensExpr } = templateChunkEnd(source, cursor + 1);
   if (opensExpr) templateBraces.push(0);
-  return end;
+  return { end, opensExpr };
 }
 
 /** @param {string} source @param {number} start */
@@ -137,15 +222,13 @@ function literalEnd(source, start, syntax) {
   if (first === '"') return quotedEnd(source, start);
   if (syntax === "rust") return rustLiteralEnd(source, start);
   if (first === "'") return quotedEnd(source, start);
-  if (syntax === "javascript" && first === "/" && javascriptSlashStartsRegex(source, start)) {
-    return quotedEnd(source, start);
-  }
   return start;
 }
 
 /** @param {string} source @param {number} start @param {Syntax} syntax */
 function commentEnd(source, start, syntax) {
   if (source.startsWith("//", start)) {
+    if (syntax === "javascript") return javascriptLineEnd(source, start + 2);
     const lineEnd = source.indexOf("\n", start + 2);
     return lineEnd < 0 ? source.length : lineEnd;
   }
@@ -167,15 +250,13 @@ function scrub(source, syntax, options = {}) {
   let output = "";
   let retained = 0;
   let cursor = 0;
-  /** @type {number[]} */
-  const templateBraces = [];
+  const javascript = syntax === "javascript" ? javascriptScanner() : null;
   while (cursor < source.length) {
     const end = commentEnd(source, cursor, syntax);
     const comment = end > cursor;
-    const templateEnd = !comment && syntax === "javascript" ? advanceTemplate(source, cursor, templateBraces) : cursor;
-    const next = comment ? end : templateEnd > cursor ? templateEnd : literalEnd(source, cursor, syntax);
+    const next = comment ? end : javascript?.literal(source, cursor) ?? literalEnd(source, cursor, syntax);
     if (next === cursor) {
-      cursor += 1;
+      cursor = javascript?.advance(source, cursor) ?? cursor + 1;
       continue;
     }
     if (!(comment ? options.preserveComments : options.preserveStrings)) {
