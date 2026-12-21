@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import {
-  checkRecordShapes,
   tokenize,
   MAX_DEPTH,
   hasUnreboundTomllib,
@@ -12,6 +11,8 @@ import {
   nameKey,
   CONTRACT_SUFFIX,
 } from "./protobuf-lex.mjs";
+import { checkRecordShapes } from "./protobuf-ownership.mjs";
+export { addSchema } from "./protobuf-ownership.mjs";
 import { nextApplicationFile, nextStaticRoute, nextFrameworkExport } from "./protobuf-framework.mjs";
 import {
   kotlinJoseExceptions,
@@ -38,11 +39,11 @@ import {
 
 /** @typedef {import("./protobuf-lex.mjs").Token} Token
  * @typedef {readonly Token[]} Tokens
- * @typedef {(line: number, reason: string) => void} Reject
+ * @typedef {import("./protobuf-ownership.mjs").Report} Reject
  * @typedef {ReadonlySet<number>} Indices
  * @typedef {ReadonlyMap<string, Indices>} FileIndices
  * @typedef {Readonly<{
- *   names: ReadonlySet<string>, operations: ReadonlySet<string>, requests: ReadonlySet<string>, shapes: ReadonlySet<string>,
+ *   operations: ReadonlySet<string>, requests: ReadonlySet<string>,
  *   nextApplications: unknown, joseSdkCodes: ReadonlySet<string>, rustProjections: FileIndices,
  *   sdkBindings: FileIndices, verifiedCapabilities?: unknown, packagePrivate: ReadonlyMap<string, ReadonlySet<string>>,
  *   fuzzManifest?: string, schemaNative: ReadonlyMap<string, unknown>, native: unknown,
@@ -54,7 +55,7 @@ import {
  *   recordUnknownVisibility: (path: string, token: Token) => void,
  *   python: ReturnType<typeof import("./protobuf-package-surface.mjs").pythonScopes>,
  *   writerExport?: number, launcher: boolean, joseFixture: boolean
- * }>} Contract
+ * }> & import("./protobuf-ownership.mjs").Ownership} Contract
  * @typedef {Readonly<{path: string, tokens: Tokens, language: string, contract: Contract,
  *   rejectAt: Reject, generatedModule: (specifier?: string) => boolean}>} Source
  * @typedef {{scopes: string[], parens: number, restricted: boolean, override: boolean, pending?: string}} Scope
@@ -66,14 +67,19 @@ const FUNCTION_KEYWORDS = new Set(["fn", "func", "fun", "function"]);
 const IDENTIFIER = /^[A-Za-z_]\w*$/u;
 const PUBLIC_API = "handwritten public API";
 
-/** @param {ReadonlySet<string>} names @param {string} name @param {boolean} privateStruct @param {boolean} internalObject */
-function isContractType(names, name, privateStruct, internalObject) {
+/** @param {Source} source @param {Scope} state @param {number} i @param {string} name */
+function contractMatch({ contract: { names }, tokens, language }, state, i, name) {
   const key = nameKey(name);
-  if (names.has(key) || names.has(key.replace(/(?:dto|model|wire|record|data)$/u, ""))) return true;
+  if (names.has(key) || names.has(key.replace(/(?:dto|model|wire|record|data)$/u, ""))) return "schema";
+  if (!CONTRACT_SUFFIX.test(name)) return;
   // Private execution policies are allowed only after checking schema
   // identity. Field shapes and serialization remain independently checked.
-  if (privateStruct && name.endsWith("Policy")) return false;
-  return CONTRACT_SUFFIX.test(name) && !internalObject;
+  if (language === "rs" && tokens[i]?.value === "struct") {
+    if (state.pending === "privateStruct" && name.endsWith("Policy")) return;
+    if (name.endsWith("Service")) return "service";
+  }
+  if (language === "kt" && state.scopes.length === 0 && internalPolicyObject(tokens, i)) return;
+  return "suffix";
 }
 
 // Rust has no global JSON object. A string constant passed as data (for
@@ -142,6 +148,7 @@ function declarationEvidence(source) {
     : language === "rs" ? contract.rustProjections.get(path) : contract.sdkBindings.get(path);
   const capabilities = authorizeCapabilityTokens(path, tokens, language, contract.verifiedCapabilities);
   return {
+    conflicts: checkRecordShapes(tokens, contract, language, rejectAt),
     diagnostics: javascript ? pathDiagnostics(path, tokens) : undefined,
     javascript, nextFile, staticRoute: nextFile && nextStaticRoute(nextFile.file, tokens),
     swift: language === "swift" ? contract.references.swift(tokens) : undefined,
@@ -189,9 +196,13 @@ function advanceScope({ language, rejectAt }, state, { value, token, before }) {
 /** @param {Source} source @param {Scope} state @param {Site} site */
 function rustScope({ tokens, contract, path }, state, { value, i, after }) {
   if (value === "type" && state.scopes.at(-1) === "implementation" && tokens[i + 2]?.value === "=") return false;
+  // An abstract associated type names a slot, not another request model.
+  // The enclosing trait, concrete aliases, and exposed types remain governed.
+  if (value === "type" && state.scopes.at(-1) === "trait" && tokens[i + 2]?.value === ";") return false;
   if (value === "impl") state.pending = "implementation";
   if (!after || !IDENTIFIER.test(after) || !state.scopes.every(scope => scope === "mod")) return true;
   if (value === "mod") state.pending = "mod";
+  if (value === "trait") state.pending = "trait";
   if (value === "struct" && state.parens === 0 &&
       (contract.visibility.internal.get(path)?.has(i - 1) ||
        hasRestrictedRustVisibility(tokens, i, { allowQualifiers: false, allowOpenBrace: state.scopes.length > 0 }))) {
@@ -201,15 +212,15 @@ function rustScope({ tokens, contract, path }, state, { value, i, after }) {
 }
 
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
-function inspectType({ tokens, language, contract, rejectAt }, evidence, state, site) {
+function inspectType(source, evidence, state, site) {
+  const { tokens, language, rejectAt } = source;
   const { i, value, after, before, token } = site;
   if (site.authorized || !TYPE_KEYWORDS.has(value) || !after || before === "." || before === "import") return;
   const suffix = tokens[i + 2]?.value;
   if (value === "type" && evidence.javascript && suffix !== "=" && suffix !== "<") return;
-  const privatePolicy = language === "rs" && value === "struct" && state.pending === "privateStruct";
-  const internal = language === "kt" && state.scopes.length === 0 && internalPolicyObject(tokens, i);
-  if (isContractType(contract.names, after, privatePolicy, internal)) {
-    rejectAt(token.line, "duplicate or handwritten contract type");
+  const match = contractMatch(source, state, i, after);
+  if (match) {
+    rejectAt(token.line, "duplicate or handwritten contract type", match === "service" ? match : evidence.conflicts.get(i));
   }
   if (language === "kt" || language === "swift") state.pending = state.restricted ? "private" : "type";
 }
@@ -393,7 +404,6 @@ function inspectOperation(source, evidence, state, site) {
  */
 export function checkSource(path, tokens, language, contract, rejectAt, generatedModule) {
   const source = { path, tokens, language, contract, rejectAt, generatedModule };
-  checkRecordShapes(tokens, contract.shapes, rejectAt);
   const evidence = declarationEvidence(source);
   /** @type {Scope} */
   const state = { scopes: [], parens: 0, restricted: false, override: false };

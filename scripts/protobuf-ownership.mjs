@@ -1,0 +1,177 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { MAX_DEPTH, TYPE_KEYWORDS, nameKey } from "./protobuf-lex.mjs";
+
+/** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
+ * @typedef {Readonly<{path: string, line: number, kind: string, name: string, fields: Map<string,string>}>} Owner
+ * @typedef {Readonly<{names: Map<string, Owner[]>, shapes: Map<string, Owner[]>}>} Ownership
+ * @typedef {(line: number, reason: string, conflict?: readonly Owner[] | "service") => void} Report
+ */
+
+// Short names and field sets need not be unique across protobuf packages.
+// Preserve ambiguity instead of selecting the last schema visited.
+/** @param {Map<string, Owner[]>} index @param {string} key @param {Owner} owner */
+function remember(index, key, owner) {
+  const group = index.get(key);
+  if (group) group.push(owner);
+  else index.set(key, [owner]);
+}
+
+// Compare complete field sets across snake_case and camelCase. A single field
+// is too ambiguous to identify a renamed record (e.g. a private value guard).
+/** @param {Iterable<string>} fields */
+function shape(fields) {
+  return [...fields].sort().join(",");
+}
+
+/** @param {Tokens} tokens @param {number} start */
+function requestName(tokens, start) {
+  let cursor = start;
+  if (tokens[cursor]?.value === "stream" && tokens[cursor + 1]?.value !== ")") cursor++;
+  if (tokens[cursor]?.value === ".") cursor++;
+  while (tokens[cursor + 1]?.value === ".") cursor += 2;
+  return tokens[cursor + 1]?.value === ")" ? tokens[cursor]?.value : undefined;
+}
+
+/** @param {string} path @param {Tokens} tokens
+ * @param {Ownership & { operations: Set<string>, requests: Set<string>, fieldsByName: Set<string> }} schema
+ */
+export function addSchema(path, tokens, { names, operations, requests, shapes, fieldsByName }) {
+  /** @type {Array<Owner | null>} */
+  const bodies = [];
+  for (const [i, { value: kind }] of tokens.entries()) {
+    const name = nameKey(tokens[i + 1]?.value ?? "");
+    if (kind === "{") {
+      const header = tokens[i - 2];
+      if (header && ["message", "enum", "service"].includes(header.value)) {
+        const owner = { path, line: header.line, kind: header.value,
+          name: nameKey(tokens[i - 1]?.value ?? ""), fields: new Map() };
+        remember(names, owner.name, owner);
+        bodies.push(owner);
+      } else bodies.push(null);
+    } else if (kind === "}") {
+      const owner = bodies.pop();
+      if (owner?.kind === "message" && owner.fields.size > 1) remember(shapes, shape(owner.fields.keys()), owner);
+    } else if (kind === "=" && /^\d+$/u.test(name)) {
+      const owner = bodies.at(-1);
+      const field = tokens[i - 1]?.value;
+      if (owner && field && /^[A-Za-z_]\w*$/u.test(field)) {
+        owner.fields.set(nameKey(field), tokens[i - 2]?.value ?? "");
+        if (owner.kind === "message") fieldsByName.add(nameKey(field));
+      }
+    }
+    if (kind === "rpc" && tokens[i + 2]?.value === "(") {
+      operations.add(name);
+      const request = requestName(tokens, i + 3);
+      if (request) requests.add(name + ":" + request);
+    }
+  }
+}
+
+/** @param {Tokens} tokens @param {number} index */
+function startsRecordDeclaration(tokens, index) {
+  const previous = tokens[index - 1]?.value;
+  // A member called `type` cannot declare the next object literal.
+  return TYPE_KEYWORDS.has(tokens[index]?.value ?? "") && /^[A-Za-z_$][\w$]*$/u.test(tokens[index + 1]?.value ?? "") &&
+    previous !== "." && previous !== "import";
+}
+
+/** @typedef {{index: number, fields: Map<string,string>, variants: Set<string>}} SourceRecord */
+
+// A conflicting native representation is a reason to verify ownership,
+// never evidence that a similarly named contract may be handwritten.
+/** @param {SourceRecord} record @param {Tokens} tokens @param {Owner} owner */
+function conflictingName(record, tokens, owner) {
+  const kind = tokens[record.index]?.value;
+  // A oneof can be projected as a Rust enum without a named field record.
+  if (kind === "enum" && owner.kind === "message") return owner.fields.size > 0;
+  if (kind === "enum" && owner.kind === "enum" && record.variants.size) {
+    for (const field of owner.fields.keys()) {
+      const variant = field.startsWith(owner.name) ? field.slice(owner.name.length) : field;
+      if (record.variants.has(field) || record.variants.has(variant)) return false;
+    }
+    return owner.fields.size > 0;
+  }
+  if (kind !== "struct" || owner.kind !== "message" || owner.fields.size < 2) return false;
+  const tuple = tokens[record.index + 2]?.value === "(";
+  return (tuple || record.fields.size > 0) && record.fields.size !== owner.fields.size &&
+    ![...record.fields.keys()].some(field => owner.fields.has(field));
+}
+
+/** @param {Tokens} tokens @param {number} i */
+function fieldType(tokens, i) {
+  const value = tokens[i + 1]?.value ?? "";
+  if (value === "Vec" && tokens[i + 2]?.value === "<" && tokens[i + 3]?.value === "u8" &&
+      tokens[i + 4]?.value === ">") return "Vec<u8>";
+  return value;
+}
+
+// Preserve a blocking match even when the native types disagree. A
+// different representation can still encode the very same wire contract.
+const SCALARS = new Map([
+  ["String", "string"], ["Vec<u8>", "bytes"], ["bool", "bool"],
+  ["f32", "float"], ["f64", "double"],
+]);
+const PROTO_SCALARS = new Set(SCALARS.values());
+
+/** @param {SourceRecord} record @param {string} name @param {Owner} owner */
+function conflictingFields(record, name, owner) {
+  if (name === owner.name) return false;
+  for (const [field, type] of record.fields) {
+    const scalar = SCALARS.get(type);
+    const schema = owner.fields.get(field);
+    if (scalar && schema && PROTO_SCALARS.has(schema) && schema !== scalar) return true;
+  }
+  return false;
+}
+
+/** @param {SourceRecord} record @param {Tokens} tokens @param {Ownership} contract
+ * @param {string} language @param {Report} rejectAt @param {Map<number,Owner[]>} conflicts */
+function compareRecord(record, tokens, contract, language, rejectAt, conflicts) {
+  const name = nameKey(tokens[record.index + 1]?.value ?? "");
+  const named = contract.names.get(name);
+  const matches = contract.shapes.get(shape(record.fields.keys()));
+  if (matches) {
+    const different = language === "rs" && matches.every(owner => conflictingFields(record, name, owner));
+    rejectAt(tokens[record.index]?.line ?? 1, "duplicate contract field set", different ? matches : undefined);
+  } else if (language === "rs" && named?.every(owner => conflictingName(record, tokens, owner))) {
+    conflicts.set(record.index, named);
+  }
+}
+
+/** @param {Tokens} tokens @param {number} i */
+function fieldSeparator(tokens, i) {
+  return tokens[i]?.value === ":" && tokens[i - 1]?.value !== ":" && tokens[i + 1]?.value !== ":";
+}
+
+/** @param {Tokens} tokens @param {Ownership} contract @param {string} language @param {Report} rejectAt */
+export function checkRecordShapes(tokens, contract, language, rejectAt) {
+  /** @type {Map<number, Owner[]>} */
+  const conflicts = new Map();
+  /** @type {Array<SourceRecord | null>} */
+  const stack = [];
+  let declaration;
+  for (const [i, { value, line }] of tokens.entries()) {
+    if (startsRecordDeclaration(tokens, i)) declaration = i;
+    if (value === ";" || value === "}") declaration = undefined;
+    if (value === "{" || value === "(") {
+      if (stack.length >= MAX_DEPTH) {
+        rejectAt(line, "source nesting limit exceeded");
+        return conflicts;
+      }
+      stack.push(declaration === undefined ? null : { index: declaration, fields: new Map(), variants: new Set() });
+      declaration = undefined;
+    } else if (value === "}" || value === ")") {
+      const record = stack.pop();
+      if (record) compareRecord(record, tokens, contract, language, rejectAt, conflicts);
+    } else if (fieldSeparator(tokens, i)) {
+      const field = tokens[i - (tokens[i - 1]?.value === "?" ? 2 : 1)];
+      if (field) stack.at(-1)?.fields.set(nameKey(field.literal ?? field.value), fieldType(tokens, i));
+    } else if (language === "rs" && (tokens[i - 1]?.value === "{" || tokens[i - 1]?.value === ",")) {
+      if (/^[A-Za-z_]\w*$/u.test(value)) stack.at(-1)?.variants.add(nameKey(value));
+    }
+  }
+  return conflicts;
+}

@@ -227,7 +227,14 @@ test("missing Buf evidence groups potential artifacts but cannot authorize dupli
     assert.ok(!entries.some(entry => entry.file === path && ["CONTRACT-002", "CONTRACT-003"].includes(entry.rule)));
   }
   assert.ok(issues.some(m => m.includes("clean regeneration is required")));
-  assert.ok(entries.some(entry => entry.file === "pkg/bindings/two.ts" && entry.rule === "CONTRACT-001"));
+  const duplicate = entries.find(entry => entry.file === "pkg/bindings/two.ts" && entry.rule === "CONTRACT-001");
+  assert.equal(duplicate.severity, "error");
+  assert.equal(duplicate.classification, "insufficient-verification-evidence");
+  assert.equal(duplicate.authoritativeSource, "gen/provenance.json");
+  assert.match(duplicate.message, /Prove clean regeneration/u);
+  assert.ok(issues.some(message => message.includes("pkg/bindings/two.ts") && message.includes("contract type")));
+  assert.ok(entries.some(entry => entry.file === "pkg/manual.ts" && entry.rule === "CONTRACT-001" &&
+    entry.classification === "policy-violation"));
   assert.ok(entries.some(entry => entry.file === "pkg/bindings/manual.ts" && entry.rule === "CONTRACT-003"));
   assert.ok(entries.some(entry => entry.file === "pkg/manual.ts" && entry.rule === "CONTRACT-002"));
   // Keep the console preview short without truncating the affected file list.

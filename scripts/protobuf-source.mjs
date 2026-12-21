@@ -16,7 +16,6 @@ import {
   hasGeneratorHeader,
   sourceRule,
   MAX_DEPTH,
-  addSchema,
 } from "./protobuf-lex.mjs";
 import { regeneratedPaths, recheckProvenance, verifyProvenanceManifest } from "./provenance.mjs";
 import { coseInventory, coseProjections, coseRustBindings } from "./protobuf-cose.mjs";
@@ -43,7 +42,7 @@ import {
   privateWriterExport,
   writerPath,
 } from "./protobuf-typescript.mjs";
-import { checkSource } from "./protobuf-declarations.mjs";
+import { addSchema, checkSource } from "./protobuf-declarations.mjs";
 import { rustSourceGraph, swiftTestExecutables } from "./rust-targets.mjs";
 import { cargoManifestReader } from "./cargo-manifests.mjs";
 import { dedicatedTest, vendoredPolicyCore, pythonScopes, verificationTool, packagePrivateExports, standaloneVerificationExamples } from "./protobuf-package-surface.mjs";
@@ -165,6 +164,7 @@ function verifySourceEvidence({ root, trackedFiles, readText, readBytes, contrac
     reject(fail, provenanceManifestPath, 1, contract.generationFailure, collector, "PROVENANCE-005");
   }
   contract.pending = pending;
+  contract.provenanceManifestPath = provenanceManifestPath;
   contract.verifiedCapabilities = null;
   if (trackedFiles.has(architectureContractPath)) {
     try {
@@ -353,14 +353,33 @@ function validSource(source, rejectAt) {
   return false;
 }
 
+// A service can be implemented by a native Rust struct. Neither the name
+// nor an impl block alone proves that the trait came from generated code.
+function ownershipEvidence(reason, conflict) {
+  if (conflict === "service") {
+    return {
+      message: "possible " + reason + ". A Service suffix alone cannot distinguish a Rust adapter from a service contract. " +
+        "Verify the generated trait binding and check any additional public API.",
+      authoritativeSource: null, rootCause: "unverified-service-role", remediation: "verify-service-implementation",
+    };
+  }
+  const owners = conflict.map(owner => owner.path + ":" + owner.line).sort();
+  return {
+    message: "possible " + reason + " at " + owners.slice(0, 3).join(", ") +
+      ". The Rust and protobuf representations differ. Verify ownership before changing the native type.",
+    authoritativeSource: conflict.length === 1 ? conflict[0].path : null,
+    rootCause: "conflicting-contract-representations", remediation: "verify-contract-ownership",
+  };
+}
+
 // Analyze the bound declarations separately from the proof of origin. The
 // public source gate above always obtains its inventory from a fresh receipt.
 export function analyzeProtobufBindings({ trackedFiles, readText, readPackageModule, fail, collector },
-  generated, { verifiedCapabilities = null, mappings, buffaVersion, pending = new Set() } = {}) {
+  generated, { verifiedCapabilities = null, mappings, buffaVersion, pending = new Set(), provenanceManifestPath } = {}) {
   const schemas = [...trackedFiles].filter(path => path.endsWith(".proto"));
   const contract = {
-    verifiedCapabilities, joseSdkCodes: new Set(), names: new Set(), operations: new Set(),
-    requests: new Set(), shapes: new Set(), fieldsByName: new Set(), native: new Map(),
+    verifiedCapabilities, joseSdkCodes: new Set(), names: new Map(), operations: new Set(),
+    requests: new Set(), shapes: new Map(), fieldsByName: new Set(), native: new Map(),
   };
   if (trackedFiles.has("fuzz/Cargo.toml")) contract.fuzzManifest = readText("fuzz/Cargo.toml");
   contract.nextApplications = nextApplications(trackedFiles, readText);
@@ -425,12 +444,12 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
     const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);
     if (!validSource(source, rejectAt)) continue;
     const schemaTokens = tokenize(source, "proto", rejectAt);
-    addSchema(schemaTokens, contract);
+    addSchema(path, schemaTokens, contract);
     if (path === "crates/proto/proto/reallyme/jose/v1/jose.proto") {
       contract.joseSdkCodes = positiveEnumDiscriminators(schemaTokens, "JoseSdkErrorCode");
     }
   }
-  contract.python = pythonScopes({ trackedFiles, readText }, contract.shapes);
+  contract.python = pythonScopes({ trackedFiles, readText }, new Set(contract.shapes.keys()));
   for (const path of authored) {
     const source = contract.python.get(path)?.source ?? readText(path);
     const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);
@@ -445,10 +464,24 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
     }
     // Keep structural validation and duplicate ownership checks independent.
     // A pending artifact never establishes the origin of any declaration.
-    const report = pending.has(path) ? (line, reason) => {
-      if (sourceRule(reason) === "CONTRACT-003" || reason === "handwritten public API") return;
-      rejectAt(line, reason);
-    } : rejectAt;
+    const report = (line, reason, conflict) => {
+      if (!pending.has(path) && !conflict) return rejectAt(line, reason);
+      const rule = sourceRule(reason);
+      if (rule === "CONTRACT-003" || reason === "handwritten public API") return;
+      if (rule !== "CONTRACT-001") return rejectAt(line, reason);
+      // A schema match is expected in genuine output. Keep each ownership
+      // check blocking, but resolve origin before prescribing a source edit.
+      const evidence = pending.has(path) ? {
+        message: "unverified generator output contains a possible contract (" + reason +
+          "). Prove clean regeneration or remove the handwritten duplicate.",
+        authoritativeSource: provenanceManifestPath, rootCause: "unverified-contract-origin",
+        remediation: "verify-generation-before-resolving-duplicates",
+      } : ownershipEvidence(reason, conflict);
+      collector?.add({
+        rule, file: path, line, ...evidence, classification: "insufficient-verification-evidence",
+      });
+      reject(fail, path, line, evidence.message, null, rule);
+    };
     checkSource(path, tokens, language, contract, report, (specifier) => {
       if (!specifier?.startsWith(".")) return false;
       const target = posix.join(posix.dirname(path), specifier);

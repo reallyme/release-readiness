@@ -409,3 +409,68 @@ test("test-only Rust modules cannot change the visibility of production code", (
   const invocation = "api!(#[cfg(test)] mod service { pub fn endpoint() {} });";
   assert.match(libraryFindings("mod engine; " + wrapper + invocation, policy), /handwritten public API/u);
 });
+
+test("abstract associated types leave trait ownership and concrete models governed", () => {
+  const abstract = "trait Transport { type Request; type Response; }";
+  assert.equal(libraryFindings(abstract, ""), "");
+  assert.match(libraryFindings("pub " + abstract, ""), /handwritten public API/u);
+  assert.match(libraryFindings(abstract + " struct Request;", ""), /contract type/u);
+  assert.match(libraryFindings(abstract + " type Response = String;", ""), /contract type/u);
+  assert.match(libraryFindings("trait T { type Request = String; }", ""), /contract type/u);
+  assert.match(libraryFindings("extern \"C\" { type Request; }", ""), /contract type/u);
+});
+
+test("conflicting Rust and schema representations still require ownership evidence", () => {
+  const messages = [
+    ["contact.proto", "package contacts;\nmessage Entry { string key = 1; string value = 2; }"],
+    ["metadata.proto", "package index;\nmessage Pair { string key = 1; string value = 2; }"],
+    ["state.proto", "enum State { STATE_UNSPECIFIED = 0; STATE_READY = 1; }"],
+  ];
+  function scan(source, schemas = messages) {
+    const files = new Map([...schemas, ["engine.rs", source]]);
+    const collector = createDiagnosticCollector();
+    const failures = [];
+    assertProtobufSources({
+      trackedFiles: new Set(files.keys()), readText: p => files.get(p), collector, fail: m => failures.push(m),
+    });
+    assert.ok(failures.length);
+    const matches = collector.all().filter(d => d.rule === "CONTRACT-001");
+    assert.ok(matches.length);
+    assert.ok(matches.every(d => d.severity === "error"));
+    return matches;
+  }
+  const native = "struct Row { key: Vec<u8>, value: Encoded }";
+  for (const visibility of ["", "pub(crate) ", "pub "]) {
+    const [record] = scan(visibility + native);
+    assert.equal(record.classification, "insufficient-verification-evidence");
+    assert.match(record.message, /contact\.proto:2, metadata\.proto:2/u);
+    assert.equal(record.authoritativeSource, null);
+    assert.deepEqual(scan(visibility + native, [...messages].reverse()), [record]);
+    const [token] = scan(visibility + "struct Entry(Vec<u8>);");
+    assert.equal(token.authoritativeSource, "contact.proto");
+    assert.equal(token.classification, "insufficient-verification-evidence");
+    const [copy] = scan(visibility + "struct Copy { value: String, key: String }");
+    assert.equal(copy.classification, "policy-violation");
+    const [exact] = scan(visibility + "struct Entry { key: Vec<u8>, value: String }");
+    assert.equal(exact.classification, "policy-violation");
+  }
+  assert.equal(scan("enum State { Cache, Remote }")[0].authoritativeSource, "state.proto");
+  assert.equal(scan("enum State { Ready }")[0].classification, "policy-violation");
+  assert.equal(scan("struct Entry { foreign: bool }")[0].authoritativeSource, "contact.proto");
+  assert.equal(scan("struct Entry { value: String }")[0].classification, "policy-violation");
+  const variant = [["data.proto", "message Mode { oneof value { string name = 1; int32 id = 2; } }"]];
+  assert.equal(scan("enum Mode { Name(String), Id(i32) }", variant)[0].classification, "policy-violation");
+  const matching = [...messages, ["other.proto", "message Bytes { bytes key = 1; bytes value = 2; }"]];
+  assert.equal(scan(native, matching)[0].classification, "policy-violation");
+  const service = [...messages, ["rpc.proto", "service LedgerService {}"]];
+  const adapter = "struct RuntimeService { context: Context } impl LedgerService for RuntimeService {}";
+  const [role] = scan(adapter, service);
+  assert.equal(role.classification, "insufficient-verification-evidence");
+  assert.equal(role.rootCause, "unverified-service-role");
+  assert.match(role.message, /generated trait binding/u);
+  assert.equal(scan("struct LedgerService { ctx: Context }", service)[0].classification, "policy-violation");
+  assert.equal(scan("trait RemoteService {}", service)[0].classification, "policy-violation");
+  assert.ok(scan("struct RuntimeService { key: String, value: String }", service).some(
+    d => d.classification === "policy-violation" && d.message.includes("field set")));
+  assert.match(diagnostics("engine.rs", "pub " + adapter).join(), /handwritten public API/u);
+});

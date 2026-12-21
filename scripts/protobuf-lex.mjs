@@ -271,88 +271,6 @@ function nameKey(name) {
   return name.replaceAll("_", "").toLowerCase();
 }
 
-// Compare complete field sets across snake_case and camelCase. A single field
-// is too ambiguous to identify a renamed record (e.g. a private value guard).
-/** @param {ReadonlySet<string>} fields */
-function shape(fields) {
-  return [...fields].sort().join(",");
-}
-
-/** @param {Tokens} tokens @param {number} start */
-function requestName(tokens, start) {
-  let cursor = start;
-  if (tokens[cursor]?.value === "stream" && tokens[cursor + 1]?.value !== ")") cursor++;
-  if (tokens[cursor]?.value === ".") cursor++;
-  while (tokens[cursor + 1]?.value === ".") cursor += 2;
-  return tokens[cursor + 1]?.value === ")" ? tokens[cursor]?.value : undefined;
-}
-
-/** @param {Tokens} tokens
- * @param {{ names: Set<string>, operations: Set<string>, requests: Set<string>, shapes: Set<string>, fieldsByName: Set<string> }} schema
- */
-function addSchema(tokens, { names, operations, requests, shapes, fieldsByName }) {
-  /** @type {Array<Set<string> | null>} */
-  const bodies = [];
-  // The last token often closes the final message. Its fields must enter
-  // the shape index even when no other declaration follows it.
-  for (const [i, { value: kind }] of tokens.entries()) {
-    const name = nameKey(tokens[i + 1]?.value ?? "");
-    if (kind === "{") {
-      bodies.push(tokens[i - 2]?.value === "message" ? new Set() : null);
-    } else if (kind === "}") {
-      const fields = bodies.pop();
-      if (fields && fields.size > 1) shapes.add(shape(fields));
-    } else if (kind === "=" && /^\d+$/u.test(name) && /^[A-Za-z_]\w*$/u.test(tokens[i - 1]?.value ?? "")) {
-      const body = bodies.at(-1);
-      const previous = tokens[i - 1];
-      if (previous && body) {
-        const field = nameKey(previous.value);
-        body.add(field);
-        fieldsByName.add(field);
-      }
-    }
-    if (["message", "enum", "service"].includes(kind) && tokens[i + 2]?.value === "{") names.add(name);
-    if (kind === "rpc" && tokens[i + 2]?.value === "(") {
-      operations.add(name);
-      const request = requestName(tokens, i + 3);
-      if (request) requests.add(name + ":" + request);
-    }
-  }
-}
-
-/** @param {Tokens} tokens @param {number} index */
-function startsRecordDeclaration(tokens, index) {
-  const previous = tokens[index - 1]?.value;
-  // A member called `type` cannot declare the next object literal.
-  return TYPE_KEYWORDS.has(tokens[index]?.value ?? "") && /^[A-Za-z_$][\w$]*$/u.test(tokens[index + 1]?.value ?? "") &&
-    previous !== "." && previous !== "import";
-}
-
-/** @param {Tokens} tokens @param {ReadonlySet<string>} shapes @param {RejectAt} rejectAt */
-function checkRecordShapes(tokens, shapes, rejectAt) {
-  if (!shapes.size) return;
-  /** @type {Array<{line: number, fields: Set<string>} | null>} */
-  const stack = [];
-  let declaration;
-  for (const [i, { value, line }] of tokens.entries()) {
-    if (startsRecordDeclaration(tokens, i)) declaration = line;
-    if (value === ";" || value === "}") declaration = undefined;
-    if (value === "{" || value === "(") {
-      if (stack.length >= MAX_DEPTH) return rejectAt(line, "source nesting limit exceeded");
-      stack.push(declaration ? { line: declaration, fields: new Set() } : null);
-      declaration = undefined;
-    } else if (value === "}" || value === ")") {
-      const record = stack.pop();
-      if (record && shapes.has(shape(record.fields))) {
-        rejectAt(record.line, "duplicate contract field set");
-      }
-    } else if (value === ":" && tokens[i - 1]?.value !== ":" && tokens[i + 1]?.value !== ":") {
-      const field = tokens[i - (tokens[i - 1]?.value === "?" ? 2 : 1)];
-      if (field) stack.at(-1)?.fields.add(nameKey(field.literal ?? field.value));
-    }
-  }
-}
-
 const CODECS = new Set([
   "serde_json", "simd_json", "json_serde", "JsonValue", "JSONSerialization", "JSONEncoder",
   "JSONDecoder", "JSONReader", "JSONWriter", "JSONObject", "JSONArray", "JSONTokener",
@@ -464,7 +382,6 @@ function checkPythonCodec(tokens, index, tomllib, rejectAt) {
 export {
   MAX_SOURCE_BYTES,
   tokenize,
-  checkRecordShapes,
   MAX_DEPTH,
   hasUnreboundTomllib,
   checkJson,
@@ -475,5 +392,4 @@ export {
   sourceRule,
   hasGeneratorHeader,
   hasNativeChecks,
-  addSchema,
 };

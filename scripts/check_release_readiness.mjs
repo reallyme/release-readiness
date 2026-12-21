@@ -133,6 +133,7 @@ if (
     "scripts/protobuf_python_roles.py",
     "scripts/protobuf-framework.mjs",
     "scripts/protobuf-lex.mjs",
+    "scripts/protobuf-ownership.mjs",
     "scripts/protobuf-projections.mjs",
     "scripts/protobuf-runtime.mjs",
     "scripts/release-config.mjs",
