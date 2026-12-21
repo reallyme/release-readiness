@@ -51,6 +51,7 @@ import {
  *   references: ReturnType<typeof import("./protobuf-bindings.mjs").generatedBindings>,
  *   helpers: ReadonlyMap<string, unknown>, cryptoHelpers?: ReadonlyMap<string, unknown>,
  *   primitiveSites: FileIndices, scriptHelpers?: ReadonlySet<string>,
+ *   stringData: ReturnType<typeof import("./rust-string-data.mjs").rustStringData>,
  *   visibility: {internal: FileIndices, unknown: ReadonlyMap<string, import("./rust-visibility.mjs").UnknownVisibility>},
  *   recordUnknownVisibility: (path: string, token: Token) => void,
  *   python: ReturnType<typeof import("./protobuf-package-surface.mjs").pythonScopes>,
@@ -86,29 +87,6 @@ function contractMatch({ contract: { names }, tokens, language }, state, i, name
   return "suffix";
 }
 
-// Rust has no global JSON object. A string constant passed as data (for
-// example a MIME type) is distinct from a codec. Its initializer is still
-// scanned for JSON text. Any competing binding or executable use vetoes this.
-/** @param {Tokens} tokens */
-function rustStringConstant(tokens) {
-  let declared = false;
-  let depth = 0;
-  for (const [i, { value }] of tokens.entries()) {
-    if (["(", "[", "{"].includes(value)) depth++;
-    if ([")", "]", "}"].includes(value)) depth--;
-    if (value !== "JSON") continue;
-    const previous = tokens[i - 1]?.value;
-    if (!depth && !declared && previous === "const" &&
-        tokens.slice(i + 1, i + 5).map(t => t.value).join(" ") === ": & str =" &&
-        tokens[i + 5]?.literal !== undefined && tokens[i + 6]?.value === ";") {
-      declared = true;
-      continue;
-    }
-    if (previous !== "(" || tokens[i - 2]?.value === "!" || tokens[i + 1]?.value !== ")") return false;
-  }
-  return declared;
-}
-
 /** @param {Source} source */
 function rustEvidence({ path, tokens, contract, rejectAt }) {
   /** @param {string} code */
@@ -120,7 +98,7 @@ function rustEvidence({ path, tokens, contract, rejectAt }) {
   contract.references.constants(path, tokens, bindings);
   bindFunctions(tokens, contract.checks.sources.get(path), bindings, contract.checks.methods?.get(path));
   storageBindings(path, tokens, contract, lex, bindings);
-  return { primitives, bindings, fixtures: rustTestFixtureIndices(tokens), stringConstant: rustStringConstant(tokens),
+  return { primitives, bindings, fixtures: rustTestFixtureIndices(tokens), stringData: contract.stringData(path, tokens),
     fuzz: fuzzJsonUse(path, tokens, contract.fuzzManifest) };
 }
 
@@ -170,7 +148,7 @@ function inspectSerialization({ path, contract, language, tokens, rejectAt }, ev
   const { i, token, value, before, after, authorized } = site;
   const { rust, unreboundTomllib } = evidence;
   if (authorized || rust?.primitives?.has(i) || rust?.fixtures?.has(i)) return;
-  if (value === "JSON" && rust?.stringConstant) return;
+  if (rust?.stringData?.has(i)) return;
   if (evidence.diagnostics?.has(i)) return;
   if (language === "py" && token.offset !== undefined && contract.python.get(path)?.quotes.has(token.offset)) return;
   if (value === "serde_json" && rust?.fuzz?.(i)) return;

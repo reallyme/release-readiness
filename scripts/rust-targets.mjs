@@ -7,15 +7,15 @@ import { posix } from "node:path";
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
- * @typedef {Readonly<{parent: string, test: boolean}>} Edge
+ * @typedef {Readonly<{parent: string, test: boolean, module?: string}>} Edge
  * @typedef {Map<string, Edge[]>} Graph
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readText: (path:string) => string,
  * cargo: ReturnType<typeof import("./cargo-manifests.mjs").cargoManifestReader>}>} Sources
  */
 
-/** @param {Graph} graph @param {string} path @param {string} parent @param {boolean} test */
-function connect(graph, path, parent, test) {
-  graph.get(path)?.push({ parent, test });
+/** @param {Graph} graph @param {string} path @param {string} parent @param {boolean} test @param {string} [module] */
+function connect(graph, path, parent, test, module) {
+  graph.get(path)?.push({ parent, test, module });
 }
 
 // Track attributes and macro input as token trees. A macro may forward
@@ -54,6 +54,7 @@ function attributes(tokens, index) {
     cursor--;
   }
   if (tokens[cursor]?.value === "pub") cursor--;
+  const attributed = tokens[cursor]?.value === "]";
   let test = false;
   /** @type {string[]} */
   const conditional = [];
@@ -75,7 +76,7 @@ function attributes(tokens, index) {
   }
   // Escaped literals may designate a different file after Rust decodes them.
   const unsafe = [...conditional, path].some(p => p && (posix.isAbsolute(p) || /[\\:\x00-\x1f\x7f]/u.test(p)));
-  return { test, path, conditional, unresolved: unresolved || unsafe };
+  return { test, path, conditional, attributed, unresolved: unresolved || unsafe };
 }
 
 /** @param {Tokens} tokens @param {number} index */
@@ -124,13 +125,18 @@ function connectInclude(graph, file, test, target) {
 /** @typedef {{base: string, dir: string, test: boolean}} ModuleScope */
 
 /** @param {Graph} graph @param {string} file @param {ModuleScope} scope @param {string} name
- * @param {ReturnType<typeof attributes>} attr @param {boolean} guarded */
-function connectModule(graph, file, scope, name, attr, guarded) {
+ * @param {ReturnType<typeof attributes>} attr @param {boolean} guarded @param {boolean} direct */
+function connectModule(graph, file, scope, name, attr, guarded, direct) {
   for (const path of attr.conditional) connect(graph, posix.join(scope.dir, path), file, guarded);
   if (attr.path) connect(graph, posix.join(scope.dir, attr.path), file, guarded);
   else {
-    connect(graph, posix.join(scope.base, name + ".rs"), file, guarded);
-    connect(graph, posix.join(scope.base, name, "mod.rs"), file, guarded);
+    const flat = posix.join(scope.base, name + ".rs");
+    const nested = posix.join(scope.base, name, "mod.rs");
+    // Only direct, unconditional modules can prove the owner of a crate
+    // import. Keep every conditional edge for reachability checks.
+    const unique = direct && !attr.attributed && !(graph.has(flat) && graph.has(nested));
+    connect(graph, flat, file, guarded, unique ? name : undefined);
+    connect(graph, nested, file, guarded, unique ? name : undefined);
   }
 }
 
@@ -162,9 +168,9 @@ function collectEdges(graph, file, tokens, root) {
       else if (!scope.test) unresolved ??= token.line;
     }
     if (token.value !== "mod") continue;
-    const name = tokens[i + 1]?.value;
+    const name = tokens[i + 1]?.value ?? "";
     const delimiter = tokens[i + 2]?.value;
-    if (!name || ![";", "{"].includes(delimiter ?? "")) continue;
+    if (![";", "{"].includes(delimiter ?? "")) continue;
     const attr = attributes(tokens, i);
     // A macro can emit a different guard or discard it entirely.
     const guarded = scope.test || (!metadata && attr.test);
@@ -173,7 +179,7 @@ function collectEdges(graph, file, tokens, root) {
       if (attr.conditional.length) unresolved ??= token.line;
       const location = attr.path ? posix.join(scope.dir, attr.path) : posix.join(scope.base, name);
       child = { base: location, dir: location, test: guarded };
-    } else connectModule(graph, file, scope, name, attr, guarded);
+    } else connectModule(graph, file, scope, name, attr, guarded, scopes.length === 1 && !metadata);
   }
   return unresolved;
 }
@@ -238,7 +244,7 @@ export function rustSourceGraph(sources, reject) {
   /** @type {Graph} */
   const graph = new Map();
   for (const path of sources.trackedFiles) if (path.endsWith(".rs")) graph.set(path, []);
-  if (!graph.size) return { tests: new Set(), shared: new Set() };
+  if (!graph.size) return { tests: new Set(), shared: new Set(), inclusions: graph };
   const roots = targets(graph, sources);
   /** @type {Map<string, number>} */
   const dynamic = new Map();
@@ -268,9 +274,9 @@ export function rustSourceGraph(sources, reject) {
     // Keep every production check active. Candidate paths provide diagnostic
     // context only and must never authorize test limits or exemptions.
     const unverified = { candidates: tests, file, line: dynamic.get(file) };
-    return { tests: new Set(), shared, unverified };
+    return { tests: new Set(), shared, unverified, inclusions: graph };
   }
-  return { tests, shared };
+  return { tests, shared, inclusions: graph };
 }
 
 // A byte offset identifies one source location, not one instantiated item.

@@ -404,7 +404,7 @@ export function rustVisibility(sources, authored, { shared, tests, unverified })
       else for (const index of existing) if (!next.has(index)) existing.delete(index);
     }
   }
-  return { internal, unknown };
+  return { internal, unknown, roots };
 }
 
 /** @param {ReadonlyMap<string, UnknownVisibility>} unknown @param {ReadonlySet<string>} pending */

@@ -155,6 +155,7 @@ test("a Rust string constant used as data is independent of JSON codecs and lite
   const call = "fn send() { response.with_mime_type(JSON); }";
   check([["src/transport.rs", mime + call]]);
   check([["src/transport.rs", call + mime]]);
+  check([["src/transport.rs", mime + "fn send() { response.header(KEY, JSON); f(JSON, body); }"]]);
   for (const source of [
     call, mime.replace("application/json", '{\\"enabled\\":true}') + call,
     mime + "fn run() { JSON::parse(input); }", mime + "fn run() { JSON!(input); }",
@@ -162,8 +163,62 @@ test("a Rust string constant used as data is independent of JSON codecs and lite
     mime + "fn run() { serde_json::from_str(input); }",
     mime + "use parser as JSON;", mime + "fn run() { json!({}); }",
     mime + "fn run() { export!(JSON); }", "fn run() { JSON(input); }",
+    mime + "fn run() { emit!(header, JSON); }", mime + "fn run() { f(key, JSON(data)); }",
+    mime + "fn run() { f(key, other::JSON); }", mime + "fn run() { f(key, JSON.decode(data)); }",
+    '#[cfg(feature="internal")] ' + mime + call, "wrapper!{" + mime + "}" + call,
   ]) assert.throws(() => check([["src/transport.rs", source]]), /handwritten JSON/u);
   assert.throws(() => check([["src/transport.rs", "pub " + mime + call]]), /handwritten public API/u);
+});
+
+test("qualified Rust string data requires an unambiguous same-crate module and explicit import", () => {
+  const root = "mod formats; mod server;";
+  const media = 'pub mod media { pub const TEXT: &str = "text/plain"; pub const JSON: &str = "application/json"; }';
+  const provider = media + " fn mime() -> &'static str { media::JSON }";
+  const binding = "use crate::formats::media;";
+  const usage = "fn send() { response.header(KEY, media::JSON); }";
+  const scan = (server, source = provider, library = root, extra = []) => {
+    const files = new Map([
+      ["wire.proto", "message Envelope {}"],
+      ["Cargo.toml", '[package]\nname="demo"\nversion="1.0.0"\nedition="2024"\n[lib]\npath="src/runtime.rs"'],
+      ["src/runtime.rs", library], ["src/formats.rs", source], ["src/server/mod.rs", server], ...extra,
+    ]);
+    const collector = createDiagnosticCollector();
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: file => files.get(file),
+      collector, fail: () => {} });
+    return collector.all();
+  };
+  const codecs = findings => findings.filter(d => d.rule === "CONTRACT-003");
+  const client = binding + usage;
+  const good = scan(client + " fn get() { match v { A => media::JSON, } }" +
+    "#[cfg(test)] mod checks { use super::*; #[test] fn mime() { assert_eq!(s, media::JSON); } }");
+  assert.deepEqual(codecs(good), []);
+  assert.ok(good.some(d => d.rule === "EVIDENCE-004"), "uncompilable public surface still requires evidence");
+  const compiled = binding + "fn value() -> &'static str { media::JSON }";
+  assert.deepEqual(scan(compiled), []);
+  const exported = scan(compiled, provider, "pub mod formats; mod server;");
+  assert.ok(exported.some(d => d.file === "src/formats.rs" && d.rule === "CONTRACT-002"));
+  assert.deepEqual(codecs(exported), []);
+  for (const args of [
+    [usage], [binding.replace("formats", "different") + usage], [binding.replace("media", "*") + usage],
+    [binding + " use alt::media; " + usage], [binding + " mod media {} " + usage],
+    [binding + " mod shadow { " + usage + " }"],
+    [binding + " mod shadow { use super::*; use other::*; " + usage + " }"],
+    [binding + " fn send<media: Source>() { response.header(KEY, media::JSON); }"],
+    [binding + " macro_rules! assert_eq { ($a:expr, $b:expr) => {} } fn send() { assert_eq!(s, media::JSON); }"],
+    ["#[cfg(test)] " + client], [client, "#[cfg(test)] " + provider],
+    [client, provider.replace("pub const JSON", '#[cfg(feature="data")] pub const JSON')],
+    [client, provider.replace("&str", "Codec")], [client, provider.replace("application/json", '{\\"wire\\":1}')],
+    [client, provider.replace("application/json", "[]")],
+    [client, provider, '#[cfg(feature="enabled")] ' + root],
+    [client, provider, '#[path="decoy.rs"] ' + root, [["src/decoy.rs", ""]]],
+    [client, provider, root, [["src/formats/mod.rs", media]]],
+    [client, provider, root, [["other/src/lib.rs", 'include!("../../src/server/mod.rs");']]],
+    [client, "", root, [["other/src/lib.rs", "mod formats;"], ["other/src/formats.rs", media]]],
+    [binding + " fn parse() { media::JSON::parse(input); }"],
+    [binding + " fn send() { arbitrary!(media::JSON); }"],
+    [binding + " fn send() { response.json(&payload); }"],
+    [client + "fn parse() { serde_json::from_str(input); }"],
+  ]) assert.ok(codecs(scan(...args)).some(d => d.severity === "error"), JSON.stringify(args));
 });
 
 test("regular expressions preserve lexical scope and do not mask code in a division expression", () => {

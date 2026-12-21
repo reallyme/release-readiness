@@ -32,6 +32,7 @@ import {
   joseRustBindings,
   schemaNativeChecks,
   rustVisibility,
+  rustStringData,
 } from "./protobuf-rust.mjs";
 import { posix } from "node:path";
 import { smokeRoot, joseFixture } from "./protobuf-runtime.mjs";
@@ -419,6 +420,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
   });
   contract.scriptHelpers = privateScriptHelpers({ trackedFiles, generated, readText, isVerificationSource });
   contract.visibility = rustVisibility({ trackedFiles, readText, cargo }, authored, graph);
+  contract.stringData = rustStringData(graph, contract.visibility.roots, readText);
   const visibilityTracker = createUnknownVisibilityTracker(contract.visibility.unknown, pending);
   contract.recordUnknownVisibility = visibilityTracker.record;
   for (const path of schemas) {
