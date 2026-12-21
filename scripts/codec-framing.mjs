@@ -48,23 +48,8 @@ function indexCustomPolicies(configuredCustom, evidence, source) {
   }
 }
 
-export function codecEvidence(files, readText, verifiedVersion) {
-  if (!files.has("buf.gen.yaml") || !files.has("Cargo.toml")) return undefined;
-  const runtime = dependency(readText("Cargo.toml"), "[workspace.dependencies]");
-  const codecRuntime = /^buffa\s*=\s*\{\s*package\s*=\s*"reallyme-buffa",\s*version\s*=\s*"([=^]\d+\.\d+\.\d+)",\s*features\s*=\s*\["json",\s*"zeroize"\]\s*\}$/u.exec(runtime)?.[1];
-  const bareRuntime = /^buffa\s*=\s*\{\s*package\s*=\s*"reallyme-buffa",\s*version\s*=\s*"([=^]\d+\.\d+\.\d+)",\s*default-features\s*=\s*false\s*\}$/u.exec(runtime)?.[1];
-  const requirement = codecRuntime ?? bareRuntime;
-  if (!requirement) return undefined;
-  const usesRuntime = (path) => files.has(path) &&
-    /^buffa\s*=\s*\{\s*workspace\s*=\s*true(?:,\s*optional\s*=\s*true)?\s*\}$/u.test(
-      dependency(readText(path), "[dependencies]"));
-  if (!usesRuntime("crates/proto/Cargo.toml")) return undefined;
-  if (!codecRuntime) {
-    const protoManifest = readText("crates/proto/Cargo.toml");
-    if (!protoManifest.includes('"buffa/json"') || !protoManifest.includes('"buffa/zeroize"')) return undefined;
-  }
-
-  const lines = readText("buf.gen.yaml").split(/\r?\n/u);
+function jsonPlugin(source) {
+  const lines = source.split(/\r?\n/u);
   const start = lines.indexOf("  - local: protoc-gen-reallyme-buffa");
   if (start < 0) return undefined;
   const plugin = new Set();
@@ -87,43 +72,72 @@ export function codecEvidence(files, readText, verifiedVersion) {
     const typeName = ownerType.split("::").at(-1);
     configuredCustom.set(ownerType, { scalar, ownerType, typeName });
   }
+  return { plugin, configuredCustom };
+}
 
-  const evidence = {
-    output,
-    outputDir,
-    framing: false,
-    coseRequest: false,
-    policies: new Set(),
-    customPolicies: new Map(),
+export function codecEvidence(files, readText, verifiedVersion, pending = []) {
+  if (!files.has("buf.gen.yaml") || !files.has("Cargo.toml")) return undefined;
+  const runtime = dependency(readText("Cargo.toml"), "[workspace.dependencies]");
+  const codecRuntime = /^buffa\s*=\s*\{\s*package\s*=\s*"reallyme-buffa",\s*version\s*=\s*"([=^]\d+\.\d+\.\d+)",\s*features\s*=\s*\["json",\s*"zeroize"\]\s*\}$/u.exec(runtime)?.[1];
+  const bareRuntime = /^buffa\s*=\s*\{\s*package\s*=\s*"reallyme-buffa",\s*version\s*=\s*"([=^]\d+\.\d+\.\d+)",\s*default-features\s*=\s*false\s*\}$/u.exec(runtime)?.[1];
+  const requirement = codecRuntime ?? bareRuntime;
+  if (!requirement) return undefined;
+  const usesRuntime = (path) => files.has(path) &&
+    /^buffa\s*=\s*\{\s*workspace\s*=\s*true(?:,\s*optional\s*=\s*true)?\s*\}$/u.test(
+      dependency(readText(path), "[dependencies]"));
+  if (!usesRuntime("crates/proto/Cargo.toml")) return undefined;
+  if (!codecRuntime) {
+    const protoManifest = readText("crates/proto/Cargo.toml");
+    if (!protoManifest.includes('"buffa/json"') || !protoManifest.includes('"buffa/zeroize"')) return undefined;
+  }
+
+  const configuration = jsonPlugin(readText("buf.gen.yaml"));
+  if (!configuration) return;
+  const { plugin, configuredCustom } = configuration;
+  // A candidate can explain a blocked binding. Keep it in a separate
+  // index that cannot grant any primitive or storage authorization.
+  const empty = () => ({ framing: false, coseRequest: false, policies: new Set(), customPolicies: new Map() });
+  const candidate = empty();
+  let pendingPolicy = false;
+  for (const path of pending) {
+    if (!path.startsWith(outputDir) || !path.endsWith(".rs")) continue;
+    collect(candidate, readText(path), path);
+    pendingPolicy = true;
+  }
+  const verified = {
+    ...empty(), output, outputDir, candidate: pendingPolicy ? candidate : undefined,
     index(source, path = output) {
-      if (!buffaRuntimeMatches(requirement, verifiedVersion)) return;
-      if (path === outputDir + "reallyme.cose.v1.cose.rs" &&
-          plugin.has("      - deny_unknown_json_fields=true") &&
-          plugin.has("      - deny_view_json=.reallyme.cose.v1") &&
-          plugin.has("      - zeroize_in=.reallyme.cose.v1") &&
-          source.includes("\nimpl ::buffa::Message for CoseOperationRequest {") &&
-          source.includes("\nimpl<'de> ::serde::Deserialize<'de> for CoseOperationRequest {") &&
-          source.includes("\nimpl ::buffa::sensitive::ZeroizeOnDrop for CoseOperationRequest {}")) {
-        evidence.coseRequest = true;
-      }
-      if (path === output) {
-        evidence.framing = usesRuntime("crates/codec/Cargo.toml") &&
-          messages.every((name) => source.includes("\nimpl ::buffa::Message for " + name + " {"));
-        for (const kind of owners.values()) {
-          const scalar = kind.toLowerCase();
-          const owner = "crate::guarded::Secret" + kind;
-          if (plugin.has("      - " + scalar + "_type_custom_in=.reallyme.codec.v1=" + owner) &&
-              plugin.has("      - json_policy_type=" + owner) &&
-              source.includes("__requires_wipe_owner::<" + owner + ">();") &&
-              source.includes("::buffa::json_helpers::" + scalar + "_policy::deserialize(d)")) {
-            evidence.policies.add(kind);
-          }
-        }
-      }
-      indexCustomPolicies(configuredCustom, evidence, source);
+      if (buffaRuntimeMatches(requirement, verifiedVersion)) collect(verified, source, path);
     },
   };
-  return evidence;
+  return verified;
+
+  function collect(evidence, source, path) {
+    if (path === outputDir + "reallyme.cose.v1.cose.rs" &&
+        plugin.has("      - deny_unknown_json_fields=true") &&
+        plugin.has("      - deny_view_json=.reallyme.cose.v1") &&
+        plugin.has("      - zeroize_in=.reallyme.cose.v1") &&
+        source.includes("\nimpl ::buffa::Message for CoseOperationRequest {") &&
+        source.includes("\nimpl<'de> ::serde::Deserialize<'de> for CoseOperationRequest {") &&
+        source.includes("\nimpl ::buffa::sensitive::ZeroizeOnDrop for CoseOperationRequest {}")) {
+      evidence.coseRequest = true;
+    }
+    if (path === output) {
+      evidence.framing = usesRuntime("crates/codec/Cargo.toml") &&
+        messages.every((name) => source.includes("\nimpl ::buffa::Message for " + name + " {"));
+      for (const kind of owners.values()) {
+        const scalar = kind.toLowerCase();
+        const owner = "crate::guarded::Secret" + kind;
+        if (plugin.has("      - " + scalar + "_type_custom_in=.reallyme.codec.v1=" + owner) &&
+            plugin.has("      - json_policy_type=" + owner) &&
+            source.includes("__requires_wipe_owner::<" + owner + ">();") &&
+            source.includes("::buffa::json_helpers::" + scalar + "_policy::deserialize(d)")) {
+          evidence.policies.add(kind);
+        }
+      }
+    }
+    indexCustomPolicies(configuredCustom, evidence, source);
+  }
 }
 
 // Match Rust tokens, never comments or quoted source. A sequence must occur

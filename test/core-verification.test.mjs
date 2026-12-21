@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import test from "node:test";
+import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
+import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
 import { checkBindings } from "./source-fixtures.mjs";
 import assert from "node:assert/strict";
 import { createTempRepo, runCoreSnippet, initGit } from "./core-improvement-fixtures.mjs";
@@ -75,6 +77,22 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
       fail: (msg) => { throw new Error(msg); },
     });
   };
+  const verifyPending = (source) => {
+    const path = "crates/codec/src/json/decode.rs";
+    const files = new Map([...baseFiles, [path, source]]);
+    const collector = createDiagnosticCollector();
+    const errors = [];
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: p => files.get(p), collector,
+      fail: message => errors.push(message) });
+    assert.equal(collector.all().length, errors.length);
+    assert.ok(collector.all().some(d => d.rule === "PROVENANCE-005"));
+    return collector.all().filter(d => d.file === path && d.rule === "CONTRACT-003");
+  };
+  const pending = verifyPending(streamingDecode);
+  assert.ok(pending.length > 0 && pending.every(d => d.severity === "error" &&
+    d.classification === "insufficient-verification-evidence" && d.rootCause === "unverified-guarded-codec"));
+  assert.ok(verifyPending(streamingDecode + '\nfn extra() { serde_json::from_slice(input); }')
+    .some(d => d.classification === "policy-violation"));
   runScan(streamingDecode);
   assert.throws(() => runScan(streamingDecode.replace("self.budget.node()", "Ok(())")), /handwritten JSON/u);
   assert.throws(() => runScan(streamingDecode + "\nfn extra() { serde_json::from_slice(b\"{}\"); }"), /handwritten JSON/u);

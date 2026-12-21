@@ -397,7 +397,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
   contract.packagePrivate = packagePrivateExports({ trackedFiles, readText, readPackageModule });
   contract.serde = { generated, pending, readText, cache: new Map() };
   contract.checks = { generated: new Map(), sources: new Map() };
-  contract.codec = codecEvidence(trackedFiles, readText, buffaVersion);
+  contract.codec = codecEvidence(trackedFiles, readText, buffaVersion, pending);
   contract.references = generatedBindings(trackedFiles, readText, cargo, (path, source, language) => {
     const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);
     if (Buffer.byteLength(source) > MAX_SOURCE_BYTES) {

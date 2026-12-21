@@ -153,13 +153,16 @@ function declarationEvidence(source) {
 function inspectSerialization({ path, contract, language, tokens, rejectAt }, evidence, site) {
   const { i, token, value, before, after, authorized } = site;
   const { rust, unreboundTomllib } = evidence;
-  if (authorized || rust?.primitives?.has(i) || rust?.fixtures?.has(i)) return;
+  if (authorized || rust?.primitives.verified?.has(i) || rust?.fixtures?.has(i)) return;
   if (rust?.stringData?.has(i)) return;
   if (evidence.diagnostics?.has(i) || evidence.assertions?.has(i)) return;
   if (language === "py" && token.offset !== undefined && contract.python.get(path)?.quotes.has(token.offset)) return;
   if (value === "serde_json" && rust?.fuzz?.(i)) return;
   if (contract.joseFixture && fixtureJson(path, tokens, i)) return;
-  checkJson(token, before, after, language, rejectAt, { tokens, index: i, unreboundTomllib, rustImport: site.rustImport });
+  const dependency = rust?.primitives.pending?.has(i) ? rust.primitives.directory : undefined;
+  /** @type {Reject} */
+  const report = dependency ? (line, reason) => rejectAt(line, reason, { guardedCodec: dependency }) : rejectAt;
+  checkJson(token, before, after, language, report, { tokens, index: i, unreboundTomllib, rustImport: site.rustImport });
 }
 
 /** @param {Source} source @param {Scope} state @param {Site} site */
@@ -397,7 +400,7 @@ function inspectOperation(source, evidence, state, site) {
   const { tokens, rejectAt, language, contract } = source;
   const { value, i, after, authorized, token } = site;
   if (!(FUNCTION_KEYWORDS.has(value) || (language === "py" && value === "def")) || !after || authorized) return;
-  if (!evidence.rust?.primitives?.has(i) &&
+  if (!evidence.rust?.primitives.verified?.has(i) &&
       /^(?:to|from|parse|decode|encode|serialize|deserialize|build)_?json$/iu.test(after)) {
     rejectAt(token.line, "handwritten JSON codec");
   }

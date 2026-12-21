@@ -121,54 +121,54 @@ function modelImports(tokens, ranges, included, serde, rejectAt) {
   return ranges;
 }
 
-export function codecPrimitives(path, tokens, contract, lex, rejectAt) {
-  if (path === "crates/proto/src/guarded_view.rs") return guardedViewRefusal(tokens, lex);
-  if (path === "crates/proto/src/wire.rs") checkWireGuard(tokens, contract.fieldsByName, rejectAt);
-  const kind = owners.get(path);
-  let ranges;
-  const secretBox = secretBoxOwner(path, tokens, contract, lex);
-  if (secretBox) {
-    ranges = secretBox.primitives;
-  } else if (path === "crates/jose/src/zeroize_json.rs") {
-    ranges = jsonValueCleanup(tokens, lex);
-  } else if (path === "crates/jose/src/serialize_bounded.rs") {
-    ranges = joseBoundedSerialize(tokens, lex);
-  } else if (path === "crates/jose/src/reject_duplicate_json_members.rs") {
-    ranges = joseDuplicateMemberGuard(tokens, lex);
-  } else if (path === "crates/proto/src/secret_json_bytes.rs" || path === "crates/proto/src/secret_json_string.rs") {
-    ranges = secretVisitor(path, tokens, contract, lex);
-  } else if (path === "crates/cose/src/wire.rs" && contract.codec?.coseRequest &&
-      contract.names.has("coseoperationrequest") && contract.codec.customPolicies.has("SecretBytes") &&
-      contract.codec.customPolicies.has("SecretString")) {
-    ranges = coseAdmission(matcher(tokens, lex));
-  } else if (kind) {
-    if (!contract.codec?.policies.has(kind)) return undefined;
-    ranges = storage(matcher(tokens, lex), kind);
-  } else if (path === "crates/proto/src/guarded/json.rs") {
-    if (!contract.codec?.customPolicies?.has("PrivateBytes") ||
-        !contract.codec?.customPolicies?.has("SecretBytes")) return undefined;
-    ranges = cryptoBytesJsonPolicy(tokens, lex);
-  } else if (path === "crates/proto/src/guarded/text.rs") {
-    if (!contract.codec?.customPolicies?.has("SecretString")) return undefined;
-    ranges = cryptoTextJsonPolicy(tokens, lex);
-  } else if (path === "crates/proto/src/deserialize_sensitive.rs") {
-    if (!contract.codec?.customPolicies?.has("PrivateBytes") ||
-        !contract.codec?.customPolicies?.has("SecretBytes")) return undefined;
-    ranges = cryptoDeserializeSensitive(tokens, lex);
-  } else if (path === "crates/jwk/src/jwk/deserialize.rs") {
-    if (!contract.codec?.customPolicies?.has("SecretString") ||
-        !contract.names.has("publicjwkjsonfields") ||
-        !contract.names.has("publicjwksjsonfields")) return undefined;
-    ranges = cryptoJwkDeserialize(tokens, lex);
-  } else if (path === decodePath && contract.codec?.framing &&
-      messages.every((name) => contract.names.has(name.toLowerCase()))) {
-    ranges = framing(matcher(tokens, lex));
-  } else {
-    const projectionImports = serdeImports(path, tokens, contract, lex, rejectAt);
-    const projectionJson = verifiedProjectionJsonValue(tokens, contract.projections);
-    ranges = [...projectionImports, ...projectionJson];
-    if (ranges.length === 0) return undefined;
+function cryptoRanges(path, tokens, { codec, names }, lex) {
+  const policies = codec?.customPolicies;
+  switch (path) {
+    case "crates/proto/src/guarded/json.rs":
+    case "crates/proto/src/deserialize_sensitive.rs":
+      if (!policies?.has("PrivateBytes") || !policies.has("SecretBytes")) return null;
+      return path.endsWith("/json.rs") ? cryptoBytesJsonPolicy(tokens, lex) : cryptoDeserializeSensitive(tokens, lex);
+    case "crates/proto/src/guarded/text.rs":
+      return policies?.has("SecretString") ? cryptoTextJsonPolicy(tokens, lex) : null;
+    case "crates/jwk/src/jwk/deserialize.rs":
+      if (!policies?.has("SecretString") || !names.has("publicjwkjsonfields") || !names.has("publicjwksjsonfields")) {
+        return null;
+      }
+      return cryptoJwkDeserialize(tokens, lex);
   }
+}
+
+// null means this owner requires a missing binding. Only unrelated paths
+// (undefined) can fall through to projection or import checks.
+function guardedRanges(path, tokens, contract, lex) {
+  const secretBox = secretBoxOwner(path, tokens, contract, lex);
+  if (secretBox) return secretBox.primitives;
+  if (path === "crates/proto/src/secret_json_bytes.rs" || path === "crates/proto/src/secret_json_string.rs") {
+    return secretVisitor(path, tokens, contract, lex);
+  }
+  const { codec, names } = contract;
+  if (path === "crates/cose/src/wire.rs" && codec?.coseRequest && names.has("coseoperationrequest") &&
+      codec.customPolicies.has("SecretBytes") && codec.customPolicies.has("SecretString")) {
+    return coseAdmission(matcher(tokens, lex));
+  }
+  const kind = owners.get(path);
+  if (kind) return codec?.policies.has(kind) ? storage(matcher(tokens, lex), kind) : null;
+  if (path === decodePath && codec?.framing && messages.every(name => names.has(name.toLowerCase()))) {
+    return framing(matcher(tokens, lex));
+  }
+  return cryptoRanges(path, tokens, contract, lex);
+}
+
+export function codecPrimitives(path, tokens, contract, lex, rejectAt) {
+  const verified = verifiedSites(path, tokens, contract, lex, rejectAt);
+  if (verified?.size || !contract.codec?.candidate) return { verified };
+  // Only an exact match against the existing guarded implementation can
+  // change the diagnostic. Additional calls in the same file stay violations.
+  const ranges = guardedRanges(path, tokens, { ...contract, codec: contract.codec.candidate }, lex);
+  return { verified, pending: ranges && rangeIndices(ranges), directory: contract.codec.outputDir };
+}
+
+function rangeIndices(ranges) {
   const allowed = new Set();
   for (const range of ranges) {
     if (!range) return undefined;
@@ -176,6 +176,26 @@ export function codecPrimitives(path, tokens, contract, lex, rejectAt) {
       allowed.add(i);
     }
   }
+  return allowed;
+}
+
+function verifiedSites(path, tokens, contract, lex, rejectAt) {
+  if (path === "crates/proto/src/guarded_view.rs") return guardedViewRefusal(tokens, lex);
+  if (path === "crates/proto/src/wire.rs") checkWireGuard(tokens, contract.fieldsByName, rejectAt);
+  let ranges = guardedRanges(path, tokens, contract, lex);
+  if (ranges === null) return;
+  if (ranges === undefined) {
+    if (path === "crates/jose/src/zeroize_json.rs") ranges = jsonValueCleanup(tokens, lex);
+    else if (path === "crates/jose/src/serialize_bounded.rs") ranges = joseBoundedSerialize(tokens, lex);
+    else if (path === "crates/jose/src/reject_duplicate_json_members.rs") ranges = joseDuplicateMemberGuard(tokens, lex);
+    else {
+      const imports = serdeImports(path, tokens, contract, lex, rejectAt);
+      ranges = [...imports, ...verifiedProjectionJsonValue(tokens, contract.projections)];
+      if (ranges.length === 0) return;
+    }
+  }
+  const allowed = rangeIndices(ranges);
+  if (!allowed) return;
   // Importing Serde also makes trait calls available elsewhere in the file.
   // Only the scalar dispatch and the bounded visitors/seed may use them.
   for (let i = 0; i < tokens.length; i++) {

@@ -3,7 +3,6 @@
 scripts/android-publication.mjs	checkAndroidPublication	21	2
 scripts/android-runtime.mjs	main	30	2
 scripts/cargo-dependencies.mjs	cargoUpdates	21	3
-scripts/codec-framing.mjs	codecEvidence	21	2
 scripts/core-buffa.mjs	assertReallyMeBuffaRuntime	25	2
 scripts/core-cargo.mjs	assertCargoMetadataDocument	74	5
 scripts/core-freshness.mjs	validateGeneratedArtifactsPolicy	21	2
@@ -68,7 +67,6 @@ scripts/protobuf-jose-rust.mjs	bindJoseClaims	30	1
 scripts/protobuf-jose-rust.mjs	bindJoseRuntime	32	4
 scripts/protobuf-jose-sdk.mjs	mobileFacade	40	4
 scripts/protobuf-jose-sdk.mjs	typescriptFacade	35	5
-scripts/protobuf-json.mjs	codecPrimitives	39	2
 scripts/protobuf-json.mjs	cryptoStorageBindings	59	3
 scripts/protobuf-json.mjs	storageBindings	38	2
 scripts/protobuf-rust.mjs	schemaNativeChecks	49	3
