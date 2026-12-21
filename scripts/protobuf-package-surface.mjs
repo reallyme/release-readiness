@@ -49,6 +49,19 @@ def assertion(node):
             and node.func.attr.startswith("assert") and isinstance(node.func.value, ast.Name)
             and node.func.value.id == "self")
 
+# A callback used as a mock may return a value. Only returns from
+# the discovered case itself make it a possible runtime API.
+def returns_value(method):
+    pending = list(method.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.ClassDef, *functions)):
+            continue
+        if isinstance(node, ast.Return) and node.value is not None:
+            return True
+        pending.extend(ast.iter_child_nodes(node))
+    return False
+
 def test_class(node):
     if node.decorator_list or node.keywords or len(node.bases) != 1:
         return False
@@ -69,13 +82,17 @@ def test_class(node):
     for m in methods:
         if m.name not in fixtures and m not in tests and m.name not in calls:
             return False
-        if m.decorator_list and not (m.name in fixtures and len(m.decorator_list) == 1
-                and isinstance(m.decorator_list[0], ast.Name) and m.decorator_list[0].id == "classmethod"):
-            return False
+        if m.decorator_list:
+            if len(m.decorator_list) != 1 or not isinstance(m.decorator_list[0], ast.Name):
+                return False
+            if m.name in fixtures and m.decorator_list[0].id != "classmethod":
+                return False
+            if m.name not in fixtures and (m.name not in calls or m.decorator_list[0].id != "staticmethod"):
+                return False
         defaults = [*m.args.defaults, *m.args.kw_defaults]
-        if any(d is not None and not isinstance(d, ast.Constant) for d in defaults):
+        if any(d is not None and not isinstance(d, (ast.Constant, ast.Name)) for d in defaults):
             return False
-        if m in tests and any(isinstance(n, ast.Return) and n.value for n in ast.walk(m)):
+        if m in tests and returns_value(m):
             return False
     return True
 
@@ -92,7 +109,7 @@ for node in tree.body:
     if isinstance(node, functions) and node.name.startswith("test_") and not node.decorator_list:
         if (not node.args.defaults and not any(node.args.kw_defaults)
                 and any(isinstance(n, ast.Assert) for n in node.body)
-                and not any(isinstance(n, ast.Return) and n.value for n in ast.walk(node))):
+                and not returns_value(node)):
             discard(node)
     elif found and isinstance(node, ast.ClassDef) and test_class(node):
         discard(node)

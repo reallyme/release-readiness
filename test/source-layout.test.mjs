@@ -147,6 +147,12 @@ if __name__ == "__main__":
     const helper = sample.replace("    def setUp", '    def load(self, value="true"): return json.loads(value)\n    def setUp')
       .replace("json.loads(self.value)", "self.load(self.value)");
     assert.deepEqual(diagnostics(path, helper), []);
+    const nested = sample.replace("        self.assertTrue(json.loads(self.value))",
+      "        def read(): return json.loads(self.value)\n        self.assertTrue(read())");
+    assert.deepEqual(diagnostics(path, nested), []);
+    const staticHelper = helper.replace("    def load(self, ", "    @staticmethod\n    def load(");
+    assert.deepEqual(diagnostics(path, staticHelper), []);
+    assert.ok(diagnostics(path, staticHelper.replace("@staticmethod", "@callback")).length);
     for (const source of [
       helper.replace('value="true"', "value=json.loads(input)"),
       sample.replace("class RoundTrip", "unittest.TestCase = fake\nclass RoundTrip"),
