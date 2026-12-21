@@ -575,3 +575,29 @@ test("offline npm evidence links actual declarations without granting a platform
   mismatch.packages[""].dependencies[module] = "1.0.0";
   assert.equal(inspect(mismatch), api);
 });
+
+test("rustdoc follows signature types, generic arguments, aliases, fields and associated types by crate ID", () => {
+  const type = id => ({ resolved_path: { id } });
+  const input = {
+    root: 0, paths: { 30: { crate_id: 1, path: ["dependency", "Wrapper"], kind: "struct" } },
+    index: {
+      0: { name: "sdk", inner: { module: { items: [1, 2, 3] } } },
+      1: { name: "execute", visibility: "public", inner: { function: { sig: {
+        inputs: [["input", type(11)]], output: { resolved_path: { id: 30, args: { type: type(12) } } },
+      } } } },
+      2: { name: "Alias", visibility: "public", inner: { type_alias: { type: type(13) } } },
+      3: { name: "Owner", visibility: "public", inner: { struct: { kind: { tuple: [4, 5] }, impls: [6] } } },
+      4: { visibility: "public", inner: { struct_field: type(14) } },
+      5: { visibility: "default", inner: { struct_field: type(15) } },
+      6: { inner: { impl: { trait: { id: 30 }, items: [7] } } },
+      7: { name: "Item", inner: { assoc_type: { type: type(16) } } },
+      ...Object.fromEntries([11, 12, 13, 14, 15, 16].map(id => [id, {
+        name: "Type" + id, visibility: "public", inner: { struct: { kind: "unit" } },
+      }])),
+    },
+  };
+  assert.deepEqual(extractRustdocPublicApi(input).symbols.map(s => s.name).sort(),
+    ["Alias", "Owner", "Type11", "Type12", "Type13", "Type14", "Type16", "execute"]);
+  delete input.index[12];
+  assert.throws(() => extractRustdocPublicApi(input), { code: "INVALID_COMPILER_INVENTORY" });
+});

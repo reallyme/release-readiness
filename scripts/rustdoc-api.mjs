@@ -87,16 +87,61 @@ function publicFields(index, body) {
   return fields;
 }
 
-/** @param {Visit[]} work @param {NodeRecord} index @param {unknown} body */
-function addImplementations(work, index, body) {
+/** @typedef {{index: NodeRecord, paths: unknown, crateId: number, work: Visit[]}} Graph */
+
+// A public signature can expose an otherwise unnameable type. Follow local
+// rustdoc IDs, including generic arguments, without guessing by short name.
+/** @param {Graph} graph @param {unknown} value */
+function followTypes(graph, value) {
+  const pending = [value];
+  const seen = new Set();
+  while (pending.length) {
+    const node = pending.pop();
+    if (!node || typeof node !== "object" || seen.has(node)) continue;
+    seen.add(node);
+    if (seen.size > 100_000) invalid();
+    if (record(node) && Object.hasOwn(node, "resolved_path")) {
+      if (!record(node.resolved_path)) invalid();
+      const id = itemId(node.resolved_path.id);
+      if (!bindingOwner(graph.index, graph.paths, id, graph.crateId)) graph.work.push({ id, access: "implicit" });
+    }
+    for (const child of Object.values(node)) pending.push(child);
+  }
+}
+
+/** @param {Graph} graph @param {string} kind @param {NodeRecord} body */
+function fieldTypes(graph, kind, body) {
+  const shape = body.kind;
+  const fields = record(shape) && record(shape.plain) ? shape.plain.fields
+    : record(shape) && record(shape.struct) ? shape.struct.fields
+    : record(shape) ? shape.tuple : body.fields;
+  if (!Array.isArray(fields)) return;
+  for (const entry of fields) {
+    if (entry == null) continue;
+    const field = declaration(graph.index, itemId(entry));
+    if (field.kind !== "struct_field") invalid();
+    if (kind === "variant" || publicVisibility(field.item.visibility)) followTypes(graph, field.body);
+  }
+}
+
+/** @param {Graph} graph @param {unknown} body */
+function addImplementations(graph, body) {
+  const { work, index } = graph;
   if (!record(body)) invalid();
   if (body.impls === undefined) return;
   for (const implId of references(body.impls)) {
     const impl = declaration(index, implId);
     if (impl.kind !== "impl" || !record(impl.body)) invalid();
-    // Trait implementations fulfil someone else's interface. Inherent
-    // implementations introduce methods directly on the exported type.
-    if (impl.body.trait != null) continue;
+    // A trait method implements an existing interface, but its associated
+    // type assignment can expose a new local type through that interface.
+    if (impl.body.trait != null) {
+      if (impl.body.is_synthetic || impl.body.blanket_impl != null) continue;
+      for (const id of references(impl.body.items)) {
+        const member = declaration(index, id);
+        if (member.kind === "assoc_type") followTypes(graph, member.body);
+      }
+      continue;
+    }
     for (const id of references(impl.body.items)) work.push({ id, access: "public" });
   }
 }
@@ -149,8 +194,16 @@ function followBinding(work, index, paths, item, binding, crateId) {
   return null;
 }
 
-/** @param {Visit[]} work @param {NodeRecord} index @param {string} kind @param {unknown} body */
-function addMembers(work, index, kind, body) {
+/** @param {Graph} graph @param {string} kind @param {unknown} body */
+function addMembers(graph, kind, body) {
+  const { work } = graph;
+  if (record(body)) {
+    if (["struct", "union", "variant"].includes(kind)) fieldTypes(graph, kind, body);
+    if (kind === "enum" && body.variants !== undefined) {
+      for (const id of references(body.variants)) work.push({ id, access: "implicit" });
+    }
+    if (kind !== "module" && kind !== "macro") followTypes(graph, body);
+  }
   if (kind === "trait" || kind === "module") {
     if (!record(body)) invalid();
     // Trait members inherit visibility from their trait and appear as
@@ -159,7 +212,7 @@ function addMembers(work, index, kind, body) {
       work.push({ id, access: kind === "trait" ? "implicit" : "public" });
     }
   } else if (["struct", "union", "enum", "type_alias"].includes(kind)) {
-    addImplementations(work, index, body);
+    addImplementations(graph, body);
   }
 }
 
@@ -195,7 +248,7 @@ export function extractRustdocPublicApi(input) {
     if (crateNumber(item.crate_id ?? crateId) !== crateId) invalid();
     if (!expanded.has(id)) {
       expanded.add(id);
-      addMembers(work, index, kind, body);
+      addMembers({ work, index, paths: input.paths, crateId }, kind, body);
       if (kind === "use" || kind === "import") {
         const external = followBinding(work, index, input.paths, item, body, crateId);
         if (external) symbols.push(external);
