@@ -38,12 +38,16 @@ test("slice types, indexing expressions, and Rust FFI guard calls remain disting
     "ffi_guard(|| { call(a, b) }).code()",
     "return std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || work())).unwrap_or(-1);",
     "match catch_unwind(|| work()) { Ok(value) => value, Err(_) => -1 }",
+    "let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { work(); }));",
+    "std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work())).unwrap_or(false)",
+    "std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work())).unwrap_or(std::ptr::null_mut())",
   ]) assert.deepEqual(ffi(guarded), []);
   for (const unguarded of [
     "ffi_guard(|| 0); work()", "ffi_guard(|| 0, work())", "ffi_guard(|| 0).unwrap()",
     "catch_unwind(|| work()).unwrap_or(fallback())", "ffi_guard(|| { work(); }",
     "match catch_unwind(|| work()) { Ok(x) => x, Err(_) => panic!() }",
     "catch_unwind(AssertUnwindSafe(|| 0).run())",
+    "let _ = catch_unwind(|| { work(); }); extra();",
   ]) assert.equal(ffi(unguarded).length, 1, unguarded);
 });
 
@@ -165,6 +169,8 @@ test("wiping evidence belongs to the declared storage and covers complete buffer
   assert.ok(check("key.ts", "type Key = Uint8Array; function erase(key: Key) { key.fill(0); }"));
   assert.ok(check("Key.kt", "class Key(val value: ByteArray) { fun erase() { value.fill(0) } }"));
   assert.ok(check("Key.swift", "class Key { var value: Data; deinit { clearOwned(&self.value) } }"));
+  assert.ok(check("Key.swift", "class Key { var value: Data; deinit { clearBytes(buffer: &self.value) } }"));
+  assert.equal(check("Key.swift", "class Key { var value: Data; deinit { clearBytes(buffer: &other.value) } }"), false);
   for (const call of [
     "other.fill(0)", "return; this.value.fill(0)", "this.value.fill(0, 0, 1)", "if (enabled) this.value.fill(0)",
     "this.value?.fill(0)", "const note = 'this.value.fill(0)'", "this.value.fill(1)",

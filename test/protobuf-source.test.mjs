@@ -581,6 +581,8 @@ test("Go exports include named and parameterized receivers and Unicode uppercase
     "type Result struct {}", "type Client = internal", "var Counter int", "const Limit = 10",
     "var first, Second int", "type ( local int; Result string )", "const (first = 1\nSecond = 2)",
     "var (first = nested(1, 2)\nSecond = 3)",
+    "const (\n\ta = `hello!`\n\tExported = 1\n)",
+    "const a = `foo\\`\nfunc Exported() {}",
   ]) assert.throws(() => check([["src/main.go", "package main\n" + declaration]]), /handwritten public API/u);
   check([["src/main.go", `package main
     type store[T any] struct {}

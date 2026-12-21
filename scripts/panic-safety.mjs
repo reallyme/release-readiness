@@ -153,9 +153,19 @@ function guardEnd(body, open) {
   return null;
 }
 
+const SAFE_FFI_FALLBACK = "(?:-?\\d+|false|true|(?:(?:std|core)::ptr::)?null(?:_mut)?\\s*\\(\\s*\\)|(?:\\w+::)*[A-Z_][A-Z_0-9]*)";
+const SAFE_MATCH_TAIL = new RegExp(
+  `^\\{\\s*Ok\\(\\s*(\\w+)\\s*\\)\\s*=>\\s*\\1\\s*,\\s*Err\\(\\s*_\\s*\\)\\s*=>\\s*${SAFE_FFI_FALLBACK}\\s*,?\\s*\\}\\s*;?$`,
+  "u",
+);
+const SAFE_CALL_TAIL = new RegExp(
+  `^(?:\\.\\s*(?:(?:code|ok|unwrap_or_default)\\s*\\(\\s*\\)|unwrap_or\\s*\\(\\s*${SAFE_FFI_FALLBACK}\\s*\\))\\s*)?;?$`,
+  "u",
+);
+
 /** @param {string} body */
 function guardCoversBody(body) {
-  const prefix = /^\s*(?:return\s+)?(?:(match)\s+)?(?:\w+::)*(?:catch_unwind|ffi_boundary|ffi_guard|guard_ffi|with_ffi_guard|abort_on_panic)\s*\(/u.exec(body);
+  const prefix = /^\s*(?:(?:return|let\s+_\s*=)\s+)?(?:(match)\s+)?(?:\w+::)*(?:catch_unwind|ffi_boundary|ffi_guard|guard_ffi|with_ffi_guard|abort_on_panic)\s*\(/u.exec(body);
   if (!prefix) return false;
   const start = prefix[0].length;
   const closure = /^\s*(?:((?:\w+::)*AssertUnwindSafe\s*\()\s*)?(?:move\s*)?\|\s*\|/u.exec(body.slice(start));
@@ -167,10 +177,8 @@ function guardCoversBody(body) {
     if (inner === null || !/^\s*,?\s*$/u.test(body.slice(inner, end - 1))) return false;
   }
   const tail = body.slice(end).trim();
-  if (prefix[1]) {
-    return /^\{\s*Ok\(\s*(\w+)\s*\)\s*=>\s*\1\s*,\s*Err\(\s*_\s*\)\s*=>\s*(?:-?\d+|(?:\w+::)*[A-Z_][A-Z_0-9]*)\s*,?\s*\}\s*;?$/u.test(tail);
-  }
-  return /^(?:\.\s*(?:(?:code|ok|unwrap_or_default)\s*\(\s*\)|unwrap_or\s*\(\s*(?:-?\d+|(?:\w+::)*[A-Z_][A-Z_0-9]*)\s*\))\s*)?;?$/u.test(tail);
+  if (prefix[1]) return SAFE_MATCH_TAIL.test(tail);
+  return SAFE_CALL_TAIL.test(tail);
 }
 
 // Verify FFI entrypoints (`extern "C"` / `#[no_mangle]` / `#[unsafe(no_mangle)]` / `export_name`)

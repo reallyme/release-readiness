@@ -235,7 +235,7 @@ assertFormalVerificationWorkflow("templates/formal-verification.yml", "proofs");
 assertFormalVerificationWorkflow("templates/formal-verification-manual.yml", undefined, { mode: "manual" });
 assertContains("README.md", "github:reallyme/release-readiness#FULL_COMMIT_SHA");
 assertNotContains("README.md", "release-readiness#main");
-assertContains("README.md", "Latest stable registry requirements");
+assertContains("README.md", "Compatible dependency ranges and locked versions");
 assertContains("README.md", "assertTypeScriptSourcePolicy");
 assertContains("README.md", "assertSwiftSourcePolicy");
 assertContains("README.md", "assertKotlinSourcePolicy");

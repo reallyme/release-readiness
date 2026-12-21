@@ -86,24 +86,33 @@ function readModule(root, relative) {
   return readFileSync(path, "utf8");
 }
 
-/** @param {string} directory @param {string} name @param {unknown} pin @param {ParseMetadata} parse */
-function inspectDependency(directory, name, pin, parse) {
-  if (!PACKAGE.test(name) || !record(pin)) return null;
-  const root = "node_modules/" + name + "/";
+/** @param {string} directory @param {string} root @param {string} name @param {unknown} pin @param {ParseMetadata} parse */
+function dependencyEntry(directory, root, name, pin, parse) {
   const source = readModule(directory, root + "package.json");
-  if (!source) return null;
+  if (!source || !record(pin) || typeof pin.version !== "string") return null;
   const pkg = parse(source, "npm dependency");
-  if (!record(pkg) || pkg.name !== name || typeof pin.version !== "string" || pkg.version !== pin.version ||
+  if (!record(pkg) || pkg.name !== name || pkg.version !== pin.version ||
       pkg.type !== "module" || !record(pkg.exports)) return null;
   const routes = pkg.exports["."];
   if (!record(routes) || typeof routes.import !== "string" || !/^\.\/[\w./-]+\.m?js$/u.test(routes.import)) return null;
   // Only resolve an unambiguous ESM import with its adjacent declaration.
   // A condition we cannot interpret cannot grant a public API exemption.
-  if (Object.keys(routes).some(key => !["import", "require"].includes(key))) return null;
+  if (Object.keys(routes).some(key => !["import", "require", "types"].includes(key))) return null;
+  if (routes.types !== undefined && typeof routes.types !== "string") return null;
   const types = resolveImportDeclaration(name, path => readModule(directory, root + path));
-  if (types !== routes.import.replace(/\.(m?)js$/u, ".d.$1ts")) return null;
+  if (types !== routes.import.replace(/\.(m?)js$/u, ".d.$1ts") ||
+      (routes.types !== undefined && routes.types !== types)) return null;
+  return { version: pin.version, types, runtime: routes.import };
+}
+
+/** @param {string} directory @param {string} name @param {unknown} pin @param {ParseMetadata} parse */
+function inspectDependency(directory, name, pin, parse) {
+  if (!PACKAGE.test(name)) return null;
+  const root = "node_modules/" + name + "/";
+  const entry = dependencyEntry(directory, root, name, pin, parse);
+  if (!entry) return null;
   const api = extractTypeScriptPublishedApi({
-    packageJson: { exports: [types, routes.import] },
+    packageJson: { exports: [entry.types, entry.runtime] },
     readText: path => readModule(directory, root + path),
   });
   /** @type {Set<string>} */
@@ -115,7 +124,7 @@ function inspectDependency(directory, name, pin, parse) {
     if (/\.d\.m?ts$/u.test(symbol.file)) declarations.add(symbol.name);
     else runtime.add(symbol.name);
   }
-  return { version: pin.version, names: new Set([...declarations].filter(name => runtime.has(name))) };
+  return { version: entry.version, names: new Set([...declarations].filter(item => runtime.has(item))) };
 }
 
 /** @param {string} directory @param {string} manifest @param {string} lockfile */

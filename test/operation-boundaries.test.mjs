@@ -485,3 +485,23 @@ test("source scans distinguish string and comment retention through escapes and 
   assert.equal(scrubRustCommentsAndStrings(nested + "active"), " ".repeat(nested.length) + "active");
   assert.equal(scrubProtoCommentsAndStrings("/*open"), " ".repeat(6));
 });
+
+test("JavaScript scrubbing preserves code after keyword regexes, brace divisions, and inside template expressions", () => {
+  const afterReturn = 'function f(s) { return /"/.test(s); } const bad: any = 1;';
+  const scrubbedReturn = scrubJavaScriptCommentsAndStrings(afterReturn);
+  assert.equal(scrubbedReturn.length, afterReturn.length);
+  assert.match(scrubbedReturn, /const bad: any = 1;/u);
+
+  const braceDiv = "const a = {} / 2;\nconst ok = 1; // end";
+  const scrubbedDiv = scrubJavaScriptCommentsAndStrings(braceDiv);
+  assert.equal(scrubbedDiv.length, braceDiv.length);
+  assert.match(scrubbedDiv, /const ok = 1;/u);
+  assert.doesNotMatch(scrubbedDiv, /end/u);
+
+  const nestedTemplate = "const x = `head ${f(`inner`, { k: a as any })} tail`; const y = 1;";
+  const scrubbedTemplate = scrubJavaScriptCommentsAndStrings(nestedTemplate);
+  assert.equal(scrubbedTemplate.length, nestedTemplate.length);
+  assert.match(scrubbedTemplate, /f\(       , \{ k: a as any \}\)/u);
+  assert.match(scrubbedTemplate, /const y = 1;/u);
+  assert.doesNotMatch(scrubbedTemplate, /head|inner|tail/u);
+});

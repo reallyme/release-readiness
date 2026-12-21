@@ -11,11 +11,23 @@ export const escapeRegExpLiteral = (value) => value.replace(/[.*+?^${}()|[\]\\]/
  * @typedef {Readonly<{preserveComments?: boolean, preserveStrings?: boolean}>} ScrubOptions
  */
 
+const JS_REGEX_PREFIX_KEYWORDS = new Set([
+  "await", "case", "delete", "do", "else", "in", "instanceof", "new",
+  "of", "return", "throw", "typeof", "void", "yield",
+]);
+
 /** @param {string} source @param {number} start */
 function javascriptSlashStartsRegex(source, start) {
   let cursor = start - 1;
   while (cursor >= 0 && /\s/u.test(source.charAt(cursor))) cursor -= 1;
-  return cursor < 0 || "=(:,[!&|?;{}".includes(source.charAt(cursor));
+  if (cursor < 0 || "=(:,[!&|?;{".includes(source.charAt(cursor))) return true;
+  if (!/[A-Za-z0-9_$]/u.test(source.charAt(cursor))) return false;
+  const wordEnd = cursor + 1;
+  while (cursor >= 0 && /[A-Za-z0-9_$]/u.test(source.charAt(cursor))) cursor -= 1;
+  let before = cursor;
+  while (before >= 0 && /\s/u.test(source.charAt(before))) before -= 1;
+  if (before >= 0 && source.charAt(before) === ".") return false;
+  return JS_REGEX_PREFIX_KEYWORDS.has(source.slice(cursor + 1, wordEnd));
 }
 
 /** @param {string} source @param {number} start @param {boolean} nested */
@@ -48,7 +60,9 @@ function quotedEnd(source, start) {
   let characterClass = false;
   for (let cursor = start + 1; cursor < source.length; cursor += 1) {
     const current = source.charAt(cursor);
+    if (delimiter === "/" && /[\n\r\u2028\u2029]/u.test(current)) return start;
     if (current === "\\") {
+      if (delimiter === "/" && /[\n\r\u2028\u2029]/u.test(source.charAt(cursor + 1))) return start;
       cursor += 1;
       continue;
     }
@@ -58,7 +72,40 @@ function quotedEnd(source, start) {
     }
     if (!characterClass && current === delimiter) return cursor + 1;
   }
-  return source.length;
+  return delimiter === "/" ? start : source.length;
+}
+
+/** @param {string} source @param {number} start */
+function templateChunkEnd(source, start) {
+  for (let cursor = start; cursor < source.length; cursor += 1) {
+    const current = source.charAt(cursor);
+    if (current === "\\") {
+      cursor += 1;
+      continue;
+    }
+    if (current === "`") return { end: cursor + 1, opensExpr: false };
+    if (current === "$" && source.charAt(cursor + 1) === "{") return { end: cursor + 2, opensExpr: true };
+  }
+  return { end: source.length, opensExpr: false };
+}
+
+/** @param {string} source @param {number} cursor @param {number[]} templateBraces */
+function advanceTemplate(source, cursor, templateBraces) {
+  const current = source.charAt(cursor);
+  const top = templateBraces.length - 1;
+  if (top >= 0 && current === "{") {
+    templateBraces[top] = (templateBraces[top] ?? 0) + 1;
+    return cursor;
+  }
+  if (top >= 0 && current === "}" && (templateBraces[top] ?? 0) > 0) {
+    templateBraces[top] = (templateBraces[top] ?? 0) - 1;
+    return cursor;
+  }
+  if (current !== "`" && !(top >= 0 && current === "}")) return cursor;
+  if (current === "}") templateBraces.pop();
+  const { end, opensExpr } = templateChunkEnd(source, cursor + 1);
+  if (opensExpr) templateBraces.push(0);
+  return end;
 }
 
 /** @param {string} source @param {number} start */
@@ -90,7 +137,7 @@ function literalEnd(source, start, syntax) {
   if (first === '"') return quotedEnd(source, start);
   if (syntax === "rust") return rustLiteralEnd(source, start);
   if (first === "'") return quotedEnd(source, start);
-  if (syntax === "javascript" && (first === "`" || (first === "/" && javascriptSlashStartsRegex(source, start)))) {
+  if (syntax === "javascript" && first === "/" && javascriptSlashStartsRegex(source, start)) {
     return quotedEnd(source, start);
   }
   return start;
@@ -120,10 +167,13 @@ function scrub(source, syntax, options = {}) {
   let output = "";
   let retained = 0;
   let cursor = 0;
+  /** @type {number[]} */
+  const templateBraces = [];
   while (cursor < source.length) {
     const end = commentEnd(source, cursor, syntax);
     const comment = end > cursor;
-    const next = comment ? end : literalEnd(source, cursor, syntax);
+    const templateEnd = !comment && syntax === "javascript" ? advanceTemplate(source, cursor, templateBraces) : cursor;
+    const next = comment ? end : templateEnd > cursor ? templateEnd : literalEnd(source, cursor, syntax);
     if (next === cursor) {
       cursor += 1;
       continue;

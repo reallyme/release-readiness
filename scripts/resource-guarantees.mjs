@@ -228,7 +228,7 @@ function hasOwnerCleanup(body, swift) {
   const method = swift ? /\b(?:deinit|func\s+\w+\s*\(\s*\))\s*\{([^{}]*)\}/gu
     : /\bfun\s+\w+\s*\(\s*\)\s*\{([^{}]*)\}/gu;
   const wipe = swift
-    ? /^(?:self\.)?(?:clearOwned|clearSensitiveFields|clearBytes|wipeBytes|zeroize)\s*\(\s*(?:&(?:self\.)?\w+)?\s*\)$/u
+    ? /^(?:self\.)?(?:clearOwned|clearSensitiveFields|clearBytes|wipeBytes|zeroize)\s*\(\s*(?:(?:[A-Za-z_]\w*\s*:\s*)?&(?:self\.)?\w+)?\s*\)$/u
     : /^(?:this\.)?\w+\.fill\s*\(\s*0\s*\)$/u;
   for (const match of body.matchAll(method)) {
     const calls = match[1]?.split(/[;\n]/u).map(call => call.trim()).filter(Boolean);
