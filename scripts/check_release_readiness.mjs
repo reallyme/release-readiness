@@ -34,7 +34,14 @@ const {
   readText,
 } = context;
 
-const packageJson = readJson("package.json");
+/** @param {unknown} value @returns {value is Readonly<Record<string, unknown>>} */
+function packageRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value) &&
+    Object.getPrototypeOf(value) === Object.prototype;
+}
+
+const manifest = readJson("package.json");
+const packageJson = packageRecord(manifest) ? manifest : fail("expected a package manifest object");
 if (packageJson.name !== "@reallyme/release-readiness") {
   fail("package name must remain @reallyme/release-readiness");
 }
@@ -198,7 +205,8 @@ if (
   fail("package files must remain an explicit release-runtime allowlist");
 }
 for (const field of ["dependencies", "optionalDependencies", "peerDependencies"]) {
-  if (packageJson[field] !== undefined && Object.keys(packageJson[field]).length !== 0) {
+  const dependencies = packageJson[field];
+  if (dependencies !== undefined && (!packageRecord(dependencies) || Object.keys(dependencies).length !== 0)) {
     fail(`package ${field} must remain empty`);
   }
 }
@@ -372,6 +380,7 @@ assertContains("scripts/core-freshness.mjs", "scalarFieldClassifications");
 assertContains("scripts/core-freshness.mjs", "unclassified protobuf scalar field");
 const templatePath = "templates/check_release_readiness.mjs";
 const templateSource = readText(templatePath);
+/** @param {string} needle */
 const assertTemplateContains = (needle) => {
   if (!templateSource.includes(needle)) {
     fail(`${templatePath} does not contain ${needle}`);

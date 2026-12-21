@@ -25,10 +25,12 @@ export { scrubCommentsForAssertion };
 export const RELEASE_READINESS_VERSION = "0.10.0";
 
 const DEFAULT_FAILURE_PREFIX = "release readiness check failed";
+/** @param {unknown} name */
 const isUpstreamBuffaPackage = (name) =>
   typeof name === "string" &&
   /^(?:buffa(?:-[a-z0-9_-]+)?|protoc-gen-buffa(?:-packaging)?)$/u.test(name);
 
+/** @param {Readonly<{scriptUrl?: string, repoRoot?: string, requireTrackedFiles?: boolean, failurePrefix?: string}>} options */
 export function createReleaseReadinessContext(options) {
   const {
     scriptUrl,
@@ -37,6 +39,10 @@ export function createReleaseReadinessContext(options) {
     failurePrefix = DEFAULT_FAILURE_PREFIX,
   } = options ?? {};
 
+  if (typeof failurePrefix !== "string" || typeof requireTrackedFiles !== "boolean" || typeof repoRoot !== "string") {
+    console.error(`${DEFAULT_FAILURE_PREFIX}: invalid repository settings`);
+    process.exit(1);
+  }
   if (typeof scriptUrl !== "string" || scriptUrl.length === 0) {
     console.error(`${failurePrefix}: scriptUrl is required`);
     process.exit(1);
@@ -240,9 +246,7 @@ export function createReleaseReadinessContext(options) {
     assertReallyMeOperationBoundaryContract,
     assertGranularProviderBoundary,
   } = createProtobufPolicies({
-    readPackageModule,
-    getGenerationEvidence: v10Policies.getGenerationEvidence,
-    diagnosticCollector: v10Policies.diagnosticCollector,
+    checkProtobufSources: v10Policies.checkProtobufSources,
     root,
     fail,
     requireTrackedFiles,
@@ -252,7 +256,6 @@ export function createReleaseReadinessContext(options) {
     assertRepositoryDirectory,
     assertPathsAbsent,
     readText,
-    loadTrackedFiles,
     assertContains,
     assertNotContains,
     run,

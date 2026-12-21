@@ -21,6 +21,45 @@ import { mkdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync
 import { join } from "node:path";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { ECOSYSTEM_CORPUS_ROLES } from "../scripts/ecosystem-regression.mjs";
+
+test("repository context rejects invalid settings before reading files", () => {
+  const core = new URL("../core.mjs", import.meta.url).href;
+  for (const value of [{ requireTrackedFiles: 0 }, { repoRoot: [] }, { failurePrefix: {} }]) {
+    const script = `
+      import { createReleaseReadinessContext } from ${JSON.stringify(core)};
+      createReleaseReadinessContext({ scriptUrl: ${JSON.stringify(core)}, ...${JSON.stringify(value)} });
+    `;
+    const result = spawnSync(process.execPath, ["--input-type=module", "--eval", script], { encoding: "utf8" });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /invalid repository settings/u);
+  }
+});
+
+test("ecosystem reports require matching, well-formed repository inventories", t => {
+  const root = createConsumer();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repositories = Object.fromEntries(Object.keys(ECOSYSTEM_CORPUS_ROLES).map(name => [name, []]));
+  writeFileSync(join(root, "baseline.json"), JSON.stringify({ version: "0.9.24", repositories }));
+  /** @param {unknown} candidate */
+  const compare = candidate => {
+    writeFileSync(join(root, "candidate.json"), JSON.stringify({ version: "0.10.0", repositories: candidate }));
+    stageFiles(root, "baseline.json", "candidate.json");
+    return runConsumer(root, runnerPath, {}, ["--ecosystem-diff", "baseline.json", "candidate.json", "--format=json"]);
+  };
+  const ok = compare(repositories);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /"readyForRelease": true/u);
+  for (const invalid of [
+    [], { ...repositories, crypto: null }, { ...repositories, jose: ["invalid"] },
+    { ...repositories, codec: undefined, other: [] },
+  ]) {
+    const rejected = compare(invalid);
+    assert.equal(rejected.status, 1);
+    assert.match(rejected.stderr, /invalid ecosystem inventory|invalid repository diagnostics|missing repository comparison/u);
+    assert.equal(rejected.stdout, "");
+  }
+});
 
 test("the runner accepts manual formal proofs without adding them to Required CI", (t) => {
   const root = createConsumer();

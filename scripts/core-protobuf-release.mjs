@@ -3,10 +3,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { BUFFA_REQUIREMENT, supportedBuffaVersion } from "./protobuf-buffa.mjs";
-import { assertProtobufSources } from "./protobuf-source.mjs";
 import { REALLYME_BUFFA_GENERATORS } from "./core-buffa.mjs";
 import { relative } from "node:path";
-import { readFileSync } from "node:fs";
 import { scrubSlashCommentsPreservingStrings } from "./core-scrub.mjs";
 
 const REALLYME_ENGINEERING_REFERENCES = [
@@ -14,6 +12,21 @@ const REALLYME_ENGINEERING_REFERENCES = [
   "https://github.com/reallyme/.github/blob/e06ea96b209f3e2037f3414024508b78832d0986/ARCHITECTURE.md",
 ];
 
+/** @typedef {Pick<ReturnType<typeof import("./core-repository-io.mjs").createRepositoryIo>,
+ *   "fail" | "readText" | "run" | "requireTracked" | "assertRegularFile"> &
+ * Pick<ReturnType<typeof import("./core-inventory.mjs").createInventory>, "pathIsInside"> &
+ * Pick<ReturnType<typeof import("./core-assertions.mjs").createAssertions>, "assertContains"> &
+ * Pick<ReturnType<typeof import("./core-workflows.mjs").createWorkflowPolicies>,
+ *   "assertRequiredVerificationStep" | "normalizeWorkflowCoveragePath" | "assertWorkflowToolVersion" |
+ *   "assertWorkflowChangePathCovered" | "assertWorkflowUsesStep" | "assertWorkflowUsesStepPinnedTo" |
+ *   "assertWorkflowRunStep" | "extractWorkflowSteps"> &
+ * Readonly<{root: string, requireTrackedFiles: boolean, checkProtobufSources: () => void}>} ReleaseInputs
+ * @param {ReleaseInputs &
+ * Pick<ReturnType<typeof import("./core-freshness.mjs").createFreshness>,
+ *   "validateGeneratedArtifactsPolicy" | "assertGeneratedArtifactsFresh"> &
+ * Pick<ReturnType<typeof import("./core-buffa.mjs").createBuffa>, "assertReallyMeBuffaRuntime"> &
+ * Pick<ReturnType<typeof import("./core-hardening.mjs").createHardening>, "assertGeneratedProtoHardeningPolicy"> &
+ * Pick<ReturnType<typeof import("./core-schema.mjs").createSchema>, "assertProtoContract" | "extractProtoBlocks">} options */
 export function createProtobufRelease({
   fail,
   assertRequiredVerificationStep,
@@ -22,11 +35,8 @@ export function createProtobufRelease({
   assertWorkflowChangePathCovered,
   validateGeneratedArtifactsPolicy,
   requireTrackedFiles,
-  loadTrackedFiles,
   readText,
-  readPackageModule,
-  getGenerationEvidence,
-  diagnosticCollector,
+  checkProtobufSources,
   assertWorkflowUsesStep,
   assertWorkflowUsesStepPinnedTo,
   assertWorkflowRunStep,
@@ -43,13 +53,6 @@ export function createProtobufRelease({
   assertProtoContract,
   extractProtoBlocks,
 }) {
-  const checkProtobufSources = () => assertProtobufSources({
-    trackedFiles: loadTrackedFiles(), readText, readPackageModule, fail,
-    readBytes: path => readFileSync(assertRegularFile(path)),
-    provenanceEvidence: getGenerationEvidence(),
-    collector: diagnosticCollector,
-  });
-
   const assertReallyMeProtobufReleasePolicy = (policy) => {
     const assertBufBreakingStep = (breaking, label, inputs) => {
       if (breaking === null || typeof breaking !== "object" || Array.isArray(breaking)) {
@@ -263,7 +266,7 @@ export function createProtobufRelease({
         (block) => block.name === errorReasonEnum.enumName,
       );
       if (enumBlock === undefined) {
-        fail(`${errorReasonEnum.schemaPath} does not define error reason enum ${errorReasonEnum.enumName}`);
+        return fail(`${errorReasonEnum.schemaPath} does not define error reason enum ${errorReasonEnum.enumName}`);
       }
       const reasons = [
         ...enumBlock.body.matchAll(/^\s*([A-Z][A-Z0-9_]*)\s*=\s*(-?\d+)\s*(?:\[[^\]]*\])?\s*;/gmu),

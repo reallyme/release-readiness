@@ -5,6 +5,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
+import { createDiagnosticCollector, PolicyError } from "../scripts/diagnostics.mjs";
+
+test("invalid source readers stop verification before an inventory can be accepted", () => {
+  for (const value of [undefined, null, new Uint8Array(), { toString: () => assert.fail("unexpected conversion") }]) {
+    const collector = createDiagnosticCollector();
+    assert.throws(() => assertProtobufSources({
+      trackedFiles: new Set(["contract.proto"]), readText: () => value, collector,
+      fail: () => assert.fail("a reader failure is not a policy violation"),
+    }), PolicyError);
+    const [issue] = collector.all();
+    assert.equal(issue?.rule, "EVIDENCE-004");
+    assert.equal(issue?.file, "contract.proto");
+    assert.equal(collector.hasErrors(), true);
+  }
+});
 
 test("collecting native declaration failures also checks adjacent items", () => {
   const files = new Map([

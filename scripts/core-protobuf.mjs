@@ -9,10 +9,19 @@ import { createHardening } from "./core-hardening.mjs";
 import { createProtobufRelease } from "./core-protobuf-release.mjs";
 import { createProvider } from "./core-provider.mjs";
 
+/** @param {import("./core-protobuf-release.mjs").ReleaseInputs &
+ * Pick<ReturnType<typeof import("./core-repository-io.mjs").createRepositoryIo>,
+ *   "resolveRepositoryPath" | "assertRepositoryDirectory" | "assertPathsAbsent"> &
+ * Pick<ReturnType<typeof import("./core-assertions.mjs").createAssertions>, "assertNotContains" | "runCommands"> &
+ * Pick<ReturnType<typeof import("./core-cargo.mjs").createCargo>, "readCargoMetadata" | "assertCargoMetadataDocument"> &
+ * Pick<ReturnType<typeof import("./core-inventory.mjs").createInventory>,
+ *   "snapshotDirectory" | "assertSnapshotsEqual" | "snapshotRepositoryFilesOutside" |
+ *   "assertRepositorySnapshotsEqual" | "assertNoUpstreamBuffaDependencies"> &
+ * Pick<ReturnType<typeof import("./core-workflows.mjs").createWorkflowPolicies>,
+ *   "stripWorkflowInlineComment" | "unquoteWorkflowScalar" | "parseWorkflowInlineSequence" |
+ *   "parseWorkflowBlockSequence">} options */
 export function createProtobufPolicies({
-  getGenerationEvidence,
-  diagnosticCollector,
-  readPackageModule,
+  checkProtobufSources,
   root,
   fail,
   requireTrackedFiles,
@@ -22,7 +31,6 @@ export function createProtobufPolicies({
   assertRepositoryDirectory,
   assertPathsAbsent,
   readText,
-  loadTrackedFiles,
   assertContains,
   assertNotContains,
   run,
@@ -105,11 +113,8 @@ export function createProtobufPolicies({
     assertWorkflowChangePathCovered,
     validateGeneratedArtifactsPolicy,
     requireTrackedFiles,
-    loadTrackedFiles,
     readText,
-    readPackageModule,
-    getGenerationEvidence,
-    diagnosticCollector,
+    checkProtobufSources,
     assertWorkflowUsesStep,
     assertWorkflowUsesStepPinnedTo,
     assertWorkflowRunStep,

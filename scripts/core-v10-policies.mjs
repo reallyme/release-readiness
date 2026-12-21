@@ -16,6 +16,7 @@ import { dependencyJson } from "./dependency-selection.mjs";
 import { resolveNpmReexports } from "./npm-declarations.mjs";
 import { verifyPublishedPackagePolicy } from "./package-verification.mjs";
 import { verifyPanicSafetyPolicy } from "./panic-safety.mjs";
+import { assertProtobufSources } from "./protobuf-source.mjs";
 import { recheckProvenance, regeneratedPaths, verifyProvenanceManifest } from "./provenance.mjs";
 import { verifyResourceGuaranteesPolicy } from "./resource-guarantees.mjs";
 import { verifySelfCompliance } from "./self-compliance.mjs";
@@ -346,7 +347,12 @@ export function createV10Policies({
   };
 
   return {
-    getGenerationEvidence: () => generationEvidence,
+    // Read the current proof at the point of use. The source gate must see
+    // regeneration performed after the policy context was created.
+    checkProtobufSources: () => assertProtobufSources({
+      trackedFiles: loadTrackedFiles(), readText, readBytes, readPackageModule, fail,
+      provenanceEvidence: generationEvidence, collector: diagnosticCollector,
+    }),
     diagnosticCollector,
     assertGeneratedProvenancePolicy,
     assertSemanticContractPolicy,

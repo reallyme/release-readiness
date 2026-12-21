@@ -4,6 +4,7 @@
 
 import { ARCHITECTURE_CONTRACT_PATH, verifyArchitectureCapabilities } from "./architecture-capabilities.mjs";
 import { nextApplications } from "./protobuf-framework.mjs";
+import { PolicyError, POLICY_ERROR_CODES } from "./diagnostics.mjs";
 import { codecEvidence } from "./protobuf-json.mjs";
 import { generatedBindings, projectionInventory, verifiedProjections } from "./protobuf-bindings.mjs";
 import {
@@ -175,11 +176,13 @@ function positiveEnumDiscriminators(tokens, name) {
 }
 
 function indexNativeProjections({ trackedFiles, readText, contract, generated, fail, collector }) {
+  /** @param {string} message */
   const projectionError = message => reject(fail, coseInventory, 1, message, collector, "PROVENANCE-004");
   for (const path of coseProjections(trackedFiles, readText, projectionError)) {
     generated.add(path);
   }
   const abiInventory = trackedFiles.has(coseInventory) ? coseInventory : "gen/projections/jose.json";
+  /** @param {string} reason */
   const abiError = reason => reject(fail, abiInventory, 1, reason, collector, "CONTRACT-005");
   contract.sdkBindings = coseSdkBindings(trackedFiles, generated, readText,
     (code, language) => tokenize(code, language, (_line, reason) => abiError(reason)), abiError);
@@ -197,9 +200,16 @@ function indexNativeProjections({ trackedFiles, readText, contract, generated, f
   }
 }
 
+/** @param {Readonly<{
+ * trackedFiles: ReadonlySet<string>, readText: (path: string) => unknown,
+ * readBytes?: import("./provenance.mjs").ReadBytes,
+ * readPackageModule?: import("./protobuf-package-surface.mjs").ReadModule,
+ * fail: (message: string) => void, collector?: ReturnType<typeof import("./diagnostics.mjs").createDiagnosticCollector> | null,
+ * provenanceEvidence?: object | null, provenanceManifestPath?: string, architectureContractPath?: string
+ * }>} input */
 export function assertProtobufSources({
   trackedFiles,
-  readText,
+  readText: readSource,
   readBytes,
   fail: report,
   readPackageModule,
@@ -208,6 +218,15 @@ export function assertProtobufSources({
   provenanceManifestPath = "gen/provenance.json",
   architectureContractPath = ARCHITECTURE_CONTRACT_PATH,
 }) {
+  /** @param {string} path */
+  const readText = path => {
+    const contents = readSource(path);
+    if (typeof contents !== "string") {
+      collector?.add({ rule: "EVIDENCE-004", file: path, classification: "insufficient-verification-evidence" });
+      throw new PolicyError(POLICY_ERROR_CODES.INVALID_ARGUMENT, "source reader must return text");
+    }
+    return contents;
+  };
   // Collecting callers may encounter the same rule via multiple token checks.
   // Preserve the first diagnostic and keep distinct files, lines and rules.
   const seen = new Set();

@@ -50,6 +50,7 @@ const commandArguments = new Map([
 ]);
 const workflowCommand = args.find((arg) => commandArguments.has(arg));
 
+/** @type {(message: string) => never} */
 const failure = (message) => {
   console.error(`release readiness runner failed: ${message}`);
   process.exit(1);

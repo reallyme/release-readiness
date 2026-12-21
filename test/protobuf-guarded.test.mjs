@@ -435,6 +435,7 @@ test("a private fuzz helper may exercise both encodings only for the same local"
   const harness = "#![no_main]\nuse libfuzzer_sys::fuzz_target;\nfuzz_target!(|data: &[u8]| { probe(data); });";
   const encode = "if let Ok(json) = serde_json::to_string(&request) { consume(json); }";
   const helper = "fn probe(data: &[u8]) { let request = build(data); let bytes = request.encode_to_vec(); " + encode + " }";
+  /** @param {string} source */
   const verify = (source) => check([["fuzz/Cargo.toml", manifest], ["fuzz/fuzz_targets/wire.rs", source]]);
   verify(harness + helper);
   for (const source of [

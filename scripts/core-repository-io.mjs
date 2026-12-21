@@ -8,6 +8,8 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 
+/** @param {Readonly<{root: string, failurePrefix: string, RELEASE_READINESS_VERSION?: string,
+ *   requireTrackedFiles?: boolean, coreModuleUrl?: string}>} options */
 export function createRepositoryIo({
   failurePrefix,
   RELEASE_READINESS_VERSION,
@@ -15,16 +17,19 @@ export function createRepositoryIo({
   requireTrackedFiles,
   coreModuleUrl,
 }) {
+  /** @type {Set<string> | null} */
   let trackedFiles = null;
 
+  /** @type {(message: string) => never} */
   const fail = (message) => {
     console.error(`${failurePrefix}: ${message}`);
     process.exit(1);
   };
 
+  /** @param {string} policy */
   const reportPolicy = (policy) => {
     if (
-      process.env.RELEASE_READINESS_ENFORCED_VERSION !== RELEASE_READINESS_VERSION ||
+      !RELEASE_READINESS_VERSION || process.env.RELEASE_READINESS_ENFORCED_VERSION !== RELEASE_READINESS_VERSION ||
       process.env.RELEASE_READINESS_SOURCE_POLICY_FD !== "3"
     ) {
       return;
@@ -36,6 +41,7 @@ export function createRepositoryIo({
     }
   };
 
+  /** @param {string} path @param {string} [description] */
   const resolveRepositoryPath = (path, description = "path") => {
     if (
       typeof path !== "string" ||
@@ -57,6 +63,7 @@ export function createRepositoryIo({
     return absolute;
   };
 
+  /** @param {string} absolute @param {string} description */
   const assertCanonicalPathInsideRepository = (absolute, description) => {
     let canonical;
     try {
@@ -75,6 +82,7 @@ export function createRepositoryIo({
     return canonical;
   };
 
+  /** @param {string} path */
   const assertRegularFile = (path) => {
     const absolute = resolveRepositoryPath(path);
     let status;
@@ -92,6 +100,7 @@ export function createRepositoryIo({
     return assertCanonicalPathInsideRepository(absolute, path);
   };
 
+  /** @param {string} path @param {string} [description] */
   const assertRepositoryDirectory = (path, description = path) => {
     const absolute = resolveRepositoryPath(path, description);
     let status;
@@ -109,6 +118,8 @@ export function createRepositoryIo({
     return assertCanonicalPathInsideRepository(absolute, description);
   };
 
+  /** @param {string} command @param {readonly string[]} args
+   * @param {Readonly<{cwd?: string, env?: NodeJS.ProcessEnv, capture?: boolean, maxBuffer?: number}>} [runOptions] */
   const run = (command, args, runOptions = {}) => {
     if (typeof command !== "string" || command.length === 0) {
       fail("release readiness command must be a non-empty string");
@@ -164,6 +175,7 @@ export function createRepositoryIo({
     return trackedFiles;
   };
 
+  /** @param {string} path */
   const requireTracked = (path) => {
     resolveRepositoryPath(path);
     if (!loadTrackedFiles().has(path)) {
@@ -171,6 +183,7 @@ export function createRepositoryIo({
     }
   };
 
+  /** @param {readonly string[]} paths */
   const assertPathsAbsent = (paths) => {
     if (
       !Array.isArray(paths) ||
@@ -208,6 +221,7 @@ export function createRepositoryIo({
   };
 
   if (requireTrackedFiles) {
+    if (!coreModuleUrl) fail("tracked verification requires a core module URL");
     const coreAbsolutePath = realpathSync(fileURLToPath(coreModuleUrl));
     const corePath = relative(root, coreAbsolutePath).replaceAll("\\", "/");
     const enforcedCoreUrl = process.env.RELEASE_READINESS_CORE_URL;
@@ -229,6 +243,7 @@ export function createRepositoryIo({
     }
   }
 
+  /** @param {string} path */
   const readText = (path) => {
     if (requireTrackedFiles) {
       requireTracked(path);
@@ -239,6 +254,7 @@ export function createRepositoryIo({
   // A package may publish ignored build output. Only probe literal paths
   // covered by its tracked manifest. This reader never adds those files to
   // the tracked inventory or grants them generated-source provenance.
+  /** @type {import("./protobuf-package-surface.mjs").ReadModule} */
   const readPackageModule = (path, packageDir, files) => {
     const base = packageDir === "." ? "" : packageDir + "/";
     if (!path.startsWith(base)) return undefined;
@@ -265,6 +281,7 @@ export function createRepositoryIo({
     return readFileSync(assertRegularFile(path), "utf8");
   };
 
+  /** @param {string} path @returns {unknown} */
   const readJson = (path) => {
     try {
       return JSON.parse(readText(path));
@@ -273,9 +290,11 @@ export function createRepositoryIo({
     }
   };
 
+  /** @param {string} path */
   const fingerprintFile = (path) =>
     createHash("sha256").update(readFileSync(assertRegularFile(path))).digest("hex");
 
+  /** @param {string} path */
   const listFiles = (path) => {
     resolveRepositoryPath(path);
     const directory = assertRepositoryDirectory(path);
@@ -288,7 +307,9 @@ export function createRepositoryIo({
       return files;
     }
 
+    /** @type {string[]} */
     const files = [];
+    /** @param {string} current */
     const visit = (current) => {
       for (const entry of readdirSync(current).sort()) {
         const absolute = resolve(current, entry);
