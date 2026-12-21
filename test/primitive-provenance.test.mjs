@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { assertProtobufSources, generatorPolicy } from "../scripts/protobuf-source.mjs";
-import { generateProvenanceManifest, verifyProvenanceManifest } from "../scripts/provenance.mjs";
+import { buildGeneratorPolicy, generateProvenanceManifest, verifyProvenanceManifest } from "../scripts/provenance.mjs";
 import { provisionGenerator } from "./generator-fixtures.mjs";
 
 const mapping = {
@@ -141,4 +141,63 @@ require("node:child_process").execFileSync(template.plugins[0].local, ["schema.p
   }
   writeFileSync(local, driver);
   assert.equal(verify([{ local }]).diagnostics[0].rule, "PROVENANCE-005");
+});
+
+test("buildGeneratorPolicy produces a verified operator policy and buf outputs pass generatedPrefixes without provenance", t => {
+  const root = mkdtempSync(join(tmpdir(), "policy-builder-"));
+  const tools = mkdtempSync(join(tmpdir(), "policy-tools-"));
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(tools, { recursive: true, force: true });
+  });
+  const tool = join(tools, "schema-tool");
+  const script = `#!${process.execPath}
+const fs = require("node:fs");
+fs.mkdirSync("out", { recursive: true });
+fs.writeFileSync("out/model.rs", "pub struct Record;\\n");
+`;
+  writeFileSync(tool, script, { mode: 0o700 });
+  writeFileSync(join(root, "schema.proto"), "message Record {}");
+  writeFileSync(join(root, "buf.gen.yaml"), "version: v2\nplugins:\n  - local: protoc-gen-test\n    out: out\n");
+  writeFileSync(join(root, "extra.txt"), "seed");
+  const built = buildGeneratorPolicy({
+    root,
+    generators: [{ id: "schema-tool", version: "1.2.3", executablePath: tool, configPath: "buf.gen.yaml" }],
+    commands: [[tool, []]],
+    outputDirectories: ["out"],
+    extraInputs: ["extra.txt"],
+  });
+  const policyPath = join(tools, "policy.json");
+  writeFileSync(policyPath, JSON.stringify(built));
+  const previous = process.env.RELEASE_READINESS_GENERATOR_POLICY;
+  process.env.RELEASE_READINESS_GENERATOR_POLICY = policyPath;
+  t.after(() => {
+    if (previous === undefined) delete process.env.RELEASE_READINESS_GENERATOR_POLICY;
+    else process.env.RELEASE_READINESS_GENERATOR_POLICY = previous;
+  });
+  const loaded = generatorPolicy(root);
+  assert.ok(loaded);
+  const files = new Map([
+    ["schema.proto", "message Record {}"],
+    ["buf.gen.yaml", "version: v2\nplugins:\n  - local: protoc-gen-test\n    out: out\n"],
+    ["extra.txt", "seed"],
+    ["out/model.rs", "pub struct Record;\n"],
+  ]);
+  const manifest = generateProvenanceManifest({
+    generators: [{ id: "schema-tool", ...built.generators["schema-tool"] }],
+    schemas: ["schema.proto"],
+    artifacts: [{ path: "out/model.rs" }],
+    readBytes: path => Buffer.from(files.get(path)),
+  });
+  files.set("gen/provenance.json", JSON.stringify(manifest));
+  const verified = verifyProvenanceManifest({
+    ...loaded, root, trackedFiles: new Set(files.keys()), readText: path => files.get(path),
+  });
+  assert.deepEqual(verified.diagnostics, []);
+  assert.throws(() => buildGeneratorPolicy({
+    root,
+    generators: [{ id: "schema-tool", version: "1.2.3", executablePath: join(root, "buf.gen.yaml"), configPath: "buf.gen.yaml" }],
+    commands: [[tool, []]],
+    outputDirectories: ["out"],
+  }), /invalid generator pin/u);
 });

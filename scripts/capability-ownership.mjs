@@ -5,7 +5,7 @@
 import { readCargoResolution } from "./cargo-resolution.mjs";
 import { codecEvidence } from "./codec-framing.mjs";
 import { secretVisitor } from "./guarded-json.mjs";
-import { tokenize, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
+import { tokenize, hasGeneratorHeader, hasSchemaOrigin, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
 import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
 
 // Authoritative ReallyMe Capability Ownership Registry.
@@ -261,19 +261,28 @@ function competingCargoPaths(graph, spec, approved) {
 // visitor. Bind the exception to that one edge, after checking every
 // reference to the dependency in the package, including generated sources.
 /** @param {ReadonlySet<string>} trackedFiles @param {(path: string) => string} readText
- * @param {ReadonlySet<string>} generated @param {string | undefined} buffaVersion */
+ * @param {ReadonlySet<string> | null} generated @param {string | undefined} buffaVersion */
 function indexedVisitorPolicy(trackedFiles, readText, generated, buffaVersion) {
   const codec = codecEvidence(trackedFiles, readText, buffaVersion);
   if (!codec) return null;
-  for (const file of generated) {
-    if (file.startsWith(codec.outputDir) && file.endsWith(".rs")) codec.index(readText(file), file);
+  if (generated !== null) {
+    for (const file of generated) {
+      if (file.startsWith(codec.outputDir) && file.endsWith(".rs")) codec.index(readText(file), file);
+    }
+    return codec;
+  }
+  const schemas = [...trackedFiles].filter(path => path.endsWith(".proto"));
+  for (const file of trackedFiles) {
+    if (!file.startsWith(codec.outputDir) || !file.endsWith(".rs")) continue;
+    const source = readText(file);
+    if (hasGeneratorHeader(source) && hasSchemaOrigin(source, schemas)) codec.index(source, file);
   }
   return codec;
 }
 
 /** @param {CargoPackage} pkg @param {string | undefined} workspace
  * @param {ReadonlySet<string> | null} trackedFiles @param {((path: string) => string) | null} readText
- * @param {ReadonlySet<string>} generated @param {string | undefined} buffaVersion
+ * @param {ReadonlySet<string> | null} generated @param {string | undefined} buffaVersion
  */
 function verifiedBytesVisitor(pkg, workspace, trackedFiles, readText, generated, buffaVersion) {
   if (!workspace || pkg.manifest_path !== workspace + "/crates/proto/Cargo.toml" || !trackedFiles || !readText) return false;
@@ -317,14 +326,14 @@ function onlyVisitorUses(tokens) {
 }
 
 /** @param {Readonly<{
- *   generatedFiles?: ReadonlySet<string>, buffaVersion?: string, ownedCapabilities?: readonly string[], cargoMetadata?: unknown, trackedFiles?: ReadonlySet<string> | null,
+ *   generatedFiles?: ReadonlySet<string> | null, buffaVersion?: string, ownedCapabilities?: readonly string[], cargoMetadata?: unknown, trackedFiles?: ReadonlySet<string> | null,
  *   readText?: ((path: string) => string) | null, npmPackageJson?: Metadata | null, npmPackageLockJson?: Metadata | null,
  *   registry?: Readonly<Record<string, Capability>>, approvedBoundaries?: readonly Metadata[],
  *   todayIso?: string, collector?: ReturnType<typeof import("./diagnostics.mjs").createDiagnosticCollector> | null
  * }>} options
  */
 export function verifyCapabilityOwnership({
-  generatedFiles = new Set(),
+  generatedFiles = null,
   buffaVersion,
   ownedCapabilities = [],
   cargoMetadata = null,

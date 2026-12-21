@@ -80,7 +80,7 @@ test("the offline npm artifact loads in an independent consumer and runs the sou
   // belongs to a different repository and cannot authorize its documents.
   const event = join(scratch, "consumer-push.json");
   writeFileSync(event, JSON.stringify({ before: "0".repeat(40), repository: { default_branch: "main" } }));
-  const checkConsumer = () => {
+  const checkConsumerReport = () => {
     const result = spawnSync(process.execPath, [cli, "--check-protobuf-sources", "--stage=ci", "--format=json"], {
       cwd: consumer, encoding: "utf8", timeout: 60_000,
       env: {
@@ -90,8 +90,9 @@ test("the offline npm artifact loads in an independent consumer and runs the sou
     });
     assert.equal(result.status, 1, result.stderr);
     assert.ok(result.stdout.trim(), result.stderr);
-    return new Set(JSON.parse(result.stdout).diagnostics.map(item => item.file));
+    return JSON.parse(result.stdout);
   };
+  const checkConsumer = () => new Set(checkConsumerReport().diagnostics.map(item => item.file));
   assert.deepEqual(checkConsumer(), new Set(["src/helpers.ts", "src/index.ts"]));
   symlinkSync(join(root, "node_modules", "typescript"), join(scratch, "node_modules", "typescript"), "junction");
   assert.deepEqual(checkConsumer(), new Set(["src/index.ts"]));
@@ -116,15 +117,20 @@ test("the offline npm artifact loads in an independent consumer and runs the sou
   run("git", ["add", "--", ...files.keys()], consumer);
   assert.deepEqual(checkConsumer(), new Set(["src/index.ts"]));
   // Digest agreement with a substituted artifact cannot replace a clean
-  // rebuild. Even a failed rebuild must return structured diagnostics.
+  // rebuild. Missing or failed provenance emits one consolidated PROVENANCE-005
+  // prerequisite naming affected artifacts without cascading contract errors.
   writeFileSync(join(consumer, "bindings/message.ts"), "export interface Forged {}\n");
   const forged = generateProvenanceManifest({
     schemas: ["sdk.proto"], generators: [generator], artifacts: [{ path: "bindings/message.ts" }],
     readBytes: path => readFileSync(join(consumer, path)),
   });
   writeFileSync(join(consumer, "gen/provenance.json"), JSON.stringify(forged));
-  assert.deepEqual(checkConsumer(), new Set(["src/index.ts", "gen/provenance.json", "bindings/message.ts"]));
+  let reportJson = checkConsumerReport();
+  assert.deepEqual(new Set(reportJson.diagnostics.map(item => item.file)), new Set(["src/index.ts", "gen/provenance.json"]));
+  assert.ok(reportJson.diagnostics.some(item => item.rule === "PROVENANCE-005" && item.message.includes("bindings/message.ts")));
   for (const [file, text] of files) writeFileSync(join(consumer, file), text);
   delete process.env.RELEASE_READINESS_GENERATOR_POLICY;
-  assert.deepEqual(checkConsumer(), new Set(["src/index.ts", "gen/provenance.json", "bindings/message.ts"]));
+  reportJson = checkConsumerReport();
+  assert.deepEqual(new Set(reportJson.diagnostics.map(item => item.file)), new Set(["src/index.ts", "gen/provenance.json"]));
+  assert.ok(reportJson.diagnostics.some(item => item.rule === "PROVENANCE-005" && item.message.includes("bindings/message.ts")));
 });

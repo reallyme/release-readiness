@@ -174,6 +174,74 @@ export function generatorPolicy(root) {
   }
 }
 
+/** @param {string} root @param {unknown} entry @param {Record<string, Approval>} pinned */
+function pinGeneratorEntry(root, entry, pinned) {
+  if (!record(entry) || typeof entry.id !== "string" || !entry.id || Object.hasOwn(pinned, entry.id) ||
+      typeof entry.version !== "string" || !entry.version.trim() || !isSafeRepoPath(entry.configPath) ||
+      !outsideCheckout(root, entry.executablePath) || posix.basename(entry.executablePath) !== entry.id) {
+    throw new PolicyError(POLICY_ERROR_CODES.INVALID_POLICY_CONFIG, "invalid generator pin in policy specification");
+  }
+  const configAbs = checkedPath(root, entry.configPath);
+  if (!lstatSync(configAbs).isFile()) {
+    throw new PolicyError(POLICY_ERROR_CODES.INVALID_POLICY_CONFIG, "generator configPath must be a regular file");
+  }
+  pinned[entry.id] = {
+    version: entry.version,
+    executablePath: entry.executablePath,
+    executableDigest: digest(entry.executablePath),
+    configPath: entry.configPath,
+    configDigest: digest(configAbs),
+  };
+  return entry.executablePath;
+}
+
+/** @param {string} root @param {ReadonlyArray<string>} extraInputs */
+function hashPolicyInputs(root, extraInputs) {
+  /** @type {Record<string, string>} */
+  const inputs = Object.create(null);
+  for (const rel of [...new Set(extraInputs)].sort()) {
+    const abs = checkedPath(root, rel);
+    if (!lstatSync(abs).isFile()) {
+      throw new PolicyError(POLICY_ERROR_CODES.INVALID_POLICY_CONFIG, "extraInput must be a regular file");
+    }
+    inputs[rel] = digest(abs);
+  }
+  return Object.freeze(inputs);
+}
+
+// Build an operator-owned generator policy JSON payload by hashing pinned
+// executables outside the checkout alongside tracked config and input files.
+/** @param {Readonly<{
+ * root: string,
+ * generators: ReadonlyArray<Readonly<{id: string, version: string, executablePath: string, configPath: string}>>,
+ * commands: ReadonlyArray<Command>,
+ * outputDirectories: ReadonlyArray<string>,
+ * extraInputs?: ReadonlyArray<string>,
+ * }>} input
+ */
+export function buildGeneratorPolicy({ root, generators, commands, outputDirectories, extraInputs = [] }) {
+  const validSpec = typeof root === "string" && isAbsolute(root) && Array.isArray(generators) && generators.length > 0 &&
+    Array.isArray(commands) && commands.every(validCommand) && Array.isArray(outputDirectories) &&
+    outputDirectories.length > 0 && outputDirectories.every(isSafeRepoPath) &&
+    Array.isArray(extraInputs) && extraInputs.every(isSafeRepoPath);
+  if (!validSpec) {
+    throw new PolicyError(POLICY_ERROR_CODES.INVALID_POLICY_CONFIG, "invalid generator policy specification");
+  }
+  /** @type {Record<string, Approval>} */
+  const pinned = Object.create(null);
+  const allowed = new Set(generators.map(entry => pinGeneratorEntry(root, entry, pinned)));
+  const used = invokedExecutables([...commands]);
+  if (!used || used.size !== allowed.size || [...used].some(path => !allowed.has(path))) {
+    throw new PolicyError(POLICY_ERROR_CODES.INVALID_POLICY_CONFIG, "generator policy commands must match pinned generators");
+  }
+  return Object.freeze({
+    generators: Object.freeze(pinned),
+    commands: [...commands],
+    inputs: hashPolicyInputs(root, extraInputs),
+    outputDirectories: [...outputDirectories],
+  });
+}
+
 /** @param {Pin | undefined} declared @param {Approval} approved @param {ReadonlyMap<string,string>} inputs */
 function matchesApproval(declared, approved, inputs) {
   return validPin(declared) && declared.version === approved.version && declared.configPath === approved.configPath &&

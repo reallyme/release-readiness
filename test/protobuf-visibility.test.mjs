@@ -642,3 +642,51 @@ test("custom Cargo library paths and inherited editions stay within their crate"
   assert.ok(errors.some(message => message.includes("api/native/inner.rs") && message.includes("handwritten public API")));
   assert.ok(errors.every(message => !message.includes("core/")), errors.join("\n"));
 });
+
+test("multi-inclusion, binary sharing, and cross-crate module paths fail closed on Rust visibility", () => {
+  const run = (entries) => {
+    const files = new Map([["schema.proto", "message Transfer {}"], ...entries]);
+    const errors = [];
+    assertProtobufSources({
+      trackedFiles: new Set(files.keys()), readText: path => files.get(path), fail: message => errors.push(message),
+    });
+    return errors;
+  };
+  // Same file included twice inside one crate: one private mod, one public mod.
+  const dual = run([
+    ["Cargo.toml", '[package]\nname="dual"\nversion="1.0.0"\nedition="2024"\n'],
+    ["src/lib.rs", 'mod priv_a { #[path = "shared.rs"] mod shared; }\npub mod pub_b { #[path = "shared.rs"] pub mod shared; }\n'],
+    ["src/shared.rs", "pub struct Internal { pub count: u8 }\n"],
+  ]);
+  assert.ok(dual.some(msg => msg.includes("src/shared.rs") && msg.includes("insufficient compiler evidence")), dual.join("\n"));
+
+  // Cross-crate #[path = "..."] inclusion from crate A into crate B's internal module.
+  const cross = run([
+    ["crates/a/Cargo.toml", '[package]\nname="a"\nversion="1.0.0"\nedition="2024"\n'],
+    ["crates/a/src/lib.rs", '#[path = "../../b/src/inner.rs"] pub mod leaked;\n'],
+    ["crates/b/Cargo.toml", '[package]\nname="b"\nversion="1.0.0"\nedition="2024"\n'],
+    ["crates/b/src/lib.rs", "mod inner;\n"],
+    ["crates/b/src/inner.rs", "pub struct State { pub value: u8 }\n"],
+  ]);
+  assert.ok(cross.some(msg => msg.includes("crates/b/src/inner.rs") && msg.includes("insufficient compiler evidence")), cross.join("\n"));
+
+  // Shared file included by both src/lib.rs and src/main.rs.
+  const binLib = run([
+    ["Cargo.toml", '[package]\nname="app"\nversion="1.0.0"\nedition="2024"\n'],
+    ["src/lib.rs", "mod inner;\n"],
+    ["src/main.rs", "mod inner;\nfn main() {}\n"],
+    ["src/inner.rs", "pub struct State { pub value: u8 }\n"],
+  ]);
+  assert.ok(binLib.some(msg => msg.includes("src/inner.rs") && msg.includes("insufficient compiler evidence")), binLib.join("\n"));
+
+  // Root lib.rs must not swallow or overwrite a nested crate's internal modules.
+  const nested = run([
+    ["Cargo.toml", '[package]\nname="root"\nversion="1.0.0"\nedition="2024"\n[lib]\npath="lib.rs"\n'],
+    ["lib.rs", "mod helper;\n"],
+    ["helper.rs", "pub struct RootHelper;\n"],
+    ["crates/sub/Cargo.toml", '[package]\nname="sub"\nversion="1.0.0"\nedition="2024"\n'],
+    ["crates/sub/src/lib.rs", "mod inner;\n"],
+    ["crates/sub/src/inner.rs", "pub struct SubHelper;\n"],
+  ]);
+  assert.deepEqual(nested, []);
+});

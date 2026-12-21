@@ -34,7 +34,7 @@ test("a copied banner, extra output, forged path, or linkage attribute cannot gr
   const forged = fixture(output, "pub struct Other;\n" + source);
   const errors = [];
   assertProtobufSources({ trackedFiles: new Set(forged.keys()), readText: path => forged.get(path), fail: m => errors.push(m) });
-  assert.ok(errors.some(message => message.includes("lacks verified regeneration")));
+  assert.ok(errors.some(message => message.includes("stale schema projection")));
   assert.ok(errors.some(message => message.includes("handwritten public API")));
   files.set("crates/ffi/src/generated_contract/extra.rs", source);
   assert.ok(diagnostics(files).some(message => message.includes("extra.rs")));

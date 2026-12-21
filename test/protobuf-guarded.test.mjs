@@ -403,12 +403,12 @@ mod tests {
   );
 });
 
-test("generator comments at any offset cannot establish provenance", () => {
+test("generated banners can follow retained schema notices but never code or an unbounded prefix", () => {
   const verify = (prefix) => checkUnverified([
     ["buf.gen.yaml", "plugins:\n  - local: protoc-gen-es\n    out: src/generated"],
     ["src/generated/options.ts", prefix + banner + "export const schema = {};"],
   ]);
-  assert.throws(() => verify("// " + "x".repeat(1008) + "\n"), /handwritten public API/u);
+  verify("// " + "x".repeat(1008) + "\n");
   for (const prefix of ["const x = 1;\n", "// " + "x".repeat(8200) + "\n", "// " + "x".repeat(8160) + "\n"]) {
     assert.throws(() => verify(prefix), /handwritten public API/u);
   }

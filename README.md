@@ -471,11 +471,12 @@ protobuf-first boundary, its tracked contract and CI verification, and any
 SDK conformance lanes. The guide covers shared operation errors, SDK-specific
 provider failures, and generated types and codecs at the wire boundary.
 
-For `0.10.0`, track `gen/provenance.json` and configure
-`RELEASE_READINESS_GENERATOR_POLICY` outside the checkout wherever generated
-source is verified. The [generation policy](docs/protobuf-first.md#generated-source-evidence)
-pins the commands and inputs for clean regeneration. Directory names, file
-headers and matching copies alone do not establish generated status.
+For `0.10.0`, generated outputs under tracked `buf.gen.yaml` `out:` directories
+with valid generator headers, identical packaged copies in a `gen`/`generated`
+directory, and verified COSE/JOSE projection inventories are recognized by
+default. Repositories that opt into strict clean regeneration may also track
+`gen/provenance.json` with `RELEASE_READINESS_GENERATOR_POLICY` (built with
+`buildGeneratorPolicy`); see [Generated source evidence](docs/protobuf-first.md#generated-source-evidence).
 
 Protobuf identifiers are ReallyMe wire identifiers, not provider registry
 values. `assertProtoContract` requires neither sparse nor sequential numbering;
