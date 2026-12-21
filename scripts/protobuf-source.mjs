@@ -18,7 +18,7 @@ import {
   sourceRule,
   MAX_DEPTH,
 } from "./protobuf-lex.mjs";
-import { regeneratedPaths, recheckProvenance, verifyProvenanceManifest } from "./provenance.mjs";
+import { regenerationInputs, regeneratedPaths, recheckProvenance, verifyProvenanceManifest } from "./provenance.mjs";
 import { coseInventory, coseProjections, coseRustBindings } from "./protobuf-cose.mjs";
 export { coseInventory, projectionInventory };
 import { requiresGeneration, generatorPolicy } from "./isolated-regeneration.mjs";
@@ -153,6 +153,7 @@ function verifySourceEvidence({ root, trackedFiles, readText, readBytes, contrac
     reportGenerationIssues(provenance, contract, provenanceManifestPath, collector, fail);
     for (const artifact of regeneratedPaths(provenanceEvidence, provenance)) generated.add(artifact);
     if (generated.size) {
+      contract.generatorInputs = regenerationInputs(provenanceEvidence, provenance);
       contract.mappings = provenance.manifest.nativePrimitiveMappings;
       contract.buffaVersion = provenance.manifest.generators.find(gen => gen.id === "protoc-gen-reallyme-buffa")?.version;
     }
@@ -377,7 +378,7 @@ function validSource(source, rejectAt) {
 // Analyze the bound declarations separately from the proof of origin. The
 // public source gate above always obtains its inventory from a fresh receipt.
 export function analyzeProtobufBindings({ trackedFiles, readText, readPackageModule, fail, collector },
-  generated, { verifiedCapabilities = null, mappings, buffaVersion, pending = new Set(),
+  generated, { verifiedCapabilities = null, mappings, buffaVersion, generatorInputs, pending = new Set(),
     provenanceManifestPath = "gen/provenance.json", generationFailure } = {}) {
   const schemas = [...trackedFiles].filter(path => path.endsWith(".proto"));
   const contract = {
@@ -433,7 +434,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
     lex: (text) => tokenize(text, "ts", () => {}),
   });
   const commands = workflowCommands(trackedFiles, readText);
-  contract.scriptHelpers = privateScriptHelpers({ trackedFiles, generated, readText, commands });
+  contract.scriptHelpers = privateScriptHelpers({ trackedFiles, generated, generatorInputs, readText, commands });
   contract.visibility = rustVisibility({ trackedFiles, readText, cargo }, authored, graph);
   contract.stringData = rustStringData(graph, contract.visibility.roots, readText);
   const visibilityTracker = createUnknownVisibilityTracker(contract.visibility.unknown, pending);

@@ -22,6 +22,7 @@
     "scripts/isolated-regeneration.mjs",
     "scripts/npm-declarations.mjs",
     "scripts/panic-safety.mjs",
+    "scripts/javascript-evidence.mjs",
     "scripts/javascript-roles.mjs",
     "scripts/protobuf-lex.mjs",
     "scripts/protobuf-ownership.mjs",
@@ -38,6 +39,7 @@
     "scripts/semantic-analysis.mjs",
     "scripts/source-complexity.mjs",
     "scripts/typescript-api.mjs",
+    "scripts/typescript-compiler.mjs",
     "test/diagnostics.test.mjs",
     "test/ecosystem-regression.test.mjs",
     "test/semantic-ownership.test.mjs"

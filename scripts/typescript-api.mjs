@@ -2,30 +2,10 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { createRequire } from "node:module";
 import { posix } from "node:path";
-import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
+import { compiler, invalidInventory, packageHost } from "./typescript-compiler.mjs";
 
-/** @returns {never} */
-function invalidInventory(message = "TypeScript inventory requires a resolvable, closed package surface and the pinned compiler") {
-  throw new PolicyError(POLICY_ERROR_CODES.INVALID_COMPILER_INVENTORY, message);
-}
-
-/** @returns {typeof import("typescript")} */
-function compiler() {
-  // Load the pinned compiler only when a check requires semantic inventory.
-  try {
-    const require = createRequire(import.meta.url);
-    if (require("typescript/package.json").version !== "6.0.3") return invalidInventory();
-    return require("typescript");
-  } catch {
-    return invalidInventory();
-  }
-}
-
-/** @param {unknown} value
- * @returns {value is Record<string, unknown>}
- */
+/** @param {unknown} value @returns {value is Record<string, unknown>} */
 function record(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -83,55 +63,6 @@ function entrypoints(manifest) {
   }
   if (!entries.size || manifest.typesVersions !== undefined) invalidInventory();
   return [...entries].sort();
-}
-
-/**
- * Limit resolution to the package under inspection. Compiler host defaults
- * would otherwise allow aliases to resolve into an unrelated installation.
- * @param {typeof import("typescript")} ts
- * @param {(path: string) => string | undefined} readText
- * @param {string} packageDir
- * @param {ReadonlySet<string> | undefined} tracked
- * @param {boolean} runtime
- */
-function packageHost(ts, readText, packageDir, tracked, runtime) {
-  /** @type {Map<string, string | undefined>} */
-  const sources = new Map();
-  let totalBytes = 0;
-  /** @param {string} file */
-  function read(file) {
-    const path = posix.normalize(file);
-    if (!path.startsWith("/pkg/") || (runtime && /\.[cm]?tsx?$/u.test(path))) return undefined;
-    if (path.split("/").includes("node_modules")) return undefined;
-    if (sources.has(path)) return sources.get(path);
-    const relative = posix.join(packageDir, path.slice(5));
-    if (tracked && !tracked.has(relative)) return undefined;
-    const text = readText(relative);
-    if (text !== undefined) {
-      if (typeof text !== "string") invalidInventory();
-      const bytes = Buffer.byteLength(text);
-      totalBytes += bytes;
-      if (bytes > 8 * 1024 * 1024 || totalBytes > 64 * 1024 * 1024) invalidInventory();
-    }
-    sources.set(path, text);
-    return text;
-  }
-  /** @type {import("typescript").CompilerHost} */
-  const host = {
-    fileExists: file => read(file) !== undefined,
-    readFile: read,
-    getSourceFile(file, version) {
-      const source = read(file);
-      return source === undefined ? undefined : ts.createSourceFile(file, source, version, true);
-    },
-    getCurrentDirectory: () => "/pkg",
-    getDefaultLibFileName: () => "lib.d.ts",
-    getCanonicalFileName: file => file,
-    getNewLine: () => "\n",
-    useCaseSensitiveFileNames: () => true,
-    writeFile: invalidInventory,
-  };
-  return host;
 }
 
 /**

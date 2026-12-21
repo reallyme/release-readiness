@@ -1,0 +1,195 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { analyzeProtobufBindings, assertProtobufSources } from "../scripts/protobuf-source.mjs";
+import { generateProvenanceManifest, verifyProvenanceManifest } from "../scripts/provenance.mjs";
+import { provisionGenerator } from "./generator-fixtures.mjs";
+
+const script = "scripts/verify.mjs";
+const schema = ["schema.proto", "message Entry {}"];
+const main = "if (import.meta.main) process.exitCode = 0;\n";
+const codec = /handwritten JSON/u;
+
+function inspect(files, proof, projection = false) {
+  const failures = [];
+  const inputs = {
+    trackedFiles: new Set(files.keys()), readText: name => files.get(name),
+    fail: message => failures.push(message),
+  };
+  if (projection) analyzeProtobufBindings(inputs, new Set(), { generatorInputs: new Set([script]) });
+  else assertProtobufSources({ ...inputs, provenanceEvidence: proof });
+  return failures;
+}
+
+test("counted ranges must reach the built-in RegExp exclusively", () => {
+  const scan = (source, others = []) => inspect(new Map([schema, [script, main + source], ...others]));
+  const wrapper = [
+    'const check = (key, range) => new RegExp(`^${key} = "(${range})"$`, "mu");',
+    'check("digest", "[0-9a-f]{64}");',
+  ].join("\n");
+  assert.deepEqual(scan(wrapper), []);
+  assert.deepEqual(scan('new RegExp("[0-9]{12}");'), []);
+  for (const invalid of [
+    wrapper.replace("new RegExp", "send"),
+    wrapper.replace("new RegExp", "new transport.RegExp"),
+    wrapper.replace("const check", "let check"),
+    wrapper.replace("new RegExp", "send({range}) || new RegExp"),
+    wrapper.replace("new RegExp", "send(range) || new RegExp"),
+    wrapper.replace("check(\"digest\"", "check(...args"),
+    wrapper.replace("[0-9a-f]{64}", "[0,1]"),
+    wrapper + ' send("[0-9a-f]{64}");',
+    wrapper + " JSON.parse(payload);",
+    "const RegExp = Foreign; " + wrapper,
+    "globalThis.RegExp = Foreign; " + wrapper,
+    "RegExp = Foreign; " + wrapper,
+    wrapper + " const =",
+  ]) assert.match(scan(invalid).join(), codec, invalid);
+  assert.match(scan(wrapper, [["src/index.ts", 'import "../scripts/verify.mjs";']]).join(), codec);
+});
+
+const runner = "scripts/check_release_readiness.mjs";
+const helper = "scripts/policy.mjs";
+const caller = main + [
+  "const { createReleaseReadinessContext } = await import(process.env.RELEASE_READINESS_CORE_URL);",
+  "const context = createReleaseReadinessContext({scriptUrl: import.meta.url, requireTrackedFiles: true});",
+  'const { verify } = await import("./policy.mjs");',
+  "verify(context);",
+].join("\n");
+const policy = `export function verify(ctx) {
+  ctx.assertSwiftSourcePolicy({
+    configuration: {files: [{path: ".swift-format", required: ['"ForbidTrap": true']}]}
+  });
+}`;
+const config = [".swift-format", '{"ForbidTrap": true}'];
+
+test("configuration assertions require a tracked match and a direct shared policy call", () => {
+  function scan(source = policy, parent = caller, other = [config]) {
+    return inspect(new Map([schema, [runner, parent], [helper, source], ...other]));
+  }
+  assert.deepEqual(scan(), []);
+  assert.deepEqual(scan(policy.replace("Swift", "Kotlin")), []);
+  assert.deepEqual(scan(policy.replace("Swift", "TypeScript").replace("configuration", "staticAnalysis")), []);
+  const shared = caller.replace("verify(context);",
+    'const { other } = await import("./other.mjs"); other(context); verify(context);');
+  const second = body => scan(policy, shared, [config, ["scripts/other.mjs", "export function other(ctx) {" + body + "}"]]);
+  assert.deepEqual(second("const { readText } = ctx;"), []);
+  assert.match(second("ctx.assertSwiftSourcePolicy = send;").join(), codec);
+  assert.match(second("const proxy = ctx; proxy.assertSwiftSourcePolicy = send;").join(), codec);
+  for (const change of [
+    policy.replace("ctx.assert", "other.assert"),
+    policy.replace("assertSwiftSourcePolicy", "post"),
+    policy.replace("required:", "ignored:"),
+    policy.replace("files:", "files: [], files:"),
+    policy.replace("files:", "...options, files:"),
+    policy.replace("ctx.assert", "ctx.assertSwiftSourcePolicy = send; ctx.assert"),
+    policy.replace("ctx.assert", "return ctx.assert"),
+    policy + "\nverify(untrusted);",
+    policy + '\nsend(\'"ForbidTrap": true\');',
+    policy + '\nconst response = await result.json();',
+  ]) assert.match(scan(change).join(), codec, change);
+  for (const change of [
+    caller.replace("process.env.RELEASE_READINESS_CORE_URL", '"./fake.mjs"'),
+    caller.replace("requireTrackedFiles: true", "requireTrackedFiles: false"),
+    caller.replace("verify(context)", "verify(fake)"),
+    caller.replace("verify(context)", "context.assertSwiftSourcePolicy = send; verify(context)"),
+    caller.replace("verify(context)", "const second = context; second.assertSwiftSourcePolicy = send; verify(context)"),
+    caller + "\nverify(fake);",
+    caller + '\nconst second = await import("./policy.mjs"); second.verify(fake);',
+    caller.replace("{ verify }", "{ verify, verify: alias }") + "\nalias(fake);",
+    "process.env[chosen] = proxy; " + caller,
+    "process.env.RELEASE_READINESS_CORE_URL = substitute; " + caller,
+    "const process = proxy; " + caller,
+  ]) assert.match(scan(policy, change).join(), codec, change);
+  for (const others of [
+    [], [[".swift-format", '{"ForbidTrap": false}']],
+    [config, ["src/public.ts", 'export * from "../scripts/policy.mjs";']],
+    [config, ["scripts/other.mjs", main + 'import { verify } from "./policy.mjs"; verify(fake);']],
+  ]) assert.match(scan(policy, caller, others).join(), codec);
+});
+
+const matchSource = 'const arms = rows.map(row => `Self::${row.name} => ${JSON.stringify(row[key])},`).join("\\n");';
+const fields = [
+  "const keys = fields.map(({name}) => JSON.stringify(name));",
+  'lines.push("export const " + set + ": ReadonlySet<string> = new Set([" + keys.join(", ") + "]);");',
+].join("\n");
+const labels = [
+  "const quote = JSON.stringify;",
+  'const labels = values.map(({token}) => `  ${quote(text(token))}: ${type}.${token},`).join("\\n");',
+  'const arms = values.map(({token}) => `  [Kind.${token}]: ${quote(kebab(token))},`).join("\\n");',
+  'const cases = values.map(({token}) => `  case ${token}${flag ? ` = ${quote(token.replaceAll("_", " "))}` : ""}`).join("\\n");',
+  'const types = values.map(({token}) => `  ${token}${flag ? `(${quote(token.replaceAll("_", " "))})` : ""},`).join("\\n");',
+  'const names = values.map(({token}) => `  Kind.${token} -> ${quote(words(token).join(" "))}`).join("\\n");',
+].join("\n");
+
+test("source quoting is local to a verified field projection or enum arm", () => {
+  const scan = (source, extras = []) => inspect(new Map([schema, [script, main + source], ...extras]), undefined, true);
+  for (const source of [matchSource, fields, labels]) {
+    assert.deepEqual(scan(source), []);
+    assert.match(scan(source + " JSON.stringify(data);").join(), codec);
+    assert.match(scan(source + " read.json();").join(), codec);
+    assert.match(scan(source, [["src/entry.ts", 'import "../scripts/verify.mjs";']]).join(), codec);
+  }
+  for (const invalid of [
+    fields.replace("stringify(name)", "stringify(data)"),
+    fields.replace("const keys", "export const keys"),
+    fields.replace("lines.push", "send"),
+    fields + " send(keys);", fields + " export {keys};",
+    fields.replace("keys.join", "other.join"),
+    matchSource.replace("row[key]", "request[key]"),
+    matchSource.replace("row.name", "JSON.parse(request)"),
+    matchSource.replace("row[key]", "row[key], replacer"),
+    matchSource.replace("Self::", "payload: "),
+    matchSource.replace("const arms =", "export const arms ="),
+    matchSource.replace("const arms = ", "send(").replace(";", ");"),
+    labels + " send(quote(data));", labels + " const copy = quote;",
+    labels + " export {quote};", labels + " export {quote as encode};",
+    labels.replace("text(token)", "text(payload)"),
+    labels.replace("text(token)", "value"),
+    labels.replace("text(token)", "text(...args)"),
+    labels.replace("text(token)", "text(token, other)"),
+    labels.replace("quote(text(token))", 'quote(text(token), replacer)'),
+    labels.replace("case ", "body "),
+    labels.replace('${quote(text(token))}: ${type}', '${type}: ${quote(text(token))}'),
+    labels.replace("const labels", "export const labels"),
+    labels.replace("const quote", "let quote"),
+  ]) assert.match(scan(invalid).join(), codec, invalid);
+});
+
+test("only a rechecked generator input receives source quoting evidence", t => {
+  const root = mkdtempSync(join(tmpdir(), "quoted-generator-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const source = main + matchSource;
+  const files = new Map([schema, [script, source], ["compiler.cfg", "interface"], ["bindings/api.ts", "interface Entry {}"]]);
+  for (const [name, text] of files) {
+    mkdirSync(dirname(join(root, name)), { recursive: true });
+    writeFileSync(join(root, name), text);
+  }
+  const authority = provisionGenerator(t, files, "compiler.cfg", "bindings", `
+    const program = fs.readFileSync("scripts/verify.mjs", "utf8");
+    if (!program.includes("Self::")) process.exit(1);
+    fs.mkdirSync("bindings");
+    fs.writeFileSync("bindings/api.ts", config + " " + schema.split(" ")[1] + " {}");
+  `, [script]);
+  files.set("gen/provenance.json", JSON.stringify(generateProvenanceManifest({
+    schemas: [schema[0]], generators: [authority.generator], artifacts: [{ path: "bindings/api.ts" }],
+    readBytes: path => Buffer.from(files.get(path)),
+  })));
+  const proof = verifyProvenanceManifest({
+    ...authority, root, trackedFiles: new Set(files.keys()), readText: name => files.get(name),
+  });
+  assert.deepEqual(proof.diagnostics, []);
+  assert.deepEqual(inspect(files, proof), []);
+  assert.match(inspect(files).join(), codec);
+  assert.match(inspect(files, { ...proof }).join(), codec);
+  files.set(script, source + "\n// changed");
+  assert.match(inspect(files, proof).join(), codec);
+  files.set(script, source);
+  files.set("bindings/api.ts", "interface Edited {}");
+  assert.match(inspect(files, proof).join(), codec);
+});

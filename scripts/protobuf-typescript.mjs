@@ -16,6 +16,7 @@ import {
   symbol,
   referencesWriter,
 } from "./typescript-entrypoints.mjs";
+import { toolEvidence } from "./javascript-evidence.mjs";
 import { javascriptRoles } from "./javascript-roles.mjs";
 import { posix } from "node:path";
 export { workflowCommands } from "./core-workflow-steps.mjs";
@@ -238,10 +239,22 @@ export function typescriptBindings(sources) {
 }
 
 export function privateScriptHelpers(sources) {
-  const roles = javascriptRoles({ ...sources, decode: decodeReference });
+  const graph = javascriptRoles({ ...sources, decode: decodeReference });
+  const roles = graph?.roles ?? new Map();
+  const evidence = toolEvidence(sources, roles, graph?.edges);
   return {
     roles,
-    assertions: (path, tokens) => roles.get(path) === "tool" ? sourceAssertions(tokens, sources) : undefined,
+    assertions(path, tokens) {
+      if (roles.get(path) !== "tool") return;
+      const sites = sourceAssertions(tokens, sources);
+      const positions = evidence(path, tokens);
+      if (positions?.size) {
+        for (const [index, token] of tokens.entries()) {
+          if (token.offset !== undefined && positions.has(token.offset)) sites.add(index);
+        }
+      }
+      return sites;
+    },
   };
 }
 

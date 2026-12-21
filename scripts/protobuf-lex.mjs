@@ -242,7 +242,7 @@ function tokenize(source, language, rejectAt) {
     const text = source.slice(begin, i);
     const identifier = quote === "`" && (language === "kt" || language === "swift");
     const token = { value: identifier ? text : "<literal>", literal: text, line: start, quote };
-    tokens.push(language === "py" ? { ...token, offset: begin - opening } : token);
+    tokens.push(language === "py" || javascript ? { ...token, offset: begin - opening } : token);
     advance(i + end.length);
     return true;
   }
@@ -253,7 +253,7 @@ function tokenize(source, language, rejectAt) {
         rejectAt(line, end);
         return false;
       }
-      tokens.push({ value: "<literal>", line, literal: source.slice(i + 1, end - 1), quote: "`" });
+      tokens.push({ value: "<literal>", line, offset: i, literal: source.slice(i + 1, end - 1), quote: "`" });
       advance(end);
       return true;
     }
@@ -280,7 +280,7 @@ function tokenize(source, language, rejectAt) {
     const pattern = language === "proto" && /\d/u.test(source.charAt(i)) ? PROTO_INTEGER : WORD;
     pattern.lastIndex = i;
     const value = pattern.exec(source)?.[0] ?? source.charAt(i);
-    const positioned = language === "py" || (language === "rs" && value === "pub");
+    const positioned = language === "py" || (language === "rs" && value === "pub") || javascript;
     tokens.push(positioned ? { value, line, offset: i, column: i - lineStart + 1 } : { value, line });
     i += value.length;
     return true;

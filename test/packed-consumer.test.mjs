@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -94,7 +94,24 @@ test("the offline npm artifact loads in an independent consumer and runs the sou
   };
   const checkConsumer = () => new Set(checkConsumerReport().diagnostics.map(item => item.file));
   assert.deepEqual(checkConsumer(), new Set(["src/helpers.ts", "src/index.ts"]));
-  symlinkSync(join(root, "node_modules", "typescript"), join(scratch, "node_modules", "typescript"), "junction");
+  mkdirSync(join(consumer, "scripts"));
+  const check = "scripts/check.mjs";
+  writeFileSync(join(consumer, check), 'if (import.meta.main) process.exitCode = 0; new RegExp("[0-9]{8}");');
+  run("git", ["add", "--", check], consumer);
+  const missing = new Set(["src/helpers.ts", "src/index.ts", check]);
+  assert.deepEqual(checkConsumer(), missing);
+  // A hoisted package can advertise the expected version. Its entry point
+  // must not run until the actual compiler bytes have been verified.
+  const compiler = join(scratch, "node_modules", "typescript");
+  mkdirSync(compiler);
+  writeFileSync(join(compiler, "package.json"), JSON.stringify({
+    version: manifest.devDependencies.typescript, main: "./typescript.js",
+  }));
+  writeFileSync(join(compiler, "typescript.js"), 'require("node:fs").writeFileSync("executed", "yes");');
+  assert.deepEqual(checkConsumer(), missing);
+  assert.equal(existsSync(join(consumer, "executed")), false);
+  rmSync(compiler, { recursive: true });
+  symlinkSync(join(root, "node_modules", "typescript"), compiler, "junction");
   assert.deepEqual(checkConsumer(), new Set(["src/index.ts"]));
 
   const files = new Map([

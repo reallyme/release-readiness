@@ -473,8 +473,21 @@ export function recheckProvenance(evidence, inputs) {
 }
 
 /** @param {object | null} evidence @param {ReturnType<typeof recheckProvenance>} current */
-export function regeneratedPaths(evidence, current) {
+function currentProof(evidence, current) {
   const proof = evidence && receipts.get(evidence);
-  if (!proof || rechecked.get(current) !== proof || current.diagnostics.length !== 0) return emptyPaths();
-  return new Set(proof.verifiedArtifacts);
+  if (proof && rechecked.get(current) === proof && current.diagnostics.length === 0) return proof;
+}
+
+/** @param {object | null} evidence @param {ReturnType<typeof recheckProvenance>} current */
+export function regeneratedPaths(evidence, current) {
+  const proof = currentProof(evidence, current);
+  return proof ? new Set(proof.verifiedArtifacts) : emptyPaths();
+}
+
+// Reviewed inputs may establish the role of a source generator. They are
+// still authored files and never acquire generated-source exclusions.
+/** @param {object | null} evidence @param {ReturnType<typeof recheckProvenance>} current */
+export function regenerationInputs(evidence, current) {
+  const proof = currentProof(evidence, current);
+  return proof ? new Set(proof.extraDigests.keys()) : emptyPaths();
 }

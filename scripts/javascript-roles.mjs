@@ -264,7 +264,7 @@ function exposedModules({ trackedFiles, readText, decode }, roles, edges) {
   return exposed;
 }
 
-/** @param {Sources} sources @returns {ReadonlyMap<string, "test" | "tool">} */
+/** @param {Sources} sources @returns {{roles: ReadonlyMap<string, "test" | "tool">, edges: Graph} | undefined} */
 export function javascriptRoles(sources) {
   const paths = [];
   const closed = new Set();
@@ -276,20 +276,20 @@ export function javascriptRoles(sources) {
     if (!eligible(path)) continue;
     const size = Buffer.byteLength(sources.readText(path));
     bytes += size;
-    if (size > MAX_SOURCE_BYTES || bytes > MAX_SOURCE_BYTES * 4) return new Map();
+    if (size > MAX_SOURCE_BYTES || bytes > MAX_SOURCE_BYTES * 4) return;
     paths.push(path);
   }
-  if (!paths.length && !closed.size) return new Map();
+  if (!paths.length && !closed.size) return;
   const requests = paths.length ? moduleRequests(paths.map(path => sources.readText(path))) : [];
-  if (!requests) return new Map();
+  if (!requests) return;
   const graph = invocationGraph(sources, paths, requests, closed);
-  if (!graph) return new Map();
+  if (!graph) return;
   const exposed = exposedModules(sources, graph.roles, graph.edges);
   const selected = new Map();
   for (const path of graph.roles) {
     if (!exposed.has(path)) selected.set(path, graph.testOnly.has(path) ? "test" : "tool");
   }
-  return selected;
+  return { roles: selected, edges: graph.edges };
 }
 
 /** @typedef {Readonly<{names: ReadonlyMap<string, unknown>, operations: ReadonlySet<string>}>} Schema */
