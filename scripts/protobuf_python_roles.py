@@ -128,7 +128,7 @@ def command_entry(node, roots, tree):
     # extend this evidence to other functions, models, or serialization.
     if node.name != "main" or len(roots) != 1 or not isinstance(node.returns, ast.Name) or node.returns.id != "int":
         return False
-    if list(ast.iter_child_nodes(node.args)) or getattr(node, "type_params", ()):
+    if list(ast.iter_child_nodes(node.args)) or getattr(node, "type_params", ()) or not isinstance(node.body[-1], ast.Return):
         return False
     call = exit_call(next(iter(roots)))
     if not call:
@@ -144,6 +144,10 @@ def command_entry(node, roots, tree):
             if item not in imports:
                 return False
         if isinstance(item, (ast.ClassDef, *functions)) and item is not node and item.name in protected:
+            return False
+        if isinstance(item, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and item.name in protected:
+            return False
+        if isinstance(item, ast.MatchMapping) and item.rest in protected:
             return False
         if isinstance(item, ast.Attribute) and isinstance(item.ctx, (ast.Store, ast.Del)) and item.attr == "exit":
             return False

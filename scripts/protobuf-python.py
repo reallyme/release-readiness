@@ -344,6 +344,10 @@ def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes,
                    (not tests[p] or exposes_names(modules[p]) or any(
                        isinstance(n, (ast.ClassDef, *functions)) and n not in tests[p]
                        for n in modules[p].body)) for p in users)
+    # Tests may load a command to exercise helpers. A test that is imported
+    # in turn could carry its bindings back to a production module.
+    isolated = not dependents_by_name["*"] and all(
+        tests[user] and not (dependents_by_name[user.stem] - {user}) for user in users)
     private = []
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and private_record(node, path, modules, users, shapes):
@@ -354,7 +358,7 @@ def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes,
             private.append(node.lineno)
         if not isinstance(node, ast.FunctionDef) or defs.get(node.name) != node:
             continue
-        if (not users and node in program and not any(parent / "__init__.py" in modules for parent in path.parents)
+        if (isolated and node in program and not any(parent / "__init__.py" in modules for parent in path.parents)
                 and command_entry(node, roots, tree)):
             private.append(node.lineno)
             continue

@@ -261,6 +261,8 @@ if __name__ == "__main__":
       command.replace("main()", "main(request)"), command.replace("def main", "@api\ndef main"),
       command.replace("return 0", "return payload"), command.replace("return 0", "return True"),
       command.replace("return 0", "yield 0"), command.replace("return 0", "return 256"),
+      command.replace("return 0", "def helper(): return 0"),
+      command.replace("if __name__", "match value:\n    case sys: pass\nif __name__"),
       command.replace("sys.exit", "report"), command.replace("sys.exit", "sys.exit = handler\n    sys.exit"),
       command.replace("import sys", "from wrapper import sys"),
       command.replace("if __name__", "__name__ = fake\nif __name__"),
@@ -275,4 +277,18 @@ if __name__ == "__main__":
     assert.match(inspect(path, command.replace("ready()", "json.loads(text)")).join(), /handwritten JSON/u);
     assert.match(inspect(path, command + "class Transfer: pass\n").join(), /contract type/u);
   }
+});
+
+test("test-only consumers of a command must be closed under imports", () => {
+  const source = 'def main() -> int:\n    return 0\nif __name__ == "__main__":\n    raise SystemExit(main())\n';
+  const tests = 'import runpy\nmodule = runpy.run_path("check.py")\ndef test_status():\n    assert module\n';
+  const run = (consumer, ...others) => inspect("check.py", source, [["test_status.py", consumer], ...others]);
+  assert.deepEqual(run(tests), []);
+  for (const findings of [
+    run(tests, ["entry.py", "from test_status import module"]),
+    run(tests, ["other.py", "import importlib; importlib.import_module(name)"]),
+    run(tests + '__all__ = ["module"]'),
+    run(tests + "def serve(): return module"),
+    run(tests.replace("assert module", "return module")),
+  ]) assert.ok(findings.some(issue => issue.includes("check.py") && issue.includes("handwritten public API")));
 });
