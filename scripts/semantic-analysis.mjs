@@ -86,6 +86,13 @@ function indexService(service, pkg, file, operations) {
   return { name, fullName, file, methods };
 }
 
+// A normalized name or field set is only a lookup hint. Keep an explicit
+// ambiguity marker so descriptor order can never select an arbitrary owner.
+/** @param {Map<string, Owner | null>} index @param {string} key @param {Owner} owner */
+function recordOwner(index, key, owner) {
+  index.set(key, index.has(key) ? null : owner);
+}
+
 function contractIndex() {
   /** @type {Map<string, ReturnType<typeof indexMessage>>} */
   const messages = new Map();
@@ -95,7 +102,7 @@ function contractIndex() {
   const services = new Map();
   /** @type {Set<string>} */
   const operations = new Set();
-  /** @type {Map<string, Owner>} */
+  /** @type {Map<string, Owner | null>} */
   const fieldShapes = new Map();
   /** @type {Annotation[]} */
   const primitiveAnnotations = [];
@@ -117,7 +124,7 @@ function visitDescriptorMessage(msg, pkg, file, state, prefix = "") {
   state.messages.set(fullName, item);
   if (item.fields.length > 1) {
     const shape = item.fields.map(field => normalizeSymbolKey(field.name)).sort().join(",");
-    state.fieldShapes.set(shape, owner);
+    recordOwner(state.fieldShapes, shape, owner);
   }
   for (const field of msg.field ?? []) {
     collectFieldPrimitiveAnnotation(field, fullName, file, state.primitiveAnnotations);
@@ -252,6 +259,21 @@ function platformIdentity(lang, symbol) {
   return identity.join("#");
 }
 
+/** @param {PublicSymbol} symbol @param {ReadonlyMap<string, Owner | null>} names
+ * @param {ReadonlyMap<string, Owner | null>} shapes */
+function contractMatch(symbol, names, shapes) {
+  const key = normalizeSymbolKey(symbol.name);
+  const name = names.has(key) ? key : key.replace(/(?:dto|model|wire|record|data)$/u, "");
+  const named = names.get(name);
+  if (named !== undefined) return { owner: named, evidence: "normalized name" };
+  if (symbol.fields && symbol.fields.length > 1) {
+    const shape = symbol.fields.map(normalizeSymbolKey).sort().join(",");
+    const owner = shapes.get(shape);
+    if (owner !== undefined) return { owner, evidence: "field shape" };
+  }
+  return null;
+}
+
 /** @param {Readonly<{protoContract: ReturnType<typeof contractIndex>,
  * rustApis?: ReadonlyArray<RustInventory>, typescriptApis?: ReadonlyArray<Inventory>,
  * swiftApis?: ReadonlyArray<Inventory>, kotlinApis?: ReadonlyArray<Inventory>,
@@ -282,10 +304,11 @@ export function verifySemanticContracts({
     report("EVIDENCE-002", { classification: "insufficient-verification-evidence",
       message: "semantic verification requires non-empty compiler inventories" });
   }
-  /** @type {Map<string, string>} */
+  /** @type {Map<string, Owner | null>} */
   const protoShortNames = new Map();
-  for (const msg of protoContract.messages.values()) protoShortNames.set(normalizeSymbolKey(msg.name), msg.file);
-  for (const en of protoContract.enums.values()) protoShortNames.set(normalizeSymbolKey(en.name), en.file);
+  for (const types of [protoContract.messages, protoContract.enums]) {
+    for (const entry of types.values()) recordOwner(protoShortNames, normalizeSymbolKey(entry.name), entry);
+  }
 
   /** @param {string} lang @param {PublicSymbol} sym */
   const checkSymbol = (lang, sym) => {
@@ -309,36 +332,28 @@ export function verifySemanticContracts({
     // approvals belong only to the verified definition, never an alias.
     if (lang === "Rust" && sym.kind === "struct" && sym.name === sym.originalName && sym.crateName &&
         approvedPrimitives.has([sym.crateName, sym.file, sym.name].join("#"))) return;
-    const key = normalizeSymbolKey(sym.name);
-    const matchingProto = protoShortNames.get(key) ??
-      protoShortNames.get(key.replace(/(?:dto|model|wire|record|data)$/u, ""));
-    if (matchingProto !== undefined) {
-      report("CONTRACT-001", {
-        file: sym.file,
-        line: sym.line,
-        symbol: sym.name,
-        authoritativeSource: matchingProto,
-        rootCause: "parallel-public-representation",
-        remediation: "eliminate-duplicate-contract",
-        message: `${lang} public ${sym.kind} ${sym.name} duplicates protobuf contract defined in ${matchingProto}`,
-      });
-      return;
-    }
-    if (Array.isArray(sym.fields) && sym.fields.length > 1) {
-      const shapeKey = sym.fields.map(normalizeSymbolKey).sort().join(",");
-      const shapeOwner = protoContract.fieldShapes.get(shapeKey);
-      if (shapeOwner !== undefined) {
+    const match = contractMatch(sym, protoShortNames, protoContract.fieldShapes);
+    if (match) {
+      const { owner, evidence } = match;
+      const location = { file: sym.file, line: sym.line, symbol: sym.name };
+      if (!owner) {
         report("CONTRACT-001", {
-          file: sym.file,
-          line: sym.line,
-          symbol: sym.name,
-          authoritativeSource: shapeOwner.file,
-          rootCause: "parallel-public-representation",
-          remediation: "eliminate-duplicate-contract",
-          message: `${lang} public ${sym.kind} ${sym.name} has identical field shape to ${shapeOwner.fullName} in ${shapeOwner.file}`,
+          ...location,
+          classification: "insufficient-verification-evidence",
+          rootCause: "ambiguous-contract-owner",
+          remediation: "resolve-qualified-contract-identity",
+          message: `${lang} public ${sym.kind} ${sym.name} matches multiple protobuf contracts by ${evidence}`,
         });
         return;
       }
+      report("CONTRACT-001", {
+        ...location,
+        authoritativeSource: owner.file,
+        rootCause: "parallel-public-representation",
+        remediation: "eliminate-duplicate-contract",
+        message: `${lang} public ${sym.kind} ${sym.name} matches the ${evidence} of ${owner.fullName} in ${owner.file}`,
+      });
+      return;
     }
     if (sym.file && approvedPlatformSymbols.has(platformIdentity(lang, sym))) return;
     {

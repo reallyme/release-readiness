@@ -29,6 +29,7 @@
     "scripts/semantic-analysis.mjs",
     "scripts/source-complexity.mjs",
     "scripts/typescript-api.mjs",
-    "test/diagnostics.test.mjs"
+    "test/diagnostics.test.mjs",
+    "test/semantic-ownership.test.mjs"
   ]
 }
