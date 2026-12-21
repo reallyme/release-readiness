@@ -28,6 +28,7 @@
     "scripts/self-compliance.mjs",
     "scripts/semantic-analysis.mjs",
     "scripts/source-complexity.mjs",
-    "scripts/typescript-api.mjs"
+    "scripts/typescript-api.mjs",
+    "test/diagnostics.test.mjs"
   ]
 }

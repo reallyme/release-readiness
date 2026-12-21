@@ -113,8 +113,7 @@ export function createDiagnostic(input) {
   if (!knownRule(input.rule)) {
     throw new PolicyError(
       POLICY_ERROR_CODES.UNKNOWN_DIAGNOSTIC_RULE,
-      `unknown diagnostic rule: ${String(input.rule)}`,
-      { rule: String(input.rule) },
+      "unknown diagnostic rule",
     );
   }
   const spec = RULE_CATALOG[input.rule];
@@ -122,19 +121,21 @@ export function createDiagnostic(input) {
   if (typeof severity !== "string" || !DIAGNOSTIC_SEVERITIES.includes(severity)) {
     throw new PolicyError(
       POLICY_ERROR_CODES.INVALID_DIAGNOSTIC_FIELD,
-      `invalid diagnostic severity: ${String(severity)}`,
+      "invalid diagnostic severity",
     );
   }
   const classification = input.classification ?? "policy-violation";
   if (typeof classification !== "string" || !DIAGNOSTIC_CLASSIFICATIONS.includes(classification)) {
     throw new PolicyError(
       POLICY_ERROR_CODES.INVALID_DIAGNOSTIC_FIELD,
-      `invalid diagnostic classification: ${String(classification)}`,
+      "invalid diagnostic classification",
     );
   }
   const line = positiveInteger(input.line) ? input.line : null;
-  const relatedFindings =
-    positiveInteger(input.relatedFindings) ? input.relatedFindings : 1;
+  const relatedFindings = input.relatedFindings === undefined ? 1 : input.relatedFindings;
+  if (!positiveInteger(relatedFindings)) {
+    throw new PolicyError(POLICY_ERROR_CODES.INVALID_DIAGNOSTIC_FIELD, "invalid diagnostic count");
+  }
   return Object.freeze({
     rule: input.rule,
     category: spec.category,
@@ -163,13 +164,14 @@ export function groupDiagnosticsByRootCause(diagnostics) {
     const key = JSON.stringify([
       item.rule,
       item.rootCause,
-      item.authoritativeSource ?? "",
-      item.symbol ?? "",
-      // Without a contract identity, identical rules in unrelated files
-      // do not establish a shared architectural cause.
-      item.symbol || item.authoritativeSource ? null : item.file,
+      item.authoritativeSource,
+      item.symbol,
+      // A short name can belong to unrelated modules. Only a verified
+      // source can connect occurrences in different files.
+      item.authoritativeSource?.trim() ? null : item.file,
       item.severity,
       item.classification,
+      item.remediation,
     ]);
     let group = groups.get(key);
     if (!group) {
@@ -188,7 +190,11 @@ export function groupDiagnosticsByRootCause(diagnostics) {
       };
       groups.set(key, group);
     }
-    group.relatedFindings += item.relatedFindings;
+    const total = group.relatedFindings + item.relatedFindings;
+    if (!positiveInteger(total)) {
+      throw new PolicyError(POLICY_ERROR_CODES.INVALID_DIAGNOSTIC_FIELD, "diagnostic count overflow");
+    }
+    group.relatedFindings = total;
     if (item.file !== null) group.locations.push({ file: item.file, line: item.line });
   }
   return [...groups.values()].sort((a, b) =>
@@ -203,25 +209,17 @@ export function createDiagnosticCollector({ version = "0.10.0" } = {}) {
   /** @param {Readonly<Record<string, unknown>>} input */
   const add = (input) => {
     const diagnostic = createDiagnostic(input);
-    const fingerprint = JSON.stringify([
-      diagnostic.rule,
-      diagnostic.file,
-      diagnostic.line,
-      diagnostic.symbol,
-      diagnostic.rootCause,
-      diagnostic.message,
-    ]);
+    // createDiagnostic emits a fixed field order and only primitive values.
+    // A warning at the same location must never absorb a later error.
+    const fingerprint = JSON.stringify(diagnostic);
     if (dedupe.has(fingerprint)) return diagnostic;
     dedupe.add(fingerprint);
     items.push(diagnostic);
     return diagnostic;
   };
-  return {
-    add,
-    all: () => [...items],
-    hasErrors: () => items.some((entry) => entry.severity === "error"),
-    grouped: () => groupDiagnosticsByRootCause(items),
-    toJsonReport: () => ({
+  const toJsonReport = () => {
+    const rootCauses = groupDiagnosticsByRootCause(items);
+    return {
       schema: POLICY_SCHEMA_VERSION,
       tool: "@reallyme/release-readiness",
       version,
@@ -230,11 +228,18 @@ export function createDiagnosticCollector({ version = "0.10.0" } = {}) {
         errors: items.filter((entry) => entry.severity === "error").length,
         warnings: items.filter((entry) => entry.severity === "warning").length,
         notes: items.filter((entry) => entry.severity === "note").length,
-        rootCauses: groupDiagnosticsByRootCause(items).length,
+        rootCauses: rootCauses.length,
       },
-      rootCauses: groupDiagnosticsByRootCause(items),
+      rootCauses,
       diagnostics: [...items],
-    }),
+    };
+  };
+  return {
+    add,
+    all: () => [...items],
+    hasErrors: () => items.some((entry) => entry.severity === "error"),
+    grouped: () => groupDiagnosticsByRootCause(items),
+    toJsonReport,
     toSarifReport: () => toSarifReport(items, version),
     formatHuman: () => formatHumanDiagnostics(items),
   };
