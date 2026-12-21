@@ -55,6 +55,7 @@ function javascriptScanner() {
   const blocks = [];
   /** @type {number[]} */
   const templateBraces = [];
+  let unterminated = false;
   /** @type {JavaScriptGoal} */
   let goal = "statement";
   let header = "";
@@ -93,6 +94,7 @@ function javascriptScanner() {
   function literal(source, start) {
     const template = advanceTemplate(source, start, templateBraces);
     if (template) {
+      unterminated = template.unterminated === true;
       goal = template.opensExpr ? "expression" : "value";
       return template.end;
     }
@@ -112,7 +114,7 @@ function javascriptScanner() {
     goal = "value";
     return end;
   }
-  return { advance, literal };
+  return { advance, literal, depth: () => templateBraces.length, unterminated: () => unterminated };
 }
 
 /** @param {string} source @param {number} start @param {boolean} nested */
@@ -171,7 +173,7 @@ function templateChunkEnd(source, start) {
     if (current === "`") return { end: cursor + 1, opensExpr: false };
     if (current === "$" && source.charAt(cursor + 1) === "{") return { end: cursor + 2, opensExpr: true };
   }
-  return { end: source.length, opensExpr: false };
+  return { end: source.length, opensExpr: false, unterminated: true };
 }
 
 /** @param {string} source @param {number} cursor @param {number[]} templateBraces */
@@ -188,9 +190,30 @@ function advanceTemplate(source, cursor, templateBraces) {
   }
   if (current !== "`" && !(top >= 0 && current === "}")) return null;
   if (current === "}") templateBraces.pop();
-  const { end, opensExpr } = templateChunkEnd(source, cursor + 1);
-  if (opensExpr) templateBraces.push(0);
-  return { end, opensExpr };
+  const chunk = templateChunkEnd(source, cursor + 1);
+  if (chunk.opensExpr) templateBraces.push(0);
+  return chunk;
+}
+
+// Retain the entire template for consumers that check interpolated text.
+// A backtick inside a substitution starts a nested template. Braces in a
+// quoted string, comment or regular expression cannot end the substitution.
+/** @param {string} source @param {number} start @param {number} limit */
+export function javascriptTemplateEnd(source, start, limit) {
+  const scanner = javascriptScanner();
+  let cursor = scanner.literal(source, start);
+  while (cursor < source.length && scanner.depth()) {
+    if (scanner.depth() > limit) return "template nesting limit exceeded";
+    const comment = commentEnd(source, cursor, "javascript");
+    if (comment !== cursor) {
+      cursor = comment;
+      continue;
+    }
+    if (source.startsWith("\\u", cursor)) return "escaped identifier prevents source verification";
+    const end = scanner.literal(source, cursor);
+    cursor = end === cursor ? scanner.advance(source, cursor) : end;
+  }
+  return scanner.depth() || scanner.unterminated() ? "unterminated literal" : cursor;
 }
 
 /** @param {string} source @param {number} start */

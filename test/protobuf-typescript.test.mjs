@@ -252,3 +252,36 @@ test("quoted configuration fragments need consumer evidence and cannot authorize
     }
   }
 });
+
+test("nested templates and logical regex operands preserve following declarations and codec calls", () => {
+  const template = 'const rows = `header\n${keys.map(k => `item ${k.replace(/[}`]/g, "")}`).join(",")}\nend`;';
+  const conditions = [
+    'const ok = !name || /[\\s\\u0000-\\u001f]/u.test(name);',
+    "const valid = ok && /[\u0027\u0022`]/u.test(name);",
+    'const message = `outer ${nested({ value: "}" /* } */ })} end`;',
+  ];
+  function inspect(source) {
+    const files = new Map([["contract.proto", "message Entry {}"], ["check.mjs", source]]);
+    const collector = createDiagnosticCollector();
+    const errors = [];
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: p => files.get(p), collector,
+      fail: message => errors.push(message) });
+    assert.equal(collector.all().length, errors.length);
+    return collector.all();
+  }
+  const source = [template, ...conditions].join("\n");
+  assert.deepEqual(inspect(source), []);
+  const next = inspect(source + "\nexport const value = JSON.parse(body);");
+  assert.deepEqual(next.map(d => d.rule).sort(), ["CONTRACT-002", "CONTRACT-003"]);
+  assert.ok(next.every(d => d.line === 7));
+  for (const expr of ["JSON.stringify(k)", "response.json()", "JSONEncoder.encode(k)"]) {
+    const [codec] = inspect(template.replace('k.replace(/[}`]/g, "")', expr));
+    assert.equal(codec.rule, "CONTRACT-003");
+  }
+  for (const broken of ["`outer ${`nested`", "`unterminated\\`", "`outer ${\\u004aSON.stringify(x)}`",
+    "`${".repeat(300) + "x" + "}`".repeat(300)]) {
+    const [error] = inspect(broken);
+    assert.equal(error.rule, "EVIDENCE-004");
+    assert.equal(error.severity, "error");
+  }
+});

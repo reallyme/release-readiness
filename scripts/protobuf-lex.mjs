@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { javascriptTemplateEnd, scrubJavaScriptCommentsAndStrings } from "./core-scrub.mjs";
+
 /** @typedef {Readonly<{ value: string, line: number, column?: number, offset?: number, literal?: string, quote?: string }>} Token
  * @typedef {readonly Token[]} Tokens
  * @typedef {(line: number, reason: string) => void} RejectAt
@@ -124,7 +126,7 @@ function reject(fail, path, line, reason, collector = null, rule = sourceRule(re
   fail(`${JSON.stringify(path)}:${line} violates protobuf-first policy: ${reason}`);
 }
 
-const EXPRESSION_PREFIX = new Set(["(", "[", "{", ",", ":", ";", "=", "?", "return", "throw", "case"]);
+const EXPRESSION_PREFIX = new Set(["(", "[", "{", ",", ":", ";", "=", "?", "|", "&", "return", "throw", "case"]);
 
 // A slash is a regexp delimiter only at an unambiguous expression start.
 // A postfix TypeScript non-null assertion followed by division must leave
@@ -245,6 +247,16 @@ function tokenize(source, language, rejectAt) {
     return true;
   }
   function atom() {
+    if (javascript && source[i] === "`") {
+      const end = javascriptTemplateEnd(source, i, MAX_DEPTH);
+      if (typeof end !== "number") {
+        rejectAt(line, end);
+        return false;
+      }
+      tokens.push({ value: "<literal>", line, literal: source.slice(i + 1, end - 1), quote: "`" });
+      advance(end);
+      return true;
+    }
     if (javascript && source[i] === "/" && regexpStart(tokens)) {
       const end = regexpEnd(source, i);
       if (end !== undefined) {
@@ -360,8 +372,24 @@ function plainSubstitutions(literal) {
   return !rest.includes("${") && !rest.includes("\\(");
 }
 
-/** @param {string} literal @param {boolean} interpolation @param {string | undefined} after */
-function jsonLiteral(literal, interpolation, after) {
+// Inspect executable substitutions, including those in nested templates.
+// Preserve the original text separately for payloads and computed properties.
+/** @param {string} literal */
+function templateCodec(literal) {
+  if (!literal.includes("${")) return false;
+  const code = scrubJavaScriptCommentsAndStrings("`" + literal + "`");
+  if (/\.\s*json\s*\(/u.test(code)) return true;
+  for (const [name] of code.matchAll(/[\p{ID_Start}_$][\p{ID_Continue}$]*/gu)) {
+    if (CODECS.has(name)) return true;
+  }
+  return false;
+}
+
+/** @param {string} literal @param {string | undefined} quote @param {string} language
+ * @param {string | undefined} after */
+function jsonLiteral(literal, quote, language, after) {
+  const interpolation = quote === "`" || ["swift", "kt"].includes(language);
+  if (quote === "`" && /^[cm]?[jt]sx?$/u.test(language) && templateCodec(literal)) return true;
   const decoded = literal.replace(/\\(?:u00(?:22|7[bBdD])|x(?:22|7[bBdD])|")/gu,
     escape => escape.length === 2 ? '"' : String.fromCharCode(Number.parseInt(escape.slice(-2), 16)));
   return JSON_LITERAL.test(decoded) || /^\s*\[\s*(?:"|true\b|false\b|null\b|-?\d)/u.test(decoded) ||
@@ -404,8 +432,7 @@ function checkJson(token, before, after, language, rejectAt, { tokens, index, un
   const { value, literal, line } = token;
   const reason = "handwritten JSON construction or codec";
   if (literal !== undefined) {
-    const interpolation = token.quote === "`" || ["swift", "kt"].includes(language);
-    if (jsonLiteral(literal, interpolation, after)) rejectAt(line, reason, fragmentEvidence(language, literal, before, after));
+    if (jsonLiteral(literal, token.quote, language, after)) rejectAt(line, reason, fragmentEvidence(language, literal, before, after));
     return;
   }
   if (CODECS.has(value) || LANGUAGE_CODECS.get(language)?.has(value)) {
