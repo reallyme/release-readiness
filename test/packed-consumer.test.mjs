@@ -74,11 +74,20 @@ test("the offline npm artifact loads in an independent consumer and runs the sou
   ]) writeFileSync(join(consumer, name), contents);
   run("git", ["init", "-q"], consumer);
   run("git", ["add", "--", "src", "package.json", "sdk.proto"], consumer);
+  // This repository has no prior commit. The host workflow's base SHA
+  // belongs to a different repository and cannot authorize its documents.
+  const event = join(scratch, "consumer-push.json");
+  writeFileSync(event, JSON.stringify({ before: "0".repeat(40), repository: { default_branch: "main" } }));
   const checkConsumer = () => {
     const result = spawnSync(process.execPath, [cli, "--check-protobuf-sources", "--stage=ci", "--format=json"], {
       cwd: consumer, encoding: "utf8", timeout: 60_000,
+      env: {
+        ...process.env, GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "push",
+        GITHUB_REPOSITORY: "example/sdk", GITHUB_REF: "refs/heads/main", GITHUB_EVENT_PATH: event,
+      },
     });
     assert.equal(result.status, 1, result.stderr);
+    assert.ok(result.stdout.trim(), result.stderr);
     return new Set(JSON.parse(result.stdout).diagnostics.map(item => item.file));
   };
   assert.deepEqual(checkConsumer(), new Set(["src/helpers.ts", "src/index.ts"]));
