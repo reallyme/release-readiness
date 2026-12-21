@@ -44,7 +44,7 @@ import {
   privateWriterExport,
   writerPath,
 } from "./protobuf-typescript.mjs";
-import { addSchema, checkSource, ownershipEvidence } from "./protobuf-declarations.mjs";
+import { addSchema, checkSource, ownershipEvidence, outputEvidence } from "./protobuf-declarations.mjs";
 import { rustSourceGraph, swiftTestExecutables } from "./rust-targets.mjs";
 import { cargoManifestReader } from "./cargo-manifests.mjs";
 import { dedicatedTest, vendoredPolicyCore, pythonScopes, verificationTool, packagePrivateExports, standaloneVerificationExamples } from "./protobuf-package-surface.mjs";
@@ -287,10 +287,10 @@ function checkProjectionInventories({ trackedFiles, readText, contract, generate
     // prepended to an output. Keep checking unmarked files as authored.
     if (hasGeneratorHeader(readText(path), true)) pending.add(path);
   }
-  if (pending.size || missing.length) {
-    const detail = [generationFailure, missing.length && "projection inventory lacks verified regeneration"];
-    reportPrerequisite(new Set([...pending, ...missing]), provenanceManifestPath, collector, fail, detail.filter(Boolean).join(". "));
-  }
+  if (!missing.length) return false;
+  const detail = [generationFailure, "projection inventory lacks verified regeneration"].filter(Boolean).join(". ");
+  reportPrerequisite(new Set([...pending, ...missing]), provenanceManifestPath, collector, fail, detail);
+  return true;
 }
 
 function indexNativeProjections({ trackedFiles, readText, contract, generated, fail, collector }) {
@@ -406,7 +406,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
     return tokenize(source, language, rejectAt);
   });
   const authored = new Set();
-  checkProjectionInventories({ trackedFiles, readText, contract, generated, fail, collector,
+  const reported = checkProjectionInventories({ trackedFiles, readText, contract, generated, fail, collector,
     pending, provenanceManifestPath, generationFailure });
   indexNativeProjections({ trackedFiles, readText, contract, generated, fail, collector });
   indexSources({ trackedFiles, readText, contract, generated, authored, fail, collector });
@@ -476,15 +476,9 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
         });
         return reject(fail, path, line, message, null, rule);
       }
-      if (!conflict && (!pending.has(path) || rule !== "CONTRACT-001")) return rejectAt(line, reason);
-      // A schema match is expected in genuine output. Keep each ownership
-      // check blocking, but resolve origin before prescribing a source edit.
-      const evidence = pending.has(path) ? {
-        message: "unverified generator output contains a possible contract (" + reason +
-          "). Prove clean regeneration or remove the handwritten duplicate.",
-        authoritativeSource: provenanceManifestPath, rootCause: "unverified-contract-origin",
-        remediation: "verify-generation-before-resolving-duplicates",
-      } : ownershipEvidence(reason, conflict);
+      const evidence = pending.has(path) ? outputEvidence(rule, reason, provenanceManifestPath) :
+        conflict && ownershipEvidence(reason, conflict);
+      if (!evidence) return rejectAt(line, reason);
       collector?.add({
         rule, file: path, line, ...evidence, classification: "insufficient-verification-evidence",
       });
@@ -497,4 +491,5 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
     });
   }
   visibilityTracker.flush(collector, (file, line, message) => reject(fail, file, line, message));
+  if (pending.size && !reported) reportPrerequisite(pending, provenanceManifestPath, collector, fail, generationFailure);
 }

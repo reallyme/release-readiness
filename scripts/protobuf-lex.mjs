@@ -370,6 +370,18 @@ function jsonLiteral(literal, interpolation, after) {
       !plainSubstitutions(literal));
 }
 
+// A quoted member in an argument or list can be an assertion about a file.
+// The callee name cannot prove how it is used, so request evidence even when
+// the text resembles a configuration check or a counted character class.
+/** @param {string} language @param {string} literal @param {string | undefined} before
+ * @param {string | undefined} after */
+function fragmentEvidence(language, literal, before, after) {
+  if (!/^[cm]?[jt]sx?$/u.test(language) || !["(", ",", "["].includes(before ?? "") ||
+      ![")", ",", "]"].includes(after ?? "") || !plainSubstitutions(literal)) return;
+  if (/^\s*"[^"\r\n]{1,256}"\s*:\s*(?:true|false|null|-?\d+|"[^"\r\n]*")\s*$/u.test(literal) ||
+      /^\[\d-\d[\w-]*\]\{\d+\}$/u.test(literal)) return "codec-fragment";
+}
+
 // A chained, zero-argument Rust method can select an output format on a
 // builder. Only the receiver's implementation establishes what it does.
 /** @param {Tokens} tokens @param {number} i */
@@ -385,7 +397,7 @@ function receiverEvidence(language, tokens, i) {
 }
 
 /** @param {Token} token @param {string | undefined} before @param {string | undefined} after
- * @param {string} language @param {(line: number, reason: string, conflict?: "codec-import" | "codec-receiver") => void} rejectAt
+ * @param {string} language @param {(line: number, reason: string, conflict?: "codec-import" | "codec-receiver" | "codec-fragment") => void} rejectAt
  * @param {{tokens: Tokens, index: number, unreboundTomllib?: boolean, rustImport: boolean}} context
  */
 function checkJson(token, before, after, language, rejectAt, { tokens, index, unreboundTomllib = false, rustImport }) {
@@ -393,7 +405,7 @@ function checkJson(token, before, after, language, rejectAt, { tokens, index, un
   const reason = "handwritten JSON construction or codec";
   if (literal !== undefined) {
     const interpolation = token.quote === "`" || ["swift", "kt"].includes(language);
-    if (jsonLiteral(literal, interpolation, after)) rejectAt(line, reason);
+    if (jsonLiteral(literal, interpolation, after)) rejectAt(line, reason, fragmentEvidence(language, literal, before, after));
     return;
   }
   if (CODECS.has(value) || LANGUAGE_CODECS.get(language)?.has(value)) {

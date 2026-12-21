@@ -8,14 +8,39 @@ import { MAX_DEPTH, TYPE_KEYWORDS, nameKey } from "./protobuf-lex.mjs";
  * @typedef {Readonly<{path: string, line: number, kind: string, name: string, fields: Map<string,string>}>} Owner
  * @typedef {Readonly<{names: Map<string, Owner[]>, shapes: Map<string, Owner[]>}>} Ownership
  * @typedef {readonly Owner[] | "shape"} RecordEvidence
- * @typedef {readonly Owner[] | "service" | "options" | "codec-import" | "codec-receiver" | Readonly<{derive: string}>} Conflict
+ * @typedef {readonly Owner[] | "service" | "options" | "codec-import" | "codec-receiver" | "codec-fragment" | Readonly<{derive: string}>} Conflict
  * @typedef {(line: number, reason: string, conflict?: Conflict) => void} Report
  */
+
+// Missing regeneration leaves native binding and duplicate ownership checks
+// unresolved. Preserve each blocking location without assuming authorship.
+/** @param {string} rule @param {string} reason @param {string} manifest */
+export function outputEvidence(rule, reason, manifest) {
+  if (rule === "CONTRACT-002") return {
+    message: "unverified generator output contains an export without matching generated native declaration. " +
+      "Prove clean regeneration and verify the exported signature against the schema.",
+    authoritativeSource: manifest, rootCause: "unverified-native-export",
+    remediation: "verify-generated-native-binding",
+  };
+  if (rule === "CONTRACT-001") return {
+    message: "unverified generator output contains a possible contract (" + reason +
+      "). Prove clean regeneration or remove the handwritten duplicate.",
+    authoritativeSource: manifest, rootCause: "unverified-contract-origin",
+    remediation: "verify-generation-before-resolving-duplicates",
+  };
+}
 
 // A Rust struct can implement a service or hold local runtime settings.
 // Neither a name nor an impl block proves ownership of a contract.
 /** @param {string} reason @param {Conflict} conflict */
 export function ownershipEvidence(reason, conflict) {
+  if (conflict === "codec-fragment") {
+    return {
+      message: "possible " + reason + ". Trace the quoted fragment to its consumer and verify whether it " +
+        "checks source text or constructs wire data.",
+      authoritativeSource: null, rootCause: "unverified-codec-fragment", remediation: "verify-codec-ownership",
+    };
+  }
   if (conflict === "codec-receiver") {
     return {
       message: "possible " + reason + ". Resolve the receiver of .json() and verify whether it selects a format " +
