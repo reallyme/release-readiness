@@ -53,7 +53,7 @@ function attributes(tokens, index) {
 const CARGO_INCLUDE = ["concat", "!", "(", "env", "!", "(", "<literal>", ")", ","];
 
 /** @param {Tokens} tokens @param {number} index @param {string} close */
-function cargoInclude(tokens, index, close) {
+function cargoExpression(tokens, index, close) {
   for (const [offset, expected] of CARGO_INCLUDE.entries()) {
     if (tokens[index + 3 + offset]?.value !== expected) return null;
   }
@@ -73,7 +73,7 @@ function includeTarget(tokens, index) {
   if (!close) return null;
   const target = tokens[index + 3]?.literal;
   if (target && tokens[index + 4]?.value === close && !posix.isAbsolute(target) && !target.includes("\\")) return { kind: "repo", path: target };
-  return cargoInclude(tokens, index, close);
+  return cargoExpression(tokens, index, close);
 }
 
 /** @param {Graph} graph @param {string} file @param {boolean} test
@@ -239,4 +239,75 @@ function resolveTests(graph) {
     }
   }
   return tests;
+}
+
+// A native test may compile a separate Swift executable to exercise the
+// same fixtures as the Rust consumer. Only explicit compiler inputs owned
+// by a verified test target establish this role.
+/** @param {Tokens} tokens @param {number} i */
+function swiftCompiler(tokens, i) {
+  const constructor = tokens.slice(i, i + 7).map(t => t.value).join(" ");
+  if (constructor !== "Command : : new ( <literal> )") return false;
+  const executable = tokens[i + 5]?.literal;
+  if (executable === "swiftc" || executable === "/usr/bin/swiftc") return true;
+  if (executable !== "xcrun" && executable !== "/usr/bin/xcrun") return false;
+  const method = tokens.slice(i + 7, i + 10).map(t => t.value).join("");
+  return (method === ".arg(" && tokens[i + 10]?.literal === "swiftc") ||
+    (method === ".args(" && tokens[i + 10]?.value === "[" && tokens[i + 11]?.literal === "swiftc");
+}
+
+/** @param {Tokens} tokens */
+function swiftInputs(tokens) {
+  /** @type {Set<string>} */
+  const paths = new Set();
+  /** @type {Set<string>} */
+  const inputs = new Set();
+  let compiler = false;
+  for (const [i, token] of tokens.entries()) {
+    if ([";", "{", "}", "Command"].includes(token.value)) {
+      inputs.clear();
+      compiler = token.value === "Command" && swiftCompiler(tokens, i);
+    }
+    if (!compiler || token.value !== "." || tokens[i + 2]?.value !== "(") continue;
+    const call = tokens[i + 1]?.value;
+    if (call === "arg") {
+      const target = cargoExpression(tokens, i, ")");
+      if (target?.kind === "manifest" && target.path.endsWith(".swift")) inputs.add(target.path);
+    } else if (call === "spawn" || call === "status" || call === "output") {
+      for (const input of inputs) paths.add(input);
+      compiler = false;
+    }
+  }
+  return paths;
+}
+
+/** @param {Sources} sources @param {ReadonlySet<string>} tests */
+export function swiftTestExecutables({ trackedFiles, readText, cargo }, tests) {
+  /** @type {Set<string>} */
+  const candidates = new Set();
+  if (![...trackedFiles].some(path => path.endsWith(".swift"))) return candidates;
+  for (const file of tests) {
+    const source = readText(file);
+    if (!source.includes("swiftc") || !source.includes(".swift")) continue;
+    let dir = posix.dirname(file);
+    while (dir !== "." && !cargo().has(dir)) dir = posix.dirname(dir);
+    if (!record(cargo().get(dir)?.package)) continue;
+    for (const input of swiftInputs(tokenize(source, "rs", () => {}))) {
+      const target = posix.join(dir, input);
+      if (trackedFiles.has(target)) candidates.add(target);
+    }
+  }
+  if (!candidates.size) return candidates;
+  // A second build surface or a reference outside the test closure makes
+  // exclusive ownership ambiguous. Retain production enforcement there.
+  for (const path of trackedFiles) {
+    if (tests.has(path)) continue;
+    if (/(?:^|\/)(?:Package\.swift|project\.pbxproj)$/u.test(path)) return new Set();
+    if (!/\.(?:rs|swift|sh|py|[cm]?[jt]s|ya?ml)$/u.test(path)) continue;
+    const source = readText(path);
+    for (const target of candidates) {
+      if (path !== target && source.includes(posix.basename(target))) candidates.delete(target);
+    }
+  }
+  return candidates;
 }

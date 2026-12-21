@@ -27,19 +27,100 @@ export function verificationTool(path) {
     !/(?:^|\/)(?:src|Sources|adapters?|wrappers?|facades?)\//iu.test(path);
 }
 
-// Parse tests without importing the module. Module-level code and helpers
-// remain subject to the runtime rules even when a test runner discovers them.
-const PYTHON_TEST = `
+// Parse without importing the candidate or running its decorators. Erase
+// only discovered test definitions. Module helpers, assignments and codecs
+// alongside them retain their original line numbers and production checks.
+const PYTHON_TEST = String.raw`
 import ast, sys
-tree = ast.parse(sys.stdin.buffer.read())
-def case(node):
-    return (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name.startswith("test_") and not node.decorator_list
-            and not node.args.defaults and not any(node.args.kw_defaults)
-            and any(isinstance(s, ast.Assert) for s in node.body))
-body = [s for s in tree.body if not isinstance(s, (ast.Import, ast.ImportFrom))]
-sys.exit(0 if body and all(map(case, body)) else 1)
+source = sys.stdin.buffer.read().decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+tree = ast.parse(source)
+lines = source.split("\n")
+functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+fixtures = {"setUp", "tearDown", "setUpClass", "tearDownClass", "asyncSetUp", "asyncTearDown"}
+
+def discard(node):
+    for i in range(node.lineno - 1, node.end_lineno):
+        lines[i] = ""
+
+def assertion(node):
+    if isinstance(node, ast.Assert):
+        return True
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr.startswith("assert") and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "self")
+
+def test_class(node):
+    if node.decorator_list or node.keywords or len(node.bases) != 1:
+        return False
+    base = node.bases[0]
+    if not (isinstance(base, ast.Attribute) and base.attr in ("TestCase", "IsolatedAsyncioTestCase")
+            and isinstance(base.value, ast.Name) and base.value.id == "unittest"):
+        return False
+    methods = [m for m in node.body if not (isinstance(m, ast.Expr)
+               and isinstance(m.value, ast.Constant) and isinstance(m.value.value, str))]
+    if not all(isinstance(m, functions) for m in methods):
+        return False
+    tests = [m for m in methods if m.name.startswith("test_")]
+    if not tests or not any(assertion(n) for n in ast.walk(node)):
+        return False
+    calls = {n.func.attr for m in tests for n in ast.walk(m)
+             if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+             and isinstance(n.func.value, ast.Name) and n.func.value.id == "self"}
+    for m in methods:
+        if m.name not in fixtures and m not in tests and m.name not in calls:
+            return False
+        if m.decorator_list and not (m.name in fixtures and len(m.decorator_list) == 1
+                and isinstance(m.decorator_list[0], ast.Name) and m.decorator_list[0].id == "classmethod"):
+            return False
+        defaults = [*m.args.defaults, *m.args.kw_defaults]
+        if any(d is not None and not isinstance(d, ast.Constant) for d in defaults):
+            return False
+        if m in tests and any(isinstance(n, ast.Return) and n.value for n in ast.walk(m)):
+            return False
+    return True
+
+bindings = [n for n in ast.walk(tree) if (isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+            and n.id == "unittest") or (isinstance(n, (ast.ClassDef, *functions)) and n.name == "unittest")
+            or (isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store)
+                and isinstance(n.value, ast.Name) and n.value.id == "unittest")
+            or (isinstance(n, ast.alias) and (n.asname or n.name) in ("unittest", "*"))]
+unit = len(bindings) == 1 and isinstance(bindings[0], ast.alias)
+found = False
+for node in tree.body:
+    if isinstance(node, ast.Import) and unit and bindings[0] in node.names and bindings[0].name == "unittest":
+        found = True
+    if isinstance(node, functions) and node.name.startswith("test_") and not node.decorator_list:
+        if (not node.args.defaults and not any(node.args.kw_defaults)
+                and any(isinstance(n, ast.Assert) for n in node.body)
+                and not any(isinstance(n, ast.Return) and n.value for n in ast.walk(node))):
+            discard(node)
+    elif found and isinstance(node, ast.ClassDef) and test_class(node):
+        discard(node)
+
+remaining = ast.parse("\n".join(lines))
+if len(remaining.body) < len(tree.body) and not any(isinstance(n, ast.Name) and n.id == "json" for n in ast.walk(remaining)):
+    for node in remaining.body:
+        if isinstance(node, ast.Import) and len(node.names) == 1 and node.names[0].name == "json" and not node.names[0].asname:
+            if lines[node.lineno-1].strip() == "import json":
+                discard(node)
+sys.stdout.buffer.write("\n".join(lines).encode("utf-8"))
 `;
+
+/** @param {string} path @param {string} source */
+export function pythonRuntimeSource(path, source) {
+  if (!/(?:^|\/)(?:test_[^/]+|[^/]+_test)\.py$/u.test(path) ||
+      /(?:^|\/)(?:adapters?|wrappers?|facades?)\//iu.test(path) ||
+      Buffer.byteLength(source) > MAX_SOURCE_BYTES || /[\0\uFFFD]/u.test(source)) return source;
+  const result = spawnSync("python3", ["-I", "-S", "-c", PYTHON_TEST], {
+    input: source, encoding: "utf8", timeout: 5_000, maxBuffer: MAX_SOURCE_BYTES,
+  });
+  if (result.status !== 0 || result.error || !result.stdout) return source;
+  // A failed or truncated tool must never turn an input into empty evidence.
+  const original = source.split(/\r\n?|\n/u);
+  const checked = result.stdout.split("\n");
+  if (checked.length !== original.length || !checked.every((line, i) => !line || line === original[i])) return source;
+  return result.stdout;
+}
 
 const JS_LANGUAGES = new Set(["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"]);
 const JS_TEST_MEMBERS = new Set([
@@ -143,8 +224,8 @@ function hasTestMarker(tokens, language) {
   });
 }
 
-/** @param {string} path @param {string} source */
-export function dedicatedTest(path, source) {
+/** @param {string} path @param {string} source @param {boolean} compiledTest */
+export function dedicatedTest(path, source, compiledTest = false) {
   if (Buffer.byteLength(source) > MAX_SOURCE_BYTES || /[\0\uFFFD]/u.test(source)) return false;
   if (/(?:^|\/)(?:adapters?|wrappers?|facades?)\//iu.test(path)) return false;
   if (path.endsWith(".rs")) return false;
@@ -155,13 +236,13 @@ export function dedicatedTest(path, source) {
   const language = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
   if ((language === "kt" || language === "java") && /(?:^|\/)src\/main\//u.test(path)) return false;
   if (language === "swift" && /(?:^|\/)Sources\//u.test(path)) return false;
-  if (language === "py") {
-    return named && spawnSync("python3", ["-I", "-S", "-c", PYTHON_TEST], {
-      input: source, timeout: 5_000, maxBuffer: 4096,
-    }).status === 0;
-  }
+  if (language === "py") return false;
   const tokens = tokenize(source, language, () => {});
-  return !exposesTestApi(tokens, language, path, suite) && hasTestMarker(tokens, language);
+  if (exposesTestApi(tokens, language, path, suite)) return false;
+  if (language === "swift" && compiledTest && suite && tokens.some((token, i) =>
+    token.value === "@" && tokens[i + 1]?.value === "main" && tokens[i + 2]?.value === "private" &&
+    tokens[i + 3]?.value === "struct")) return true;
+  return hasTestMarker(tokens, language);
 }
 
 const sourceExtension = /\.(?:d\.)?[cm]?[jt]sx?$/u;

@@ -130,3 +130,66 @@ test("dedicated tests use language-specific visibility and runner markers withou
     assert.ok(diagnostics(path, source).length > 0, path);
   }
 });
+
+test("unittest scopes keep module helpers and mixed classes governed across layouts", () => {
+  const sample = `import unittest
+import json
+class RoundTrip(unittest.TestCase):
+    def setUp(self):
+        self.value = 'true'
+    def test_wire(self):
+        self.assertTrue(json.loads(self.value))
+if __name__ == "__main__":
+    unittest.main()
+`;
+  for (const path of ["packages/sample/scripts/test_vectors.py", "apps/sample/scripts/test_vectors.py"]) {
+    assert.deepEqual(diagnostics(path, sample), []);
+    const helper = sample.replace("    def setUp", '    def load(self, value="true"): return json.loads(value)\n    def setUp')
+      .replace("json.loads(self.value)", "self.load(self.value)");
+    assert.deepEqual(diagnostics(path, helper), []);
+    for (const source of [
+      helper.replace('value="true"', "value=json.loads(input)"),
+      sample.replace("class RoundTrip", "unittest.TestCase = fake\nclass RoundTrip"),
+      sample.replace("if __name__", "        return json.dumps(self.value)\nif __name__"),
+      sample + python, sample + "value = json.dumps(1)\n",
+      sample.replace("import unittest", "import fake as unittest"),
+      sample.replace("class RoundTrip", "unittest = fake\nclass RoundTrip"),
+      sample.replace("    def setUp", "    def encode(self, x): return json.dumps(x)\n    def setUp"),
+      sample.replace("test_wire", "encode"), sample.replace("self.assertTrue", "return_value"),
+    ]) assert.ok(diagnostics(path, source).length, path);
+  }
+  const previous = process.env.PATH;
+  try {
+    process.env.PATH = "";
+    assert.ok(diagnostics("test_vectors.py", sample).length);
+  } finally {
+    process.env.PATH = previous;
+  }
+});
+
+test("a private Swift test executable requires an exclusive Cargo test compiler input", () => {
+  const target = "crate/tests/mobile/Flow.swift";
+  const program = '@main private struct Flow { static func main() { _ = JSONDecoder() } }';
+  const compiler = 'Command::new("/usr/bin/xcrun").args(["swiftc", "-parse-as-library"])' +
+    '.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/mobile/Flow.swift")).spawn();';
+  function scan(command, source = program, others = []) {
+    const files = new Map([
+      ["service.proto", "message Contract {}"],
+      ["crate/Cargo.toml", '[package]\nname="sample"\nversion="1.0.0"'],
+      ["crate/tests/mobile.rs", "fn run() { " + command + " }"],
+      [target, source], ...others,
+    ]);
+    const issues = [];
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: path => files.get(path),
+      fail: message => issues.push(message) });
+    return issues.filter(message => message.includes(target));
+  }
+  assert.deepEqual(scan(compiler), []);
+  for (const command of ["", "// " + compiler, compiler.replace("swiftc", "echo"), compiler.replace(".spawn()", ""),
+    compiler.replace("Flow.swift", "Other.swift"), compiler.replace("CARGO_MANIFEST_DIR", "OUT_DIR")]) {
+    assert.ok(scan(command).length, command);
+  }
+  assert.ok(scan(compiler, program + "\npublic struct Contract {}").length);
+  assert.ok(scan(compiler, program, [["crate/src/main.rs", compiler]]).length);
+  assert.ok(scan(compiler, program, [["crate/Package.swift", ""]]).length);
+});
