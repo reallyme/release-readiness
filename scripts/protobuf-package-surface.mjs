@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { spawnSync } from "node:child_process";
+import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 import { posix } from "node:path";
 import { extractTypeScriptPublishedApi } from "./typescript-api.mjs";
 
@@ -15,6 +17,54 @@ import { extractTypeScriptPublishedApi } from "./typescript-api.mjs";
 /** @param {unknown} value @returns {value is Metadata} */
 function record(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// Tooling references can be relevant to a private binding audit without
+// turning the tool itself into an exemption from contract ownership.
+/** @param {string} path */
+export function verificationTool(path) {
+  return /(?:^|\/)(?:scripts|tools|xtask)\//u.test(path) &&
+    !/(?:^|\/)(?:src|Sources|adapters?|wrappers?|facades?)\//iu.test(path);
+}
+
+// Parse tests without importing the module. Module-level code and helpers
+// remain subject to the runtime rules even when a test runner discovers them.
+const PYTHON_TEST = `
+import ast, sys
+tree = ast.parse(sys.stdin.buffer.read())
+def case(node):
+    return (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name.startswith("test_") and not node.decorator_list
+            and not node.args.defaults and not any(node.args.kw_defaults)
+            and any(isinstance(s, ast.Assert) for s in node.body))
+body = [s for s in tree.body if not isinstance(s, (ast.Import, ast.ImportFrom))]
+sys.exit(0 if body and all(map(case, body)) else 1)
+`;
+
+/** @param {string} path @param {string} source */
+export function dedicatedTest(path, source) {
+  if (Buffer.byteLength(source) > MAX_SOURCE_BYTES || /[\0\uFFFD]/u.test(source)) return false;
+  if (/(?:^|\/)(?:adapters?|wrappers?|facades?)\//iu.test(path)) return false;
+  if (/_test\.go$/u.test(path)) return true;
+  const suite = /(?:^|\/)(?:tests?|__tests__|[A-Za-z0-9_-]+Tests?|testFixtures)\//u.test(path);
+  const named = /(?:^|\/)(?:test_[^/]+|[^/]+(?:\.(?:test|spec)|_tests?))\.\w+$/u.test(path);
+  if (!suite && !named) return false;
+  const language = path.slice(path.lastIndexOf(".") + 1);
+  if (language === "py") {
+    return named && spawnSync("python3", ["-I", "-S", "-c", PYTHON_TEST], {
+      input: source, timeout: 5_000, maxBuffer: 4096,
+    }).status === 0;
+  }
+  const tokens = tokenize(source, language, () => {});
+  const words = new Set(tokens.map(token => token.value));
+  if (tokens.some(token => ["pub", "public", "export", "exports", "protected", "open"].includes(token.value))) return false;
+  if (language === "rs") return tokens.some(({ value }, i) =>
+    (["assert_eq", "assert"].includes(value) && tokens[i + 1]?.value === "!") ||
+    (value === "test" && tokens[i - 1]?.value === "[" && tokens[i - 2]?.value === "#"));
+  return words.has("XCTestCase") || tokens.some(({ value }, i) =>
+    (["test", "describe", "it"].includes(value) && tokens[i + 1]?.value === "(") ||
+    (value === "assert" && tokens[i + 1]?.value === ".") ||
+    (value === "Test" && tokens[i - 1]?.value === "@"));
 }
 
 const sourceExtension = /\.(?:d\.)?[cm]?[jt]sx?$/u;

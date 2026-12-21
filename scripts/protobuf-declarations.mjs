@@ -293,7 +293,7 @@ function publicApi(source, evidence, state, site) {
         (["public", "_cdecl", "_silgen_name"].includes(value) ||
           (["package", "open"].includes(value) && before !== "." && /^[a-zA-Z_]/u.test(after ?? "")));
     case "go": return !state.scopes.length && goApi(source.tokens, site);
-    case "py": return value === "def" && after && !after.startsWith("_") && !state.scopes.length;
+    case "py": return (value === "def" || value === "class") && after && !after.startsWith("_") && !state.scopes.length;
     default: return false;
   }
 }

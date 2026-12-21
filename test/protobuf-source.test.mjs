@@ -160,14 +160,15 @@ test("canonical ProtoJSON fixtures and verification tools are separate from the 
     ["crates/proto/src/round_trip_tests.rs", canonical],
     ["crates/proto/tests/fixtures/canonical.rs", canonical],
     ["packages/ts/test/proto-json-parity.test.mjs", "assert.deepEqual(JSON.parse(actual), expected);"],
-    ["packages/ts/__tests__/helpers.ts", "export const fixture = JSON.stringify({ amount: 1 });"],
-    ["packages/swift/Tests/LedgerTests/Fixture.swift", "let fixture = try JSONDecoder().decode(T.self, from: bytes)"],
-    ["packages/kotlin/src/commonTest/kotlin/Fixture.kt", "val fixture = Json.parseToJsonElement(input)"],
-    ["scripts/check_ignored_files.mjs", "for (const path of error.paths) console.error(JSON.stringify(path));"],
-    ["tools/check-schema/src/main.rs", "let diagnostic = serde_json::to_string(&path);"],
-    ["packages/ts/scripts/build.mjs", "export const settings = JSON.parse(input);"],
-    ["crates/proto/build.rs", "let config = serde_json::from_str(input);"],
+    ["packages/swift/Tests/LedgerTests/Fixture.swift", "class Fixture: XCTestCase { func testValue() { _ = JSONDecoder() } }"],
+    ["packages/kotlin/src/commonTest/kotlin/Fixture.kt", "@Test fun verify() { Json.parseToJsonElement(input) }"],
+    ["scripts/check_ignored_files.mjs", "for (const path of error.paths) console.error(path);"],
+    ["tools/check-schema/src/main.rs", "fn main() { check_schema(); }"],
+    ["crates/proto/build.rs", "fn main() { build_protos(); }"],
   ]);
+  for (const file of ["packages/ts/__tests__/helpers.ts", "packages/ts/scripts/build.mjs"]) {
+    assert.throws(() => check([[file, "export const settings = JSON.parse(input);"]]), /handwritten/u);
+  }
   for (const file of ["src/runtime.rs", "crates/api/src/build.rs", "crates/api/src/fixtures/api.rs"]) {
     assert.throws(() => check([[file, canonical]]), /handwritten JSON/u);
   }

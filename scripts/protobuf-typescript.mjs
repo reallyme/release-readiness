@@ -243,7 +243,7 @@ export function privateScriptHelpers({ trackedFiles, generated, readText, isVeri
   const candidates = new Map();
   for (const path of trackedFiles) {
     if (!/(?:^|\/)scripts\/[^/]+\.[cm]?[jt]s$/u.test(path)) continue;
-    if (isVerificationSource(path) || generated.has(path)) continue;
+    if (generated.has(path)) continue;
     const pkgPath = owningPackageJson(path, trackedFiles);
     if (!pkgPath || !closedPrivateScriptPackage(readText(pkgPath))) continue;
     const stem = posix.basename(path).replace(/\.[cm]?[jt]s$/iu, "").toLowerCase();

@@ -6,10 +6,9 @@ import test from "node:test";
 import { check, banner } from "./source-fixtures.mjs";
 import assert from "node:assert/strict";
 
-test("root formal/ verification scripts are recognized while production and adapter formal paths remain checked", () => {
-  check([["formal/hpke/verify.py", "import json\ndef verify(s): return json.loads(s)\n"]]);
-  check([["formal/hpke/check_schedule_vectors.py", "def check(): pass\n"]]);
-  check([["formal/hpke/rejection_vectors.py", "def run(): pass\n"]]);
+test("formal verification paths cannot authorize public codecs", () => {
+  assert.throws(() => check([["formal/hpke/verify.py", "import json\ndef verify(s): return json.loads(s)\n"]]), /handwritten JSON/u);
+  check([["formal/hpke/check_schedule_vectors.py", "def _check(): pass\n"]]);
   for (const badPath of [
     "formal/src/check_payment.py",
     "formal/hpke/src/verify.py",

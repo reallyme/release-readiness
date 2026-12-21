@@ -11,7 +11,6 @@ import {
   reject,
   MAX_SOURCE_BYTES,
   tokenize,
-  isVerificationSource,
   hasGeneratorHeader,
   hasSchemaOrigin,
   hasNativeChecks,
@@ -43,7 +42,7 @@ import {
 } from "./protobuf-typescript.mjs";
 import { checkSource } from "./protobuf-declarations.mjs";
 import { cargoManifestReader } from "./cargo-manifests.mjs";
-import { packagePrivateExports, standaloneVerificationExamples } from "./protobuf-package-surface.mjs";
+import { dedicatedTest, verificationTool, packagePrivateExports, standaloneVerificationExamples } from "./protobuf-package-surface.mjs";
 
 const SOURCE = /\.(?:rs|[cm]?[jt]sx?|swift|kt|java|cs|go|py)$/iu;
 const GENERATED_DIRECTORY = /(?:^|\/)(?:gen|generated)(?:[._-][\w.-]+)?\//iu;
@@ -79,7 +78,7 @@ function indexGeneratedSources({ trackedFiles, readText, schemas, contract, gene
   const outputs = bufOutputDirectories(trackedFiles, readText);
   for (const path of trackedFiles) {
     if (!SOURCE.test(path)) continue;
-    if (isVerificationSource(path) || contract.examplePrograms.has(path)) continue;
+    if (dedicatedTest(path, readText(path)) || contract.examplePrograms.has(path)) continue;
     authored.add(path);
     // A clean rebuild establishes an exact inventory. A header in another
     // file, even under a declared output directory, cannot extend that proof.
@@ -285,6 +284,8 @@ export function assertProtobufSources({
       readText(manifest).replace(/<!--[\s\S]*?-->/gu, ""));
   contract.joseFixture = contract.launcher && joseFixture(trackedFiles, readText);
   contract.helpers = privateHelpers({ trackedFiles, generated, readText });
+  const isVerificationSource = path => verificationTool(path) ||
+    /\.(?:test|spec)\.[cm]?[jt]sx?$/iu.test(path) || dedicatedTest(path, readText(path));
   contract.cryptoHelpers = privateCryptoHelpers({
     trackedFiles, generated, readText, isVerificationSource,
     lex: (text) => tokenize(text, "ts", () => {}),
