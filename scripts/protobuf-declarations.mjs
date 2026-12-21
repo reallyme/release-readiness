@@ -11,7 +11,7 @@ import {
   nameKey,
   CONTRACT_SUFFIX,
 } from "./protobuf-lex.mjs";
-import { localModuleName, roleExport } from "./javascript-roles.mjs";
+import { localModuleNames, roleExport } from "./javascript-roles.mjs";
 import { checkRecordShapes } from "./protobuf-ownership.mjs";
 export { addSchema, ownershipEvidence, outputEvidence } from "./protobuf-ownership.mjs";
 import { nextApplicationFile, nextStaticRoute, nextFrameworkExport } from "./protobuf-framework.mjs";
@@ -136,6 +136,7 @@ function declarationEvidence(source) {
   return {
     records: checkRecordShapes(tokens, contract, language, rejectAt, contract.proofs?.has(path)),
     writer: javascript ? contract.typescript.writer(path, tokens, (/** @type {string} */ text) => tokenize(text, "ts", rejectAt)) : undefined,
+    locals: javascript && contract.scriptHelpers?.roles.has(path) ? localModuleNames(tokens) : undefined,
     assertions: javascript ? contract.scriptHelpers?.assertions(path, tokens) : undefined,
     diagnostics: javascript ? pathDiagnostics(path, tokens) : undefined,
     javascript, nextFile, staticRoute: nextFile && nextStaticRoute(nextFile.file, tokens),
@@ -283,8 +284,7 @@ function javascriptApi(source, evidence, state, { i, token, before, after, value
     return unverifiedExport(source, evidence, state, i, token);
   }
   if (value === "declare") return ["global", "module", "function", "class", "namespace"].includes(after ?? "");
-  if ((value === "exports" || value === "module") && source.contract.scriptHelpers?.roles.has(source.path) &&
-      localModuleName(source.tokens, i)) return false;
+  if (evidence.locals?.has(i)) return false;
   return value === "exports" || (before === "[" && token.literal === "exports") ||
     (value === "module" && after === "[") || (value === "public" && before !== "." && after !== ":");
 }

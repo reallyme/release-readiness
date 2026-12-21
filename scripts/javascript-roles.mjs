@@ -239,15 +239,17 @@ function classifyModules(tests, tools, edges, closed) {
 // production caller of a wrapper also disqualifies every transitive helper.
 /** @param {Sources} sources @param {ReadonlySet<string>} roles @param {Graph} edges */
 function exposedModules({ trackedFiles, readText, decode }, roles, edges) {
-  const exposed = new Set();
+  const exposed = new Set([...trackedFiles].filter(path => !roles.has(path)));
   const byName = new Map();
   for (const path of roles) {
     const key = posix.basename(path, posix.extname(path)).toLowerCase();
     if (!byName.has(key)) byName.set(key, new Set());
     byName.get(key).add(path);
   }
-  for (const path of trackedFiles) {
-    if (roles.has(path)) continue;
+  // Set iteration visits newly exposed callers as well, including a
+  // previously private tool reached through a dynamic production loader.
+  for (const path of exposed) {
+    for (const child of edges.get(path) ?? []) exposed.add(child);
     if (/(?:^|\/)[tj]sconfig(?:\.[^/]+)?\.json$/iu.test(path) &&
         /"(?:paths|plugins)"\s*:/u.test(readText(path))) return roles;
     if (!/\.(?:[cm]?[jt]sx?|vue|svelte|astro)$/iu.test(path)) continue;
@@ -259,7 +261,7 @@ function exposedModules({ trackedFiles, readText, decode }, roles, edges) {
       for (const file of byName.get(key) ?? []) exposed.add(file);
     }
   }
-  return reachable(exposed, edges);
+  return exposed;
 }
 
 /** @param {Sources} sources @returns {ReadonlyMap<string, "test" | "tool">} */
@@ -335,23 +337,51 @@ export function roleExport(tokens, i, role, schema) {
   if (kind === "*") return role === "test" && tokens[i + 2]?.value === "from" &&
     /^\.\.\/dist\/(?:[\w-]+\/)*[\w-]+\.js(?:\?[\w-]+)?$/u.test(tokens[i + 3]?.literal ?? "");
   const index = kind === "async" ? i + 2 : i + 1;
+  if (tokens[index]?.value === "function") {
+    const name = tokens[index + 1]?.value === "*" ? tokens[index + 2]?.value : tokens[index + 1]?.value;
+    // A lower-case function in a closed tool can operate on a similarly
+    // named message. RPC ownership applies to every function spelling.
+    return !!name && (/^[a-z]/u.test(name) ? !schema.operations.has(nameKey(name)) : helperName(name, schema));
+  }
   const name = tokens[index + 1]?.value;
   if (!helperName(name, schema)) return false;
-  if (tokens[index]?.value === "function") return true;
   if (kind === "class") return name?.endsWith("Error") && tokens[i + 3]?.value === "extends" &&
     tokens[i + 4]?.value === "Error" && tokens[i + 5]?.value === "{";
   return kind === "const" && singleConstant(tokens, i + 3);
 }
 
 /** @param {readonly Token[]} tokens @param {number} i */
-export function localModuleName(tokens, i) {
+function metadataProperty(tokens, i) {
   const before = tokens[i - 1]?.value;
-  // An integer subscript cannot select the CommonJS exports property.
-  if (tokens[i]?.value === "module") {
-    return /^\d+$/u.test(tokens[i + 2]?.value ?? "") && tokens[i + 3]?.value === "]";
+  if (before === "{" || before === ",") return tokens[i + 1]?.value === ":";
+  if (before !== ".") return false;
+  if (tokens.slice(Math.max(0, i - 4), i + 2).map(t => t.value).join("") === "WebAssembly.Module.exports(") {
+    return true;
   }
-  if (before === "const" && tokens[i + 1]?.value === "=") return tokens[i + 2]?.literal !== undefined;
-  if (before === "." || tokens[i + 1]?.value !== ",") return false;
-  return tokens.slice(0, i).some((t, j) => t.value === "exports" &&
-    tokens[j - 1]?.value === "const" && tokens[j + 1]?.value === "=" && tokens[j + 2]?.literal !== undefined);
+  const receiver = tokens[i - 2]?.value;
+  if (!receiver || ["module", "global", "globalThis", "window", "self", "this"].includes(receiver)) return false;
+  // Reads of manifest.exports do not create exports. Keep assignments and
+  // opaque property receivers blocking even inside a workflow command.
+  if (!/^[a-zA-Z_$][\w$]*$/u.test(receiver)) return false;
+  const next = tokens[i + 1]?.value;
+  if (next === "=") return tokens[i + 2]?.value === "=";
+  return [";", ",", ")", "]", "!", "["].includes(next ?? "");
+}
+
+/** @param {readonly Token[]} tokens */
+export function localModuleNames(tokens) {
+  const local = new Set();
+  const scopes = [false];
+  for (const [i, { value }] of tokens.entries()) {
+    if (value === "{") scopes.push(false);
+    if (value === "}" && scopes.length > 1) scopes.pop();
+    // A numeric index cannot select the CommonJS exports property.
+    if (value === "module" && tokens[i + 1]?.value === "[" && /^\d+$/u.test(tokens[i + 2]?.value ?? "") &&
+        tokens[i + 3]?.value === "]") local.add(i);
+    if (value !== "exports") continue;
+    if (tokens[i - 1]?.value === "const" && tokens[i + 1]?.value === "=") scopes[scopes.length - 1] = true;
+    const member = tokens[i - 1]?.value === "." && tokens[i - 2]?.value !== ".";
+    if (metadataProperty(tokens, i) || (!member && scopes.includes(true))) local.add(i);
+  }
+  return local;
 }

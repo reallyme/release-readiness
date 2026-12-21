@@ -33,7 +33,38 @@ def returns_value(method):
     return False
 
 
-def test_class(node):
+def fixture_data(node):
+    return (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+            and not node.targets[0].id.startswith("__") and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str))
+
+
+def test_references(methods, tests, isolated):
+    # Follow only direct instance calls. A reference to a method as a value
+    # or an unused cycle cannot turn an unrelated API into a fixture.
+    by_name = {m.name: m for m in methods}
+    pending = list(tests)
+    if isolated:
+        pending.extend(m for m in methods if m.name in fixtures)
+    seen, called, reads = set(), set(), set()
+    while pending:
+        method = pending.pop()
+        if method in seen:
+            continue
+        seen.add(method)
+        for n in ast.walk(method):
+            if (isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load)
+                    and isinstance(n.value, ast.Name) and n.value.id == "self"):
+                reads.add(n.attr)
+            if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "self"):
+                called.add(n.func.attr)
+                if isolated and n.func.attr in by_name:
+                    pending.append(by_name[n.func.attr])
+    return called, reads
+
+
+def test_class(node, isolated):
     if node.decorator_list or node.keywords or len(node.bases) != 1:
         return False
     base = node.bases[0]
@@ -42,14 +73,17 @@ def test_class(node):
         return False
     methods = [m for m in node.body if not (isinstance(m, ast.Expr)
                and isinstance(m.value, ast.Constant) and isinstance(m.value.value, str))]
+    data = [n for n in methods if isolated and fixture_data(n)]
+    methods = [m for m in methods if not (isolated and fixture_data(m))]
     if not all(isinstance(m, functions) for m in methods):
         return False
     tests = [m for m in methods if m.name.startswith("test_")]
     if not tests or not any(assertion(n) for n in ast.walk(node)):
         return False
-    calls = {n.func.attr for m in tests for n in ast.walk(m)
-             if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-             and isinstance(n.func.value, ast.Name) and n.func.value.id == "self"}
+    calls, reads = test_references(methods, tests, isolated)
+    names = [m.name for m in methods] + [n.targets[0].id for n in data]
+    if len(set(names)) != len(names) or any(n.targets[0].id not in reads for n in data):
+        return False
     for m in methods:
         if m.name not in fixtures and m not in tests and m.name not in calls:
             return False
@@ -68,7 +102,7 @@ def test_class(node):
     return True
 
 
-def test_cases(tree, path):
+def test_cases(tree, path, isolated):
     if not re.fullmatch(r"test_.+\.py|.+_test\.py", path.name):
         return set()
     bindings = [n for n in ast.walk(tree) if (
@@ -89,7 +123,7 @@ def test_cases(tree, path):
                     and any(isinstance(n, ast.Assert) for n in node.body)
                     and not returns_value(node)):
                 tests.add(node)
-        elif found and isinstance(node, ast.ClassDef) and test_class(node):
+        elif found and isinstance(node, ast.ClassDef) and test_class(node, isolated):
             tests.add(node)
     return tests
 

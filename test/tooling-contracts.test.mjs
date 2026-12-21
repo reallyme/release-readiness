@@ -293,8 +293,8 @@ test("test-only consumers of a command must be closed under imports", () => {
   ]) assert.ok(findings.some(issue => issue.includes("check.py") && issue.includes("handwritten public API")));
 });
 
-function commandWorkflow(command) {
-  return [".github/workflows/verify.yml", `jobs:
+function commandWorkflow(command, file = ".github/workflows/verify.yml") {
+  return [file, `jobs:
   verify:
     steps:
       - name: Verify inputs
@@ -360,6 +360,11 @@ test("Node helpers need parsed module edges, an actual runner and no production 
   assert.deepEqual(scan(), []);
   assert.deepEqual(inspect(helper, source, [[root, 'await import("./lib/check.mjs");'], workflow]), []);
   assert.deepEqual(scan("export class VerificationError extends Error {}"), []);
+  assert.ok(scan(source, [
+    ["apps/p/scripts/forward.mjs", 'const name = input; await import(name);'],
+    commandWorkflow("node apps/p/scripts/forward.mjs", ".github/workflows/extra.yml"),
+    ["apps/p/src/index.ts", 'import "../scripts/forward.mjs";'],
+  ]).length);
   for (const unproven of [
     [], [[root, run]], [[root, "// " + run], workflow], [[root, 'const text = "./lib/check.mjs"'], workflow],
     [[root, run + "\nconst ="], workflow], [[root, run], commandWorkflow("echo node " + root)],
@@ -433,4 +438,43 @@ test("unrelated terminal messages do not turn escaped stderr paths into a wire c
     'const console = transport; ' + source, source.replace("log(", "send("),
     source.replace("path", "payload"), source.replace("count", "JSON.stringify(payload)"),
   ]) assert.match(inspect("scripts/check.mjs", invalid).join(), /handwritten JSON/u);
+});
+
+test("module inspection, metadata and block-local collections are distinct from CommonJS exports", () => {
+  const path = "scripts/build.mjs";
+  const inspectTool = text => inspect(path, text, [commandWorkflow("node " + path)]);
+  const local = "const exports = new Set(); exports.add(name); consume([...exports]);";
+  for (const valid of [
+    local, 'const manifest = { exports: { ".": root } }; read(manifest.exports);',
+    "const members = WebAssembly.Module.exports(input);",
+    "export function* enumerate(values) { yield* values; }",
+    "export function transfer(metadata) { return metadata.fields; }",
+  ]) assert.deepEqual(inspectTool(valid), [], valid);
+  for (const invalid of [
+    "module.exports = body;", "exports.transfer = send;", "module['exports'] = {};", "module[key] = payload;",
+    "const value = module.exports;", "globalThis.exports = handler;", local + " module.exports = exports;",
+    "if (ok) { " + local + " } exports.send = handler;", "export function* send() { yield value; }",
+    "export function Transfer() {}", "export const Transfer = {};", local + "JSON.stringify(body);",
+  ]) assert.ok(inspectTool(invalid).length, invalid);
+});
+
+test("unittest helper reachability includes fixtures and transitive calls only inside isolated suites", () => {
+  const path = "packages/sample/scripts/test_probe.py";
+  const source = `import unittest
+class ProbeTests(unittest.TestCase):
+    sample = "fixture"
+    def setUp(self): self.initialize()
+    def initialize(self): self.ready = True
+    def read(self): return self.sample
+    def exercise(self): return self.read()
+    def test_value(self): self.assertEqual("fixture", self.exercise())
+`;
+  assert.deepEqual(inspect(path, source), []);
+  for (const invalid of [
+    source.replace("self.initialize()", "pass"), source.replace("self.read()", "self.read"),
+    source.replace("sample =", "sample: str ="), source.replace('"fixture"', "load()"),
+    source + "    def unused(self): return self.unused()\n", source + "    public = 'unused'\n",
+    source + "__all__ = ['ProbeTests']\n",
+  ]) assert.ok(inspect(path, invalid).length, invalid);
+  assert.ok(inspect(path, source, [["api.py", "from test_probe import ProbeTests"]]).length);
 });
