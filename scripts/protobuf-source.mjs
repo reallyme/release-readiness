@@ -175,11 +175,12 @@ function positiveEnumDiscriminators(tokens, name) {
 }
 
 function indexNativeProjections({ trackedFiles, readText, contract, generated, fail, collector }) {
-  for (const path of coseProjections(trackedFiles, readText, message => reject(fail, coseInventory, 1, message, collector))) {
+  const projectionError = message => reject(fail, coseInventory, 1, message, collector, "PROVENANCE-004");
+  for (const path of coseProjections(trackedFiles, readText, projectionError)) {
     generated.add(path);
   }
   const abiInventory = trackedFiles.has(coseInventory) ? coseInventory : "gen/projections/jose.json";
-  const abiError = reason => reject(fail, abiInventory, 1, reason, collector);
+  const abiError = reason => reject(fail, abiInventory, 1, reason, collector, "CONTRACT-005");
   contract.sdkBindings = coseSdkBindings(trackedFiles, generated, readText,
     (code, language) => tokenize(code, language, (_line, reason) => abiError(reason)), abiError);
   for (const [path, indices] of joseSdkBindings(trackedFiles, generated, readText,
@@ -244,7 +245,7 @@ export function assertProtobufSources({
   // Only schema-bound JOSE projections may participate in the JOSE reader
   // and value checks. Cleanly generated files from other tools are unrelated.
   const generated = verifiedProjections(trackedFiles, readText,
-    message => reject(fail, "gen/projections/jose.json", 1, message, collector));
+    message => reject(fail, "gen/projections/jose.json", 1, message, collector, "PROVENANCE-004"));
   contract.projections = new Set(generated);
   verifySourceEvidence({ trackedFiles, readText, readBytes, contract, generated,
     provenanceEvidence, provenanceManifestPath, architectureContractPath, fail, collector });

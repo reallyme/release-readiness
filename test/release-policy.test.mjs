@@ -101,6 +101,15 @@ test("the standalone protobuf policy checks tracked bindings outside declared SD
   const rejected = check(policy);
   assert.equal(rejected.status, 1);
   assert.match(rejected.stderr, /duplicate or handwritten contract type/u);
+  const observed = runTrackedFixtureScript(root, `
+    process.on("exit", () => {
+      const report = context.diagnosticCollector.toJsonReport();
+      process.stdout.write(JSON.stringify(report.diagnostics.map(item => [item.rule, item.file])));
+    });
+    context.assertProtobufFirstPolicy(${JSON.stringify(policy)});
+  `);
+  assert.equal(observed.status, 1, observed.stderr);
+  assert.equal(observed.stdout, JSON.stringify([["CONTRACT-001", adapter]]));
   writeFileSync(join(root, adapter), "const bind = (request: Request) => runtime(request);");
   const passed = check(policy);
   assert.equal(passed.status, 0, passed.stderr);

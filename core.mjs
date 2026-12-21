@@ -215,6 +215,19 @@ export function createReleaseReadinessContext(options) {
     assertCargoFuzzWorkflowPolicy,
   } = workflows;
 
+  const v10Policies = createV10Policies({
+    reportPolicy,
+    root,
+    fail,
+    releaseReadinessVersion: RELEASE_READINESS_VERSION,
+    assertRegularFile,
+    readText,
+    readJson,
+    loadTrackedFiles,
+    readCargoMetadata,
+    readPackageModule,
+  });
+
   const {
     validateGeneratedArtifactsPolicy,
     assertGeneratedArtifactsFresh,
@@ -228,7 +241,8 @@ export function createReleaseReadinessContext(options) {
     assertGranularProviderBoundary,
   } = createProtobufPolicies({
     readPackageModule,
-    getGenerationEvidence: () => v10Policies.getGenerationEvidence(),
+    getGenerationEvidence: v10Policies.getGenerationEvidence,
+    diagnosticCollector: v10Policies.diagnosticCollector,
     root,
     fail,
     requireTrackedFiles,
@@ -265,18 +279,6 @@ export function createReleaseReadinessContext(options) {
     assertRequiredVerificationStep,
   });
 
-  const v10Policies = createV10Policies({
-    reportPolicy,
-    root,
-    fail,
-    releaseReadinessVersion: RELEASE_READINESS_VERSION,
-    assertRegularFile,
-    readText,
-    readJson,
-    loadTrackedFiles,
-    readCargoMetadata,
-    readPackageModule,
-  });
   const {
     diagnosticCollector,
     assertGeneratedProvenancePolicy,

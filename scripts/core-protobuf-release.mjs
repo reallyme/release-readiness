@@ -26,6 +26,7 @@ export function createProtobufRelease({
   readText,
   readPackageModule,
   getGenerationEvidence,
+  diagnosticCollector,
   assertWorkflowUsesStep,
   assertWorkflowUsesStepPinnedTo,
   assertWorkflowRunStep,
@@ -46,6 +47,7 @@ export function createProtobufRelease({
     trackedFiles: loadTrackedFiles(), readText, readPackageModule, fail,
     readBytes: path => readFileSync(assertRegularFile(path)),
     provenanceEvidence: getGenerationEvidence(),
+    collector: diagnosticCollector,
   });
 
   const assertReallyMeProtobufReleasePolicy = (policy) => {

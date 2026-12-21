@@ -96,17 +96,44 @@ function hasSchemaOrigin(source, schemas) {
   return matched;
 }
 
+// Source verification can fail before a declaration is even visible. A
+// lexical limit is blocking evidence of an incomplete check, never proof
+// that an API was declared.
+/** @param {string} reason @returns {keyof typeof import("./diagnostics.mjs").RULE_CATALOG} */
+function sourceRule(reason) {
+  switch (reason) {
+    case "handwritten JSON construction or codec":
+    case "handwritten JSON codec":
+    case "handwritten ProtoJSON field mapping":
+    case "handwritten ProtoJSON number rule":
+      return "CONTRACT-003";
+    case "duplicate contract field set":
+    case "duplicate or handwritten contract type":
+    case "parallel protobuf operation":
+      return "CONTRACT-001";
+    case "handwritten public API":
+    case "handwritten public API without matching generated native declaration":
+      return "CONTRACT-002";
+    case "conflicting generated native declarations":
+    case "invalid architecture contract JSON":
+      return "CONTRACT-005";
+    case "invalid generated source":
+      return "PROVENANCE-004";
+    default:
+      return "EVIDENCE-004";
+  }
+}
+
 /** @param {(message: string) => void} fail @param {string} path @param {number} line @param {string} reason
  * @param {ReturnType<typeof import("./diagnostics.mjs").createDiagnosticCollector> | null} collector
+ * @param {keyof typeof import("./diagnostics.mjs").RULE_CATALOG} [rule]
  */
-function reject(fail, path, line, reason, collector = null) {
+function reject(fail, path, line, reason, collector = null, rule = sourceRule(reason)) {
   if (collector !== null) {
-    const rule = reason.includes("JSON")
-      ? "CONTRACT-003"
-      : reason.includes("contract") || reason.includes("operation")
-        ? "CONTRACT-001"
-        : "CONTRACT-002";
-    collector.add({ rule, file: path, line, message: `${path}:${line} ${reason}` });
+    collector.add({
+      rule, file: path, line, message: `${path}:${line} ${reason}`,
+      classification: rule === "EVIDENCE-004" ? "insufficient-verification-evidence" : "policy-violation",
+    });
   }
   fail(`${JSON.stringify(path)}:${line} violates protobuf-first policy: ${reason}`);
 }

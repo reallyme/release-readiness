@@ -9,8 +9,30 @@ import {
   POLICY_ERROR_CODES,
   PolicyError,
 } from "../scripts/diagnostics.mjs";
+import { reject, tokenize } from "../scripts/protobuf-lex.mjs";
 
 const finding = Object.freeze({ rule: "CONTRACT-001", file: "a.rs", line: 7, symbol: "Value" });
+
+test("source diagnostics distinguish incomplete evidence from contract and codec violations", () => {
+  const collector = createDiagnosticCollector();
+  const reasons = new Map([
+    ["handwritten ProtoJSON field mapping", "CONTRACT-003"],
+    ["handwritten JSON codec", "CONTRACT-003"],
+    ["invalid architecture contract JSON", "CONTRACT-005"],
+    ["handwritten public API without matching generated native declaration", "CONTRACT-002"],
+    ["duplicate contract field set", "CONTRACT-001"],
+    ["invalid generated source", "PROVENANCE-004"],
+  ]);
+  for (const [reason, rule] of reasons) {
+    reject(() => {}, "source.rs", 5, reason, collector);
+    assert.equal(collector.all().at(-1)?.rule, rule);
+  }
+  tokenize("/*", "rs", (line, reason) => reject(() => {}, "source.rs", line, reason, collector));
+  const incomplete = collector.all().at(-1);
+  assert.equal(incomplete?.rule, "EVIDENCE-004");
+  assert.equal(incomplete?.classification, "insufficient-verification-evidence");
+  assert.equal(incomplete?.severity, "error");
+});
 
 test("the order of observations cannot hide a blocking diagnostic", () => {
   for (const order of [["warning", "error"], ["error", "warning"]]) {
