@@ -77,8 +77,9 @@ function pythonScope(source, data) {
 
 // Analyze the tracked Python graph in one isolated process. No imported user
 // modules, and no concessions if the evidence is incomplete or malformed.
-/** @param {Sources} sources @param {ReadonlySet<string>} shapes @returns {ReadonlyMap<string, PythonScope>} */
-export function pythonScopes({ trackedFiles, readText }, shapes) {
+/** @param {Sources} sources @param {ReadonlySet<string>} shapes @param {ReadonlySet<string>} commands
+ * @returns {ReadonlyMap<string, PythonScope>} */
+export function pythonScopes({ trackedFiles, readText }, shapes, commands) {
   /** @type {Array<[string,string]>} */
   const files = [];
   let bytes = 0;
@@ -95,7 +96,7 @@ export function pythonScopes({ trackedFiles, readText }, shapes) {
   if (!files.length) return new Map();
   const worker = fileURLToPath(new URL("./protobuf-python.py", import.meta.url));
   const result = spawnSync("python3", ["-I", "-S", "-B", worker], {
-    input: JSON.stringify([files, closed, [...shapes]]), encoding: "utf8", timeout: 10_000, maxBuffer: MAX_SOURCE_BYTES,
+    input: JSON.stringify([files, closed, [...shapes], [...commands]]), encoding: "utf8", timeout: 10_000, maxBuffer: MAX_SOURCE_BYTES,
   });
   if (result.status !== 0 || result.error) return new Map();
   try {

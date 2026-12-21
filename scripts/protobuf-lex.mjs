@@ -378,9 +378,12 @@ function plainSubstitutions(literal) {
 function templateCodec(literal) {
   if (!literal.includes("${")) return false;
   const code = scrubJavaScriptCommentsAndStrings("`" + literal + "`");
-  if (/\.\s*json\s*\(/u.test(code)) return true;
+  // Scrubbing erases computed keys. Keep those ambiguous accesses blocking,
+  // including nested templates and escaped property names.
+  if (/\.\s*json\s*\(/u.test(code) ||
+      code.includes("[") && /\b(?:JSON|json|parse|stringify)\b|\\[ux]/u.test(literal)) return true;
   for (const [name] of code.matchAll(/[\p{ID_Start}_$][\p{ID_Continue}$]*/gu)) {
-    if (CODECS.has(name)) return true;
+    if (CODECS.has(name) || name === "Json") return true;
   }
   return false;
 }
@@ -388,8 +391,9 @@ function templateCodec(literal) {
 /** @param {string} literal @param {string | undefined} quote @param {string} language
  * @param {string | undefined} after */
 function jsonLiteral(literal, quote, language, after) {
-  const interpolation = quote === "`" || ["swift", "kt"].includes(language);
-  if (quote === "`" && /^[cm]?[jt]sx?$/u.test(language) && templateCodec(literal)) return true;
+  const jsTemplate = quote === "`" && /^[cm]?[jt]sx?$/u.test(language);
+  const interpolation = !jsTemplate && (quote === "`" || ["swift", "kt"].includes(language));
+  if (jsTemplate && templateCodec(literal)) return true;
   const decoded = literal.replace(/\\(?:u00(?:22|7[bBdD])|x(?:22|7[bBdD])|")/gu,
     escape => escape.length === 2 ? '"' : String.fromCharCode(Number.parseInt(escape.slice(-2), 16)));
   return JSON_LITERAL.test(decoded) || /^\s*\[\s*(?:"|true\b|false\b|null\b|-?\d)/u.test(decoded) ||

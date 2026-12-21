@@ -17,6 +17,7 @@ import {
   referencesWriter,
 } from "./typescript-entrypoints.mjs";
 import { posix } from "node:path";
+export { workflowCommands } from "./core-workflow-steps.mjs";
 export { writerPath } from "./typescript-entrypoints.mjs";
 export { privateCryptoHelpers, privateCryptoHelperExport } from "./typescript-private.mjs";
 

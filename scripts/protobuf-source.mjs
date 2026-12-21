@@ -41,6 +41,7 @@ import {
   privateCryptoHelpers,
   privateHelpers,
   privateScriptHelpers,
+  workflowCommands,
   privateWriterExport,
   writerPath,
 } from "./protobuf-typescript.mjs";
@@ -433,6 +434,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
     trackedFiles, generated, readText, isVerificationSource,
     lex: (text) => tokenize(text, "ts", () => {}),
   });
+  const commands = workflowCommands(trackedFiles, readText);
   contract.scriptHelpers = privateScriptHelpers({ trackedFiles, generated, readText, isVerificationSource });
   contract.visibility = rustVisibility({ trackedFiles, readText, cargo }, authored, graph);
   contract.stringData = rustStringData(graph, contract.visibility.roots, readText);
@@ -448,7 +450,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
       contract.joseSdkCodes = positiveEnumDiscriminators(schemaTokens, "JoseSdkErrorCode");
     }
   }
-  contract.python = pythonScopes({ trackedFiles, readText }, new Set(contract.shapes.keys()));
+  contract.python = pythonScopes({ trackedFiles, readText }, new Set(contract.shapes.keys()), commands);
   for (const path of authored) {
     const source = contract.python.get(path)?.source ?? readText(path);
     const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);

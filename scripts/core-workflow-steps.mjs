@@ -15,10 +15,15 @@ function requiredCommandMatches(run, command, allowArguments) {
 // blocking job. Never combine a step name and command from separate jobs.
 export function hasRequiredRunStep(path, source, name, command, allowArguments = false) {
   if (typeof command !== "string" || !command.trim() || /[\r\n;&|`<>$]/u.test(command)) return false;
+  return requiredSteps(path, source).filter(step =>
+    (name === null || step.name === name) && requiredCommandMatches(step.run, command, allowArguments)).length === 1;
+}
+
+function requiredSteps(path, source) {
   const fail = () => { throw new PolicyError(POLICY_ERROR_CODES.INVALID_POLICY_CONFIG, "invalid workflow evidence"); };
   const scalars = createWorkflowScalars({ fail });
   const jobs = createWorkflowJobs({ ...scalars, readText: () => source, fail });
-  let matches = 0;
+  const required = [];
   try {
     const workflow = jobs.readPublicWorkflow(path);
     for (const [job, fields] of workflow.jobs) {
@@ -27,17 +32,33 @@ export function hasRequiredRunStep(path, source, name, command, allowArguments =
       if (steps?.value !== "") continue;
       const entries = jobs.extractWorkflowStepsFromLines(path, workflow.lines, steps.index + 1, steps.end, job, true);
       for (const step of entries) {
-        if (name !== null && step.name !== name) continue;
         if (step.uses || step.condition !== null || step.continueOnError !== null || !step.run) continue;
         const run = scalars.normalizeWorkflowRunCommand(step.run);
-        if (requiredCommandMatches(run, command, allowArguments)) matches++;
+        required.push({ name: step.name, directory: step.workingDirectory, run });
       }
     }
   } catch (error) {
-    if (error instanceof PolicyError) return false;
+    if (error instanceof PolicyError) return [];
     throw error;
   }
-  return matches === 1;
+  return required;
+}
+
+// Only direct process invocations from the repository root identify a
+// command. The source graph must separately establish exclusive use.
+export function workflowCommands(trackedFiles, readText) {
+  const commands = new Set();
+  for (const path of trackedFiles) {
+    if (!/^\.github\/workflows\/[^/]+\.ya?ml$/u.test(path)) continue;
+    const source = readText(path);
+    if (/^\s*["']?defaults["']?\s*:/mu.test(source)) continue;
+    for (const { run, directory } of requiredSteps(path, source)) {
+      if (directory !== null) continue;
+      const match = /^(?:node +(?:\.\/)?([\w./-]+\.mjs)|python3 +(?:\.\/)?([\w./-]+\.py))(?: +(?:[\w=./-]+|"\$\{?\w+\}?"))*$/u.exec(run);
+      if (match) commands.add(match[1] ?? match[2]);
+    }
+  }
+  return commands;
 }
 
 export function createWorkflowSteps({

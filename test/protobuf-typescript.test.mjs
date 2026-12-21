@@ -274,7 +274,9 @@ test("nested templates and logical regex operands preserve following declaration
   const next = inspect(source + "\nexport const value = JSON.parse(body);");
   assert.deepEqual(next.map(d => d.rule).sort(), ["CONTRACT-002", "CONTRACT-003"]);
   assert.ok(next.every(d => d.line === 7));
-  for (const expr of ["JSON.stringify(k)", "response.json()", "JSONEncoder.encode(k)"]) {
+  assert.deepEqual(inspect(template.replace("header", "JSON report")), []);
+  for (const expr of ["JSON.stringify(k)", "response.json()", "JSONEncoder.encode(k)",
+    'globalThis["JSON"].parse(k)', 'globalThis[/* key */"JSON"].parse(k)', "response['json']()"]) {
     const [codec] = inspect(template.replace('k.replace(/[}`]/g, "")', expr));
     assert.equal(codec.rule, "CONTRACT-003");
   }

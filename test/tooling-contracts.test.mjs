@@ -292,3 +292,59 @@ test("test-only consumers of a command must be closed under imports", () => {
     run(tests.replace("assert module", "return module")),
   ]) assert.ok(findings.some(issue => issue.includes("check.py") && issue.includes("handwritten public API")));
 });
+
+function commandWorkflow(command) {
+  return [".github/workflows/verify.yml", `jobs:
+  verify:
+    steps:
+      - name: Verify inputs
+        run: ${command}
+`];
+}
+
+test("workflow commands need process-only reachability across packages and apps", () => {
+  const program = `def collect(value):
+    def trim(text): return text.strip()
+    return trim(value)
+
+def main() -> int:
+    collect("test")
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+`;
+  for (const root of ["packages", "apps"]) {
+    const path = root + "/sample/scripts/validate.py";
+    const command = "python3 " + path + " --check";
+    const workflow = commandWorkflow(command);
+    assert.deepEqual(inspect(path, program, [workflow]), []);
+    const direct = program.slice(0, program.indexOf("def main")) +
+      'if __name__ == "__main__":\n    if not collect("test"):\n        raise SystemExit(1)';
+    assert.deepEqual(inspect(path, direct, [workflow]), []);
+    for (const extras of [
+      [], [commandWorkflow("echo " + command)], [commandWorkflow(command + " || true")],
+      [workflow, ["client.py", "from validate import collect"]],
+      [workflow, ["pyproject.toml", "[project]"]], [workflow, [root + "/sample/__init__.py", ""]],
+      [workflow, ["load.py", "import importlib; importlib.import_module(name)"]],
+      [workflow, ["test_case.py", "from validate import collect\ndef test_ok(): assert True"],
+        ["client.py", "from test_case import collect"]],
+    ]) assert.match(inspect(path, program, extras).join(), /handwritten public API/u);
+    for (const invalid of [
+      program + "callback = collect", program + "def unused(): return 1",
+      program.replace("return trim(value)", "return trim"), program.replace("return 0", "return result"),
+      program.replace("def collect", "@service\ndef collect"), program.replace("trim(value)", "json.loads(value)"),
+      program.replaceAll("collect", "send"), program + "class Transfer: pass",
+    ]) assert.ok(inspect(path, invalid, [workflow]).length, invalid);
+  }
+});
+
+test("only a literal regex argument to the imported compiler proves a counted character range", () => {
+  const pattern = 'import re\npattern = re.compile(r"[0-9a-f]{64}\\Z")';
+  assert.deepEqual(inspect("check.py", pattern), []);
+  for (const invalid of [
+    pattern.replace("re.compile", "register"), pattern.replace("import re", "from proxy import re"),
+    pattern.replace("pattern =", "re = foreign\npattern ="), pattern.replace("[0-9a-f]{64}\\Z", "[0,1]"),
+    pattern + "\nother = json.loads(text)",
+  ]) assert.match(inspect("check.py", invalid).join(), /handwritten JSON/u);
+});

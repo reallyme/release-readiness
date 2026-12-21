@@ -322,7 +322,43 @@ def source_quotes(tree, program, validators):
     return positions
 
 
-def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes, closed):
+def regex_positions(tree):
+    # A raw counted range passed directly to the standard regex compiler
+    # cannot be a JSON array. Do not infer this from the literal alone.
+    if not (unshadowed(tree, {"re"}) and any(isinstance(n, ast.Import) and any(
+            a.name == "re" and not a.asname for a in n.names) for n in tree.body)):
+        return []
+    return [(arg.lineno, arg.col_offset + 1) for call in calls([tree])
+            if dotted(call.func) == "re.compile" for arg in call.args[:1]
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+            and re.fullmatch(r"\[0-9[A-Za-z0-9-]*\]\{\d+\}(?:\\Z)?", arg.value)]
+
+
+def local_calls_only(owner, function):
+    calls_to = {c.func for c in calls([owner]) if dotted(c.func) == function.name}
+    return bool(calls_to) and all(n in calls_to for n in ast.walk(owner)
+                                  if isinstance(n, ast.Name) and n.id == function.name)
+
+
+def command_helpers(tree, roots, program, defs):
+    # A workflow invocation alone does not close an importable library.
+    # Require a real process exit and retain declarations outside its graph.
+    if len(roots) != 1 or any(isinstance(n, ast.Name) and n.id in ("__name__", "SystemExit")
+                              and not isinstance(n.ctx, ast.Load) for n in ast.walk(tree)):
+        return set()
+    main = defs.get("main")
+    if main is not None:
+        if not (isinstance(main, ast.FunctionDef) and not main.decorator_list and command_entry(main, roots, tree)):
+            return set()
+    elif not any(isinstance(n, ast.Raise) and isinstance(n.exc, ast.Call)
+                 and dotted(n.exc.func) == "SystemExit" and len(n.exc.args) == 1
+                 and isinstance(n.exc.args[0], ast.Constant) and type(n.exc.args[0].value) is int
+                 for n in ast.walk(next(iter(roots)))):
+        return set()
+    return program
+
+
+def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes, closed, commands):
     tree = modules[path]
     cases = tests[path]
     ignored = set()
@@ -348,6 +384,9 @@ def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes,
     # in turn could carry its bindings back to a production module.
     isolated = not dependents_by_name["*"] and all(
         tests[user] and not (dependents_by_name[user.stem] - {user}) for user in users)
+    standalone = isolated and not any(parent / "__init__.py" in modules for parent in path.parents)
+    command = (command_helpers(tree, roots, program, defs)
+               if standalone and str(path) in commands and not external else set())
     private = []
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and private_record(node, path, modules, users, shapes):
@@ -358,14 +397,18 @@ def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes,
             private.append(node.lineno)
         if not isinstance(node, ast.FunctionDef) or defs.get(node.name) != node:
             continue
-        if (isolated and node in program and not any(parent / "__init__.py" in modules for parent in path.parents)
-                and command_entry(node, roots, tree)):
+        if standalone and node in program and command_entry(node, roots, tree):
             private.append(node.lineno)
             continue
-        scope = program if plugin_role or path in drivers else suite
+        scope = program if plugin_role or path in drivers else command or suite
         if node in scope and not any(node.name in names(other) for other in tree.body if other not in scope):
             private.append(node.lineno)
-    quotes = []
+            # A local definition cannot be imported from the module. An
+            # escaping callback or a decorated binding still needs evidence.
+            if command:
+                private.extend(n.lineno for n in node.body if isinstance(n, ast.FunctionDef)
+                               and not n.decorator_list and local_calls_only(node, n))
+    quotes = regex_positions(tree)
     if plugin_role and not external:
         validators = string_validators(tree)
         for source in plugins - {path}:
@@ -376,12 +419,12 @@ def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes,
                             for a, b in zip(assign.targets[0].elts, assign.value.elts)
                             if isinstance(a, ast.Name) and isinstance(b, ast.Attribute) and a.id == b.attr}
                 validators.update((string_validators(modules[source]) & bindings) - defs.keys())
-        quotes = source_quotes(tree, program, validators)
+        quotes.extend(source_quotes(tree, program, validators))
     return sorted(ignored), sorted(private), quotes
 
 
 def main():
-    sources, closed, shapes = json.load(sys.stdin)
+    sources, closed, shapes, commands = json.load(sys.stdin)
     modules = {}
     for filename, source in sources:
         try:
@@ -403,7 +446,7 @@ def main():
         if path not in modules or any(re.fullmatch("adapters?|wrappers?|facades?", p, re.I) for p in path.parts):
             evidence.append([[], [], [], []])
             continue
-        ignored, private, quotes = classify(path, modules, tests, plugins, drivers, users, shapes, closed)
+        ignored, private, quotes = classify(path, modules, tests, plugins, drivers, users, shapes, closed, commands)
         lines = source.split("\n")
         ignored = [i for i in ignored if lines[i - 1].strip() == "import json" or
                    any(n.lineno <= i <= n.end_lineno for n in tests[path])]
