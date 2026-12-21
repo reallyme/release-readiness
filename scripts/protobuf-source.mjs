@@ -453,7 +453,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
       const rule = sourceRule(reason);
       if (pending.has(path) && (rule === "CONTRACT-003" || reason === "handwritten public API")) return;
       const roleDependent = rule === "CONTRACT-003" || rule === "CONTRACT-002";
-      if (unresolved && roleDependent && (!conflict || conflict === "codec-import")) {
+      if (unresolved && roleDependent && (!conflict || typeof conflict === "string")) {
         const message = "possible " + reason + ". Cannot verify test-only use. Resolve the Rust module or inclusion at " +
           JSON.stringify(unresolved.file) + ":" + unresolved.line + " before changing the candidate test.";
         collector?.add({

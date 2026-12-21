@@ -150,6 +150,33 @@ test("codec imports require proof and never authorize handwritten uses", () => {
   }
 });
 
+test("Rust format selection requires receiver evidence outside assertion-bearing unit tests", () => {
+  const inspect = source => {
+    const files = new Map([["schema.proto", "message Transfer {}"], ["src/client.rs", source]]);
+    const collector = createDiagnosticCollector();
+    const errors = [];
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: path => files.get(path),
+      collector, fail: message => errors.push(message) });
+    const result = collector.all();
+    assert.equal(result.length, errors.length);
+    assert.ok(result.every(d => d.severity === "error" && d.rule === "CONTRACT-003"));
+    return result;
+  };
+  const body = "let client = Client::new().json().compress(true); assert_eq!(client.format, Format::Json);";
+  const suite = '#[cfg(test)] mod cases { #[cfg(feature="json")] #[test] fn format() { ' + body + " } }";
+  assert.deepEqual(inspect(suite), []);
+  for (const source of [suite.replace("#[test]", ""), suite.replace("#[cfg(test)]", ""),
+    suite.replace("assert_eq!", "record!"), "fn setup() { " + body + " }"]) {
+    assert.equal(inspect(source)[0].rootCause, "unverified-codec-receiver");
+  }
+  assert.equal(inspect(suite.replace("mod cases {", "mod cases { use serde_json::json;"))[0].rootCause,
+    "unverified-codec-import");
+  for (const call of ["response.json().await", "request.json(&data).send()", "response.json()"]) {
+    const [finding] = inspect(suite.replace("Client::new().json().compress(true)", call));
+    assert.equal(finding.classification, "policy-violation");
+  }
+});
+
 test("a Rust string constant used as data is independent of JSON codecs and literal payloads", () => {
   const mime = 'const JSON: &str = "application/json";';
   const call = "fn send() { response.with_mime_type(JSON); }";

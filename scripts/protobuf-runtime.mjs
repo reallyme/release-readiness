@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
+import { chainedJsonMethod, MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
  * @typedef {import("./protobuf-lex.mjs").RejectAt} RejectAt
@@ -389,7 +389,7 @@ function afterItem(tokens, start, limit) {
 function fixtureCalls(tokens, start, end, allowed) {
   const imports = [];
   let closed = true;
-  const before = allowed.size;
+  let usesFixtures = false;
   let i = start;
   while (i < end) {
     if (tokens[i]?.value === "#" && tokens[i + 1]?.value === "!" && tokens[i + 2]?.value === "[" &&
@@ -407,11 +407,14 @@ function fixtureCalls(tokens, start, end, allowed) {
       continue;
     }
     for (let j = open + 1; j < close; j++) {
-      if (fixtureCall(tokens, j)) allowed.add(j);
+      if (fixtureCall(tokens, j)) {
+        usesFixtures = true;
+        allowed.add(j);
+      } else if (chainedJsonMethod(tokens, j)) allowed.add(j);
     }
     i = close + 1;
   }
-  if (closed && allowed.size > before) {
+  if (closed && usesFixtures) {
     for (const index of imports) allowed.add(index);
   }
 }

@@ -343,8 +343,22 @@ function jsonLiteral(literal, interpolation, after) {
       !plainSubstitutions(literal));
 }
 
+// A chained, zero-argument Rust method can select an output format on a
+// builder. Only the receiver's implementation establishes what it does.
+/** @param {Tokens} tokens @param {number} i */
+export function chainedJsonMethod(tokens, i) {
+  return tokens[i - 1]?.value === "." && tokens[i]?.value === "json" && tokens[i + 1]?.value === "(" &&
+    tokens[i + 2]?.value === ")" && tokens[i + 3]?.value === "." &&
+    /^[a-zA-Z_]\w*$/u.test(tokens[i + 4]?.value ?? "") && tokens[i + 5]?.value === "(";
+}
+
+/** @param {string} language @param {Tokens} tokens @param {number} i */
+function receiverEvidence(language, tokens, i) {
+  return language === "rs" && chainedJsonMethod(tokens, i) ? "codec-receiver" : undefined;
+}
+
 /** @param {Token} token @param {string | undefined} before @param {string | undefined} after
- * @param {string} language @param {(line: number, reason: string, conflict?: "codec-import") => void} rejectAt
+ * @param {string} language @param {(line: number, reason: string, conflict?: "codec-import" | "codec-receiver") => void} rejectAt
  * @param {{tokens: Tokens, index: number, unreboundTomllib?: boolean, rustImport: boolean}} context
  */
 function checkJson(token, before, after, language, rejectAt, { tokens, index, unreboundTomllib = false, rustImport }) {
@@ -363,7 +377,7 @@ function checkJson(token, before, after, language, rejectAt, { tokens, index, un
     return rejectAt(line, reason, "codec-import");
   }
   if (before !== ".") return;
-  if (value === "json" && after === "(") return rejectAt(line, reason);
+  if (value === "json" && after === "(") return rejectAt(line, reason, receiverEvidence(language, tokens, index));
   if (language === "go" && ["Marshal", "Unmarshal", "NewEncoder", "NewDecoder"].includes(value)) {
     return rejectAt(line, reason);
   }

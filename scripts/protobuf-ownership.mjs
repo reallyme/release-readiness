@@ -8,7 +8,7 @@ import { MAX_DEPTH, TYPE_KEYWORDS, nameKey } from "./protobuf-lex.mjs";
  * @typedef {Readonly<{path: string, line: number, kind: string, name: string, fields: Map<string,string>}>} Owner
  * @typedef {Readonly<{names: Map<string, Owner[]>, shapes: Map<string, Owner[]>}>} Ownership
  * @typedef {readonly Owner[] | "shape"} RecordEvidence
- * @typedef {readonly Owner[] | "service" | "options" | "codec-import" | Readonly<{derive: string}>} Conflict
+ * @typedef {readonly Owner[] | "service" | "options" | "codec-import" | "codec-receiver" | Readonly<{derive: string}>} Conflict
  * @typedef {(line: number, reason: string, conflict?: Conflict) => void} Report
  */
 
@@ -16,6 +16,13 @@ import { MAX_DEPTH, TYPE_KEYWORDS, nameKey } from "./protobuf-lex.mjs";
 // Neither a name nor an impl block proves ownership of a contract.
 /** @param {string} reason @param {Conflict} conflict */
 export function ownershipEvidence(reason, conflict) {
+  if (conflict === "codec-receiver") {
+    return {
+      message: "possible " + reason + ". Resolve the receiver of .json() and verify whether it selects a format " +
+        "or implements serialization.",
+      authoritativeSource: null, rootCause: "unverified-codec-receiver", remediation: "verify-codec-ownership",
+    };
+  }
   if (conflict === "codec-import") {
     return {
       message: "possible " + reason + ". Trace the imported binding to its uses and verify codec ownership. " +
