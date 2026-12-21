@@ -713,3 +713,42 @@ test("multi-inclusion, binary sharing, and cross-crate module paths fail closed 
   ]);
   assert.deepEqual(nested, []);
 });
+
+test("ordinary Rust bindings preserve compiler evidence while metadata and includes stay confined", () => {
+  function inspect(body, extra = []) {
+    const files = new Map([
+      ["ledger.proto", "message Transfer {}"],
+      ["src/lib.rs", "mod nested;"],
+      ["src/nested/mod.rs", body],
+      ["src/implementation.rs", "pub fn run() {}"],
+      ...extra,
+    ]);
+    const errors = [];
+    assertProtobufSources({
+      trackedFiles: new Set(files.keys()), readText: p => files.get(p), fail: m => errors.push(m),
+    });
+    return errors;
+  }
+  const local = `
+    pub fn check() {
+      let path = "../other";
+      let mut feature = path.len();
+      feature = feature.saturating_sub(1);
+      assert!(path == "../other" && feature == 7);
+    }
+  `;
+  const literal = 'include!("../implementation.rs");';
+  assert.deepEqual(inspect(literal + local), []);
+  for (const directive of [
+    'include!("../../../outside.rs");', 'include!("/outside.rs");',
+    'include!(concat!("../", "implementation.rs"));',
+    '#[path = "../../../outside.rs"] mod other;',
+    '#[cfg_attr(feature = "other", path = "../../../outside.rs")] mod other;',
+    'macro_rules! load { () => { include!("../implementation.rs"); } } load!();',
+  ]) {
+    const errors = inspect(directive + local);
+    assert.ok(errors.some(m => m.includes("src/nested/mod.rs") && m.includes("insufficient compiler evidence")), directive);
+  }
+  const exposed = inspect(literal + local, [["src/lib.rs", "mod nested; pub use nested::run;"]]);
+  assert.ok(exposed.some(m => m.includes("src/implementation.rs") && m.includes("handwritten public API")), exposed.join("\n"));
+});

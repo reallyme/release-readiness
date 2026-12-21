@@ -24,17 +24,47 @@ function record(value) {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
+// Track attributes and macro input as token trees. A macro may forward
+// metadata into an attribute, even when the invocation uses braces.
+const OPEN = new Set(["[", "(", "{"]);
+const CLOSE = new Set(["]", ")", "}"]);
+
+/** @param {Tokens} tokens @param {number} i @param {number} depth */
+function metadataDepth(tokens, i, depth) {
+  const value = tokens[i]?.value ?? "";
+  if (CLOSE.has(value)) return Math.max(0, depth - 1);
+  if (!OPEN.has(value)) return depth;
+  const previous = tokens[i - 1]?.value;
+  const definition = tokens[i - 3]?.value === "macro_rules" && tokens[i - 2]?.value === "!";
+  return depth || definition || previous === "!" || previous === "#" ? depth + 1 : 0;
+}
+
+// Only resolve parent segments when the literal is relative to a known
+// invocation site and the normalized target is part of the staged crate.
+/** @param {Tokens} tokens @param {number} i @param {string} path @param {Files} files @param {number} depth */
+function supportedInclude(tokens, i, path, files, depth) {
+  const literal = tokens[i + 3]?.literal;
+  if (!literal || tokens[i + 2]?.value !== "(" || tokens[i + 4]?.value !== ")") return false;
+  if (isSafeRepoPath(literal)) return true;
+  if (depth || posix.isAbsolute(literal) || /[\\:\x00-\x1f\x7f]/u.test(literal)) return false;
+  const target = posix.join(posix.dirname(path), literal);
+  return isSafeRepoPath(target) && files.has(target);
+}
+
 // No Cargo execution, build scripts, proc-macro dependencies or arbitrary
 // filesystem inputs. Incomplete compilations cannot certify private items.
-/** @param {Tokens} tokens @param {Set<string>} features */
-function supported(tokens, features) {
+/** @param {Tokens} tokens @param {Set<string>} features @param {string} path @param {Files} files */
+function supported(tokens, features, path, files) {
+  let depth = 0;
   for (const [i, token] of tokens.entries()) {
+    depth = metadataDepth(tokens, i, depth);
     const next = tokens[i + 1]?.value;
     if (["include", "include_bytes", "include_str"].includes(token.value) && next === "!") {
-      if (!isSafeRepoPath(tokens[i + 3]?.literal) || tokens[i + 4]?.value !== ")") return false;
+      if (!supportedInclude(tokens, i, path, files, depth)) return false;
     }
-    if (token.value === "path" && next === "=" && !isSafeRepoPath(tokens[i + 2]?.literal)) return false;
-    if (token.value === "feature" && next === "=") {
+    const assignment = depth > 0 && next === "=" && tokens[i + 2]?.value !== "=";
+    if (token.value === "path" && assignment && !isSafeRepoPath(tokens[i + 2]?.literal)) return false;
+    if (token.value === "feature" && assignment) {
       const name = tokens[i + 2]?.literal;
       if (!name || !/^[A-Za-z0-9_+.-]+$/u.test(name)) return false;
       features.add(name);
@@ -88,8 +118,9 @@ function unreachableSites(output, files) {
     if (!Array.isArray(entry.spans)) return null;
     for (const span of entry.spans) {
       if (!record(span) || !span.is_primary || typeof span.file_name !== "string" ||
-          typeof span.byte_start !== "number" || !files.has(span.file_name)) continue;
-      if (singleExpansion(span, files)) sites.add(span.file_name + ":" + span.byte_start);
+          typeof span.byte_start !== "number") continue;
+      const path = posix.normalize(span.file_name);
+      if (files.has(path) && singleExpansion(span, files)) sites.add(path + ":" + span.byte_start);
     }
   }
   return sites;
@@ -131,7 +162,7 @@ function inspectCrate(root, files, edition) {
       if (!isSafeRepoPath(path) || size > MAX_SOURCE_BYTES || total > MAX_CRATE_BYTES) return null;
       let valid = true;
       const tokens = tokenize(source, "rs", () => { valid = false; });
-      if (!valid || !supported(tokens, features)) return null;
+      if (!valid || !supported(tokens, features, path, files)) return null;
       mkdirSync(join(dir, posix.dirname(path)), { recursive: true });
       writeFileSync(join(dir, path), source, { flag: "wx" });
     }
