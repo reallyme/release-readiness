@@ -59,7 +59,8 @@ import {
  * @typedef {Readonly<{path: string, tokens: Tokens, language: string, contract: Contract,
  *   rejectAt: Reject, generatedModule: (specifier?: string) => boolean}>} Source
  * @typedef {{scopes: string[], parens: number, restricted: boolean, override: boolean, pending?: string}} Scope
- * @typedef {Readonly<{i: number, token: Token, value: string, before?: string, after?: string, authorized: boolean}>} Site
+ * @typedef {Readonly<{i: number, token: Token, value: string, before?: string, after?: string, authorized: boolean,
+ *   rustImport: boolean}>} Site
  */
 
 const KOTLIN_DECLARATIONS = new Set(["fun", "val", "var", "class", "interface", "typealias", "object", "constructor"]);
@@ -174,7 +175,7 @@ function inspectSerialization({ path, contract, language, tokens, rejectAt }, ev
   if (language === "py" && token.offset !== undefined && contract.python.get(path)?.quotes.has(token.offset)) return;
   if (value === "serde_json" && rust?.fuzz?.(i)) return;
   if (contract.joseFixture && fixtureJson(path, tokens, i)) return;
-  checkJson(token, before, after, language, rejectAt, { tokens, index: i, unreboundTomllib });
+  checkJson(token, before, after, language, rejectAt, { tokens, index: i, unreboundTomllib, rustImport: site.rustImport });
 }
 
 /** @param {Source} source @param {Scope} state @param {Site} site */
@@ -419,12 +420,17 @@ export function checkSource(path, tokens, language, contract, rejectAt, generate
   const evidence = declarationEvidence(source);
   /** @type {Scope} */
   const state = { scopes: [], parens: 0, restricted: false, override: false };
+  let rustImport = false;
   for (const [i, token] of tokens.entries()) {
     const { value } = token;
+    // Rust use trees can span several lines and nested groups. A precise
+    // capture bound (use<T>) is part of a signature, never an import.
+    if (language === "rs" && value === "use") rustImport = tokens[i + 1]?.value !== "<";
+    if (rustImport && !/^(?:[\p{ID_Start}_][\p{ID_Continue}]*|[:,{}*])$/u.test(value)) rustImport = false;
     const authorized = evidence.projected?.has(i) || evidence.capabilities.has(i) ||
       (evidence.javascript && !state.scopes.length && value === "export" &&
         privatePackageDeclaration(tokens, i, contract.packagePrivate.get(path)));
-    const site = { i, token, value, before: tokens[i - 1]?.value, after: tokens[i + 1]?.value, authorized };
+    const site = { i, token, value, before: tokens[i - 1]?.value, after: tokens[i + 1]?.value, authorized, rustImport };
     inspectSerialization(source, evidence, site);
     if (!advanceScope(source, state, site)) continue;
     if (language === "rs" && !rustScope(source, state, site)) continue;

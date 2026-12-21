@@ -112,7 +112,7 @@ test("unresolved Rust inclusions block candidate tests without declaring their p
       ["contract.proto", "message Transfer {}"],
       ["Cargo.toml", '[package]\nname = "sample"\nversion = "1.0.0"\n'],
       ["src/lib.rs", root],
-      ["tests/route.rs", 'mod support; fn check() { json!({}); }'],
+      ["tests/route.rs", 'mod support; fn check() { json!({}); }\n#[wasm_bindgen] extern "C" { fn stream(); }'],
       ["tests/support.rs", 'struct Transfer;\nfn sample() { serde_json::to_string(&1); }'],
       ["src/runtime.rs", 'fn run() { serde_json::to_string(&1); }'],
     ]);
@@ -128,9 +128,8 @@ test("unresolved Rust inclusions block candidate tests without declaring their p
   }
   const findings = scan(dynamic);
   const uncertain = findings.filter(d => d.rootCause === "unverified-test-reachability");
-  assert.equal(uncertain.length, 2);
+  assert.deepEqual(uncertain.map(item => item.rule).sort(), ["CONTRACT-002", "CONTRACT-003", "CONTRACT-003"]);
   for (const item of uncertain) {
-    assert.equal(item.rule, "CONTRACT-003");
     assert.equal(item.classification, "insufficient-verification-evidence");
     assert.equal(item.authoritativeSource, "src/lib.rs");
     assert.match(item.message, /"src\/lib\.rs":3/u);

@@ -449,9 +449,9 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
     const unresolved = graph.unverified?.candidates.has(path) ? graph.unverified : undefined;
     const report = (line, reason, conflict) => {
       const rule = sourceRule(reason);
-      const roleDependent = rule === "CONTRACT-003" || reason === "handwritten public API";
-      if (pending.has(path) && roleDependent) return;
-      if (unresolved && roleDependent && !conflict) {
+      if (pending.has(path) && (rule === "CONTRACT-003" || reason === "handwritten public API")) return;
+      const roleDependent = rule === "CONTRACT-003" || rule === "CONTRACT-002";
+      if (unresolved && roleDependent && (!conflict || conflict === "codec-import")) {
         const message = "possible " + reason + ". Cannot verify test-only use. Resolve the Rust module or inclusion at " +
           JSON.stringify(unresolved.file) + ":" + unresolved.line + " before changing the candidate test.";
         collector?.add({
@@ -461,8 +461,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
         });
         return reject(fail, path, line, message, null, rule);
       }
-      if (!pending.has(path) && !conflict) return rejectAt(line, reason);
-      if (rule !== "CONTRACT-001" && !conflict?.derive) return rejectAt(line, reason);
+      if (!conflict && (!pending.has(path) || rule !== "CONTRACT-001")) return rejectAt(line, reason);
       // A schema match is expected in genuine output. Keep each ownership
       // check blocking, but resolve origin before prescribing a source edit.
       const evidence = pending.has(path) ? {

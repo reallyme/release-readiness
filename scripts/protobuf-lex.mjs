@@ -272,7 +272,7 @@ function nameKey(name) {
 }
 
 const CODECS = new Set([
-  "serde_json", "simd_json", "json_serde", "JsonValue", "JSONSerialization", "JSONEncoder",
+  "serde_json", "simd_json", "json_serde", "JsonValue", "JSON", "JSONSerialization", "JSONEncoder",
   "JSONDecoder", "JSONReader", "JSONWriter", "JSONObject", "JSONArray", "JSONTokener",
   "Gson", "GsonBuilder", "ObjectMapper", "JsonParser", "JsonEncoder", "JsonDecoder",
   "JsonObject", "JsonArray", "JsonPrimitive", "JsonElement", "JsonBuilder", "JsonWriter",
@@ -344,10 +344,10 @@ function jsonLiteral(literal, interpolation, after) {
 }
 
 /** @param {Token} token @param {string | undefined} before @param {string | undefined} after
- * @param {string} language @param {RejectAt} rejectAt
- * @param {{tokens: Tokens, index: number, unreboundTomllib?: boolean}} context
+ * @param {string} language @param {(line: number, reason: string, conflict?: "codec-import") => void} rejectAt
+ * @param {{tokens: Tokens, index: number, unreboundTomllib?: boolean, rustImport: boolean}} context
  */
-function checkJson(token, before, after, language, rejectAt, { tokens, index, unreboundTomllib = false }) {
+function checkJson(token, before, after, language, rejectAt, { tokens, index, unreboundTomllib = false, rustImport }) {
   const { value, literal, line } = token;
   const reason = "handwritten JSON construction or codec";
   if (literal !== undefined) {
@@ -355,12 +355,12 @@ function checkJson(token, before, after, language, rejectAt, { tokens, index, un
     if (jsonLiteral(literal, interpolation, after)) rejectAt(line, reason);
     return;
   }
-  if (CODECS.has(value) || value === "JSON" || LANGUAGE_CODECS.get(language)?.has(value)) {
-    return rejectAt(line, reason);
+  if (CODECS.has(value) || LANGUAGE_CODECS.get(language)?.has(value)) {
+    return rejectAt(line, reason, rustImport ? "codec-import" : undefined);
   }
   if (value === "json" && after === "!" && tokens[index + 2]?.value !== "=") return rejectAt(line, reason);
   if (language === "py" && value === "json" && (before === "from" || before === "import")) {
-    return rejectAt(line, reason);
+    return rejectAt(line, reason, "codec-import");
   }
   if (before !== ".") return;
   if (value === "json" && after === "(") return rejectAt(line, reason);
