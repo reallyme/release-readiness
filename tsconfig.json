@@ -17,6 +17,7 @@
     "scripts/core-scrub.mjs",
     "scripts/descriptor-set.mjs",
     "scripts/diagnostics.mjs",
+    "scripts/ecosystem-regression.mjs",
     "scripts/isolated-regeneration.mjs",
     "scripts/npm-declarations.mjs",
     "scripts/panic-safety.mjs",
@@ -31,6 +32,7 @@
     "scripts/source-complexity.mjs",
     "scripts/typescript-api.mjs",
     "test/diagnostics.test.mjs",
+    "test/ecosystem-regression.test.mjs",
     "test/semantic-ownership.test.mjs"
   ]
 }

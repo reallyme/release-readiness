@@ -27,25 +27,75 @@ export const DELTA_CLASSIFICATIONS = Object.freeze([
   "changed-evidence-requirement",
 ]);
 
-function diagnosticKey(item) {
-  return JSON.stringify([
-    item.rule,
-    item.file ?? null,
-    item.line ?? null,
-    item.symbol ?? null,
-    item.rootCause ?? null,
-    item.message,
-    item.severity,
-    item.relatedFindings,
-    item.authoritativeSource,
-  ]);
+/** @typedef {ReturnType<typeof createDiagnostic>} Finding
+ * @typedef {Readonly<Record<string, unknown>>} RecordValue
+ * @typedef {Readonly<{baselineVersion: string, candidateVersion: string,
+ *   baselineRuleCatalog?: readonly string[] | null, ruleMetadata?: unknown}>} Comparison
+ * @typedef {Readonly<{baselineDiagnostics: readonly RecordValue[],
+ *   candidateDiagnostics: readonly RecordValue[]}>} Inventories
+ */
+
+/** @returns {never} */
+function invalidComparison() {
+  throw new PolicyError(POLICY_ERROR_CODES.INVALID_ARGUMENT, "invalid ecosystem comparison evidence");
 }
 
-function classifyAddedFinding(finding, baselineRules, ruleMetadata) {
-  const meta = ruleMetadata[finding.rule];
-  if (meta?.classification !== undefined && DELTA_CLASSIFICATIONS.includes(meta.classification)) {
-    return meta.classification;
+/** @param {unknown} input @returns {input is RecordValue} */
+function record(input) {
+  if (input === null || typeof input !== "object" || Array.isArray(input)) return false;
+  const prototype = Object.getPrototypeOf(input);
+  return prototype === null || prototype === Object.prototype;
+}
+
+/** @param {unknown} name @returns {name is string} */
+function validLabel(name) {
+  return typeof name === "string" && name.length > 0 && name.trim() === name && !/[\u0000-\u001f\u007f]/u.test(name);
+}
+
+/** @param {unknown} metadata */
+function reviewMetadata(metadata) {
+  if (!record(metadata)) invalidComparison();
+  /** @type {Map<string, Readonly<{added: string | undefined, removed: string}>>} */
+  const reviews = new Map();
+  for (const [rule, entry] of Object.entries(metadata)) {
+    if (!record(entry)) invalidComparison();
+    const added = Object.hasOwn(entry, "classification") ? entry.classification : undefined;
+    const removed = Object.hasOwn(entry, "removedClassification") ? entry.removedClassification : undefined;
+    if (added !== undefined && (typeof added !== "string" ||
+        added === "unreviewed-removal" || !DELTA_CLASSIFICATIONS.includes(added))) invalidComparison();
+    // A new rule or a stronger check cannot justify dropping a prior finding.
+    if (removed !== undefined && removed !== "unreviewed-removal" &&
+        removed !== "changed-evidence-requirement" && removed !== "corrected-false-positive") invalidComparison();
+    reviews.set(rule, { added, removed: removed ?? "unreviewed-removal" });
   }
+  return reviews;
+}
+
+/** @param {readonly RecordValue[]} entries */
+function indexFindings(entries) {
+  if (!Array.isArray(entries)) invalidComparison();
+  /** @type {Map<string, number>} */
+  const counts = new Map();
+  /** @type {Map<string, Finding>} */
+  const indexed = new Map();
+  for (const raw of entries) {
+    if (!record(raw) || !Object.hasOwn(raw, "rule")) invalidComparison();
+    const item = createDiagnostic(raw);
+    // Compare the complete normalized finding, including the evidence
+    // classification and remediation. Repeated observations count separately.
+    const key = JSON.stringify(item);
+    const count = (counts.get(key) ?? 0) + 1;
+    counts.set(key, count);
+    indexed.set(key + "#" + count, item);
+  }
+  return indexed;
+}
+
+/** @param {Finding} finding @param {ReadonlySet<string>} baselineRules
+ * @param {ReturnType<typeof reviewMetadata>} reviews */
+function classifyAddedFinding(finding, baselineRules, reviews) {
+  const reviewed = reviews.get(finding.rule)?.added;
+  if (reviewed) return reviewed;
   if (finding.classification === "insufficient-verification-evidence" ||
       finding.category === "verification-evidence" ||
       finding.category === "generated-provenance") {
@@ -57,55 +107,43 @@ function classifyAddedFinding(finding, baselineRules, ruleMetadata) {
   return "stronger-existing-rule";
 }
 
-function classifyRemovedFinding(finding, ruleMetadata) {
-  const meta = ruleMetadata[finding.rule];
-  if (meta?.removedClassification !== undefined &&
-      DELTA_CLASSIFICATIONS.includes(meta.removedClassification)) {
-    return meta.removedClassification;
+/** @param {string} repository */
+function repositoryRole(repository) {
+  for (const [name, role] of Object.entries(ECOSYSTEM_CORPUS_ROLES)) {
+    if (name === repository) return role;
   }
-  return "unreviewed-removal";
+  return "consumer";
 }
 
-// Produce a structured differential report comparing baseline vs candidate
-// diagnostics for a single repository.
+/** @param {Comparison & Inventories & Readonly<{repository: string}>} input */
 export function diffRepositoryDiagnostics({
   repository,
   baselineVersion,
   candidateVersion,
-  baselineDiagnostics = [],
-  candidateDiagnostics = [],
+  baselineDiagnostics,
+  candidateDiagnostics,
   baselineRuleCatalog = null,
   ruleMetadata = {},
 }) {
-  const index = entries => {
-    const counts = new Map();
-    const indexed = new Map();
-    for (const raw of entries) {
-      const item = createDiagnostic(raw);
-      const key = diagnosticKey(item);
-      const count = (counts.get(key) ?? 0) + 1;
-      counts.set(key, count);
-      indexed.set(key + "#" + count, item);
-    }
-    return indexed;
-  };
-  const baselineRules = new Set(
-    baselineRuleCatalog ?? baselineDiagnostics.map((item) => item.rule),
-  );
-  const baselineByKey = index(baselineDiagnostics);
-  const candidateByKey = index(candidateDiagnostics);
+  if (!validLabel(repository) || !validLabel(baselineVersion) || !validLabel(candidateVersion)) invalidComparison();
+  const reviews = reviewMetadata(ruleMetadata);
+  const baselineByKey = indexFindings(baselineDiagnostics);
+  const candidateByKey = indexFindings(candidateDiagnostics);
+  if (baselineRuleCatalog !== null && (!Array.isArray(baselineRuleCatalog) ||
+      !Array.from(baselineRuleCatalog).every(validLabel))) invalidComparison();
+  const baselineRules = new Set(baselineRuleCatalog ?? Array.from(baselineByKey.values(), item => item.rule));
 
   const added = [];
   const removed = [];
-  const unchangedCount = { count: 0 };
+  let unchanged = 0;
 
   for (const [key, item] of candidateByKey) {
     if (baselineByKey.has(key)) {
-      unchangedCount.count += 1;
+      unchanged++;
     } else {
       added.push({
         ...item,
-        deltaClassification: classifyAddedFinding(item, baselineRules, ruleMetadata),
+        deltaClassification: classifyAddedFinding(item, baselineRules, reviews),
       });
     }
   }
@@ -113,7 +151,7 @@ export function diffRepositoryDiagnostics({
     if (!candidateByKey.has(key)) {
       removed.push({
         ...item,
-        deltaClassification: classifyRemovedFinding(item, ruleMetadata),
+        deltaClassification: reviews.get(item.rule)?.removed ?? "unreviewed-removal",
       });
     }
   }
@@ -126,13 +164,13 @@ export function diffRepositoryDiagnostics({
 
   return {
     repository,
-    role: Object.hasOwn(ECOSYSTEM_CORPUS_ROLES, repository) ? ECOSYSTEM_CORPUS_ROLES[repository] : "consumer",
+    role: repositoryRole(repository),
     baselineVersion,
     candidateVersion,
     summary: {
       baselineCount: baselineDiagnostics.length,
       candidateCount: candidateDiagnostics.length,
-      unchanged: unchangedCount.count,
+      unchanged,
       added: added.length,
       removed: removed.length,
       netDelta: candidateDiagnostics.length - baselineDiagnostics.length,
@@ -145,7 +183,7 @@ export function diffRepositoryDiagnostics({
   };
 }
 
-// Aggregate differential reports across the entire ReallyMe ecosystem corpus.
+/** @param {Comparison & Readonly<{repositories?: ReadonlyArray<Inventories & Readonly<{name: string}>>}>} input */
 export function buildEcosystemDifferentialReport({
   baselineVersion,
   candidateVersion,
@@ -153,26 +191,28 @@ export function buildEcosystemDifferentialReport({
   baselineRuleCatalog = null,
   ruleMetadata = {},
 }) {
-  if (![baselineVersion, candidateVersion].every(v => typeof v === "string" && v.length > 0) ||
-      !Array.isArray(repositories) || new Set(repositories.map(repo => repo?.name)).size !== repositories.length ||
-      repositories.some(repo => !repo?.name || !Array.isArray(repo.baselineDiagnostics) || !Array.isArray(repo.candidateDiagnostics))) {
-    throw new PolicyError(POLICY_ERROR_CODES.INVALID_ARGUMENT, "expected unique repositories with both diagnostic inventories");
+  if (!validLabel(baselineVersion) || !validLabel(candidateVersion) || !Array.isArray(repositories)) invalidComparison();
+  /** @type {Set<string>} */
+  const names = new Set();
+  for (const repo of repositories) {
+    if (!record(repo) || !Object.hasOwn(repo, "name") || !validLabel(repo.name) || names.has(repo.name) ||
+        !Object.hasOwn(repo, "baselineDiagnostics") || !Object.hasOwn(repo, "candidateDiagnostics")) invalidComparison();
+    names.add(repo.name);
   }
   const diffs = repositories.map((repo) =>
     diffRepositoryDiagnostics({
       repository: repo.name,
       baselineVersion,
       candidateVersion,
-      baselineDiagnostics: repo.baselineDiagnostics ?? [],
-      candidateDiagnostics: repo.candidateDiagnostics ?? [],
+      baselineDiagnostics: repo.baselineDiagnostics,
+      candidateDiagnostics: repo.candidateDiagnostics,
       baselineRuleCatalog,
       ruleMetadata,
     }),
   );
 
-  const presentNames = new Set(diffs.map((entry) => entry.repository));
   const missingCorpusRepositories = Object.keys(ECOSYSTEM_CORPUS_ROLES).filter(
-    (name) => !presentNames.has(name),
+    (name) => !names.has(name),
   );
 
   const totals = {
@@ -191,7 +231,7 @@ export function buildEcosystemDifferentialReport({
     totals.removedTotal += diff.summary.removed;
     totals.netDelta += diff.summary.netDelta;
     for (const [cls, count] of Object.entries(diff.summary.byClassification)) {
-      totals.byClassification[cls] += count;
+      totals.byClassification[cls] = (totals.byClassification[cls] ?? 0) + count;
     }
   }
 
@@ -201,13 +241,16 @@ export function buildEcosystemDifferentialReport({
     candidateVersion,
     corpusComplete: missingCorpusRepositories.length === 0,
     missingCorpusRepositories,
+    // Changing the evidence required for an existing rule explains a delta
+    // without establishing that the previous finding was a false positive.
     readyForRelease: missingCorpusRepositories.length === 0 && totals.addedTotal === 0 &&
-      totals.byClassification["unreviewed-removal"] === 0,
+      diffs.every(diff => diff.removed.every(item => item.deltaClassification === "corrected-false-positive")),
     totals,
     repositories: diffs,
   };
 }
 
+/** @param {ReturnType<typeof buildEcosystemDifferentialReport>} report */
 export function formatEcosystemDifferentialSummary(report) {
   const lines = [
     `Ecosystem Policy Differential: ${report.baselineVersion} -> ${report.candidateVersion}`,
