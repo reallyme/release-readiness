@@ -60,7 +60,7 @@ export const RULE_CATALOG = Object.freeze({
   "PROVENANCE-002": rule("generated-provenance", "error", "schema-descriptor-digest-mismatch", "regenerate-from-authoritative-schema", "Provenance schema or descriptor digest does not match tracked protobuf schemas."),
   "PROVENANCE-003": rule("generated-provenance", "error", "generator-identity-or-config-mismatch", "align-generator-version-and-config", "Provenance generator version, executable digest, or configuration digest does not match."),
   "PROVENANCE-004": rule("generated-provenance", "error", "generated-artifact-drift", "regenerate-tracked-artifacts", "Tracked generated artifact digest or symbol inventory differs from verified provenance."),
-  "PROVENANCE-005": rule("generated-provenance", "error", "non-reproducible-generation", "fix-isolated-clean-generation", "Clean regeneration in an empty temporary directory diverged from tracked artifacts."),
+  "PROVENANCE-005": rule("generated-provenance", "error", "non-reproducible-generation", "fix-isolated-clean-generation", "Independent clean regeneration is missing or failed to reproduce the tracked outputs."),
   "ARCH-001": rule("architecture-boundaries", "error", "forbidden-dependency-direction", "invert-or-remove-upward-dependency", "Component depends on a forbidden architectural layer."),
   "ARCH-002": rule("architecture-boundaries", "error", "dependency-cycle", "break-circular-dependency", "Circular dependency detected in crate, package, or module graph."),
   "ARCH-003": rule("architecture-boundaries", "error", "inappropriate-framework-dependency", "isolate-framework-in-adapter-layer", "Domain, protocol, or contract layer depends on a forbidden framework or runtime crate."),

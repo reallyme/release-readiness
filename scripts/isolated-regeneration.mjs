@@ -148,13 +148,30 @@ function validPin(pin) {
     typeof pin.executableDigest === "string" && /^[a-f0-9]{64}$/u.test(pin.executableDigest);
 }
 
+// Capture the protected job's launch configuration before loading consumer
+// code. A repository checker must not be able to select a different plan.
+const ciGenerators = process.env.RELEASE_READINESS_CI_GENERATORS;
+
+/** @param {ReadonlySet<string>} files @param {string} [manifest] */
+export function requiresGeneration(files, manifest = "gen/provenance.json") {
+  return ciGenerators !== undefined || files.has(manifest);
+}
+
+/** @param {string} root */
+function policyText(root) {
+  const path = process.env.RELEASE_READINESS_GENERATOR_POLICY;
+  if (ciGenerators !== undefined) return path === undefined ? ciGenerators : null;
+  if (!outsideCheckout(root, path) || statSync(path).size > 256 * 1024) return null;
+  return readFileSync(path, "utf8");
+}
+
 /** @param {string} root */
 export function generatorPolicy(root) {
-  const path = process.env.RELEASE_READINESS_GENERATOR_POLICY;
   try {
-    if (!outsideCheckout(root, path) || statSync(path).size > 256 * 1024) return null;
+    const text = policyText(root);
+    if (!text || Buffer.byteLength(text) > 256 * 1024) return null;
     /** @type {unknown} */
-    const data = JSON.parse(readFileSync(path, "utf8"));
+    const data = JSON.parse(text);
     if (!record(data) || !record(data.generators) || !Array.isArray(data.outputDirectories) ||
         !data.outputDirectories.every(isSafeRepoPath) || !Array.isArray(data.commands) ||
         !data.commands.every(validCommand) || !record(data.inputs)) return null;
@@ -168,6 +185,7 @@ export function generatorPolicy(root) {
     const isolatedRegeneration = {
       extraInputs: Object.keys(data.inputs), commands: data.commands, outputDirectories: data.outputDirectories,
     };
+    if (!expectedGenerators.size || !data.commands.length || !data.outputDirectories.length) return null;
     return { expectedGenerators, isolatedRegeneration, inputs: data.inputs };
   } catch {
     return null;
@@ -240,6 +258,13 @@ export function buildGeneratorPolicy({ root, generators, commands, outputDirecto
     inputs: hashPolicyInputs(root, extraInputs),
     outputDirectories: [...outputDirectories],
   });
+}
+
+// A trusted launcher can pass the reviewed plan directly to the runner and
+// its child checks. Neither the plan nor a list of outputs needs a file.
+/** @param {Parameters<typeof buildGeneratorPolicy>[0]} spec */
+export function generatorEnvironment(spec) {
+  return { RELEASE_READINESS_CI_GENERATORS: JSON.stringify(buildGeneratorPolicy(spec)) };
 }
 
 /** @param {Pin | undefined} declared @param {Approval} approved @param {ReadonlyMap<string,string>} inputs */
@@ -389,7 +414,7 @@ export function verifyIsolatedRegeneration({
         return failures;
       }
     }
-    compareOutputs(scratch, outputDirectories, expectedArtifacts, failures);
+    compareOutputs(scratch, outputDirectories, expectedArtifacts, inputs, failures);
   } catch (error) {
     failures.push(error instanceof PolicyError ? error.message : "isolated regeneration failed unexpectedly");
   } finally {
@@ -400,10 +425,14 @@ export function verifyIsolatedRegeneration({
 
 
 /** @param {string} scratch @param {ReadonlyArray<string>} outputDirectories
- * @param {ReadonlyArray<Artifact>} expectedArtifacts @param {string[]} failures
+ * @param {ReadonlyArray<Artifact>} expectedArtifacts @param {ReadonlyMap<string, string>} inputs
+ * @param {string[]} failures
  */
-function compareOutputs(scratch, outputDirectories, expectedArtifacts, failures) {
-  const produced = new Map();
+function compareOutputs(scratch, outputDirectories, expectedArtifacts, inputs, failures) {
+  // Account for the entire scratch tree. An unexpected side output outside
+  // a declared directory must fail the same comparison as an extra sibling.
+  const produced = collectDirectoryFiles(scratch);
+  for (const path of inputs.keys()) produced.delete(path);
   for (const outputDir of outputDirectories) {
     const absOut = resolve(scratch, outputDir);
     let stat;
@@ -416,9 +445,6 @@ function compareOutputs(scratch, outputDirectories, expectedArtifacts, failures)
     if (!stat.isDirectory()) {
       failures.push(`isolated regeneration output ${outputDir} is not a directory`);
       continue;
-    }
-    for (const [rel, digest] of collectDirectoryFiles(absOut)) {
-      produced.set(posix.join(outputDir, rel), digest);
     }
   }
   const expectedMap = new Map(expectedArtifacts.map((entry) => [entry.path, entry.sha256]));

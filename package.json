@@ -84,6 +84,7 @@
     "scripts/core-protobuf.mjs",
     "scripts/core-v10-policies.mjs",
     "scripts/diagnostics.mjs",
+    "scripts/provenance-inventory.mjs",
     "scripts/provenance.mjs",
     "scripts/semantic-analysis.mjs",
     "scripts/contract-primitives.mjs",

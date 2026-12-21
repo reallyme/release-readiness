@@ -146,19 +146,29 @@ return types. Keep internal validation helpers out of package entry points.
 
 ### Generated source evidence
 
-Track `gen/provenance.json` with every schema, generator, configuration digest
-and output digest. Use `generateProvenanceManifest` to build the inventory.
-A banner, output directory, matching copy or manifest alone cannot establish
-origin. Include packaged copies in the verified generation process.
+Use a protected CI launcher to pass `generatorEnvironment(approvedSpec)` from
+`scripts/provenance.mjs` in the runner's startup environment. The shared job
+supplies the reviewed `buildGeneratorPolicy` inputs, including the approved
+configuration root, pinned tools, commands and output directories. Build
+this environment from independently reviewed inputs before running candidate
+code. Never take the approval from the checkout being verified.
 
-The checker groups marked files in declared Buf output directories under
-one blocking `PROVENANCE-005` finding when regeneration evidence is missing.
+The runner inventories tracked schemas and every tracked file under the
+approved output directories in memory. It stages only the declared inputs
+and compares the clean rebuild's exact paths and bytes, including packaged
+copies. No per-repository JSON file is required. A tracked inventory, if
+present, must also pass. Use the same trusted launcher for local verification.
+
+The checker groups marked Buf outputs and unverified schema projections
+under one blocking `PROVENANCE-005` finding when regeneration evidence is missing.
 Use `relatedLocations` in JSON or SARIF for the full list of affected files.
 It still checks duplicate contracts, security policies and source limits.
 Successful regeneration also covers outputs without a generator header.
 
-The operator sets `RELEASE_READINESS_GENERATOR_POLICY` to the absolute path
-of a reviewed JSON file outside the checkout. Use `buildGeneratorPolicy` from
+Alternatively, track `gen/provenance.json` using `generateProvenanceManifest`
+and set `RELEASE_READINESS_GENERATOR_POLICY` to the absolute path of a reviewed
+JSON file outside the checkout. Choose one approval source. Use
+`buildGeneratorPolicy` from
 `scripts/provenance.mjs` to hash the reviewed executables, configuration
 and extra inputs. Review and pin the result independently before CI uses it.
 Do not rebuild the approval from the candidate checkout during verification.

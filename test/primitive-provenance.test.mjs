@@ -3,14 +3,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
 import { assertProtobufSources, generatorPolicy } from "../scripts/protobuf-source.mjs";
-import { buildGeneratorPolicy, generateProvenanceManifest, verifyProvenanceManifest } from "../scripts/provenance.mjs";
+import { buildGeneratorPolicy, generateProvenanceManifest, generatorEnvironment, verifyProvenanceManifest } from "../scripts/provenance.mjs";
 import { provisionGenerator } from "./generator-fixtures.mjs";
 
 const mapping = {
@@ -201,6 +202,63 @@ fs.writeFileSync("out/model.rs", "pub struct Record;\\n");
     commands: [[tool, []]],
     outputDirectories: ["out"],
   }), /invalid generator pin/u);
+});
+
+test("trusted CI derives the complete inventory and binds the receipt to the original bytes", t => {
+  const home = mkdtempSync(join(tmpdir(), "ci-regeneration-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const root = join(home, "repository");
+  const tool = join(home, "compiler");
+  mkdirSync(join(root, "gen"), { recursive: true });
+  writeFileSync(join(root, "schema.proto"), "message Entry {}");
+  writeFileSync(join(root, "config"), "export");
+  writeFileSync(join(root, "gen/api.ts"), "export interface Entry {}");
+  writeFileSync(join(root, "saved"), "export interface Entry {}");
+  const spec = {
+    root, generators: [{ id: "compiler", version: "1", executablePath: tool, configPath: "config" }],
+    commands: [[tool, []]], outputDirectories: ["gen"],
+  };
+  const check = `
+    import { readFileSync } from "node:fs";
+    import { generatorPolicy } from ${JSON.stringify(new URL("../scripts/isolated-regeneration.mjs", import.meta.url).href)};
+    import { verifyProvenanceManifest, recheckProvenance, regeneratedPaths } from
+      ${JSON.stringify(new URL("../scripts/provenance.mjs", import.meta.url).href)};
+    const root = process.cwd();
+    const trackedFiles = new Set(["schema.proto", "config", "gen/api.ts", "saved"]);
+    const input = { trackedFiles, readText: path => readFileSync(path, "utf8") };
+    const proof = verifyProvenanceManifest({ ...input, root, ...generatorPolicy(root) });
+    const paths = args => [...regeneratedPaths(proof, recheckProvenance(proof, args))];
+    const verified = paths(input);
+    const changed = paths({ ...input, readText: p => p === "gen/api.ts" ? "edited" : input.readText(p) });
+    trackedFiles.add("gen/extra.ts");
+    const extra = paths(input);
+    process.stdout.write(JSON.stringify({ verified, changed, extra, errors: proof.diagnostics.map(d => d.rule) }));
+  `;
+  function run(body, replace = false) {
+    writeFileSync(tool, "#!" + process.execPath + "\nconst fs = require('node:fs');\n" + body, { mode: 0o700 });
+    const env = generatorEnvironment(spec);
+    if (replace) writeFileSync(tool, "#!" + process.execPath + "\nprocess.exit(0);");
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", check], {
+      cwd: root, env, encoding: "utf8", timeout: 15_000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  }
+  const generate = `
+    if (fs.existsSync("saved") || fs.existsSync("gen")) process.exit(2);
+    fs.mkdirSync("gen");
+    const name = fs.readFileSync("schema.proto", "utf8").split(" ")[1];
+    fs.writeFileSync("gen/api.ts", fs.readFileSync("config", "utf8") + " interface " + name + " {}");
+  `;
+  assert.deepEqual(run(generate), { verified: ["gen/api.ts"], changed: [], extra: [], errors: [] });
+  for (const result of [
+    run(""), run("fs.mkdirSync('gen')"), run("fs.mkdirSync('gen'); fs.copyFileSync('saved', 'gen/api.ts')"),
+    run(generate + "fs.writeFileSync('gen/extra.ts', '');"), run(generate + "fs.writeFileSync('side.ts', '');"),
+    run(generate, true),
+  ]) {
+    assert.deepEqual(result.verified, []);
+    assert.ok(result.errors.includes("PROVENANCE-005"));
+  }
 });
 
 test("named Buf templates can target the project or repository without trusting unrelated output keys", () => {

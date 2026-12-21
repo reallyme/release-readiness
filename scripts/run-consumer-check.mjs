@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { createReleaseReadinessContext, RELEASE_READINESS_VERSION } from "../core.mjs";
 import { createRepositoryIo } from "./core-repository-io.mjs";
-import { assertProtobufSources, coseInventory, projectionInventory } from "./protobuf-source.mjs";
+import { assertProtobufSources, requiresGeneration, coseInventory, projectionInventory } from "./protobuf-source.mjs";
 import { readPublicCiConfig, renderPublicCi } from "./public-ci.mjs";
 import {
   assertOnMain, assertPublicCiRun, assertPublicPreflightDispatch, assertPublicPreflightRun, assertPublicToolingRuns,
@@ -373,7 +373,7 @@ function runConsumerChecker(standardCiPaths) {
     repositoryContext.run(process.execPath, ["scripts/generate_cose_contract.mjs", "--check"]);
   }
   const requiredSourcePolicies = new Set();
-  if (trackedFiles.has("gen/provenance.json")) requiredSourcePolicies.add("provenance");
+  if (requiresGeneration(trackedFiles)) requiredSourcePolicies.add("provenance");
   for (const path of trackedFiles) {
     if (path.endsWith(".rs")) {
       requiredSourcePolicies.add("rust");

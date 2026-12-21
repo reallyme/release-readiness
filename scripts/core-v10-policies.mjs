@@ -16,7 +16,7 @@ import { dependencyJson } from "./dependency-selection.mjs";
 import { resolveNpmReexports } from "./npm-declarations.mjs";
 import { verifyPublishedPackagePolicy } from "./package-verification.mjs";
 import { verifyPanicSafetyPolicy } from "./panic-safety.mjs";
-import { assertProtobufSources, generatorPolicy } from "./protobuf-source.mjs";
+import { assertProtobufSources, requiresGeneration, generatorPolicy } from "./protobuf-source.mjs";
 import { recheckProvenance, regeneratedPaths, verifyProvenanceManifest } from "./provenance.mjs";
 import { verifyResourceGuaranteesPolicy } from "./resource-guarantees.mjs";
 import { verifySelfCompliance } from "./self-compliance.mjs";
@@ -69,8 +69,9 @@ export function createV10Policies({
   let generationEvidence = null;
   let primitiveBindings = new Set();
   const sourceEvidence = () => {
-    if (!generationEvidence && loadTrackedFiles().has("gen/provenance.json")) {
+    if (!generationEvidence && requiresGeneration(loadTrackedFiles())) {
       const plan = generatorPolicy(root);
+      if (!plan && !loadTrackedFiles().has("gen/provenance.json")) fail("[PROVENANCE-005] invalid or conflicting CI generator configuration");
       if (plan) assertGeneratedProvenancePolicy({
         expectedGenerators: plan.expectedGenerators, isolatedRegeneration: plan.isolatedRegeneration,
       });

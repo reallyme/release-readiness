@@ -21,8 +21,8 @@ import {
 import { regeneratedPaths, recheckProvenance, verifyProvenanceManifest } from "./provenance.mjs";
 import { coseInventory, coseProjections, coseRustBindings } from "./protobuf-cose.mjs";
 export { coseInventory, projectionInventory };
-import { generatorPolicy } from "./isolated-regeneration.mjs";
-export { generatorPolicy };
+import { requiresGeneration, generatorPolicy } from "./isolated-regeneration.mjs";
+export { requiresGeneration, generatorPolicy };
 import { coseSdkBindings } from "./protobuf-cose-sdk.mjs";
 import { joseSdkBindings } from "./protobuf-jose-sdk.mjs";
 import {
@@ -86,7 +86,8 @@ function reportPrerequisite(paths, manifest, collector, fail, detail) {
   const preview = affected.slice(0, 10).map(path => JSON.stringify(path)).join(", ");
   const more = affected.length > 10 ? " (+" + (affected.length - 10) + " more)" : "";
   const message = "independent clean regeneration is required for " + affected.length +
-    " candidate output(s) including " + preview + more + (detail ? ". " + detail : "");
+    " candidate output(s) including " + preview + more +
+    (detail ? ". " + detail : ". Run with the trusted CI generator environment to derive the inventory in memory.");
   collector?.add({
     rule: "PROVENANCE-005", file: manifest, line: 1, authoritativeSource: manifest,
     relatedLocations: affected.map(file => ({ file, line: 1, column: 1 })),
@@ -138,7 +139,7 @@ function reportGenerationIssues(provenance, contract, provenanceManifestPath, co
 function verifySourceEvidence({ root, trackedFiles, readText, readBytes, contract, generated,
   provenanceEvidence, provenanceManifestPath, architectureContractPath, fail, collector }) {
   let inventory = [];
-  if (provenanceEvidence !== null || trackedFiles.has(provenanceManifestPath)) {
+  if (provenanceEvidence !== null || requiresGeneration(trackedFiles, provenanceManifestPath)) {
     const inputs = { manifestPath: provenanceManifestPath, trackedFiles, readText, readBytes };
     // Report-mode callers collect all failures. Regeneration errors must
     // reach their JSON and SARIF reports even if no receipt can be issued.
@@ -352,7 +353,7 @@ export function assertProtobufSources({
   const schemas = [...trackedFiles].filter((path) => path.endsWith(".proto"));
   if (schemas.length === 0) {
     const pending = pendingOutputs(trackedFiles, readText, new Set());
-    if (provenanceEvidence !== null || trackedFiles.has(provenanceManifestPath) || pending.size ||
+    if (provenanceEvidence !== null || requiresGeneration(trackedFiles, provenanceManifestPath) || pending.size ||
         trackedFiles.has(coseInventory) || trackedFiles.has(projectionInventory)) {
       const message = "generated provenance requires tracked protobuf schemas";
       collector?.add({ rule: "PROVENANCE-002", file: provenanceManifestPath, message });

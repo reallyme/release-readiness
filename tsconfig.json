@@ -26,6 +26,7 @@
     "scripts/protobuf-ownership.mjs",
     "scripts/protobuf-package-surface.mjs",
     "scripts/protobuf-runtime.mjs",
+    "scripts/provenance-inventory.mjs",
     "scripts/provenance.mjs",
     "scripts/resource-guarantees.mjs",
     "scripts/rust-string-data.mjs",

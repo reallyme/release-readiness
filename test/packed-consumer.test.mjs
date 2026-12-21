@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import manifest from "../package.json" with { type: "json" };
 import { provisionGenerator } from "./generator-fixtures.mjs";
-import { generateProvenanceManifest } from "../scripts/provenance.mjs";
+import { generateProvenanceManifest, generatorEnvironment } from "../scripts/provenance.mjs";
 import { verifyPackagedArtifactFiles } from "../scripts/package-verification.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -80,11 +80,11 @@ test("the offline npm artifact loads in an independent consumer and runs the sou
   // belongs to a different repository and cannot authorize its documents.
   const event = join(scratch, "consumer-push.json");
   writeFileSync(event, JSON.stringify({ before: "0".repeat(40), repository: { default_branch: "main" } }));
-  const checkConsumerReport = () => {
+  const checkConsumerReport = (environment = {}) => {
     const result = spawnSync(process.execPath, [cli, "--check-protobuf-sources", "--stage=ci", "--format=json"], {
       cwd: consumer, encoding: "utf8", timeout: 60_000,
       env: {
-        ...process.env, GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "push",
+        ...process.env, ...environment, GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "push",
         GITHUB_REPOSITORY: "example/sdk", GITHUB_REF: "refs/heads/main", GITHUB_EVENT_PATH: event,
       },
     });
@@ -102,7 +102,7 @@ test("the offline npm artifact loads in an independent consumer and runs the sou
     ["generator.cfg", "interface"],
     ["bindings/message.ts", "export interface Request {}\n"],
   ]);
-  const { generator } = provisionGenerator(t, files, "generator.cfg", "bindings", String.raw`
+  const { generator, expectedGenerators, isolatedRegeneration } = provisionGenerator(t, files, "generator.cfg", "bindings", String.raw`
     const name = /message (\w+)/u.exec(schema)[1];
     fs.mkdirSync("bindings");
     fs.writeFileSync("bindings/message.ts", "export " + config + " " + name + " {}\n");
@@ -111,10 +111,38 @@ test("the offline npm artifact loads in an independent consumer and runs the sou
     schemas: ["sdk.proto"], generators: [generator], artifacts: [{ path: "bindings/message.ts" }],
     readBytes: path => Buffer.from(files.get(path)),
   });
-  files.set("gen/provenance.json", JSON.stringify(proof));
   for (const dir of ["bindings", "gen"]) mkdirSync(join(consumer, dir));
   for (const [file, text] of files) writeFileSync(join(consumer, file), text);
   run("git", ["add", "--", ...files.keys()], consumer);
+
+  // The protected job provisions the generator before starting the CLI.
+  // No header, consumer inventory or operator policy file is passed to it.
+  const approved = join(scratch, "approved");
+  mkdirSync(approved);
+  writeFileSync(join(approved, "generator.cfg"), files.get("generator.cfg"));
+  const ci = {
+    RELEASE_READINESS_GENERATOR_POLICY: undefined,
+    ...generatorEnvironment({
+      root: approved, generators: [{ id: generator.id, ...expectedGenerators.get(generator.id) }],
+      commands: isolatedRegeneration.commands, outputDirectories: isolatedRegeneration.outputDirectories,
+    }),
+  };
+  assert.deepEqual(checkConsumerReport(ci).diagnostics.map(d => d.file), ["src/index.ts"]);
+  const output = join(consumer, "bindings/message.ts");
+  writeFileSync(output, "export interface Copied {}\n");
+  const stale = checkConsumerReport(ci).diagnostics.filter(d => d.rule === "PROVENANCE-005");
+  assert.equal(stale.length, 1);
+  assert.match(stale[0].message, /different bytes/u);
+  writeFileSync(output, files.get("bindings/message.ts"));
+  writeFileSync(join(consumer, "generator.cfg"), "type");
+  assert.ok(checkConsumerReport(ci).diagnostics.some(d => d.rule === "PROVENANCE-003"));
+  writeFileSync(join(consumer, "generator.cfg"), files.get("generator.cfg"));
+  assert.ok(checkConsumerReport({ ...ci, RELEASE_READINESS_CI_GENERATORS: "{}" }).diagnostics
+    .some(d => d.rule === "PROVENANCE-005"));
+
+  files.set("gen/provenance.json", JSON.stringify(proof));
+  writeFileSync(join(consumer, "gen/provenance.json"), files.get("gen/provenance.json"));
+  run("git", ["add", "--", "gen/provenance.json"], consumer);
   assert.deepEqual(checkConsumer(), new Set(["src/index.ts"]));
   // Digest agreement with a substituted artifact cannot replace a clean
   // rebuild. Missing or failed provenance emits one consolidated PROVENANCE-005
@@ -125,6 +153,7 @@ test("the offline npm artifact loads in an independent consumer and runs the sou
     readBytes: path => readFileSync(join(consumer, path)),
   });
   writeFileSync(join(consumer, "gen/provenance.json"), JSON.stringify(forged));
+  assert.ok(checkConsumerReport(ci).diagnostics.some(d => d.rule === "PROVENANCE-005"));
   let reportJson = checkConsumerReport();
   assert.deepEqual(new Set(reportJson.diagnostics.map(item => item.file)), new Set(["src/index.ts", "gen/provenance.json"]));
   assert.ok(reportJson.diagnostics.some(item => item.rule === "PROVENANCE-005" && item.message.includes("bindings/message.ts")));

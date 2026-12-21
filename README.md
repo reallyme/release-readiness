@@ -71,8 +71,8 @@ Consumer checkers can also configure these policies and reports.
 - Compiler-aware semantic contract verification (`assertSemanticContractPolicy`)
   across compiled protobuf descriptor sets, Rust `rustdoc` JSON, TypeScript
   published package exports, Swift symbol graphs, and Kotlin `.api` inventories.
-- Machine-generated, independently verified generated-code provenance manifests
-  (`assertGeneratedProvenancePolicy`) with isolated empty-directory regeneration
+- Generated-code provenance (`assertGeneratedProvenancePolicy`) with a derived
+  or tracked inventory, isolated empty-directory regeneration
   and schema-declared native invariant primitive mappings (`assertNativePrimitiveMappingsPolicy`).
 - General declarative architectural capability contracts (`assertArchitectureCapabilitiesPolicy`),
   layer dependency direction and cycle checks (`assertArchitectureGraphPolicy`),
@@ -471,12 +471,10 @@ protobuf-first boundary, its tracked contract and CI verification, and any
 SDK conformance lanes. The guide covers shared operation errors, SDK-specific
 provider failures, and generated types and codecs at the wire boundary.
 
-For `0.10.0`, track `gen/provenance.json` and configure
-`RELEASE_READINESS_GENERATOR_POLICY` outside the checkout wherever generated
-source is verified. The [generation policy](docs/protobuf-first.md#generated-source-evidence)
-pins the commands and inputs for clean regeneration. Directory names, file
-headers and matching copies alone do not establish generated status.
-Missing proof for marked Buf outputs blocks release under `PROVENANCE-005`.
+In `0.10.0`, a [trusted CI launcher](docs/protobuf-first.md#generated-source-evidence)
+can supply approved tooling and let the runner derive the output inventory
+in memory. This needs no per-repository JSON files. Clean regeneration must
+reproduce every output path and byte. Missing proof blocks release.
 
 Protobuf identifiers are ReallyMe wire identifiers, not provider registry
 values. `assertProtoContract` requires neither sparse nor sequential numbering;

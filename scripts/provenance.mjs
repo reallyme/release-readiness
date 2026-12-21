@@ -3,18 +3,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { mappingShape } from "./contract-primitives.mjs";
-import { createHash } from "node:crypto";
-import { isSafeRepoPath, verifyIsolatedRegeneration } from "./isolated-regeneration.mjs";
+import {
+  computeSchemaDescriptorDigest, generateProvenanceManifest, PROVENANCE_MANIFEST_SCHEMA, sha256Buffer, sha256String,
+} from "./provenance-inventory.mjs";
+export { computeSchemaDescriptorDigest, generateProvenanceManifest, PROVENANCE_MANIFEST_SCHEMA };
+import { requiresGeneration, isSafeRepoPath, verifyIsolatedRegeneration } from "./isolated-regeneration.mjs";
 
-export { buildGeneratorPolicy } from "./isolated-regeneration.mjs";
+export { buildGeneratorPolicy, generatorEnvironment } from "./isolated-regeneration.mjs";
 export { verifyIsolatedRegeneration };
 import { tokenize, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
 import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
 
 /** @typedef {Readonly<Record<string, unknown>>} Metadata
  * @typedef {(path: string) => Uint8Array} ReadBytes
- * @typedef {Readonly<{schemas: readonly string[], readBytes: ReadBytes, descriptorBytes?: Uint8Array | null}>} SchemaInputs
- * @typedef {Readonly<{id: string, version: string, configPath: string, executableDigest?: string}>} Generator
  * @typedef {ReturnType<typeof generateProvenanceManifest>} Manifest
  * @typedef {Parameters<typeof verifyIsolatedRegeneration>[0]} Rebuild
  * @typedef {Pick<Rebuild, "commands" | "outputDirectories" | "env"> & {extraInputs?: readonly string[]}} Plan
@@ -24,7 +25,7 @@ import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readText: (path: string) => string,
  *   manifestPath?: string, readBytes?: ReadBytes, collector?: {add: (entry: Diagnostic) => unknown} | null}>} Sources
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readBytes: ReadBytes, report: Report}>} Context
- * @typedef {Readonly<{manifestDigest: string, manifestPath: string, verifiedArtifacts: ReadonlySet<string>,
+ * @typedef {Readonly<{manifestDigest: string, manifestPath: string, derived: string | null, verifiedArtifacts: ReadonlySet<string>,
  *   outputDirectories: readonly string[], descriptorBytes: Uint8Array | null, extraDigests: ReadonlyMap<string,string>}>} Proof
  */
 
@@ -36,29 +37,8 @@ const ALLOWED_TOP_KEYS = Object.freeze(new Set([
   "schema", "schemaDescriptorDigest", "schemas", "generators", "artifacts", "nativePrimitiveMappings",
 ]));
 
-export const PROVENANCE_MANIFEST_SCHEMA = 1;
-
-/** @param {Uint8Array} buffer */
-const sha256Buffer = (buffer) => createHash("sha256").update(buffer).digest("hex");
-/** @param {string} text */
-const sha256String = (text) => createHash("sha256").update(text, "utf8").digest("hex");
 /** @param {unknown} value @returns {value is Metadata} */
 const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-
-/** @param {SchemaInputs} input */
-export function computeSchemaDescriptorDigest({ schemas, readBytes, descriptorBytes = null }) {
-  if (descriptorBytes !== null && descriptorBytes !== undefined) {
-    return sha256Buffer(descriptorBytes);
-  }
-  const hash = createHash("sha256");
-  for (const path of [...schemas].sort()) {
-    hash.update(path, "utf8");
-    hash.update("\0", "utf8");
-    hash.update(readBytes(path));
-    hash.update("\0", "utf8");
-  }
-  return hash.digest("hex");
-}
 
 /** @param {unknown} schemas @param {string[]} errors */
 function validateManifestSchemas(schemas, errors) {
@@ -167,50 +147,6 @@ export function validateProvenanceManifestShape(manifest) {
   validateManifestArtifacts(manifest.artifacts, errors);
   validateManifestMappings(manifest.nativePrimitiveMappings, errors);
   return errors;
-}
-
-/** @param {SchemaInputs & {generators: readonly Generator[],
- * artifacts: readonly Readonly<{path: string, publicSymbols?: readonly string[]}>[],
- * nativePrimitiveMappings?: readonly Metadata[]}} input
- */
-export function generateProvenanceManifest({
-  schemas,
-  generators,
-  artifacts,
-  nativePrimitiveMappings = [],
-  readBytes,
-  descriptorBytes = null,
-}) {
-  const sortedSchemas = [...schemas].sort().map((path) => ({ path, sha256: sha256Buffer(readBytes(path)) }));
-  const schemaDescriptorDigest = computeSchemaDescriptorDigest({
-    schemas: sortedSchemas.map((entry) => entry.path),
-    readBytes,
-    descriptorBytes,
-  });
-  const normalizedGenerators = generators.map((gen) => ({
-    id: gen.id,
-    version: gen.version,
-    ...(gen.executableDigest !== undefined ? { executableDigest: gen.executableDigest } : {}),
-    configPath: gen.configPath,
-    configDigest: sha256Buffer(readBytes(gen.configPath)),
-  }));
-  const sortedArtifacts = [...artifacts]
-    .sort((a, b) => a.path === b.path ? 0 : a.path < b.path ? -1 : 1)
-    .map((artifact) => ({
-      path: artifact.path,
-      sha256: sha256Buffer(readBytes(artifact.path)),
-      ...(Array.isArray(artifact.publicSymbols)
-        ? { publicSymbols: [...new Set(artifact.publicSymbols)].sort() }
-        : {}),
-    }));
-  return {
-    schema: PROVENANCE_MANIFEST_SCHEMA,
-    schemaDescriptorDigest,
-    schemas: sortedSchemas,
-    generators: normalizedGenerators,
-    artifacts: sortedArtifacts,
-    ...(nativePrimitiveMappings.length > 0 ? { nativePrimitiveMappings } : {}),
-  };
 }
 
 /** @param {Manifest} manifest
@@ -364,6 +300,45 @@ function readManifest(manifestPath, { trackedFiles, readText }, report) {
   return validManifest(manifest, report) ? manifest : null;
 }
 
+// Derive expectations only from tracked inputs and the job's declared output
+// roots. The clean rebuild independently enumerates what was actually produced.
+/** @param {Context} context @param {Pins} pins @param {Plan} plan @param {Uint8Array | null} descriptorBytes */
+function deriveInventory({ trackedFiles, readBytes, report }, pins, plan, descriptorBytes) {
+  try {
+    const files = [...trackedFiles];
+    const generators = [...pins].map(([id, pin]) => ({ id, ...pin }));
+    const schemas = files.filter(path => path.endsWith(".proto"));
+    const artifacts = files.filter(path => plan.outputDirectories.some(dir => path.startsWith(dir + "/")))
+      .map(path => ({ path }));
+    if (!schemas.length || !artifacts.length || !generators.length ||
+        generators.some(gen => !isSafeRepoPath(gen.configPath) || !trackedFiles.has(gen.configPath)) ||
+        !plan.outputDirectories.every(isSafeRepoPath) || !schemas.every(isSafeRepoPath) ||
+        !artifacts.every(entry => isSafeRepoPath(entry.path))) {
+      report("PROVENANCE-005", "clean regeneration requires tracked schemas, configurations and output files");
+      return null;
+    }
+    const manifest = generateProvenanceManifest({ schemas, artifacts, generators, readBytes, descriptorBytes });
+    return validManifest(manifest, report) ? manifest : null;
+  } catch {
+    report("PROVENANCE-005", "cannot inventory tracked generation inputs and outputs");
+    return null;
+  }
+}
+
+/** @param {Context & {manifestPath: string, readText: Sources["readText"], expectedGenerators: Pins | null,
+ * isolatedRegeneration: Plan | null, descriptorBytes: Uint8Array | null}} input */
+function verificationInventory(input) {
+  const { manifestPath, trackedFiles, expectedGenerators, isolatedRegeneration, descriptorBytes, report } = input;
+  if (manifestPath !== "gen/provenance.json" || trackedFiles.has(manifestPath) || !requiresGeneration(trackedFiles)) {
+    return readManifest(manifestPath, input, report);
+  }
+  if (!expectedGenerators || !isolatedRegeneration) {
+    report("PROVENANCE-005", "invalid or missing trusted CI generator configuration");
+    return null;
+  }
+  return deriveInventory(input, expectedGenerators, isolatedRegeneration, descriptorBytes);
+}
+
 /** @param {Sources & {descriptorBytes?: Uint8Array | null, expectedGenerators?: Pins | null,
  * isolatedRegeneration?: Plan | null, root?: string | null, requireAllTrackedSchemas?: boolean}} input
  */
@@ -391,7 +366,9 @@ export function verifyProvenanceManifest({
     report("PROVENANCE-005", "verified regeneration requires complete tracked schema coverage");
     return { verifiedArtifacts: emptyPaths(), manifest: null, diagnostics };
   }
-  const manifest = readManifest(manifestPath, { trackedFiles, readText }, report);
+  const manifest = verificationInventory({
+    manifestPath, trackedFiles, readText, readBytes, expectedGenerators, isolatedRegeneration, descriptorBytes, report,
+  });
   if (!manifest) return { verifiedArtifacts: emptyPaths(), manifest: null, diagnostics };
   verifyManifestSchemaEntries(manifest, {
     trackedFiles, readBytes, descriptorBytes, requireAllTrackedSchemas, report,
@@ -423,7 +400,8 @@ export function verifyProvenanceManifest({
     }
   }
   if (diagnostics.length > 0) return { verifiedArtifacts: emptyPaths(), manifest, diagnostics };
-  const manifestDigest = sha256String(JSON.stringify(manifest));
+  const serialized = JSON.stringify(manifest);
+  const manifestDigest = sha256String(serialized);
   // Hash agreement is useful for drift detection but cannot establish origin.
   // Keep the receipt private so a caller cannot edit the set of covered files.
   const result = { verifiedArtifacts: emptyPaths(), manifest, diagnostics, manifestDigest };
@@ -431,6 +409,7 @@ export function verifyProvenanceManifest({
     result.verifiedArtifacts = new Set(verifiedArtifacts);
     receipts.set(result, {
       manifestDigest, verifiedArtifacts, manifestPath, extraDigests,
+      derived: trackedFiles.has(manifestPath) ? null : serialized,
       outputDirectories: [...isolatedRegeneration.outputDirectories],
       descriptorBytes: descriptorBytes === null ? null : Buffer.from(descriptorBytes),
     });
@@ -448,8 +427,12 @@ const rechecked = new WeakMap();
 export function recheckProvenance(evidence, inputs) {
   const proof = evidence && receipts.get(evidence);
   const manifestPath = proof?.manifestPath ?? inputs.manifestPath ?? "gen/provenance.json";
+  // Recheck the original inventory, never derive new expectations from files
+  // that could have changed between the rebuild and a later policy check.
+  const derived = proof?.derived;
   const current = verifyProvenanceManifest({
-    trackedFiles: inputs.trackedFiles, readText: inputs.readText, readBytes: inputs.readBytes,
+    trackedFiles: derived ? new Set([...inputs.trackedFiles, manifestPath]) : inputs.trackedFiles,
+    readText: path => derived && path === manifestPath ? derived : inputs.readText(path), readBytes: inputs.readBytes,
     collector: inputs.collector, manifestPath, descriptorBytes: proof?.descriptorBytes ?? null,
   });
   if (!proof || current.diagnostics.length) return current;
@@ -460,7 +443,8 @@ export function recheckProvenance(evidence, inputs) {
     inputs.trackedFiles.has(inputs.manifestPath);
   const readBytes = inputs.readBytes ?? (path => Buffer.from(inputs.readText(path), "utf8"));
   let issue;
-  if (conflicting || !("manifestDigest" in current) || proof.manifestDigest !== current.manifestDigest) {
+  if (conflicting || (derived && inputs.trackedFiles.has(manifestPath)) ||
+      !("manifestDigest" in current) || proof.manifestDigest !== current.manifestDigest) {
     issue = {
       rule: "PROVENANCE-005", file: manifestPath,
       message: conflicting ? "conflicting tracked provenance manifests" : "manifest changed after regeneration",
