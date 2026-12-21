@@ -72,10 +72,13 @@ function contractMatch({ contract: { names }, tokens, language }, state, i, name
   const key = nameKey(name);
   if (names.has(key) || names.has(key.replace(/(?:dto|model|wire|record|data)$/u, ""))) return "schema";
   if (!CONTRACT_SUFFIX.test(name)) return;
-  // Private execution policies are allowed only after checking schema
-  // identity. Field shapes and serialization remain independently checked.
+  // Local execution settings may share a suffix with client-facing options.
+  // Schema identity, field shapes and serialization take precedence.
   if (language === "rs" && tokens[i]?.value === "struct") {
-    if (state.pending === "privateStruct" && name.endsWith("Policy")) return;
+    if (state.pending === "privateStruct") {
+      if (name.endsWith("Policy")) return;
+      if (name.endsWith("Options")) return "options";
+    }
     if (name.endsWith("Service")) return "service";
   }
   if (language === "kt" && state.scopes.length === 0 && internalPolicyObject(tokens, i)) return;
@@ -148,7 +151,7 @@ function declarationEvidence(source) {
     : language === "rs" ? contract.rustProjections.get(path) : contract.sdkBindings.get(path);
   const capabilities = authorizeCapabilityTokens(path, tokens, language, contract.verifiedCapabilities);
   return {
-    conflicts: checkRecordShapes(tokens, contract, language, rejectAt),
+    records: checkRecordShapes(tokens, contract, language, rejectAt),
     diagnostics: javascript ? pathDiagnostics(path, tokens) : undefined,
     javascript, nextFile, staticRoute: nextFile && nextStaticRoute(nextFile.file, tokens),
     swift: language === "swift" ? contract.references.swift(tokens) : undefined,
@@ -219,10 +222,19 @@ function inspectType(source, evidence, state, site) {
   const suffix = tokens[i + 2]?.value;
   if (value === "type" && evidence.javascript && suffix !== "=" && suffix !== "<") return;
   const match = contractMatch(source, state, i, after);
-  if (match) {
-    rejectAt(token.line, "duplicate or handwritten contract type", match === "service" ? match : evidence.conflicts.get(i));
-  }
+  if (match) reportContract(match, evidence.records.get(i), rejectAt, token.line);
   if (language === "kt" || language === "swift") state.pending = state.restricted ? "private" : "type";
+}
+
+/** @param {NonNullable<ReturnType<typeof contractMatch>>} match
+ * @param {import("./protobuf-ownership.mjs").RecordEvidence | undefined} record
+ * @param {Reject} rejectAt @param {number} line */
+function reportContract(match, record, rejectAt, line) {
+  const uncertain = match === "service" || match === "options";
+  // A field match has already been reported with its own ownership evidence.
+  if (uncertain && record === "shape") return;
+  const conflict = record === "shape" ? undefined : record;
+  rejectAt(line, "duplicate or handwritten contract type", uncertain ? match : conflict);
 }
 
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */

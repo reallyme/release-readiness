@@ -7,12 +7,13 @@ import { MAX_DEPTH, TYPE_KEYWORDS, nameKey } from "./protobuf-lex.mjs";
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
  * @typedef {Readonly<{path: string, line: number, kind: string, name: string, fields: Map<string,string>}>} Owner
  * @typedef {Readonly<{names: Map<string, Owner[]>, shapes: Map<string, Owner[]>}>} Ownership
- * @typedef {readonly Owner[] | "service" | Readonly<{derive: string}>} Conflict
+ * @typedef {readonly Owner[] | "shape"} RecordEvidence
+ * @typedef {readonly Owner[] | "service" | "options" | Readonly<{derive: string}>} Conflict
  * @typedef {(line: number, reason: string, conflict?: Conflict) => void} Report
  */
 
-// A service can be implemented by a native Rust struct. Neither the name
-// nor an impl block alone proves that the trait came from generated code.
+// A Rust struct can implement a service or hold local runtime settings.
+// Neither a name nor an impl block proves ownership of a contract.
 /** @param {string} reason @param {Conflict} conflict */
 export function ownershipEvidence(reason, conflict) {
   if (typeof conflict === "object" && "derive" in conflict) {
@@ -26,6 +27,13 @@ export function ownershipEvidence(reason, conflict) {
       message: "possible " + reason + ". A Service suffix alone cannot distinguish a Rust adapter from a service contract. " +
         "Verify the generated trait binding and check any additional public API.",
       authoritativeSource: null, rootCause: "unverified-service-role", remediation: "verify-service-implementation",
+    };
+  }
+  if (conflict === "options") {
+    return {
+      message: "possible " + reason + ". An Options suffix alone cannot distinguish internal execution settings " +
+        "from a configuration contract. Verify the type's consumers and trace any contract to its schema.",
+      authoritativeSource: null, rootCause: "unverified-options-role", remediation: "verify-contract-ownership",
     };
   }
   const owners = conflict.map(owner => owner.path + ":" + owner.line).sort();
@@ -155,16 +163,17 @@ function conflictingFields(record, name, owner) {
 }
 
 /** @param {SourceRecord} record @param {Tokens} tokens @param {Ownership} contract
- * @param {string} language @param {Report} rejectAt @param {Map<number,Owner[]>} conflicts */
-function compareRecord(record, tokens, contract, language, rejectAt, conflicts) {
+ * @param {string} language @param {Report} rejectAt @param {Map<number,RecordEvidence>} records */
+function compareRecord(record, tokens, contract, language, rejectAt, records) {
   const name = nameKey(tokens[record.index + 1]?.value ?? "");
   const named = contract.names.get(name);
   const matches = contract.shapes.get(shape(record.fields.keys()));
   if (matches) {
+    records.set(record.index, "shape");
     const different = language === "rs" && matches.every(owner => conflictingFields(record, name, owner));
     rejectAt(tokens[record.index]?.line ?? 1, "duplicate contract field set", different ? matches : undefined);
   } else if (language === "rs" && named?.every(owner => conflictingName(record, tokens, owner))) {
-    conflicts.set(record.index, named);
+    records.set(record.index, named);
   }
 }
 
@@ -175,8 +184,8 @@ function fieldSeparator(tokens, i) {
 
 /** @param {Tokens} tokens @param {Ownership} contract @param {string} language @param {Report} rejectAt */
 export function checkRecordShapes(tokens, contract, language, rejectAt) {
-  /** @type {Map<number, Owner[]>} */
-  const conflicts = new Map();
+  /** @type {Map<number, RecordEvidence>} */
+  const records = new Map();
   /** @type {Array<SourceRecord | null>} */
   const stack = [];
   let declaration;
@@ -186,13 +195,13 @@ export function checkRecordShapes(tokens, contract, language, rejectAt) {
     if (value === "{" || value === "(") {
       if (stack.length >= MAX_DEPTH) {
         rejectAt(line, "source nesting limit exceeded");
-        return conflicts;
+        return records;
       }
       stack.push(declaration === undefined ? null : { index: declaration, fields: new Map(), variants: new Set() });
       declaration = undefined;
     } else if (value === "}" || value === ")") {
       const record = stack.pop();
-      if (record) compareRecord(record, tokens, contract, language, rejectAt, conflicts);
+      if (record) compareRecord(record, tokens, contract, language, rejectAt, records);
     } else if (fieldSeparator(tokens, i)) {
       const field = tokens[i - (tokens[i - 1]?.value === "?" ? 2 : 1)];
       if (field) stack.at(-1)?.fields.set(nameKey(field.literal ?? field.value), fieldType(tokens, i));
@@ -200,5 +209,5 @@ export function checkRecordShapes(tokens, contract, language, rejectAt) {
       if (/^[A-Za-z_]\w*$/u.test(value)) stack.at(-1)?.variants.add(nameKey(value));
     }
   }
-  return conflicts;
+  return records;
 }

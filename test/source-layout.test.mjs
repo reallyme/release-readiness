@@ -473,4 +473,20 @@ test("conflicting Rust and schema representations still require ownership eviden
   assert.ok(scan("struct RuntimeService { key: String, value: String }", service).some(
     d => d.classification === "policy-violation" && d.message.includes("field set")));
   assert.match(diagnostics("engine.rs", "pub " + adapter).join(), /handwritten public API/u);
+
+  const settings = "struct QueueOptions { jobs: usize, retry: bool }";
+  for (const visibility of ["", "pub(super) ", "pub(crate) "]) {
+    const [unresolved] = scan(visibility + settings);
+    assert.equal(unresolved.classification, "insufficient-verification-evidence");
+    assert.equal(unresolved.rootCause, "unverified-options-role");
+    assert.match(unresolved.message, /Options suffix alone/u);
+    const named = [["settings.proto", "message QueueOptions { bool retry = 1; }"]];
+    assert.equal(scan(visibility + settings, named)[0].classification, "policy-violation");
+    const copy = scan(visibility + "struct LocalOptions { key: String, value: String }");
+    assert.equal(copy.length, 1);
+    assert.equal(copy[0].classification, "policy-violation");
+    assert.match(copy[0].message, /field set/u);
+  }
+  assert.equal(scan("pub " + settings)[0].classification, "policy-violation");
+  assert.match(diagnostics("engine.rs", "#[derive(Serialize)] " + settings).join(), /handwritten JSON/u);
 });
