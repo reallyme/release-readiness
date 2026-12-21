@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import test from "node:test";
-import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
+import { analyzeProtobufBindings, assertProtobufSources } from "../scripts/protobuf-source.mjs";
+import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
 import { tokenize, MAX_DEPTH } from "../scripts/protobuf-lex.mjs";
 import { check, checkUnverified, banner, codecFiles, codecOutput, codecSchema, framingPath } from "./source-fixtures.mjs";
 import assert from "node:assert/strict";
@@ -163,6 +164,48 @@ test("neither directory names, comments nor undeclared generator banners exempt 
     ]), header === banner && path === "src/generated/fake.ts"
       ? /independent clean regeneration is required/u : /handwritten public API/u);
   }
+});
+
+test("Serde imports require an unconditional include of the matching verified model derives", () => {
+  const host = "src/runtime/mod.rs";
+  const output = "src/bindings/model.rs";
+  const include = 'include!("../bindings/model.rs");';
+  const source = "use serde::{Deserialize, Serialize};\n" + include;
+  const model = "#[derive(Debug, Deserialize, Serialize)]\n#[serde(deny_unknown_fields)]\npub struct Receipt {}";
+  function scan(text, generated, verified = true) {
+    const files = new Map([
+      ["api.proto", "message Receipt {}"], ["buf.gen.yaml", "plugins:\n  - local: protoc-gen-models\n    out: src/bindings"],
+      [host, text], [output, generated],
+    ]);
+    const collector = createDiagnosticCollector();
+    const failures = [];
+    const input = { trackedFiles: new Set(files.keys()), readText: p => files.get(p), collector, fail: m => failures.push(m) };
+    if (verified) analyzeProtobufBindings(input, new Set([output]));
+    else assertProtobufSources(input);
+    assert.equal(Boolean(failures.length), Boolean(collector.all().length));
+    return collector.all();
+  }
+  assert.deepEqual(scan(source, model), []);
+  assert.deepEqual(scan("use serde::Deserialize;\n" + include, model), []);
+  assert.deepEqual(scan(source + " impl History { fn include(&self) {} fn load(&self) { self.include(); } }", model), []);
+  const pending = scan(source, banner + model, false);
+  assert.ok(pending.some(d => d.rule === "PROVENANCE-005"));
+  assert.ok(pending.some(d => d.rule === "CONTRACT-003" && d.file === host && d.authoritativeSource === output &&
+    d.severity === "error" && d.rootCause === "unverified-derive-origin"));
+  assert.ok(scan(source, model, false).some(d => d.file === host && d.rule === "CONTRACT-003"));
+  for (const altered of [
+    model.replace("Serialize", "Copy"), model.replace("Deserialize", "serde::Deserialize"),
+    "#[cfg(test)] " + model, model.replace("#[serde", "#[cfg(test)] #[serde"), "mod inner {" + model + "}",
+    'const NOTE: &str = "#[derive(Serialize, Deserialize)]";',
+  ]) assert.ok(scan(source, altered).some(d => d.rule === "CONTRACT-003"), altered);
+  for (const altered of [
+    source.replace("model.rs", "other.rs"), source.replace(include, "#[cfg(test)] " + include),
+    source.replace(include, "mod inner {" + include + "}"), source + include, "use other::include; " + source,
+    source + " include!(concat!(root, file));",
+    "pub " + source, source.replace("Serialize", "Serialize as Save"), source + " #[derive(Serialize)] struct Hand;",
+    source + " fn load() { let _ = T::deserialize(raw); }", source + " fn save() { value.serialize(out); }",
+    source + " fn read() { serde_json::from_str(raw); }", "macro_rules! include { ($p:tt) => {} } " + source,
+  ]) assert.ok(scan(altered, model).some(d => d.rule === "CONTRACT-003"), altered);
 });
 
 test("malformed, excessive and ambiguous input fails closed", () => {

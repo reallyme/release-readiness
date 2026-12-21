@@ -379,4 +379,4 @@ export function bindFunctions(tokens, types, bindings, methods) {
   }
 }
 
-export { topLevel };
+export { parseFeatureGuard, topLevel };

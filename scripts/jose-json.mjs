@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { matcher } from "./codec-framing.mjs";
-import { posix } from "node:path";
 
 function jsonValueCleanup(tokens, lex) {
   const { find, body, ordered } = matcher(tokens, lex);
@@ -171,55 +170,9 @@ function verifiedProjectionJsonValue(tokens, projections) {
   return ranges;
 }
 
-function verifiedProjectionSerdeImports(path, tokens, projections, lex) {
-  if (!projections?.size) return [];
-  const dir = posix.dirname(path);
-  let hasVerifiedInclude = false;
-  let depth = 0;
-  let hasCfg = false;
-  for (let i = 0; i < tokens.length; i++) {
-    const value = tokens[i].value;
-    if (depth === 0 && value === "#" && tokens[i + 1]?.value === "[") {
-      let cursor = i + 2;
-      let bDepth = 1;
-      while (cursor < tokens.length && bDepth > 0) {
-        if (tokens[cursor].value === "[") bDepth++;
-        else if (tokens[cursor].value === "]") bDepth--;
-        cursor++;
-      }
-      if (["cfg", "cfg_attr"].includes(tokens[i + 2]?.value)) hasCfg = true;
-      i = cursor - 1;
-      continue;
-    }
-    if (depth === 0 && value === "include" && tokens[i + 1]?.value === "!" &&
-        tokens[i + 2]?.value === "(" && tokens[i + 3]?.quote === '"' &&
-        tokens[i + 4]?.value === ")" && tokens[i + 5]?.value === ";") {
-      const relative = tokens[i + 3].literal;
-      if (!hasCfg && relative.endsWith(".reader.rs") && projections.has(posix.join(dir, relative))) {
-        hasVerifiedInclude = true;
-      }
-      hasCfg = false;
-    }
-    if (depth === 0 && (value === ";" || value === "}")) hasCfg = false;
-    if (["{", "(", "["].includes(value)) depth++;
-    else if (["}", ")", "]"].includes(value)) depth--;
-    if (depth < 0) return [];
-  }
-  if (!hasVerifiedInclude) return [];
-  const { find } = matcher(tokens, lex);
-  const ranges = [
-    find("use serde::Deserialize;"),
-    find("use serde::Serialize;"),
-    find("use serde::{Deserialize, Serialize};"),
-    find("use serde::{Serialize, Deserialize};"),
-  ].filter(Boolean);
-  return ranges;
-}
-
 export {
   jsonValueCleanup,
   joseBoundedSerialize,
   joseDuplicateMemberGuard,
-  verifiedProjectionSerdeImports,
   verifiedProjectionJsonValue,
 };

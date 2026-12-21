@@ -12,7 +12,7 @@ import {
   CONTRACT_SUFFIX,
 } from "./protobuf-lex.mjs";
 import { checkRecordShapes } from "./protobuf-ownership.mjs";
-export { addSchema } from "./protobuf-ownership.mjs";
+export { addSchema, ownershipEvidence } from "./protobuf-ownership.mjs";
 import { nextApplicationFile, nextStaticRoute, nextFrameworkExport } from "./protobuf-framework.mjs";
 import {
   kotlinJoseExceptions,

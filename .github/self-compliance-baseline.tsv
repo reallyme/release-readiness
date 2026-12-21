@@ -51,7 +51,6 @@ scripts/guarded-json.mjs	guardedViewRefusal	21	3
 scripts/guarded-json.mjs	cryptoBytesJsonPolicy	29	2
 scripts/jose-json.mjs	joseDuplicateMemberGuard	24	2
 scripts/jose-json.mjs	verifiedProjectionJsonValue	32	5
-scripts/jose-json.mjs	verifiedProjectionSerdeImports	28	4
 scripts/jose-views.mjs	bindJweCapabilities	40	5
 scripts/jose-views.mjs	bindAdapterProofs	25	4
 scripts/jose-views.mjs	bindViewAccessors	56	5

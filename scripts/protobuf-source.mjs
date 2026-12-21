@@ -42,7 +42,7 @@ import {
   privateWriterExport,
   writerPath,
 } from "./protobuf-typescript.mjs";
-import { addSchema, checkSource } from "./protobuf-declarations.mjs";
+import { addSchema, checkSource, ownershipEvidence } from "./protobuf-declarations.mjs";
 import { rustSourceGraph, swiftTestExecutables } from "./rust-targets.mjs";
 import { cargoManifestReader } from "./cargo-manifests.mjs";
 import { dedicatedTest, vendoredPolicyCore, pythonScopes, verificationTool, packagePrivateExports, standaloneVerificationExamples } from "./protobuf-package-surface.mjs";
@@ -353,25 +353,6 @@ function validSource(source, rejectAt) {
   return false;
 }
 
-// A service can be implemented by a native Rust struct. Neither the name
-// nor an impl block alone proves that the trait came from generated code.
-function ownershipEvidence(reason, conflict) {
-  if (conflict === "service") {
-    return {
-      message: "possible " + reason + ". A Service suffix alone cannot distinguish a Rust adapter from a service contract. " +
-        "Verify the generated trait binding and check any additional public API.",
-      authoritativeSource: null, rootCause: "unverified-service-role", remediation: "verify-service-implementation",
-    };
-  }
-  const owners = conflict.map(owner => owner.path + ":" + owner.line).sort();
-  return {
-    message: "possible " + reason + " at " + owners.slice(0, 3).join(", ") +
-      ". The Rust and protobuf representations differ. Verify ownership before changing the native type.",
-    authoritativeSource: conflict.length === 1 ? conflict[0].path : null,
-    rootCause: "conflicting-contract-representations", remediation: "verify-contract-ownership",
-  };
-}
-
 // Analyze the bound declarations separately from the proof of origin. The
 // public source gate above always obtains its inventory from a fresh receipt.
 export function analyzeProtobufBindings({ trackedFiles, readText, readPackageModule, fail, collector },
@@ -391,6 +372,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
   contract.swiftTests = swiftTestExecutables({ trackedFiles, readText, cargo }, contract.rustTests);
   contract.examplePrograms = standaloneVerificationExamples(trackedFiles, readText, cargo);
   contract.packagePrivate = packagePrivateExports({ trackedFiles, readText, readPackageModule });
+  contract.serde = { generated, pending, readText, cache: new Map() };
   contract.checks = { generated: new Map(), sources: new Map() };
   contract.codec = codecEvidence(trackedFiles, readText, buffaVersion);
   contract.references = generatedBindings(trackedFiles, readText, cargo, (path, source, language) => {
@@ -467,8 +449,8 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
     const report = (line, reason, conflict) => {
       if (!pending.has(path) && !conflict) return rejectAt(line, reason);
       const rule = sourceRule(reason);
-      if (rule === "CONTRACT-003" || reason === "handwritten public API") return;
-      if (rule !== "CONTRACT-001") return rejectAt(line, reason);
+      if (pending.has(path) && (rule === "CONTRACT-003" || reason === "handwritten public API")) return;
+      if (rule !== "CONTRACT-001" && !conflict?.derive) return rejectAt(line, reason);
       // A schema match is expected in genuine output. Keep each ownership
       // check blocking, but resolve origin before prescribing a source edit.
       const evidence = pending.has(path) ? {

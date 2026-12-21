@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { parseFeatureGuard, topLevel } from "./rust-signatures.mjs";
+import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
+import { posix } from "node:path";
 import {
   guardedViewRefusal,
   checkWireGuard,
@@ -18,10 +21,105 @@ import {
   jsonValueCleanup,
   joseBoundedSerialize,
   joseDuplicateMemberGuard,
-  verifiedProjectionSerdeImports,
   verifiedProjectionJsonValue,
 } from "./jose-json.mjs";
 export { codecEvidence } from "./codec-framing.mjs";
+
+// A bare derive in the included module needs the host import. Qualified
+// derives, conditional attributes and nested declarations cannot prove that.
+function modelDerives(tokens, start) {
+  const at = offset => tokens[offset]?.value;
+  if (at(start) !== "#" || at(start + 1) !== "[" || at(start + 2) !== "derive" || at(start + 3) !== "(") return [];
+  const names = [];
+  let i = start + 4;
+  while (at(i) !== ")") {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(at(i) ?? "")) return [];
+    if (["Deserialize", "Serialize"].includes(at(i))) names.push(at(i));
+    i++;
+    if (at(i) === ",") i++;
+    else if (at(i) !== ")") return [];
+  }
+  if (at(i + 1) !== "]") return [];
+  const parsed = parseFeatureGuard(tokens, i + 2, { allowOtherAttributes: true });
+  if (!parsed.supported || parsed.guard) return [];
+  i = parsed.item;
+  if (at(i) === "pub") {
+    i++;
+    if (at(i) === "(" && ["crate", "super", "self"].includes(at(i + 1)) && at(i + 2) === ")") i += 3;
+  }
+  return ["struct", "enum"].includes(at(i)) ? names : [];
+}
+
+function includedDerives(path, { generated, pending, readText, cache }) {
+  if (!generated.has(path) && !pending.has(path)) return;
+  if (cache.has(path)) return cache.get(path);
+  const source = readText(path);
+  const traits = new Set();
+  cache.set(path, traits);
+  if (Buffer.byteLength(source) > MAX_SOURCE_BYTES || !source.includes("derive")) return traits;
+  const tokens = tokenize(source, "rs", () => {});
+  if (!topLevel(tokens, start => {
+    for (const name of modelDerives(tokens, start)) traits.add(name);
+  })) traits.clear();
+  return traits;
+}
+
+function serdeImports(path, tokens, { projections, serde }, lex, rejectAt) {
+  if (!tokens.some(t => t.value === "include") || !tokens.some(t => t.value === "serde")) return [];
+  const starts = new Set();
+  const included = [];
+  if (!topLevel(tokens, i => {
+    if (tokens[i].value === "use") starts.add(i);
+    if (tokens[i].value !== "include" || tokens[i + 1]?.value !== "!" ||
+        tokens[i + 2]?.value !== "(" || tokens[i + 3]?.quote !== '"' ||
+        tokens[i + 4]?.value !== ")" || tokens[i + 5]?.value !== ";") return;
+    const relative = tokens[i + 3].literal;
+    if (!posix.isAbsolute(relative) && !relative.includes("\\")) included.push(posix.join(posix.dirname(path), relative));
+  })) return [];
+  const { find } = matcher(tokens, lex);
+  const ranges = [
+    find("use serde::Deserialize;"),
+    find("use serde::Serialize;"),
+    find("use serde::{Deserialize, Serialize};"),
+    find("use serde::{Serialize, Deserialize};"),
+  ].filter(range => range && starts.has(range.start));
+  if (!ranges.length || !included.length) return [];
+  if (included.some(file => file.endsWith(".reader.rs") && projections.has(file))) return ranges;
+  return modelImports(tokens, ranges, included, serde, rejectAt);
+}
+
+// A method named include is in the value namespace. A second macro call
+// or an import that could shadow the built-in macro makes the proof ambiguous.
+function singleInclude(tokens) {
+  let calls = 0;
+  for (const [i, token] of tokens.entries()) {
+    if (token.value === "macro_rules" || token.value === "macro_use") return false;
+    if (token.value !== "include") continue;
+    const next = tokens[i + 1]?.value;
+    if (next === "!") calls++;
+    else if (next !== "(") return false;
+  }
+  return calls === 1;
+}
+
+// Exclude only the import tokens, never the rest of the host module.
+function modelImports(tokens, ranges, included, serde, rejectAt) {
+  if (included.length !== 1 || ranges.length !== 1 || !singleInclude(tokens)) return [];
+  const target = included[0];
+  const traits = includedDerives(target, serde);
+  if (!traits?.size) return [];
+  const { start, end } = ranges[0];
+  for (let i = 0; i < tokens.length; i++) {
+    const value = tokens[i].value;
+    if (["serialize", "deserialize"].includes(value)) return [];
+    if (value !== "Serialize" && value !== "Deserialize") continue;
+    if (i < start || i >= end || !traits.has(value)) return [];
+  }
+  if (!serde.generated.has(target)) {
+    rejectAt(tokens[start].line, "handwritten JSON construction or codec", { derive: target });
+  }
+  return ranges;
+}
 
 export function codecPrimitives(path, tokens, contract, lex, rejectAt) {
   if (path === "crates/proto/src/guarded_view.rs") return guardedViewRefusal(tokens, lex);
@@ -66,7 +164,7 @@ export function codecPrimitives(path, tokens, contract, lex, rejectAt) {
       messages.every((name) => contract.names.has(name.toLowerCase()))) {
     ranges = framing(matcher(tokens, lex));
   } else {
-    const projectionImports = verifiedProjectionSerdeImports(path, tokens, contract.projections, lex);
+    const projectionImports = serdeImports(path, tokens, contract, lex, rejectAt);
     const projectionJson = verifiedProjectionJsonValue(tokens, contract.projections);
     ranges = [...projectionImports, ...projectionJson];
     if (ranges.length === 0) return undefined;

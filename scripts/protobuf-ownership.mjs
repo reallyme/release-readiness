@@ -7,8 +7,35 @@ import { MAX_DEPTH, TYPE_KEYWORDS, nameKey } from "./protobuf-lex.mjs";
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
  * @typedef {Readonly<{path: string, line: number, kind: string, name: string, fields: Map<string,string>}>} Owner
  * @typedef {Readonly<{names: Map<string, Owner[]>, shapes: Map<string, Owner[]>}>} Ownership
- * @typedef {(line: number, reason: string, conflict?: readonly Owner[] | "service") => void} Report
+ * @typedef {readonly Owner[] | "service" | Readonly<{derive: string}>} Conflict
+ * @typedef {(line: number, reason: string, conflict?: Conflict) => void} Report
  */
+
+// A service can be implemented by a native Rust struct. Neither the name
+// nor an impl block alone proves that the trait came from generated code.
+/** @param {string} reason @param {Conflict} conflict */
+export function ownershipEvidence(reason, conflict) {
+  if (typeof conflict === "object" && "derive" in conflict) {
+    return {
+      message: "Serde import matches a derive in " + conflict.derive + ". Prove clean regeneration of the included model.",
+      authoritativeSource: conflict.derive, rootCause: "unverified-derive-origin", remediation: "verify-generated-model",
+    };
+  }
+  if (conflict === "service") {
+    return {
+      message: "possible " + reason + ". A Service suffix alone cannot distinguish a Rust adapter from a service contract. " +
+        "Verify the generated trait binding and check any additional public API.",
+      authoritativeSource: null, rootCause: "unverified-service-role", remediation: "verify-service-implementation",
+    };
+  }
+  const owners = conflict.map(owner => owner.path + ":" + owner.line).sort();
+  return {
+    message: "possible " + reason + " at " + owners.slice(0, 3).join(", ") +
+      ". The Rust and protobuf representations differ. Verify ownership before changing the native type.",
+    authoritativeSource: conflict.length === 1 ? conflict[0]?.path : null,
+    rootCause: "conflicting-contract-representations", remediation: "verify-contract-ownership",
+  };
+}
 
 // Short names and field sets need not be unique across protobuf packages.
 // Preserve ambiguity instead of selecting the last schema visited.
