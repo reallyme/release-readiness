@@ -1,0 +1,210 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
+
+function inspect(path, source, others = []) {
+  const files = new Map([
+    ["service.proto", "message Transfer { string owner_id = 1; uint32 amount = 2; } service Ledger { rpc Send(Transfer) returns (Transfer); }"],
+    [path, source], ...others,
+  ]);
+  const failures = [];
+  assertProtobufSources({
+    trackedFiles: new Set(files.keys()), readText: name => files.get(name),
+    fail: message => failures.push(message),
+  });
+  return failures.filter(message => message.includes(JSON.stringify(path)));
+}
+
+const plugin = `import sys
+from google.protobuf.compiler import plugin_pb2 as pb
+
+def generate(request):
+    response = pb.CodeGeneratorResponse()
+    response.file.add(name="types.rs", content=render(request))
+    return response
+
+def render(request):
+    return request.proto_file[0].name
+
+if __name__ == "__main__":
+    data = sys.stdin.buffer.read(4096)
+    result = generate(pb.CodeGeneratorRequest.FromString(data))
+    sys.stdout.buffer.write(result.SerializeToString())
+`;
+
+test("only reachable implementation helpers of a protobuf compiler plugin are internal", () => {
+  for (const path of ["apps/tool.py", "packages/kit/scripts/build.py", "compiler.py"]) {
+    assert.deepEqual(inspect(path, plugin), []);
+    assert.deepEqual(inspect(path, plugin.replaceAll("render", "transfer")), []);
+    for (const source of [
+      plugin.replace("import sys", "import sys\n__all__ = ['render']"),
+      plugin.replace("def render", "@register\ndef render"),
+      plugin.replace("if __name__", "if disabled and __name__"),
+      plugin.replace("google.protobuf.compiler", "something_else"),
+      plugin.replace("def generate", "pb = proxy\ndef generate"),
+      plugin.replace("def generate", "sys.stdin = proxy\ndef generate"),
+      plugin.replace("sys.stdin.buffer.read", "input"),
+      plugin.replace("sys.stdout.buffer.write", "output.write"),
+      plugin.replace("CodeGeneratorRequest.FromString", "from_bytes"),
+      plugin.replace("CodeGeneratorResponse", "Reply"),
+      plugin.replace(".file.add", ".emit"),
+      plugin + "def endpoint(x): return x\n",
+      plugin + "public = generate\n",
+      plugin + "class Service: pass\n",
+    ]) assert.match(inspect(path, source).join(), /handwritten public API/u, source);
+    assert.match(inspect(path, plugin.replaceAll("render", "send")).join(), /parallel protobuf operation/u);
+    assert.match(inspect(path, plugin + "class Transfer: pass\n").join(), /contract type/u);
+    assert.match(inspect(path, plugin.replace("return request.proto_file[0].name",
+      "return json.dumps(request)")).join(), /handwritten JSON/u);
+  }
+});
+
+test("Python re-exports, package entry points and runtime consumers disprove tool confinement", () => {
+  for (const consumer of [
+    ["lib.py", "from compiler import render"],
+    ["lib.py", "import compiler as c"],
+    ["lib.py", 'import importlib\nc = importlib.import_module("compiler")'],
+    ["lib.py", 'import runpy\nc = runpy.run_path("compiler.py")'],
+    ["lib.py", "def broken("],
+    ["test_lib.py", "from compiler import generate\ndef test_ok(): assert True\ndef api(): return generate"],
+    ["test_lib.py", 'from compiler import generate\ndef test_ok(): assert True\n__all__ = ["generate"]'],
+    ["pyproject.toml", '[project.scripts]\napi = "compiler:generate"'],
+  ]) assert.ok(inspect("compiler.py", plugin, [consumer]).length, consumer[0]);
+  const old = process.env.PATH;
+  try {
+    process.env.PATH = "";
+    assert.match(inspect("compiler.py", plugin).join(), /handwritten public API/u);
+  } finally {
+    process.env.PATH = old;
+  }
+});
+
+const generatorQuotes = plugin.replace("import sys", `import sys
+import json
+import re
+
+def require(ok):
+    if not ok:
+        raise ValueError()
+
+def identifier(value, pattern):
+    require(re.fullmatch(pattern, value))
+    return value
+`).replace("return request.proto_file[0].name", `value = request.proto_file[0].name
+    identifier(value, r"[0-9]+|[A-Z][A-Z0-9_]*")
+    return "#[error(" + json.dumps(value) + ")]"`);
+
+test("a validated generator attribute is distinct from a general JSON encoder", () => {
+  const path = "compiler.py";
+  assert.deepEqual(inspect(path, generatorQuotes), []);
+  assert.deepEqual(inspect(path, generatorQuotes.replace('return "#[error("', 'hint = "λ"; return "#[error("')
+    .replace("json.dumps(value)", 'json.dumps(identifier(value, "[a-z]+"))')), []);
+  for (const source of [
+    generatorQuotes.replace("dumps(value)", "dumps(request)"),
+    generatorQuotes.replace("dumps(value)", "dumps({'x': value})"),
+    generatorQuotes.replace("dumps(value)", "dumps(value, indent=2)"),
+    generatorQuotes.replace("#[error(", "payload:"),
+    generatorQuotes.replace("re.fullmatch", "always"),
+    generatorQuotes.replace("raise ValueError()", "pass"),
+    generatorQuotes.replace("return value", "return {}"),
+    generatorQuotes + "payload = json.loads(data)\n",
+    generatorQuotes + "extra = json.dumps(request)\n",
+    generatorQuotes + "other = '[0, 1]'\n",
+    generatorQuotes.replace('import json', 'import json\njson = encoder'),
+  ]) assert.match(inspect(path, source).join(), /handwritten JSON/u, source);
+});
+
+test("a Buf command driver needs executable generation and a closed helper graph", () => {
+  const source = `import argparse
+import subprocess
+import tempfile
+
+def run(work, *args):
+    subprocess.run(args, cwd=work, check=True)
+
+def build():
+    parser = argparse.ArgumentParser()
+    parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        run(tmp, "buf", "generate", "--template", "buf.gen.yaml")
+
+if __name__ == "__main__":
+    build()
+`;
+  assert.deepEqual(inspect("tool.py", source), []);
+  for (const invalid of [
+    source.replace("buf", "echo"), source.replace("generate", "copy"),
+    source.replace("subprocess.run", "other.run"), source.replace("args, cwd", "source, cwd"),
+    source + "def serve(): return True", source + "handler = run",
+  ]) assert.ok(inspect("tool.py", invalid).length);
+  assert.match(inspect("tool.py", source + 'payload = json.dumps({})').join(), /handwritten JSON/u);
+  assert.ok(inspect("tool.py", source, [["consumer.py", "from tool import build"]]).length);
+});
+
+test("test helpers must have a test caller and no independent public use", () => {
+  const source = `import unittest
+def normalize(x): return x.strip()
+class Values(unittest.TestCase):
+    def test_trim(self): self.assertEqual(normalize(" x "), "x")
+`;
+  for (const path of ["test_trim.py", "apps/pkg/tools/trim_test.py"]) {
+    assert.deepEqual(inspect(path, source), []);
+    for (const extra of [
+      "def unused(): pass", "handler = normalize", "__all__ = ['normalize']",
+      "def production(x): return normalize(x)", "class Transfer: pass",
+    ]) assert.ok(inspect(path, source + extra).length, extra);
+    assert.match(inspect(path, source.replace("x.strip()", "json.loads(x)")).join(), /handwritten JSON/u);
+    assert.match(inspect(path, source.replaceAll("normalize", "send")).join(), /parallel protobuf operation/u);
+  }
+});
+
+test("local command exceptions carry no public fields and CLI choices remain visible", () => {
+  const command = `class LocalError(ValueError):
+    """The fixed input cannot be processed."""
+if __name__ == "__main__":
+    raise LocalError()
+`;
+  assert.deepEqual(inspect("tool.py", command), []);
+  for (const source of [
+    command.replace("ValueError", "Other"), command.replace("    \"\"\"", "    code = 1\n    \"\"\""),
+    command.replaceAll("LocalError", "Transfer"), command + "class Choices(Enum): ONE = 1\n",
+    command + '__all__ = ["LocalError"]\n',
+  ]) assert.ok(inspect("tool.py", source).length);
+});
+
+test("a frozen parser value may be shared only by private functions within one unpublished package", () => {
+  const model = `from dataclasses import dataclass
+@dataclass(frozen=True)
+class Lexeme:
+    text: str
+    line: int
+`;
+  const parser = "from pkg.model import Lexeme\ndef _parse(x) -> Lexeme: return Lexeme(x, 1)";
+  const scan = (source = model, usage = parser, init = "", extra = []) => inspect("pkg/model.py", source, [
+    ["pkg/__init__.py", init], ["pkg/parser.py", usage], ...extra,
+  ]);
+  assert.deepEqual(scan(), []);
+  assert.ok(scan(model, parser.replace("_parse", "parse")).length);
+  assert.ok(scan(model, parser, "from .model import Lexeme").length);
+  assert.ok(scan(model, parser, "", [["api.py", "from pkg.model import Lexeme"]]).length);
+  assert.ok(scan(model, parser, "", [["setup.py", "setup()"]]).length);
+  assert.ok(scan(model.replace("text:", "owner_id:").replace("line:", "amount:")).length);
+  assert.ok(scan(model.replace("True", "False")).length);
+  assert.ok(scan(model.replace("Lexeme", "Transfer"), parser.replaceAll("Lexeme", "Transfer")).length);
+});
+
+test("static diagnostic prose, real interpolation and handwritten vendored modules stay distinct", () => {
+  const path = "scripts/release-readiness/core.mjs";
+  assert.deepEqual(inspect(path, 'fail(`${path} is not valid JSON`);'), []);
+  for (const source of [
+    "export const RELEASE_READINESS_VERSION = '0.9.18';",
+    'const value = JSON.parse(data);', 'const body = `${JSON.stringify(data)}`;',
+    'const body = `{"value":${data}}`;', 'const method = `${JSON}`;',
+  ]) assert.ok(inspect(path, source).length, source);
+  const fixture = "import assert from 'node:assert'; export function verify(x) { assert.ok(JSON.parse(x)); }";
+  assert.equal(inspect("apps/web/tests/fixture.mjs", fixture).length, 2);
+});

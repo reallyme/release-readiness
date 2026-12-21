@@ -2,7 +2,9 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 import { posix } from "node:path";
 import { extractTypeScriptPublishedApi } from "./typescript-api.mjs";
@@ -19,6 +21,23 @@ function record(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+// The last single-file policy cores are dependencies of legacy consumers.
+// Identify the whole published module independently of the checkout's pins.
+// This proves neither generated status nor eligibility for size exclusions.
+const LEGACY_POLICY_CORES = new Set([
+  "37109f53b6420bc5fc88319c165254bf85e88364485a6557a356e10c0c74aafc", // v0.9.18
+  "9627edac1df2a3df6441f109d87614091f52eced7d3cc4cfc63aac3226985852", // v0.9.19
+  "f369efba24cff39e47cc86b92f9a7698526df3e1f54295a166a78ee8fd77be44", // v0.9.20
+  "d0c70bc15b087d1aec2e5db08602aee09ce27f98118dfe68ce75643b0467312b", // v0.9.21
+  "9de8a796079316e5ec76f1cccb3e35100441741c845cf75419f0d1760e7fc08d", // v0.9.22
+]);
+
+/** @param {string} path @param {string} source */
+export function vendoredPolicyCore(path, source) {
+  return path === "scripts/release-readiness/core.mjs" &&
+    LEGACY_POLICY_CORES.has(createHash("sha256").update(source).digest("hex"));
+}
+
 // Tooling references can be relevant to a private binding audit without
 // turning the tool itself into an exemption from contract ownership.
 /** @param {string} path */
@@ -27,116 +46,61 @@ export function verificationTool(path) {
     !/(?:^|\/)(?:src|Sources|adapters?|wrappers?|facades?)\//iu.test(path);
 }
 
-// Parse without importing the candidate or running its decorators. Erase
-// only discovered test definitions. Module helpers, assignments and codecs
-// alongside them retain their original line numbers and production checks.
-const PYTHON_TEST = String.raw`
-import ast, sys
-source = sys.stdin.buffer.read().decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-tree = ast.parse(source)
-lines = source.split("\n")
-functions = (ast.FunctionDef, ast.AsyncFunctionDef)
-fixtures = {"setUp", "tearDown", "setUpClass", "tearDownClass", "asyncSetUp", "asyncTearDown"}
+/** @typedef {Readonly<{source:string, implementation:ReadonlySet<number>, quotes:ReadonlySet<number>}>} PythonScope */
 
-def discard(node):
-    for i in range(node.lineno - 1, node.end_lineno):
-        lines[i] = ""
+/** @param {unknown} values @param {number} limit @returns {values is number[]} */
+function positions(values, limit) {
+  return Array.isArray(values) && values.every(v => Number.isSafeInteger(v) && v >= 0 && v < limit);
+}
 
-def assertion(node):
-    if isinstance(node, ast.Assert):
-        return True
-    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-            and node.func.attr.startswith("assert") and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "self")
+/** @param {string} source @param {unknown} data @returns {PythonScope | undefined} */
+function pythonScope(source, data) {
+  if (!Array.isArray(data) || data.length !== 3) return;
+  const [excluded, implementation, quotes] = data;
+  const lines = source.split("\n");
+  if (!positions(excluded, lines.length + 1) || !positions(implementation, lines.length + 1) ||
+      !positions(quotes, source.length) || excluded.includes(0) || implementation.includes(0)) return;
+  for (const line of excluded) lines[line - 1] = "";
+  return { source: lines.join("\n"), implementation: new Set(implementation), quotes: new Set(quotes) };
+}
 
-# A callback used as a mock may return a value. Only returns from
-# the discovered case itself make it a possible runtime API.
-def returns_value(method):
-    pending = list(method.body)
-    while pending:
-        node = pending.pop()
-        if isinstance(node, (ast.ClassDef, *functions)):
-            continue
-        if isinstance(node, ast.Return) and node.value is not None:
-            return True
-        pending.extend(ast.iter_child_nodes(node))
-    return False
-
-def test_class(node):
-    if node.decorator_list or node.keywords or len(node.bases) != 1:
-        return False
-    base = node.bases[0]
-    if not (isinstance(base, ast.Attribute) and base.attr in ("TestCase", "IsolatedAsyncioTestCase")
-            and isinstance(base.value, ast.Name) and base.value.id == "unittest"):
-        return False
-    methods = [m for m in node.body if not (isinstance(m, ast.Expr)
-               and isinstance(m.value, ast.Constant) and isinstance(m.value.value, str))]
-    if not all(isinstance(m, functions) for m in methods):
-        return False
-    tests = [m for m in methods if m.name.startswith("test_")]
-    if not tests or not any(assertion(n) for n in ast.walk(node)):
-        return False
-    calls = {n.func.attr for m in tests for n in ast.walk(m)
-             if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-             and isinstance(n.func.value, ast.Name) and n.func.value.id == "self"}
-    for m in methods:
-        if m.name not in fixtures and m not in tests and m.name not in calls:
-            return False
-        if m.decorator_list:
-            if len(m.decorator_list) != 1 or not isinstance(m.decorator_list[0], ast.Name):
-                return False
-            if m.name in fixtures and m.decorator_list[0].id != "classmethod":
-                return False
-            if m.name not in fixtures and (m.name not in calls or m.decorator_list[0].id != "staticmethod"):
-                return False
-        defaults = [*m.args.defaults, *m.args.kw_defaults]
-        if any(d is not None and not isinstance(d, (ast.Constant, ast.Name)) for d in defaults):
-            return False
-        if m in tests and returns_value(m):
-            return False
-    return True
-
-bindings = [n for n in ast.walk(tree) if (isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
-            and n.id == "unittest") or (isinstance(n, (ast.ClassDef, *functions)) and n.name == "unittest")
-            or (isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store)
-                and isinstance(n.value, ast.Name) and n.value.id == "unittest")
-            or (isinstance(n, ast.alias) and (n.asname or n.name) in ("unittest", "*"))]
-unit = len(bindings) == 1 and isinstance(bindings[0], ast.alias)
-found = False
-for node in tree.body:
-    if isinstance(node, ast.Import) and unit and bindings[0] in node.names and bindings[0].name == "unittest":
-        found = True
-    if isinstance(node, functions) and node.name.startswith("test_") and not node.decorator_list:
-        if (not node.args.defaults and not any(node.args.kw_defaults)
-                and any(isinstance(n, ast.Assert) for n in node.body)
-                and not returns_value(node)):
-            discard(node)
-    elif found and isinstance(node, ast.ClassDef) and test_class(node):
-        discard(node)
-
-remaining = ast.parse("\n".join(lines))
-if len(remaining.body) < len(tree.body) and not any(isinstance(n, ast.Name) and n.id == "json" for n in ast.walk(remaining)):
-    for node in remaining.body:
-        if isinstance(node, ast.Import) and len(node.names) == 1 and node.names[0].name == "json" and not node.names[0].asname:
-            if lines[node.lineno-1].strip() == "import json":
-                discard(node)
-sys.stdout.buffer.write("\n".join(lines).encode("utf-8"))
-`;
-
-/** @param {string} path @param {string} source */
-export function pythonRuntimeSource(path, source) {
-  if (!/(?:^|\/)(?:test_[^/]+|[^/]+_test)\.py$/u.test(path) ||
-      /(?:^|\/)(?:adapters?|wrappers?|facades?)\//iu.test(path) ||
-      Buffer.byteLength(source) > MAX_SOURCE_BYTES || /[\0\uFFFD]/u.test(source)) return source;
-  const result = spawnSync("python3", ["-I", "-S", "-c", PYTHON_TEST], {
-    input: source, encoding: "utf8", timeout: 5_000, maxBuffer: MAX_SOURCE_BYTES,
+// Analyze the tracked Python graph in one isolated process. No imported user
+// modules, and no concessions if the evidence is incomplete or malformed.
+/** @param {Sources} sources @param {ReadonlySet<string>} shapes @returns {ReadonlyMap<string, PythonScope>} */
+export function pythonScopes({ trackedFiles, readText }, shapes) {
+  /** @type {Array<[string,string]>} */
+  const files = [];
+  let bytes = 0;
+  let closed = true;
+  for (const path of trackedFiles) {
+    if (/(?:^|\/)(?:pyproject\.toml|setup\.py|setup\.cfg|[^/]+\.pyi)$/iu.test(path)) closed = false;
+    if (!/\.py$/iu.test(path)) continue;
+    const text = readText(path);
+    const size = Buffer.byteLength(text);
+    bytes += size;
+    if (size > MAX_SOURCE_BYTES || bytes > 4 * MAX_SOURCE_BYTES || /[\0\uFFFD]/u.test(text)) return new Map();
+    files.push([path, text.replace(/\r\n?/gu, "\n")]);
+  }
+  if (!files.length) return new Map();
+  const worker = fileURLToPath(new URL("./protobuf-python.py", import.meta.url));
+  const result = spawnSync("python3", ["-I", "-S", "-B", worker], {
+    input: JSON.stringify([files, closed, [...shapes]]), encoding: "utf8", timeout: 10_000, maxBuffer: MAX_SOURCE_BYTES,
   });
-  if (result.status !== 0 || result.error || !result.stdout) return source;
-  // A failed or truncated tool must never turn an input into empty evidence.
-  const original = source.split(/\r\n?|\n/u);
-  const checked = result.stdout.split("\n");
-  if (checked.length !== original.length || !checked.every((line, i) => !line || line === original[i])) return source;
-  return result.stdout;
+  if (result.status !== 0 || result.error) return new Map();
+  try {
+    /** @type {unknown} */
+    const data = JSON.parse(result.stdout);
+    if (!Array.isArray(data) || data.length !== files.length) return new Map();
+    const scopes = new Map();
+    for (const [i, [path, source]] of files.entries()) {
+      const scope = pythonScope(source, data[i]);
+      if (!scope) return new Map();
+      scopes.set(path, scope);
+    }
+    return scopes;
+  } catch {
+    return new Map();
+  }
 }
 
 const JS_LANGUAGES = new Set(["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"]);

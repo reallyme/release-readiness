@@ -184,7 +184,8 @@ function tokenize(source, language, rejectAt) {
     }
     const text = source.slice(begin, i);
     const identifier = quote === "`" && (language === "kt" || language === "swift");
-    tokens.push({ value: identifier ? text : "<literal>", literal: text, line: start, quote });
+    const token = { value: identifier ? text : "<literal>", literal: text, line: start, quote };
+    tokens.push(language === "py" ? { ...token, offset: begin - opening } : token);
     advance(i + end.length);
     return true;
   }
@@ -212,7 +213,8 @@ function tokenize(source, language, rejectAt) {
     const pattern = language === "proto" && /\d/u.test(source.charAt(i)) ? PROTO_INTEGER : WORD;
     pattern.lastIndex = i;
     const value = pattern.exec(source)?.[0] ?? source.charAt(i);
-    tokens.push(language === "rs" && value === "pub" ? { value, line, offset: i } : { value, line });
+    const positioned = language === "py" || (language === "rs" && value === "pub");
+    tokens.push(positioned ? { value, line, offset: i } : { value, line });
     i += value.length;
     return true;
   }
@@ -363,14 +365,23 @@ const LANGUAGE_CODECS = new Map([
   ["cs", new Set(["Newtonsoft", "JsonPropertyName", "JsonProperty"])],
 ]);
 
+// A template's static prose can name JSON without referencing the codec.
+// Only simple, non-codec identifier substitutions prove this distinction.
+/** @param {string} literal */
+function plainSubstitutions(literal) {
+  const rest = literal.replace(/\$\{\s*([A-Za-z_$][\w$]*)\s*\}/gu, (match, name) =>
+    /^(?:JSON|Json|JSONEncoder|JSONDecoder|JSONSerialization|JSONObject)$/u.test(name) ? match : "");
+  return !rest.includes("${") && !rest.includes("\\(");
+}
+
 /** @param {string} literal @param {boolean} interpolation @param {string | undefined} after */
 function jsonLiteral(literal, interpolation, after) {
   const decoded = literal.replace(/\\(?:u00(?:22|7[bBdD])|x(?:22|7[bBdD])|")/gu,
     escape => escape.length === 2 ? '"' : String.fromCharCode(Number.parseInt(escape.slice(-2), 16)));
   return JSON_LITERAL.test(decoded) || /^\s*\[\s*(?:"|true\b|false\b|null\b|-?\d)/u.test(decoded) ||
     (after === "]" && ["JSON", "parse", "stringify"].includes(literal)) ||
-    (interpolation && /(?:\$\{|\\\()/u.test(literal) &&
-      /\b(?:JSON|Json|JSONEncoder|JSONDecoder|JSONSerialization|JSONObject)\b/u.test(literal));
+    (interpolation && /\b(?:JSON|Json|JSONEncoder|JSONDecoder|JSONSerialization|JSONObject)\b/u.test(literal) &&
+      !plainSubstitutions(literal));
 }
 
 /** @param {Token} token @param {string | undefined} before @param {string | undefined} after

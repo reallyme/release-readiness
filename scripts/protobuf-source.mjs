@@ -43,9 +43,10 @@ import {
 import { checkSource } from "./protobuf-declarations.mjs";
 import { rustTestTargets, swiftTestExecutables } from "./rust-targets.mjs";
 import { cargoManifestReader } from "./cargo-manifests.mjs";
-import { dedicatedTest, pythonRuntimeSource, verificationTool, packagePrivateExports, standaloneVerificationExamples } from "./protobuf-package-surface.mjs";
+import { dedicatedTest, vendoredPolicyCore, pythonScopes, verificationTool, packagePrivateExports, standaloneVerificationExamples } from "./protobuf-package-surface.mjs";
 
 const SOURCE = /\.(?:rs|[cm]?[jt]sx?|swift|kt|java|cs|go|py)$/iu;
+
 function indexContractSource(path, source, contract, fail, collector) {
   if (path === contract.codec?.output || (contract.codec?.outputDir && path.startsWith(contract.codec.outputDir))) {
     contract.codec.index(source, path);
@@ -67,7 +68,8 @@ function indexSources({ trackedFiles, readText, contract, generated, authored, f
     if (generated.has(path)) {
       if (source.includes("\uFFFD") || source.includes("\0")) reject(fail, path, 1, "invalid generated source", collector);
       indexContractSource(path, source, contract, fail, collector);
-    } else if (!contract.examplePrograms.has(path) && !contract.rustTests.has(path) &&
+    } else if (!vendoredPolicyCore(path, source) &&
+        !contract.examplePrograms.has(path) && !contract.rustTests.has(path) &&
         !dedicatedTest(path, source, contract.swiftTests.has(path))) {
       authored.add(path);
     }
@@ -280,6 +282,12 @@ export function assertProtobufSources({
     generated, contract);
 }
 
+function validSource(source, rejectAt) {
+  if (Buffer.byteLength(source) <= MAX_SOURCE_BYTES && !source.includes("\0") && !source.includes("\uFFFD")) return true;
+  rejectAt(1, "invalid or oversized source");
+  return false;
+}
+
 // Analyze the bound declarations separately from the proof of origin. The
 // public source gate above always obtains its inventory from a fresh receipt.
 export function analyzeProtobufBindings({ trackedFiles, readText, readPackageModule, fail, collector },
@@ -341,21 +349,21 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
   });
   contract.scriptHelpers = privateScriptHelpers({ trackedFiles, generated, readText, isVerificationSource });
   contract.visibility = rustVisibility({ trackedFiles, readText, cargo }, authored);
-  for (const path of [...schemas, ...authored]) {
-    const source = path.endsWith(".py") ? pythonRuntimeSource(path, readText(path)) : readText(path);
+  for (const path of schemas) {
+    const source = readText(path);
     const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);
-    if (Buffer.byteLength(source) > MAX_SOURCE_BYTES || source.includes("\0") || source.includes("\uFFFD")) {
-      rejectAt(1, "invalid or oversized source");
-      continue;
+    if (!validSource(source, rejectAt)) continue;
+    const schemaTokens = tokenize(source, "proto", rejectAt);
+    addSchema(schemaTokens, contract);
+    if (path === "crates/proto/proto/reallyme/jose/v1/jose.proto") {
+      contract.joseSdkCodes = positiveEnumDiscriminators(schemaTokens, "JoseSdkErrorCode");
     }
-    if (path.endsWith(".proto")) {
-      const schemaTokens = tokenize(source, "proto", rejectAt);
-      addSchema(schemaTokens, contract);
-      if (path === "crates/proto/proto/reallyme/jose/v1/jose.proto") {
-        contract.joseSdkCodes = positiveEnumDiscriminators(schemaTokens, "JoseSdkErrorCode");
-      }
-      continue;
-    }
+  }
+  contract.python = pythonScopes({ trackedFiles, readText }, contract.shapes);
+  for (const path of authored) {
+    const source = contract.python.get(path)?.source ?? readText(path);
+    const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);
+    if (!validSource(source, rejectAt)) continue;
     const language = posix.extname(path).slice(1).toLowerCase();
     const tokens = tokenize(source, language, rejectAt);
     if (path === writerPath) {

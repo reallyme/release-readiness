@@ -50,6 +50,7 @@ import {
  *   references: ReturnType<typeof import("./protobuf-bindings.mjs").generatedBindings>,
  *   helpers: ReadonlyMap<string, unknown>, cryptoHelpers?: ReadonlyMap<string, unknown>,
  *   primitiveSites: FileIndices, scriptHelpers?: ReadonlySet<string>, visibility: {internal: FileIndices, unknown: ReadonlySet<string>},
+ *   python: ReturnType<typeof import("./protobuf-package-surface.mjs").pythonScopes>,
  *   writerExport?: number, launcher: boolean, joseFixture: boolean
  * }>} Contract
  * @typedef {Readonly<{path: string, tokens: Tokens, language: string, contract: Contract,
@@ -133,6 +134,7 @@ function inspectSerialization({ path, contract, language, tokens, rejectAt }, ev
   const { rust, unreboundTomllib } = evidence;
   if (authorized || rust?.primitives?.has(i) || rust?.literals?.has(i)) return;
   if (evidence.diagnostics?.has(i)) return;
+  if (language === "py" && token.offset !== undefined && contract.python.get(path)?.quotes.has(token.offset)) return;
   if (value === "serde_json" && rust?.fuzz?.(i)) return;
   if (contract.joseFixture && fixtureJson(path, tokens, i)) return;
   checkJson(token, before, after, language, rejectAt, { tokens, index: i, unreboundTomllib });
@@ -304,6 +306,14 @@ function goApi(tokens, { i, value, after }) {
   return false;
 }
 
+/** @param {Source} source @param {Site} site */
+function pythonApi({ path, contract }, { value, after, token }) {
+  if ((value !== "def" && value !== "class") || !after || after.startsWith("_")) return false;
+  // Message ownership is checked on types. A compiler helper that consumes
+  // a message can share its name without defining a second message.
+  return !contract.python.get(path)?.implementation.has(token.line);
+}
+
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
 function publicApi(source, evidence, state, site) {
   if (evidence.javascript) return javascriptApi(source, evidence, state, site);
@@ -317,7 +327,7 @@ function publicApi(source, evidence, state, site) {
         (["public", "_cdecl", "_silgen_name"].includes(value) ||
           (["package", "open"].includes(value) && before !== "." && /^[a-zA-Z_]/u.test(after ?? "")));
     case "go": return !state.scopes.length && goApi(source.tokens, site);
-    case "py": return (value === "def" || value === "class") && after && !after.startsWith("_") && !state.scopes.length;
+    case "py": return !state.scopes.length && pythonApi(source, site);
     default: return false;
   }
 }
@@ -325,7 +335,7 @@ function publicApi(source, evidence, state, site) {
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
 function inspectOperation({ tokens, rejectAt, language, contract }, evidence, state, site) {
   const { value, i, after, authorized, token } = site;
-  if (!FUNCTION_KEYWORDS.has(value) || !after || authorized) return;
+  if (!(FUNCTION_KEYWORDS.has(value) || (language === "py" && value === "def")) || !after || authorized) return;
   if (!evidence.rust?.primitives?.has(i) &&
       /^(?:to|from|parse|decode|encode|serialize|deserialize|build)_?json$/iu.test(after)) {
     rejectAt(token.line, "handwritten JSON codec");

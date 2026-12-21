@@ -129,6 +129,7 @@ if (
     "scripts/jose-views.mjs",
     "scripts/protobuf-declarations.mjs",
     "scripts/protobuf-package-surface.mjs",
+    "scripts/protobuf-python.py",
     "scripts/protobuf-framework.mjs",
     "scripts/protobuf-lex.mjs",
     "scripts/protobuf-projections.mjs",
