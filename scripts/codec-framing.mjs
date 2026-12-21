@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { headerLines } from "./protobuf-lex.mjs";
 import { buffaRuntimeMatches } from "./protobuf-buffa.mjs";
 
 const decodePath = "crates/codec/src/json/decode.rs";
@@ -75,6 +76,17 @@ function jsonPlugin(source) {
   return { plugin, configuredCustom };
 }
 
+// A source comment never establishes provenance. A contradictory claim
+// cannot explain a guarded codec while the clean build is still missing.
+function contradictsSchema(source, files) {
+  for (const line of headerLines(source)) {
+    if (line.trim() && !line.trimStart().startsWith("//")) break;
+    const schema = /^\/\/\s*source:\s*(\S+\.proto)$/u.exec(line.trim())?.[1];
+    if (schema && ![...files].some(file => file === schema || file.endsWith("/" + schema))) return true;
+  }
+  return false;
+}
+
 export function codecEvidence(files, readText, verifiedVersion, pending = []) {
   if (!files.has("buf.gen.yaml") || !files.has("Cargo.toml")) return undefined;
   const runtime = dependency(readText("Cargo.toml"), "[workspace.dependencies]");
@@ -101,7 +113,9 @@ export function codecEvidence(files, readText, verifiedVersion, pending = []) {
   let pendingPolicy = false;
   for (const path of pending) {
     if (!path.startsWith(outputDir) || !path.endsWith(".rs")) continue;
-    collect(candidate, readText(path), path);
+    const source = readText(path);
+    if (contradictsSchema(source, files)) continue;
+    collect(candidate, source, path);
     pendingPolicy = true;
   }
   const verified = {

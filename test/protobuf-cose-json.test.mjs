@@ -5,6 +5,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { verifyCapabilityOwnership } from "../scripts/capability-ownership.mjs";
+import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
+import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
 import { checkBindings } from "./source-fixtures.mjs";
 
 const generated = "crates/proto/src/generated/buffa/reallyme.cose.v1.cose.rs";
@@ -101,7 +103,15 @@ test("SecretBox accessors require private storage, wiping, exact methods and a c
           crate::secret_json_${kind.toLowerCase()}::deserialize(deserializer)
         }
       }`;
-    check(path, source);
+    const files = check(path, source);
+    const collector = createDiagnosticCollector();
+    const errors = [];
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: file => files.get(file), collector,
+      fail: message => errors.push(message) });
+    assert.equal(collector.all().length, errors.length);
+    const guarded = collector.all().filter(d => d.rule === "CONTRACT-003" && d.file === path);
+    assert.ok(guarded.length >= 2 && guarded.every(d => d.rootCause === "unverified-guarded-codec" &&
+      d.classification === "insufficient-verification-evidence" && d.severity === "error"));
     for (const change of [source.replace("self.0.zeroize();", ""), source.replace("(SecretBox", "(pub SecretBox"),
       source.replace("Zeroizing::new", "leak"), source.replace("impl ZeroizeOnDrop", "#[cfg(test)] impl ZeroizeOnDrop"),
       source + " pub fn leak() {}"]) {

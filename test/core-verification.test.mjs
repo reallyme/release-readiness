@@ -77,9 +77,9 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
       fail: (msg) => { throw new Error(msg); },
     });
   };
-  const verifyPending = (source) => {
+  const verifyPending = (source, output = generated) => {
     const path = "crates/codec/src/json/decode.rs";
-    const files = new Map([...baseFiles, [path, source]]);
+    const files = new Map([...baseFiles, [codecOutput, output], [path, source]]);
     const collector = createDiagnosticCollector();
     const errors = [];
     assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: p => files.get(p), collector,
@@ -88,6 +88,8 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
     assert.ok(collector.all().some(d => d.rule === "PROVENANCE-005"));
     return collector.all().filter(d => d.file === path && d.rule === "CONTRACT-003");
   };
+  assert.ok(verifyPending(streamingDecode, generated.replace(codecSchema, "missing.proto"))
+    .some(d => d.classification === "policy-violation"));
   const pending = verifyPending(streamingDecode);
   assert.ok(pending.length > 0 && pending.every(d => d.severity === "error" &&
     d.classification === "insufficient-verification-evidence" && d.rootCause === "unverified-guarded-codec"));

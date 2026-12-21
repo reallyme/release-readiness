@@ -150,6 +150,11 @@ function declarationEvidence(source) {
 
 /** @typedef {ReturnType<typeof declarationEvidence>} Evidence */
 
+/** @param {Evidence} evidence @param {number} index */
+function pendingGuard({ rust }, index) {
+  if (rust?.primitives.pending?.has(index)) return { guardedCodec: rust.primitives.directory };
+}
+
 /** @param {Source} source @param {Evidence} evidence @param {Site} site */
 function inspectSerialization({ path, contract, language, tokens, rejectAt }, evidence, site) {
   const { i, token, value, before, after, authorized } = site;
@@ -160,9 +165,9 @@ function inspectSerialization({ path, contract, language, tokens, rejectAt }, ev
   if (language === "py" && token.offset !== undefined && contract.python.get(path)?.quotes.has(token.offset)) return;
   if (value === "serde_json" && rust?.fuzz?.(i)) return;
   if (contract.joseFixture && fixtureJson(path, tokens, i)) return;
-  const dependency = rust?.primitives.pending?.has(i) ? rust.primitives.directory : undefined;
+  const dependency = pendingGuard(evidence, i);
   /** @type {Reject} */
-  const report = dependency ? (line, reason) => rejectAt(line, reason, { guardedCodec: dependency }) : rejectAt;
+  const report = dependency ? (line, reason) => rejectAt(line, reason, dependency) : rejectAt;
   checkJson(token, before, after, language, report, { tokens, index: i, unreboundTomllib, rustImport: site.rustImport });
 }
 
@@ -402,7 +407,7 @@ function inspectOperation(source, evidence, state, site) {
   if (!(FUNCTION_KEYWORDS.has(value) || (language === "py" && value === "def")) || !after || authorized) return;
   if (!evidence.rust?.primitives.verified?.has(i) &&
       /^(?:to|from|parse|decode|encode|serialize|deserialize|build)_?json$/iu.test(after)) {
-    rejectAt(token.line, "handwritten JSON codec");
+    rejectAt(token.line, "handwritten JSON codec", pendingGuard(evidence, i));
   }
   if (!evidence.rust?.bindings.has(i) && contract.operations.has(nameKey(after)) &&
       !state.override && !state.scopes.length && !state.restricted &&
