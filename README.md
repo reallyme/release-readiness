@@ -9,10 +9,10 @@
 
 </div>
 
-This package contains a dependency-free Node.js core used by ReallyMe release
-scripts. Consumer repositories keep only their repository-specific checker and
-execute the immutable core supplied by a pinned package runner. This prevents
-policy fixes from remaining trapped in stale local copies.
+ReallyMe repositories run shared release checks on Node.js 26 or newer.
+Each repository keeps its own checker and loads the shared core from a reviewed
+commit. Use the [checkout instructions](#running-the-checker-in-a-consumer)
+for checks that need the TypeScript compiler or protobuf runtime.
 
 ## What It Checks
 
@@ -23,8 +23,10 @@ policy fixes from remaining trapped in stale local copies.
 - Workflow permissions matched structurally at the workflow and job scopes, and
   release-critical named steps matched as complete commands rather than loose
   substrings. Repeated step names can be scoped by job.
-- Latest stable registry requirements for ReallyMe Crypto, Codec, JOSE, and
-  COSE dependencies when they appear in Cargo metadata.
+- Compatible dependency ranges and locked versions for ReallyMe packages.
+  Latest stable registry requirements for Crypto, Codec, JOSE and COSE use
+  recorded `latestStableVersions` in reproducible `ci` and `release` stages.
+  Run live registry checks separately.
 - Cargo workspace metadata, package surfaces, dependency sources, and publish
   policy.
 - Rust source structure: hard limits for module and implementation size,
@@ -63,6 +65,9 @@ policy fixes from remaining trapped in stale local copies.
 - Generated protobuf hardening checks for native Buffa guarded owners,
   redacted Debug, zeroization, strict ProtoJSON, borrowed-only views, and explicit
   sensitivity classification for every `bytes` and `string` schema field.
+
+Consumer checkers can also configure these policies and reports.
+
 - Compiler-aware semantic contract verification (`assertSemanticContractPolicy`)
   across compiled protobuf descriptor sets, Rust `rustdoc` JSON, TypeScript
   published package exports, Swift symbol graphs, and Kotlin `.api` inventories.
@@ -72,8 +77,8 @@ policy fixes from remaining trapped in stale local copies.
 - General declarative architectural capability contracts (`assertArchitectureCapabilitiesPolicy`),
   layer dependency direction and cycle checks (`assertArchitectureGraphPolicy`),
   and capability ownership enforcement across direct and transitive graphs (`assertCapabilityOwnershipPolicy`).
-- Production panic-safety verification (`assertPanicSafetyPolicy`), bounded resource
-  and sensitive-memory guarantees (`assertResourceGuaranteesPolicy`), risk-based
+- Checks for production panic paths (`assertPanicSafetyPolicy`), resource limits
+  and sensitive-memory handling (`assertResourceGuaranteesPolicy`), risk-based
   verification evidence profiles (`assertVerificationEvidencePolicy`), published
   package surface verification (`assertPublishedPackagePolicy`), reproducible
   dependency stage separation (`assertDependencyResolutionPolicy`), structured
@@ -81,30 +86,27 @@ policy fixes from remaining trapped in stale local copies.
   regression reporting (`--ecosystem-diff`).
 - Command matrices for repository-specific release suites.
 
-The package and Git release share one semantic version. Consumer checkers load
-the core supplied by the pinned runner rather than carrying a local copy. The
-current marker is:
+The shared core declares `RELEASE_READINESS_VERSION = "0.10.0"`. Check the
+runner version in the consumer's release checker using its shared context.
 
 ```js
-assertContains(
-  "core.mjs",
-  'RELEASE_READINESS_VERSION = "0.10.0"',
-);
+context.assertReallyMeReleasePackagePolicy({ version: "0.10.0" });
 ```
 
-Numeric core-contract identifiers are no longer supported. Consumer policy,
-the package version, and release tag must use the same semantic release
-version.
+The [checker template](templates/check_release_readiness.mjs) sets the same
+version through `releasePackage.version`. Update the consumer policy and
+commit pin together when adopting a new release.
 
 ## Usage
 
-Run this repository's checks with:
+Run the following commands in a clean checkout of this repository with Node 26.
 
 ```sh
+npm ci --ignore-scripts --no-audit --no-fund
 npm run check
 ```
 
-The GitHub Actions workflow runs the same command on Node 26.
+CI runs the same commands after checking repository privacy.
 
 ## Documentation policy
 
@@ -211,12 +213,14 @@ check. No new build job or remote approval service is needed.
 
 ## Keeping Pins Current
 
-This repository has no npm runtime or development dependencies. Its workflows
-pin `actions/checkout`, `actions/setup-node`, and the CLA action to immutable
-commits.
-The release checker verifies each named action's repository and its full
-commit SHA; a reviewed update to that SHA only changes the workflow. A
-public repository must keep its generated Dependabot configuration current.
+The checker loads `typescript` for compiler-backed source analysis and
+`@bufbuild/protobuf` for descriptor sets. Both are pinned development
+dependencies. Type checking the checker itself also requires `@types/node`.
+Update the compiler and protobuf version checks alongside the manifest and
+lockfile. Workflows pin `actions/checkout`, `actions/setup-node` and the CLA
+action to immutable commits. The release checker verifies each named action's
+repository and full commit SHA. Public repositories must keep the generated
+Dependabot configuration current.
 It proposes updates for Cargo, GitHub Actions, npm, Swift, Gradle and Maven
 projects through the existing CI. See the [maintenance commands](docs/dependency-maintenance.md).
 
@@ -242,7 +246,7 @@ Other exact requirements are intentional toolchain and release contracts:
 | ReallyMe Buffa runtime and generators | Exact workflow `BUFFA_VERSION`. Cargo accepts a matching exact requirement or a caret requirement locked to that version. | Update the workflow, Cargo requirement, lockfile where used, and generated output together |
 | cargo-fuzz template | Exact workflow `CARGO_FUZZ_VERSION` | Update the workflow value; both install lanes use that variable |
 | Node runtime | 26 in this repository and template; consumer minimum and package engine `>=26` | Review a runtime-major migration in this repository's workflow, checker, template, and package engine |
-| Release-readiness package | 0.10.0 | Publish a new package revision and update consumer pins |
+| Release-readiness package | 0.10.0 | Tag the reviewed commit and update consumer pins |
 
 Dependabot does not update version literals embedded in checker source. The
 shared core validates Buf, the ReallyMe Buffa toolchain, and template cargo-fuzz
@@ -253,19 +257,16 @@ Declarative `usesSteps` policies can use `{ name, action: "owner/repository" }`
 for the same rule; use `{ name, uses: "owner/repository@sha" }` only when a
 specific reviewed revision is itself the contract.
 
-Consumer repositories keep only their repository-specific checker. It loads
-the immutable core path supplied by the runner:
+## Running the checker in a consumer
 
-```js
-const coreUrl = process.env.RELEASE_READINESS_CORE_URL;
-const { createReleaseReadinessContext } = await import(coreUrl);
-```
+The runner supplies the core URL to the consumer's
+`scripts/check_release_readiness.mjs`. The [template](templates/check_release_readiness.mjs)
+checks that `RELEASE_READINESS_CORE_URL` is set before importing the core and
+creating the policy context.
 
-Remote CI must pin this repository by a reviewed full commit SHA. Never use a
-mutable branch or tag in a credential-bearing workflow. Two invocation modes
-are supported for loading the package.
-
-An explicit checkout keeps the reviewed package visible in the job workspace:
+Pin this repository to a reviewed full commit SHA. After checking out the
+consumer and setting up Node 26, install the locked analysis tools in the
+checker directory. Run the checker from the consumer root.
 
 ```yaml
 - name: Checkout release-readiness runner
@@ -276,12 +277,18 @@ An explicit checkout keeps the reviewed package visible in the job workspace:
     path: .release-readiness
     persist-credentials: false
 
+- name: Install pinned analysis tools
+  working-directory: .release-readiness
+  run: npm ci --include=dev --ignore-scripts --no-audit --no-fund
+
 - name: Run release-readiness gates
   run: node .release-readiness/scripts/run-consumer-check.mjs
 ```
 
-Alternatively, npm can execute the package directly from the same reviewed
-commit:
+For checks that need no compiler tools, npm can execute the runner directly
+from the same commit. The standalone package omits development dependencies.
+Use the checkout above for self-compliance, descriptor validation and
+TypeScript export analysis, including private-helper classification.
 
 ```sh
 npm exec --yes --package=github:reallyme/release-readiness#FULL_COMMIT_SHA -- \
@@ -499,6 +506,6 @@ Third-party components retain their own licenses and notices.
 
 ## Copyright And Trademarks
 
-Copyright © 2026 by ReallyMe Technologies Limited.
+Copyright © 2026 ReallyMe Technologies Limited.
 
 ReallyMe<sup>®</sup> is a registered trademark of ReallyMe Technologies Limited.
