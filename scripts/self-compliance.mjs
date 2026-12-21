@@ -8,7 +8,7 @@ import { scrubJavaScriptCommentsAndStrings } from "./core-scrub.mjs";
 import { createDiagnosticCollector } from "./diagnostics.mjs";
 import { inspectJavaScript } from "./typescript-api.mjs";
 import { validateComplexityOptions } from "./source-complexity.mjs";
-import { MAX_PRODUCTION_SOURCE_LINES, MAX_SEPARATE_TEST_SOURCE_LINES } from "./core-source-limits.mjs";
+import { lineCount, MAX_PRODUCTION_SOURCE_LINES, MAX_SEPARATE_TEST_SOURCE_LINES } from "./core-source-limits.mjs";
 
 export { createDiagnosticCollector };
 
@@ -30,13 +30,6 @@ const FOUNDATION_MODULES = new Set([
  * @typedef {NonNullable<ReturnType<typeof validateComplexityOptions>>} Limits
  * @typedef {ReturnType<typeof inspectJavaScript>} Inspection
  */
-
-/** @param {string} text */
-function countLines(text) {
-  if (text.length === 0) return 0;
-  const lines = text.split("\n").length;
-  return text.endsWith("\n") ? lines - 1 : lines;
-}
 
 // A legacy function may retain its current measured complexity. The record
 // expires as soon as it changes, including when the function shrinks. File
@@ -153,15 +146,15 @@ export function verifySelfCompliance({
   }
 
   const mjsFiles = [...trackedFiles]
-    .filter((path) => /\.(?:[cm]?js|[cm]?ts|py)$/u.test(path))
+    .filter((path) => /\.(?:[cm]?[jt]sx?|py|rs|kt|java|swift|cs|go)$/iu.test(path))
     .sort();
   /** @type {Map<string, Set<string>>} */
   const adjacency = new Map();
 
   for (const filePath of mjsFiles) {
-    const isTest = filePath.startsWith("test/");
+    const isTest = /^test\/[^/]+\.test\.mjs$/u.test(filePath);
     const text = readText(filePath);
-    const lines = countLines(text);
+    const lines = lineCount(text);
     const hardLimit = isTest ? SELF_TEST_HARD_LINES : SELF_PRODUCTION_HARD_LINES;
     if (lines > hardLimit) {
       add("SOURCE-001", {
@@ -170,7 +163,7 @@ export function verifySelfCompliance({
       });
     }
 
-    if (!isTest && !filePath.endsWith(".py")) {
+    if (!filePath.startsWith("test/") && /\.[cm]?[jt]sx?$/iu.test(filePath)) {
       const inventory = inspectJavaScript(filePath, text);
       checkImplementation(filePath, text, inventory, add);
       const deps = checkStructure(filePath, inventory, baseline, limits, add);

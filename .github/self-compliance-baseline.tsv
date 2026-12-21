@@ -22,7 +22,6 @@ scripts/core-schema.mjs	assertProtoContract	24	3
 scripts/core-schema.mjs	assertReallyMeOperationBoundaryContract	35	3
 scripts/core-sdk-source.mjs	assertTypeScriptSourcePolicy	45	3
 scripts/core-sdk-source.mjs	assertSwiftSourcePolicy	60	3
-scripts/core-source-state.mjs	createSourcePolicyState	35	3
 scripts/core-workflow-evidence.mjs	assertFormalVerificationWorkflow	64	3
 scripts/core-workflow-evidence.mjs	assertWorkflowPrivacyWiring	23	8
 scripts/core-workflow-jobs.mjs	extractWorkflowStepsFromLines	33	6

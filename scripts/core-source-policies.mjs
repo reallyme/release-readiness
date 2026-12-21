@@ -8,6 +8,7 @@ import { createKotlinSource } from "./core-kotlin-source.mjs";
 import { createSdkSource } from "./core-sdk-source.mjs";
 
 export function createSourcePolicies({
+  generatedPaths,
   root,
   fail,
   reportPolicy,
@@ -30,6 +31,7 @@ export function createSourcePolicies({
 }) {
 
   const { assertRustSourcePolicy } = createRustSource({
+    generatedPaths,
     fail,
     resolveRepositoryPath,
     root,
@@ -46,6 +48,7 @@ export function createSourcePolicies({
     createSourcePolicyState,
     assertLanguageVerificationPolicy,
   } = createSourceState({
+    generatedPaths,
     fail,
     run,
     resolveRepositoryPath,

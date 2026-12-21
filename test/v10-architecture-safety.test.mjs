@@ -453,6 +453,20 @@ test("self-compliance enforces 500/800 limits, rejects circular imports, and pro
   assert.ok(rules.has("ARCH-002"));
 });
 
+test("self-compliance counts every supported source language and mixed line endings", () => {
+  const files = new Map([
+    ["scripts/storage.rs", "a\r".repeat(501)],
+    ["scripts/view.tsx", "//\r\n".repeat(501)],
+    ["tools/verify.py", "#\n".repeat(501)],
+    ["test/helper.mjs", "//\n".repeat(501)],
+    ["test/large.test.mjs", "//\n".repeat(801)],
+    ["test/within.test.mjs", "//\n".repeat(800)],
+  ]);
+  const result = verifySelfCompliance({ trackedFiles: new Set(files.keys()), readText: p => files.get(p) });
+  assert.deepEqual(new Set(result.diagnostics.filter(d => d.rule === "SOURCE-001").map(d => d.file)),
+    new Set([...files.keys()].slice(0, 5)));
+});
+
 test("core context enforces v0.10.0 version, offline CI/release stage separation, and verb-based naming", (t) => {
   assert.equal(RELEASE_READINESS_VERSION, "0.10.0");
   const root = mkdtempSync(join(tmpdir(), "reallyme-v10-core-"));

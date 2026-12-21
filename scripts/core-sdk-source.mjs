@@ -120,7 +120,7 @@ export function createSdkSource({
       const directiveSource = scrubJavaScriptCommentsAndStrings(text, {
         preserveComments: true,
       });
-      const { isFacade, isTest } = state.assertFileLimits(path, text);
+      const { isFacade, isTest } = state.assertFileLimits(path, text, inlineTest.test(source));
       state.assertStyleAndComplexity(path, source, { isFacade, isTest });
       const hasForbiddenSuppression =
         /\/\/[^\n]*(?:@ts-ignore\b|eslint-(?:disable|disable-line|disable-next-line)\b)/u.test(directiveSource) ||
@@ -295,7 +295,7 @@ export function createSdkSource({
       const directiveSource = scrubSlashCommentsAndStrings(text, {
         preserveComments: true,
       });
-      const { isFacade, isTest } = state.assertFileLimits(path, text);
+      const { isFacade, isTest } = state.assertFileLimits(path, text, inlineTest.test(source));
       state.assertStyleAndComplexity(path, source, { isFacade, isTest });
       const hasSwiftLintSuppression =
         /\/\/[^\n]*swiftlint[ \t]*:[ \t]*disable\b/u.test(directiveSource) ||

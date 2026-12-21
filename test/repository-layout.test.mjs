@@ -4,9 +4,7 @@
 
 import test from "node:test";
 import {
-  createPlatformWorkspaceShapeFixture,
   createContext,
-  platformWorkspaceShapePolicy,
   runFixtureScript,
   createProtocolShapeFixture,
   protocolShapePolicy,
@@ -17,6 +15,74 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
+
+const createPlatformWorkspaceShapeFixture = () => {
+  const root = createFixture();
+  for (const directory of [
+    "apps/example/contract/proto",
+    "conformance",
+    "crates/platform",
+    "docs",
+    "kits/app",
+    "scripts/release-readiness",
+    "servers/example",
+    "workers/example",
+  ]) {
+    mkdirSync(join(root, directory), { recursive: true });
+  }
+  copyFixtureCore(root);
+  writeFileSync(join(root, "Cargo.toml"), "[workspace]\nmembers = []\n");
+  writeFileSync(join(root, "apps", "example", "README.md"), "example app\n");
+  writeFileSync(
+    join(root, "apps", "example", "Cargo.toml"),
+    '[package]\nname = "example-app"\n',
+  );
+  writeFileSync(
+    join(root, "apps", "example", "contract", "proto", "example.proto"),
+    "syntax = \"proto3\";\n",
+  );
+  writeFileSync(join(root, "conformance", "README.md"), "conformance\n");
+  writeFileSync(
+    join(root, "crates", "platform", "Cargo.toml"),
+    "[package]\nname = \"platform\"\n",
+  );
+  writeFileSync(join(root, "docs", "architecture.md"), "architecture\n");
+  writeFileSync(join(root, "kits", "app", "README.md"), "app kit\n");
+  writeFileSync(join(root, "scripts", "check_release_readiness.mjs"), "export {};\n");
+  writeFileSync(join(root, "servers", "example", "README.md"), "example server\n");
+  writeFileSync(join(root, "workers", "example", "README.md"), "example worker\n");
+  const gitInit = spawnSync("git", ["init", "--quiet"], { cwd: root, encoding: "utf8" });
+  assert.equal(gitInit.status, 0, gitInit.stderr);
+  const gitAdd = spawnSync("git", ["add", "."], { cwd: root, encoding: "utf8" });
+  assert.equal(gitAdd.status, 0, gitAdd.stderr);
+  return root;
+};
+
+const platformWorkspaceShapePolicy = {
+  archetype: "platform-workspace",
+  requiredLanes: [
+    "crates",
+    "kits",
+    "apps",
+    "servers",
+    "workers",
+    "conformance",
+    "docs",
+    "scripts",
+    ".github",
+  ],
+  optionalLanes: [],
+  exceptions: [],
+  crates: [{ path: "crates/platform", role: "facade" }],
+  subLanes: {
+    apps: ["example"],
+    kits: ["app"],
+    servers: ["example"],
+    workers: ["example"],
+  },
+  forbiddenPaths: [],
+  requireReleaseReadiness: true,
+};
 
 test("repository shape policy accepts a declared platform-workspace layout", () => {
   const root = createPlatformWorkspaceShapeFixture();

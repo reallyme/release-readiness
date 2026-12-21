@@ -180,14 +180,14 @@ test("Rust source policy rejects uncovered source and untyped generated exclusio
 });`,
   );
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /must identify a gen or generated path/u);
+  assert.match(result.stderr, /PROVENANCE-005.*outside\/create.rs/u);
 });
 
 test("Rust source policy allows 800 lines only in separate test files", () => {
   const root = createTrackedFixture();
   const sourcePath = "crates/example/tests/integration.rs";
   mkdirSync(join(root, sourcePath, ".."), { recursive: true });
-  writeFileSync(join(root, sourcePath), "line\n".repeat(800));
+  writeFileSync(join(root, sourcePath), "#[test]\nfn example() {}\n" + "// line\n".repeat(798));
   let gitAdd = spawnSync("git", ["add", sourcePath], {
     cwd: root,
     encoding: "utf8",
@@ -199,7 +199,7 @@ test("Rust source policy allows 800 lines only in separate test files", () => {
   );
   assert.equal(result.status, 0, result.stderr);
 
-  writeFileSync(join(root, sourcePath), "line\n".repeat(801));
+  writeFileSync(join(root, sourcePath), "#[test]\nfn example() {}\n" + "// line\n".repeat(799));
   gitAdd = spawnSync("git", ["add", sourcePath], {
     cwd: root,
     encoding: "utf8",
@@ -305,6 +305,23 @@ fn implementation_works_from_sibling_file() {}
     "context.assertRustSourcePolicy({ roots: [\"crates\"] });",
   );
   assert.equal(result.status, 0, result.stderr);
+});
+
+test("names, directories, alternate newlines and overrides cannot relax hard ceilings", () => {
+  const root = createTrackedFixture();
+  mkdirSync(join(root, "src", "tests"), { recursive: true });
+  const path = "src/tests/runtime_tests.rs";
+  writeFileSync(join(root, path), "pub fn run() {}\r" + "// #[test]\r".repeat(500));
+  const added = spawnSync("git", ["add", path], { cwd: root });
+  assert.equal(added.status, 0);
+  for (const [policy, reason] of [
+    [{}, /501 lines, exceeding its hard limit 500/u],
+    [{ moduleHardLines: 101 }, /moduleHardLines cannot exceed 100/u],
+  ]) {
+    const result = runFixtureScript(root, `context.assertRustSourcePolicy(${JSON.stringify(policy)});`);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, reason);
+  }
 });
 
 test("Rust source policy keeps lib.rs and mod.rs as thin facades", () => {

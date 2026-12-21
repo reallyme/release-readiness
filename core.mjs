@@ -150,6 +150,7 @@ export function createReleaseReadinessContext(options) {
     assertSwiftSourcePolicy,
     assertKotlinSourcePolicy,
   } = createSourcePolicies({
+    generatedPaths: () => v10Policies.generatedPaths(),
     root,
     fail,
     reportPolicy,

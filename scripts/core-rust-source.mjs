@@ -8,7 +8,9 @@ import {
   validateComplexityOptions,
   validateVerbNamingOptions,
 } from "./source-complexity.mjs";
-import { MAX_PRODUCTION_SOURCE_LINES, MAX_SEPARATE_TEST_SOURCE_LINES } from "./core-source-limits.mjs";
+import {
+  lineCount, MAX_FACADE_LINES, MAX_PRODUCTION_SOURCE_LINES, MAX_SEPARATE_TEST_SOURCE_LINES, verifySourceExclusions,
+} from "./core-source-limits.mjs";
 import { relative } from "node:path";
 import { scrubRustCommentsAndStrings } from "./core-scrub.mjs";
 
@@ -18,6 +20,7 @@ export function createRustSource({
   root,
   assertRepositoryDirectory,
   loadTrackedFiles,
+  generatedPaths,
   pathIsInside,
   readText,
   reportPolicy,
@@ -68,6 +71,9 @@ export function createRustSource({
       moduleHardLines > productionHardLines
     ) {
       fail("Rust source line limits are inconsistent");
+    }
+    if (moduleHardLines > MAX_FACADE_LINES) {
+      fail(`moduleHardLines cannot exceed ${MAX_FACADE_LINES} lines`);
     }
     if (productionHardLines > MAX_PRODUCTION_SOURCE_LINES) {
       fail(
@@ -130,14 +136,7 @@ export function createRustSource({
     const trackedRustFiles = [...loadTrackedFiles()]
       .map((path) => path.replaceAll("\\", "/"))
       .filter((path) => path.endsWith(".rs"));
-    for (const prefix of normalizedGeneratedPrefixes) {
-      if (!/(?:^|\/)(?:gen|generated)(?:[./_-]|\/|$)/iu.test(prefix)) {
-        fail(`Rust generated source prefix ${prefix} must identify a gen or generated path`);
-      }
-      if (!trackedRustFiles.some((path) => pathIsInside(path, prefix))) {
-        fail(`Rust generated source prefix ${prefix} does not match a tracked Rust source file`);
-      }
-    }
+    verifySourceExclusions(normalizedGeneratedPrefixes, trackedRustFiles, generatedPaths, pathIsInside, fail);
     const uncoveredRustFiles = trackedRustFiles.filter(
       (path) =>
         !normalizedRoots.some(
@@ -281,13 +280,6 @@ export function createRustSource({
         }
       }
     };
-    const lineCount = (text) => {
-      if (text.length === 0) {
-        return 0;
-      }
-      const lines = text.split("\n").length;
-      return text.endsWith("\n") ? lines - 1 : lines;
-    };
     const checkProduction = (path, executableSource, isFacade) => {
       const withoutExternalTestModules = executableSource.replace(externalTestModule, "");
       if (testConfiguration.test(withoutExternalTestModules) || testAttribute.test(withoutExternalTestModules)) {
@@ -305,7 +297,7 @@ export function createRustSource({
       }
     };
     const checkSize = (path, lines, isTest, isFacade) => {
-      if (!isTest && isFacade && lines > moduleHardLines) {
+      if (isFacade && lines > moduleHardLines) {
         fail(`${path} has ${lines} lines, exceeding the module hard limit ${moduleHardLines}`);
       }
       const target = isTest ? testTargetLines : productionTargetLines;
@@ -336,12 +328,9 @@ export function createRustSource({
       const lines = lineCount(text);
       const fileName = path.slice(path.lastIndexOf("/") + 1);
       const isFacade = fileName === "lib.rs" || fileName === "mod.rs";
-      const isTest =
-        /(?:^|\/)tests\//u.test(path) ||
-        fileName === "test.rs" ||
-        fileName === "tests.rs" ||
-        fileName.endsWith("_test.rs") ||
-        fileName.endsWith("_tests.rs");
+      const isTest = !isFacade && testAttribute.test(executableSource) &&
+        (/(?:^|\/)tests\//u.test(path) || /(?:^|_)tests?\.rs$/u.test(fileName)) &&
+        !/\bpub\s+(?!mod\b|use\b)/u.test(executableSource);
       if (validatedVerbNaming !== null) {
         const namingIssue = checkVerbBasedFilename(path, { isTest, isFacade, ...validatedVerbNaming });
         if (namingIssue !== null) fail(`[${namingIssue.rule}] ${namingIssue.message}`);

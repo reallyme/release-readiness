@@ -8,7 +8,9 @@ import {
   validateComplexityOptions,
   validateVerbNamingOptions,
 } from "./source-complexity.mjs";
-import { MAX_PRODUCTION_SOURCE_LINES, MAX_SEPARATE_TEST_SOURCE_LINES } from "./core-source-limits.mjs";
+import {
+  lineCount, MAX_FACADE_LINES, MAX_PRODUCTION_SOURCE_LINES, MAX_SEPARATE_TEST_SOURCE_LINES, verifySourceExclusions,
+} from "./core-source-limits.mjs";
 import { relative } from "node:path";
 
 export function createSourceState({
@@ -18,6 +20,7 @@ export function createSourceState({
   root,
   assertRepositoryDirectory,
   loadTrackedFiles,
+  generatedPaths,
   pathIsInside,
   readText,
   assertTextPolicy,
@@ -67,25 +70,7 @@ export function createSourceState({
     }
   };
 
-  const createSourcePolicyState = ({
-    language,
-    policy,
-    extensions,
-    isTestPath,
-    inferredFacadePath = () => false,
-    isSourcePath = () => true,
-  }) => {
-    const {
-      roots = ["."],
-      generatedPrefixes = [],
-      facadeFiles = [],
-      baselinePath = null,
-      productionTargetLines = 500,
-      productionHardLines = 500,
-      testTargetLines = 800,
-      testHardLines = 800,
-      facadeHardLines = 100,
-    } = policy;
+  const checkPaths = (language, roots, generatedPrefixes, facadeFiles, baselinePath) => {
     for (const [name, values, allowEmpty] of [
       ["roots", roots, false],
       ["generatedPrefixes", generatedPrefixes, true],
@@ -105,6 +90,57 @@ export function createSourceState({
     if (baselinePath !== null && (typeof baselinePath !== "string" || baselinePath.length === 0)) {
       fail(`${language} source baselinePath policy must be null or a non-empty string`);
     }
+  };
+
+  const checkLimits = (language, limits) => {
+    const { productionTargetLines, productionHardLines, testTargetLines, testHardLines, facadeHardLines } = limits;
+    for (const [name, value] of Object.entries(limits)) {
+      if (!Number.isSafeInteger(value) || value <= 0) {
+        fail(`${language} source ${name} policy must be a positive safe integer`);
+      }
+    }
+    if (
+      productionTargetLines > productionHardLines ||
+      testTargetLines > testHardLines ||
+      facadeHardLines > productionHardLines
+    ) {
+      fail(`${language} source line limits are inconsistent`);
+    }
+    if (facadeHardLines > MAX_FACADE_LINES) {
+      fail(`facadeHardLines cannot exceed ${MAX_FACADE_LINES} lines`);
+    }
+    if (productionHardLines > MAX_PRODUCTION_SOURCE_LINES) {
+      fail(
+        `${language} production hard limit cannot exceed ${MAX_PRODUCTION_SOURCE_LINES} lines`,
+      );
+    }
+    if (testHardLines > MAX_SEPARATE_TEST_SOURCE_LINES) {
+      fail(
+        `${language} separate-test hard limit cannot exceed ${MAX_SEPARATE_TEST_SOURCE_LINES} lines`,
+      );
+    }
+  };
+
+  const createSourcePolicyState = ({
+    language,
+    policy,
+    extensions,
+    isTestPath,
+    inferredFacadePath = () => false,
+    isSourcePath = () => true,
+  }) => {
+    const {
+      roots = ["."],
+      generatedPrefixes = [],
+      facadeFiles = [],
+      baselinePath = null,
+      productionTargetLines = 500,
+      productionHardLines = 500,
+      testTargetLines = 800,
+      testHardLines = 800,
+      facadeHardLines = 100,
+    } = policy;
+    checkPaths(language, roots, generatedPrefixes, facadeFiles, baselinePath);
     const limits = {
       productionTargetLines,
       productionHardLines,
@@ -120,28 +156,7 @@ export function createSourceState({
       try { return validateComplexityOptions(policy.complexity, language); }
       catch (err) { fail(err.message); }
     })();
-    for (const [name, value] of Object.entries(limits)) {
-      if (!Number.isSafeInteger(value) || value <= 0) {
-        fail(`${language} source ${name} policy must be a positive safe integer`);
-      }
-    }
-    if (
-      productionTargetLines > productionHardLines ||
-      testTargetLines > testHardLines ||
-      facadeHardLines > productionHardLines
-    ) {
-      fail(`${language} source line limits are inconsistent`);
-    }
-    if (productionHardLines > MAX_PRODUCTION_SOURCE_LINES) {
-      fail(
-        `${language} production hard limit cannot exceed ${MAX_PRODUCTION_SOURCE_LINES} lines`,
-      );
-    }
-    if (testHardLines > MAX_SEPARATE_TEST_SOURCE_LINES) {
-      fail(
-        `${language} separate-test hard limit cannot exceed ${MAX_SEPARATE_TEST_SOURCE_LINES} lines`,
-      );
-    }
+    checkLimits(language, limits);
 
     const normalizePath = (path, description, allowRepositoryRoot = false) => {
       const absolute = resolveRepositoryPath(path, description);
@@ -169,18 +184,7 @@ export function createSourceState({
         (path) =>
           extensions.some((extension) => path.endsWith(extension)) && isSourcePath(path),
       );
-    for (const prefix of normalizedGeneratedPrefixes) {
-      if (!/(?:^|\/)(?:gen|generated)(?:[./_-]|\/|$)/iu.test(prefix)) {
-        fail(
-          `${language} generated source prefix ${prefix} must identify a gen or generated path`,
-        );
-      }
-      if (!trackedLanguageFiles.some((path) => pathIsInside(path, prefix))) {
-        fail(
-          `${language} generated source prefix ${prefix} does not match a tracked source file`,
-        );
-      }
-    }
+    verifySourceExclusions(normalizedGeneratedPrefixes, trackedLanguageFiles, generatedPaths, pathIsInside, fail);
     const uncoveredLanguageFiles = trackedLanguageFiles.filter(
       (path) =>
         !normalizedRoots.some(
@@ -248,18 +252,11 @@ export function createSourceState({
       }
     }
 
-    const lineCount = (text) => {
-      if (text.length === 0) {
-        return 0;
-      }
-      const lines = text.split("\n").length;
-      return text.endsWith("\n") ? lines - 1 : lines;
-    };
-    const assertFileLimits = (path, text) => {
-      const isTest = isTestPath(path);
+    const assertFileLimits = (path, text, testImplementation) => {
       const lines = lineCount(text);
       const isFacade = normalizedFacadeFiles.has(path) || inferredFacadePath(path);
-      if (!isTest && isFacade && lines > facadeHardLines) {
+      const isTest = !isFacade && isTestPath(path) && testImplementation;
+      if (isFacade && lines > facadeHardLines) {
         fail(`${path} has ${lines} lines, exceeding the facade hard limit ${facadeHardLines}`);
       }
       const target = isTest ? testTargetLines : productionTargetLines;

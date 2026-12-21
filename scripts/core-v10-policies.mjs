@@ -354,6 +354,7 @@ export function createV10Policies({
       provenanceEvidence: generationEvidence, collector: diagnosticCollector,
     }),
     diagnosticCollector,
+    generatedPaths,
     assertGeneratedProvenancePolicy,
     assertSemanticContractPolicy,
     assertNativePrimitiveMappingsPolicy,

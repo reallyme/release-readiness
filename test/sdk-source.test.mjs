@@ -593,7 +593,7 @@ test("cross-language source limits preserve the 500 and 800 line ceilings", () =
   mkdirSync(join(root, "src"), { recursive: true });
   writeFileSync(join(root, "tsconfig.json"), `${JSON.stringify(typeScriptConfiguration)}\n`);
   writeFileSync(join(root, "src", "create.ts"), "type Value = number;\n".repeat(501));
-  writeFileSync(join(root, "src", "create.test.ts"), "type Value = number;\n".repeat(800));
+  writeFileSync(join(root, "src", "create.test.ts"), 'test("value", () => {});\n' + "// line\n".repeat(799));
   const gitAdd = spawnSync("git", ["add", "tsconfig.json", "src"], {
     cwd: root,
     encoding: "utf8",
@@ -613,7 +613,7 @@ test("cross-language source limits preserve the 500 and 800 line ceilings", () =
   assert.match(result.stderr, /create\.ts has 501 lines, exceeding its hard limit 500/u);
 
   writeFileSync(join(root, "src", "create.ts"), "export type Value = number;\n");
-  writeFileSync(join(root, "src", "create.test.ts"), "type Value = number;\n".repeat(801));
+  writeFileSync(join(root, "src", "create.test.ts"), 'test("value", () => {});\n' + "// line\n".repeat(800));
   result = runFixtureScript(
     root,
     `context.assertTypeScriptSourcePolicy(${JSON.stringify(policy)});`,
@@ -648,7 +648,7 @@ test("cross-language source policies cannot raise the contract ceilings", () => 
   assert.match(result.stderr, /production hard limit cannot exceed 500 lines/u);
 });
 
-test("cross-language baselines shrink and generated source stays explicitly excluded", () => {
+test("cross-language baselines shrink and generated prefixes require proof", () => {
   const root = createTrackedFixture();
   mkdirSync(join(root, "src", "generated"), { recursive: true });
   mkdirSync(join(root, "scripts", "policy"), { recursive: true });
@@ -680,9 +680,12 @@ test("cross-language baselines shrink and generated source stays explicitly excl
     staticAnalysis: typeScriptStaticAnalysis,
     verification: verificationPolicy(["typecheck", "lint", "test"]),
   };
-  const context = createContext(root);
-  context.assertTypeScriptSourcePolicy(policy);
-
+  const rejected = runFixtureScript(root, `context.assertTypeScriptSourcePolicy(${JSON.stringify(policy)});`);
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /PROVENANCE-005.*unsafe\.ts/u);
+  writeFileSync(join(root, "src", "generated", "unsafe.ts"), "type Value = number;\n");
+  policy.generatedPrefixes = [];
+  createContext(root).assertTypeScriptSourcePolicy(policy);
   writeFileSync(join(root, "src", "legacy.ts"), "type Value = number;\n".repeat(7));
   const result = runFixtureScript(
     root,

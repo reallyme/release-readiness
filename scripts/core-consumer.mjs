@@ -215,6 +215,7 @@ export function createConsumer({
     if (policy.repositoryShape !== undefined) {
       assertRepositoryShapePolicy(policy.repositoryShape);
     }
+    if (policy.generatedProvenance !== undefined) assertGeneratedProvenancePolicy(policy.generatedProvenance);
     if (policy.rustSource !== undefined) {
       assertRustSourcePolicy(policy.rustSource);
     }
@@ -233,7 +234,6 @@ export function createConsumer({
       assertGranularProviderBoundary(policy.granularProviderBoundary);
     }
     assertPathsAbsent(retiredPaths);
-    if (policy.generatedProvenance !== undefined) assertGeneratedProvenancePolicy(policy.generatedProvenance);
     assertReallyMeProtobufReleasePolicy({
       ...policy.protobufRelease,
       protoCargo: policy.protobufBoundary.protoCargo,

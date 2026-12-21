@@ -247,7 +247,7 @@ export function createKotlinSource({
     for (const path of state.sourceFiles) {
       const text = readText(path);
       const source = scrubSlashCommentsAndStrings(text);
-      const { isFacade, isTest } = state.assertFileLimits(path, text);
+      const { isFacade, isTest } = state.assertFileLimits(path, text, inlineTest.test(source));
       state.assertStyleAndComplexity(path, source, { isFacade, isTest });
       if (forbidSuppressions && suppressionAnnotation.test(source)) {
         fail(`${path} contains a forbidden Kotlin suppression`);
