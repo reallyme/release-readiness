@@ -120,6 +120,22 @@ test("manual JSON APIs, aliases, literals and interpolations fail without leakin
   });
 });
 
+test("a Rust string constant used as data is independent of JSON codecs and literal payloads", () => {
+  const mime = 'const JSON: &str = "application/json";';
+  const call = "fn send() { response.with_mime_type(JSON); }";
+  check([["src/transport.rs", mime + call]]);
+  check([["src/transport.rs", call + mime]]);
+  for (const source of [
+    call, mime.replace("application/json", '{\\"enabled\\":true}') + call,
+    mime + "fn run() { JSON::parse(input); }", mime + "fn run() { JSON!(input); }",
+    mime + "fn run() { let JSON = codec; send(JSON); }",
+    mime + "fn run() { serde_json::from_str(input); }",
+    mime + "use parser as JSON;", mime + "fn run() { json!({}); }",
+    mime + "fn run() { export!(JSON); }", "fn run() { JSON(input); }",
+  ]) assert.throws(() => check([["src/transport.rs", source]]), /handwritten JSON/u);
+  assert.throws(() => check([["src/transport.rs", "pub " + mime + call]]), /handwritten public API/u);
+});
+
 test("regular expressions preserve lexical scope and do not mask code in a division expression", () => {
   const validation = `const valid = (input: string) => !/[<>'"\x60]|%(?![a-f0-9]{2})/iu.test(input);`;
   check([["validate.ts", validation]]);

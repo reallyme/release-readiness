@@ -241,3 +241,38 @@ test("static diagnostic prose, real interpolation and handwritten vendored modul
   const fixture = "import assert from 'node:assert'; export function verify(x) { assert.ok(JSON.parse(x)); }";
   assert.equal(inspect("apps/web/tests/fixture.mjs", fixture).length, 2);
 });
+
+test("a private process exit status does not declare an API or exempt its helpers", () => {
+  const command = `import sys
+def main() -> int:
+    if not ready():
+        return 1
+    return 0
+if __name__ == "__main__":
+    sys.exit(main())
+`;
+  for (const path of ["apps/tools/check.py", "packages/tools/check.py", "check.py"]) {
+    assert.deepEqual(inspect(path, command), []);
+    const raised = command.replace("sys.exit(main())", "raise SystemExit(main())");
+    assert.deepEqual(inspect(path, raised), []);
+    assert.deepEqual(inspect(path, raised.replace("raise SystemExit(main())",
+      "try:\n        raise SystemExit(main())\n    except ValueError:\n        raise SystemExit(2)")), []);
+    for (const invalid of [
+      command.replace("main()", "main(request)"), command.replace("def main", "@api\ndef main"),
+      command.replace("return 0", "return payload"), command.replace("return 0", "return True"),
+      command.replace("return 0", "yield 0"), command.replace("return 0", "return 256"),
+      command.replace("sys.exit", "report"), command.replace("sys.exit", "sys.exit = handler\n    sys.exit"),
+      command.replace("import sys", "from wrapper import sys"),
+      command.replace("if __name__", "__name__ = fake\nif __name__"),
+      raised.replace("import sys", "SystemExit = custom"),
+      command + "callback = main\n", command + '__all__ = ["main"]\n',
+      command + "def helper(): return 1\n", command.replace("main() -> int", "main()"),
+    ]) assert.match(inspect(path, invalid).join(), /handwritten public API/u, invalid);
+    for (const consumer of [["api.py", "from check import main"], ["pyproject.toml", "[project]"],
+      ["api.py", "import importlib; importlib.import_module(target)"]]) {
+      assert.match(inspect(path, command, [consumer]).join(), /handwritten public API/u);
+    }
+    assert.match(inspect(path, command.replace("ready()", "json.loads(text)")).join(), /handwritten JSON/u);
+    assert.match(inspect(path, command + "class Transfer: pass\n").join(), /contract type/u);
+  }
+});

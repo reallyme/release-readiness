@@ -7,95 +7,14 @@
 import ast
 from collections import defaultdict
 import json
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 import sys
 
-functions = (ast.FunctionDef, ast.AsyncFunctionDef)
-fixtures = {"setUp", "tearDown", "setUpClass", "tearDownClass", "asyncSetUp", "asyncTearDown"}
-
-
-def assertion(node):
-    if isinstance(node, ast.Assert):
-        return True
-    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-            and node.func.attr.startswith("assert") and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "self")
-
-
-# A callback used as a mock may return a value. Only returns from
-# the discovered case itself make it a possible runtime API.
-def returns_value(method):
-    pending = list(method.body)
-    while pending:
-        node = pending.pop()
-        if isinstance(node, (ast.ClassDef, *functions)):
-            continue
-        if isinstance(node, ast.Return) and node.value is not None:
-            return True
-        pending.extend(ast.iter_child_nodes(node))
-    return False
-
-
-def test_class(node):
-    if node.decorator_list or node.keywords or len(node.bases) != 1:
-        return False
-    base = node.bases[0]
-    if not (isinstance(base, ast.Attribute) and base.attr in ("TestCase", "IsolatedAsyncioTestCase")
-            and isinstance(base.value, ast.Name) and base.value.id == "unittest"):
-        return False
-    methods = [m for m in node.body if not (isinstance(m, ast.Expr)
-               and isinstance(m.value, ast.Constant) and isinstance(m.value.value, str))]
-    if not all(isinstance(m, functions) for m in methods):
-        return False
-    tests = [m for m in methods if m.name.startswith("test_")]
-    if not tests or not any(assertion(n) for n in ast.walk(node)):
-        return False
-    calls = {n.func.attr for m in tests for n in ast.walk(m)
-             if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-             and isinstance(n.func.value, ast.Name) and n.func.value.id == "self"}
-    for m in methods:
-        if m.name not in fixtures and m not in tests and m.name not in calls:
-            return False
-        if m.decorator_list:
-            if len(m.decorator_list) != 1 or not isinstance(m.decorator_list[0], ast.Name):
-                return False
-            if m.name in fixtures and m.decorator_list[0].id != "classmethod":
-                return False
-            if m.name not in fixtures and (m.name not in calls or m.decorator_list[0].id != "staticmethod"):
-                return False
-        defaults = [*m.args.defaults, *m.args.kw_defaults]
-        if any(d is not None and not isinstance(d, (ast.Constant, ast.Name)) for d in defaults):
-            return False
-        if m in tests and returns_value(m):
-            return False
-    return True
-
-
-def test_cases(tree, path):
-    if not re.fullmatch(r"test_.+\.py|.+_test\.py", path.name):
-        return set()
-    bindings = [n for n in ast.walk(tree) if (
-        isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id == "unittest"
-        or isinstance(n, (ast.ClassDef, *functions)) and n.name == "unittest"
-        or isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store)
-        and isinstance(n.value, ast.Name) and n.value.id == "unittest"
-        or isinstance(n, ast.alias) and (n.asname or n.name) in ("unittest", "*")
-    )]
-    unit = len(bindings) == 1 and isinstance(bindings[0], ast.alias)
-    found = False
-    tests = set()
-    for node in tree.body:
-        if isinstance(node, ast.Import) and unit and bindings[0] in node.names and bindings[0].name == "unittest":
-            found = True
-        if isinstance(node, functions) and node.name.startswith("test_") and not node.decorator_list:
-            if (not node.args.defaults and not any(node.args.kw_defaults)
-                    and any(isinstance(n, ast.Assert) for n in node.body)
-                    and not returns_value(node)):
-                tests.add(node)
-        elif found and isinstance(node, ast.ClassDef) and test_class(node):
-            tests.add(node)
-    return tests
+# Isolated mode excludes the checked project from the module search path.
+# Only the installed policy package supplies the role classifier.
+sys.path.append(str(Path(__file__).resolve().parent))
+from protobuf_python_roles import command_entry, functions, test_cases
 
 
 def names(node):
@@ -434,6 +353,10 @@ def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes,
         if node in program and local_error(node, program):
             private.append(node.lineno)
         if not isinstance(node, ast.FunctionDef) or defs.get(node.name) != node:
+            continue
+        if (not users and node in program and not any(parent / "__init__.py" in modules for parent in path.parents)
+                and command_entry(node, roots, tree)):
+            private.append(node.lineno)
             continue
         scope = program if plugin_role or path in drivers else suite
         if node in scope and not any(node.name in names(other) for other in tree.body if other not in scope):
