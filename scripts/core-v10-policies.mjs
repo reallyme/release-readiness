@@ -16,7 +16,7 @@ import { dependencyJson } from "./dependency-selection.mjs";
 import { resolveNpmReexports } from "./npm-declarations.mjs";
 import { verifyPublishedPackagePolicy } from "./package-verification.mjs";
 import { verifyPanicSafetyPolicy } from "./panic-safety.mjs";
-import { assertProtobufSources } from "./protobuf-source.mjs";
+import { assertProtobufSources, generatorPolicy } from "./protobuf-source.mjs";
 import { recheckProvenance, regeneratedPaths, verifyProvenanceManifest } from "./provenance.mjs";
 import { verifyResourceGuaranteesPolicy } from "./resource-guarantees.mjs";
 import { verifySelfCompliance } from "./self-compliance.mjs";
@@ -68,16 +68,27 @@ export function createV10Policies({
 
   let generationEvidence = null;
   let primitiveBindings = new Set();
-  const generatedPaths = () => {
-    if (generationEvidence === null) return new Set();
+  const sourceEvidence = () => {
+    if (!generationEvidence && loadTrackedFiles().has("gen/provenance.json")) {
+      const plan = generatorPolicy(root);
+      if (plan) assertGeneratedProvenancePolicy({
+        expectedGenerators: plan.expectedGenerators, isolatedRegeneration: plan.isolatedRegeneration,
+      });
+    }
+    return generationEvidence;
+  };
+  const generatedInventory = () => {
+    if (sourceEvidence() === null) return { generatedFiles: new Set() };
     const current = recheckProvenance(generationEvidence, {
       trackedFiles: loadTrackedFiles(), readText, readBytes, collector: diagnosticCollector,
     });
     failOnDiagnostics("generated provenance check failed", current.diagnostics);
     const paths = regeneratedPaths(generationEvidence, current);
     if (!paths.size) fail("[PROVENANCE-005] generated evidence changed after regeneration");
-    return paths;
+    const buffa = current.manifest.generators.find(generator => generator.id === "protoc-gen-reallyme-buffa");
+    return { generatedFiles: paths, buffaVersion: buffa?.version };
   };
+  const generatedPaths = () => generatedInventory().generatedFiles;
   const assertGeneratedProvenancePolicy = (policy = {}) => {
     assertPolicyObject("generated provenance", policy, [
       "manifestPath", "descriptorBytes", "expectedGenerators", "isolatedRegeneration", "requireAllTrackedSchemas",
@@ -249,6 +260,7 @@ export function createV10Policies({
         ? readCargoMetadata(policy.metadataArgs ?? ["metadata", "--format-version", "1", "--locked"])
         : null);
     const result = verifyCapabilityOwnership({
+      ...generatedInventory(),
       trackedFiles: loadTrackedFiles(),
       readText,
       ownedCapabilities: policy.ownedCapabilities ?? [],
@@ -351,7 +363,7 @@ export function createV10Policies({
     // regeneration performed after the policy context was created.
     checkProtobufSources: () => assertProtobufSources({
       trackedFiles: loadTrackedFiles(), readText, readBytes, readPackageModule, fail,
-      provenanceEvidence: generationEvidence, collector: diagnosticCollector,
+      provenanceEvidence: sourceEvidence(), collector: diagnosticCollector,
     }),
     diagnosticCollector,
     generatedPaths,

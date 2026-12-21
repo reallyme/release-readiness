@@ -27,6 +27,8 @@
     "scripts/protobuf-runtime.mjs",
     "scripts/provenance.mjs",
     "scripts/resource-guarantees.mjs",
+    "scripts/rust-targets.mjs",
+    "scripts/rust-visibility.mjs",
     "scripts/rustdoc-api.mjs",
     "scripts/self-compliance.mjs",
     "scripts/semantic-analysis.mjs",

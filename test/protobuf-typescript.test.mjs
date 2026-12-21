@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
+import { checkBindings } from "./source-fixtures.mjs";
 
 const pkg = "packages/ts/";
 const src = pkg + "src/";
@@ -65,7 +65,7 @@ function check(...changes) {
     [caller, operation],
     ...changes,
   ]);
-  assertProtobufSources({
+  checkBindings({
     trackedFiles: new Set(files.keys()),
     readText: (path) => files.get(path),
     fail: (message) => assert.fail(message),

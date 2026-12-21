@@ -620,11 +620,11 @@ version = "44.0.1"
   const protoFiles = new Map([
     ["proto/example.proto", 'syntax = "proto3"; message Example { string id = 1; }'],
     ["sdk/dotnet/Client.cs", "public class Client { object x = JsonSerializer.Deserialize<object>(s); }"],
-    ["sdk/dotnet/Tests/ClientTests.cs", "public class ClientTests { object x = JsonSerializer.Deserialize<object>(s); }"],
+    ["sdk/dotnet/Tests/ClientTests.cs", "class ClientTests { [Test] void Checks() { JsonSerializer.Deserialize<object>(s); } }"],
     ["sdk/go/client.go", "package sdk\nfunc Call() { json.Marshal(x) }"],
     ["sdk/go/client_test.go", "package sdk\nfunc TestCall() { json.Marshal(x) }"],
     ["sdk/python/client.py", "def call(x):\n    return json.dumps(x)\n"],
-    ["sdk/python/test_client.py", "def test_call():\n    return json.dumps({})\n"],
+    ["sdk/python/test_client.py", "def test_call():\n    assert json.dumps({})\n"],
   ]);
   const diagnostics = [];
   assertProtobufSources({

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import test from "node:test";
+import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 import {
   check,
   candidate,
@@ -33,7 +34,10 @@ test("recomputed hashes cannot authorize arbitrary destinations or linkage", () 
     ["constants.rs", header + '#[no_mangle] pub extern "C" fn hidden() {}']]) {
     const data = fixture();
     data.outputs.set(root + file, source);
-    assert.throws(() => check(candidate(data)), /projection inventory/u);
+    const files = candidate(data);
+    assert.throws(() => assertProtobufSources({
+      trackedFiles: new Set(files.keys()), readText: path => files.get(path), fail: assert.fail,
+    }), /projection inventory/u);
   }
 });
 

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createHash } from "node:crypto";
-import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
+import { checkBindings } from "./source-fixtures.mjs";
 import assert from "node:assert/strict";
 
 const inventory = "gen/projections/cose.json";
@@ -43,7 +43,7 @@ function candidate({ inputs, outputs }) {
 }
 
 function check(files) {
-  assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: path => files.get(path), fail: assert.fail });
+  checkBindings({ trackedFiles: new Set(files.keys()), readText: path => files.get(path), fail: assert.fail });
 }
 
 function nativeFixture() {

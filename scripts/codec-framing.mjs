@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { buffaGeneratorVersion, buffaRuntimeMatches } from "./protobuf-buffa.mjs";
+import { buffaRuntimeMatches } from "./protobuf-buffa.mjs";
 
 const decodePath = "crates/codec/src/json/decode.rs";
 const owners = new Map([
@@ -29,7 +29,26 @@ function dependency(manifest, section) {
   return "";
 }
 
-export function codecEvidence(files, readText) {
+function indexCustomPolicies(configuredCustom, evidence, source) {
+  for (const { scalar, ownerType, typeName } of configuredCustom.values()) {
+    if (evidence.customPolicies.has(typeName)) continue;
+    const fieldPattern = new RegExp(
+      "\\bpub\\s+[a-z_]\\w*\\s*:\\s*(?:::core::option::Option<|::buffa::alloc::vec::Vec<)?" + escapeRegExp(ownerType) + "\\b",
+      "u",
+    );
+    const policyPattern = new RegExp(
+      "::buffa::json_helpers::(?:opt_)?" + scalar + "_policy::deserialize\\(d\\)",
+      "u",
+    );
+    if (source.includes("__requires_wipe_owner::<" + ownerType + ">();") &&
+        fieldPattern.test(source) &&
+        policyPattern.test(source)) {
+      evidence.customPolicies.set(typeName, { scalar, ownerType });
+    }
+  }
+}
+
+export function codecEvidence(files, readText, verifiedVersion) {
   if (!files.has("buf.gen.yaml") || !files.has("Cargo.toml")) return undefined;
   const runtime = dependency(readText("Cargo.toml"), "[workspace.dependencies]");
   const codecRuntime = /^buffa\s*=\s*\{\s*package\s*=\s*"reallyme-buffa",\s*version\s*=\s*"([=^]\d+\.\d+\.\d+)",\s*features\s*=\s*\["json",\s*"zeroize"\]\s*\}$/u.exec(runtime)?.[1];
@@ -77,9 +96,8 @@ export function codecEvidence(files, readText) {
     policies: new Set(),
     customPolicies: new Map(),
     index(source, path = output) {
-      if (!buffaRuntimeMatches(requirement, buffaGeneratorVersion(source))) return;
+      if (!buffaRuntimeMatches(requirement, verifiedVersion)) return;
       if (path === outputDir + "reallyme.cose.v1.cose.rs" &&
-          source.includes("\n// source: reallyme/cose/v1/cose.proto\n") &&
           plugin.has("      - deny_unknown_json_fields=true") &&
           plugin.has("      - deny_view_json=.reallyme.cose.v1") &&
           plugin.has("      - zeroize_in=.reallyme.cose.v1") &&
@@ -88,7 +106,7 @@ export function codecEvidence(files, readText) {
           source.includes("\nimpl ::buffa::sensitive::ZeroizeOnDrop for CoseOperationRequest {}")) {
         evidence.coseRequest = true;
       }
-      if (path === output && /^\/\/ source: reallyme\/codec\/v1\/codec\.proto$/mu.test(source.slice(0, 1024))) {
+      if (path === output) {
         evidence.framing = usesRuntime("crates/codec/Cargo.toml") &&
           messages.every((name) => source.includes("\nimpl ::buffa::Message for " + name + " {"));
         for (const kind of owners.values()) {
@@ -102,22 +120,7 @@ export function codecEvidence(files, readText) {
           }
         }
       }
-      for (const { scalar, ownerType, typeName } of configuredCustom.values()) {
-        if (evidence.customPolicies.has(typeName)) continue;
-        const fieldPattern = new RegExp(
-          "\\bpub\\s+[a-z_]\\w*\\s*:\\s*(?:::core::option::Option<|::buffa::alloc::vec::Vec<)?" + escapeRegExp(ownerType) + "\\b",
-          "u",
-        );
-        const policyPattern = new RegExp(
-          "::buffa::json_helpers::(?:opt_)?" + scalar + "_policy::deserialize\\(d\\)",
-          "u",
-        );
-        if (source.includes("__requires_wipe_owner::<" + ownerType + ">();") &&
-            fieldPattern.test(source) &&
-            policyPattern.test(source)) {
-          evidence.customPolicies.set(typeName, { scalar, ownerType });
-        }
-      }
+      indexCustomPolicies(configuredCustom, evidence, source);
     },
   };
   return evidence;

@@ -4,6 +4,7 @@
 
 import {
   createTrackedFixture,
+  coreUrl,
   runTrackedFixtureScript,
   fullSha,
   createFixture,
@@ -23,7 +24,10 @@ const engineeringLinks = `
 `;
 
 const createProtobufFirstFixture = () => {
-  const root = createTrackedFixture();
+  // Use the package from outside the consumer, as in the shared workflow.
+  const root = createFixture();
+  const init = spawnSync("git", ["init", "-q"], { cwd: root, encoding: "utf8" });
+  assert.equal(init.status, 0, init.stderr);
   const policy = {
     schemaPaths: ["app/contract/proto/operation.proto"],
     verification: {
@@ -87,7 +91,7 @@ jobs:
   const result = spawnSync("git", ["add", "."], { cwd: root, encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr);
   const check = (configured) => runTrackedFixtureScript(
-    root, `context.assertProtobufFirstPolicy(${JSON.stringify(configured)});`,
+    root, `context.assertProtobufFirstPolicy(${JSON.stringify(configured)});`, coreUrl,
   );
   return { root, policy, sdkConformance, check, schema, protoWorkflow, sdkWorkflow };
 };
@@ -107,7 +111,7 @@ test("the standalone protobuf policy checks tracked bindings outside declared SD
       process.stdout.write(JSON.stringify(report.diagnostics.map(item => [item.rule, item.file])));
     });
     context.assertProtobufFirstPolicy(${JSON.stringify(policy)});
-  `);
+  `, coreUrl);
   assert.equal(observed.status, 1, observed.stderr);
   assert.equal(observed.stdout, JSON.stringify([["CONTRACT-001", adapter]]));
   writeFileSync(join(root, adapter), "const bind = (request: Request) => runtime(request);");

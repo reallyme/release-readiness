@@ -4,7 +4,6 @@ scripts/android-publication.mjs	checkAndroidPublication	21	2
 scripts/android-runtime.mjs	main	30	2
 scripts/cargo-dependencies.mjs	cargoUpdates	21	3
 scripts/codec-framing.mjs	codecEvidence	21	2
-scripts/codec-framing.mjs	index	23	3
 scripts/core-buffa.mjs	assertReallyMeBuffaRuntime	25	2
 scripts/core-cargo.mjs	assertCargoMetadataDocument	74	5
 scripts/core-freshness.mjs	validateGeneratedArtifactsPolicy	21	2
@@ -32,7 +31,6 @@ scripts/cose-callbacks.mjs	bindCallbacks	42	4
 scripts/cose-callbacks.mjs	sign1Verification	22	4
 scripts/cose-native.mjs	bindAliases	27	3
 scripts/cose-native.mjs	bindSignatures	49	5
-scripts/cose-projections.mjs	coseProjections	24	3
 scripts/dependency-compatibility.mjs	swiftFindings	32	3
 scripts/dependency-compatibility.mjs	mavenFindings	49	5
 scripts/dependency-holds.mjs	validateVersionHolds	26	3
@@ -74,7 +72,6 @@ scripts/protobuf-jose-sdk.mjs	typescriptFacade	35	5
 scripts/protobuf-json.mjs	codecPrimitives	39	2
 scripts/protobuf-json.mjs	cryptoStorageBindings	59	3
 scripts/protobuf-json.mjs	storageBindings	38	2
-scripts/protobuf-projections.mjs	verifiedProjections	29	2
 scripts/protobuf-rust.mjs	schemaNativeChecks	49	3
 scripts/protobuf-rust.mjs	joseRustBindings	30	2
 scripts/protobuf-typescript.mjs	verificationLiteral	30	2
@@ -93,7 +90,6 @@ scripts/rust-signatures.mjs	parseFeatureGuard	34	4
 scripts/rust-signatures.mjs	<callback>	27	3
 scripts/rust-signatures.mjs	<callback>	31	3
 scripts/rust-signatures.mjs	bindFunctions	66	4
-scripts/rust-visibility.mjs	privateRustUnitStructs	71	6
 scripts/secondary-dependencies.mjs	auditNpmLocks	29	3
 scripts/secondary-dependencies.mjs	inventorySwift	24	3
 scripts/secondary-dependencies.mjs	checkScannerInventory	29	5

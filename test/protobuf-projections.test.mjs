@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import test from "node:test";
+import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 import assert from "node:assert/strict";
 import {
   diagnostics,
@@ -30,13 +31,18 @@ test("distributed projections require a complete inventory and a freshness lane"
 
 test("a copied banner, extra output, forged path, or linkage attribute cannot grant ownership", () => {
   const files = fixture();
+  const forged = fixture(output, "pub struct Other;\n" + source);
+  const errors = [];
+  assertProtobufSources({ trackedFiles: new Set(forged.keys()), readText: path => forged.get(path), fail: m => errors.push(m) });
+  assert.ok(errors.some(message => message.includes("lacks verified regeneration")));
+  assert.ok(errors.some(message => message.includes("handwritten public API")));
   files.set("crates/ffi/src/generated_contract/extra.rs", source);
   assert.ok(diagnostics(files).some(message => message.includes("extra.rs")));
   for (const candidate of [
     fixture("crates/ffi/src/operation.rs"),
     fixture("crates/ffi/src/generated_contract/extra.rs"),
     fixture("crates/jose/src/jws/verify.Unbound.rs"),
-    fixture(output, "pub struct Other;\n" + source),
+
     fixture(output, source + "#[unsafe(no_mangle)] pub extern \"C\" fn export() {}"),
   ]) assert.ok(diagnostics(candidate).some(message => message.includes("stale schema projection")));
 });

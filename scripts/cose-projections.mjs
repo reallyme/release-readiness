@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { buffaGeneratorVersion } from "./protobuf-buffa.mjs";
 import { createHash } from "node:crypto";
 
 export const coseInventory = "gen/projections/cose.json";
@@ -10,64 +9,58 @@ const schema = "crates/proto/proto/reallyme/cose/v1/cose.proto";
 const workflow = ".github/workflows/protobuf-ci.yml";
 const native = "crates/cose/src/generated_contract/";
 const companion = "crates/proto/src/contract_extensions.rs";
-const license = "// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited\n" +
-  "// SPDX-License-Identifier: MIT OR Apache-2.0\n\n";
-const projection = license + "// Generated from cose.proto. Regenerate with scripts/generate_cose_contract.mjs.\n";
-const buffa = Symbol("Buffa projection");
-
 // Derive eligible destinations independently. An inventory cannot grant
 // generated status to a new file just by listing its name and current hash.
 function destinations(source) {
-  const outputs = new Map([[companion, license + "// Generated from cose.proto; this companion does not modify Buffa output.\n"]]);
+  const outputs = new Set([companion]);
   if (/^\/\/ (?:Mobile ABI version:|ABI )/mu.test(source)) {
-    outputs.set("packages/ts/src/wasm-loader.d.ts", projection);
-    for (const lane of ["ffi", "wasm"]) outputs.set("crates/" + lane + "/src/generated_contract/abi.rs", projection);
+    outputs.add("packages/ts/src/wasm-loader.d.ts");
+    for (const lane of ["ffi", "wasm"]) outputs.add("crates/" + lane + "/src/generated_contract/abi.rs");
   }
   for (const [, owner] of source.matchAll(/^\/\/ Rust callbacks: [a-z_0-9/]+\.rs#([A-Z]\w*)$/gmu)) {
     const path = native + callbackFile(owner);
     if (outputs.has(path)) return undefined;
-    outputs.set(path, projection);
+    outputs.add(path);
   }
   for (const [, file] of source.matchAll(/^\/\/ Rust signatures: ([a-z0-9_]+\/[a-z0-9_]+\.rs)$/gmu)) {
     const path = native + "check_" + file.replace("/", "_");
     if (outputs.has(path)) return undefined;
-    outputs.set(path, projection);
+    outputs.add(path);
   }
-  if (/^\/\/ Rust alias:/mu.test(source)) outputs.set(native + "alias_checks.rs", projection);
-  if (source.includes("// Rust adapter: generated_contract/sign1_verify.rs#")) outputs.set(native + "sign1_verify.rs", projection);
-  if (source.includes("// Rust adapter: generated_contract/sign1_create.rs#")) outputs.set(native + "sign1_create.rs", projection);
+  if (/^\/\/ Rust alias:/mu.test(source)) outputs.add(native + "alias_checks.rs");
+  if (source.includes("// Rust adapter: generated_contract/sign1_verify.rs#")) outputs.add(native + "sign1_verify.rs");
+  if (source.includes("// Rust adapter: generated_contract/sign1_create.rs#")) outputs.add(native + "sign1_create.rs");
   for (const [, module] of source.matchAll(/^\/\/ Rust transport adapter: (api|wire)\.rs#/gmu)) {
-    outputs.set(native + module + "_transport.rs", projection);
+    outputs.add(native + module + "_transport.rs");
   }
-  for (const file of ["mod.rs", "constants.rs", "error_aliases.rs"]) outputs.set(native + file, projection);
+  for (const file of ["mod.rs", "constants.rs", "error_aliases.rs"]) outputs.add(native + file);
   for (const [prefix, ext] of [
     ["packages/swift/Sources/", ".swift"],
     ["packages/kotlin/src/main/kotlin/me/really/cose/", ".kt"],
   ]) {
-    outputs.set(prefix + "CoseErrorReason" + ext, license + "// Generated from CoseErrorReason in cose.proto.\n");
-    outputs.set(prefix + "Sign1Contract" + ext, license + "// Generated from reallyme/cose/v1/cose.proto. Do not edit.\n");
+    outputs.add(prefix + "CoseErrorReason" + ext);
+    outputs.add(prefix + "Sign1Contract" + ext);
   }
   if (source.includes("// WASM factory: createCose => CoseOperationRequest CoseOperationResponseV2\n")) {
     if (!sdkBranches(source)) return undefined;
-    outputs.set("packages/ts/src/wasm-contract.ts", license + "// Generated from reallyme/cose/v1/cose.proto. Do not edit.\n");
+    outputs.add("packages/ts/src/wasm-contract.ts");
   }
   const adapters = /^  (?:selectors|payloads|borrowed) \{\n    file: "([a-z0-9_]+\.rs)"\n    name: "\w+"$/gmu;
   const records = /^\/\/ Rust (?:closed value: |byte limits: |projection: \{"binding":"[a-z0-9_/]+\.rs#)(\w+)(?:"|$)/gmu;
   for (const [, file] of source.matchAll(adapters)) {
     if (outputs.has(native + file)) return undefined;
-    outputs.set(native + file, buffa);
+    outputs.add(native + file);
   }
   for (const [, name] of source.matchAll(records)) {
     const file = native + name.replace(/([a-z0-9])([A-Z])/gu, "$1_$2").toLowerCase() + ".rs";
     if (outputs.has(file)) return undefined;
-    outputs.set(file, projection);
+    outputs.add(file);
   }
   return outputs;
 }
 
-// The shared runner must not execute consumer code to discover projections.
-// Independent regeneration in the protobuf job proves provenance. The
-// canonical inventory binds those results to the same inputs in other jobs.
+// The inventory checks the independently determined destinations and hashes.
+// Only a regeneration receipt can establish ownership of those bytes.
 export function coseProjections(files, readText, fail) {
   if (!files.has(coseInventory)) return [];
   const invalid = () => {
@@ -89,30 +82,24 @@ export function coseProjections(files, readText, fail) {
   if (Buffer.byteLength(readText(schema)) > 8 * 1024 * 1024) return invalid();
   const outputs = destinations(readText(schema));
   if (!outputs || outputs.size > 512 || Buffer.byteLength(readText(coseInventory)) > 128 * 1024) return invalid();
-  let generatorVersion;
-  for (const [path, header] of outputs) {
+  for (const path of outputs) {
     if (!files.has(path)) return invalid();
     const text = readText(path);
     if (Buffer.byteLength(text) > 8 * 1024 * 1024 ||
         /[\0\uFFFD]|\b(?:no_mangle|export_name|wasm_bindgen|link_name|_cdecl|_silgen_name)\b/u.test(text)) return invalid();
-    if (header === buffa) {
-      // One generation run must produce the complete set of native adapters.
-      const version = buffaGeneratorVersion(text);
-      if (!version || (generatorVersion && version !== generatorVersion)) return invalid();
-      generatorVersion = version;
-    } else if (!text.startsWith(header)) return invalid();
   }
   const loader = "packages/ts/src/wasm-loader.d.ts";
   if (outputs.has(loader)) {
     const symbols = [...readText(schema).matchAll(/^\/\/ ABI wasm: #\[wasm_bindgen\(js_name = ([a-zA-Z_]\w*)\)\]/gmu)].map(match => match[1]);
-    const expected = [projection, 'declare module "*reallyme_cose_wasm.js" {', "  const init: unknown;", "  export default init;",
+    const expected = ['declare module "*reallyme_cose_wasm.js" {', "  const init: unknown;", "  export default init;",
       ...symbols.map(name => "  export const " + name + ": unknown;"), "}", ""].join("\n");
-    if (!symbols.length || new Set(symbols).size !== symbols.length || readText(loader) !== expected) return invalid();
+    const declaration = readText(loader).replace(/^(?:\/\/[^\n]*\n|\s*\n)*/u, "");
+    if (!symbols.length || new Set(symbols).size !== symbols.length || declaration !== expected) return invalid();
   }
   const entries = paths => [...paths].sort().map(path => [path, createHash("sha256").update(readText(path)).digest("hex")]);
-  const expected = { version: 1, inputs: entries(inputs), outputs: entries(outputs.keys()) };
+  const expected = { version: 1, inputs: entries(inputs), outputs: entries(outputs) };
   if (readText(coseInventory) !== JSON.stringify(expected, null, 2) + "\n") return invalid();
-  return [...outputs.keys()];
+  return [...outputs];
 }
 
 function envelope(source, message, field) {

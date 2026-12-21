@@ -4,7 +4,7 @@
 
 import test from "node:test";
 import { tokenize, MAX_DEPTH } from "../scripts/protobuf-lex.mjs";
-import { check, banner, codecFiles, codecOutput, codecSchema, framingPath } from "./source-fixtures.mjs";
+import { check, checkUnverified, banner, codecFiles, codecOutput, codecSchema, framingPath } from "./source-fixtures.mjs";
 import assert from "node:assert/strict";
 
 test("a collecting diagnostic sink cannot resume with a truncated token stream", () => {
@@ -134,12 +134,13 @@ test("object members named type do not become declarations of nearby object lite
 test("neither directory names, comments nor undeclared generator banners exempt authored sources", () => {
   for (const [path, header] of [
     ["gen/fake.ts", banner],
+    ["src/generated/fake.ts", banner],
     ["src/generated/fake.ts", "const runtime = 1;\n" + banner],
     ["src/generated/fake.ts", "// generated file\n"],
     ["adapters/fake.ts", banner],
     ["test/wrappers/fake.ts", ""],
   ]) {
-    assert.throws(() => check([
+    assert.throws(() => checkUnverified([
       ["buf.gen.yaml", "plugins:\n  - local: protoc-gen-es\n    out: src/generated\n"],
       [path, header + "export function manual() {}"],
     ]), /handwritten public API/u);
@@ -156,16 +157,27 @@ test("malformed, excessive and ambiguous input fails closed", () => {
 test("canonical ProtoJSON fixtures and verification tools are separate from the runtime", () => {
   const canonical = 'assert_eq!(actual, r#"{"accountId":"value","amount":"1"}"#);';
   check([
-    ["crates/proto/tests/proto_json_parity_tests.rs", canonical],
+    ["crates/proto/Cargo.toml", '[package]\nname = "proto"\nversion = "1.0.0"'],
+    ["crates/proto/src/lib.rs", "#[cfg(test)] mod round_trip_tests;"],
+    ["crates/proto/tests/proto_json_parity_tests.rs", '#[path = "fixtures/canonical.rs"] mod canonical;\n' + canonical],
     ["crates/proto/src/round_trip_tests.rs", canonical],
     ["crates/proto/tests/fixtures/canonical.rs", canonical],
     ["packages/ts/test/proto-json-parity.test.mjs", "assert.deepEqual(JSON.parse(actual), expected);"],
     ["packages/swift/Tests/LedgerTests/Fixture.swift", "class Fixture: XCTestCase { func testValue() { _ = JSONDecoder() } }"],
     ["packages/kotlin/src/commonTest/kotlin/Fixture.kt", "@Test fun verify() { Json.parseToJsonElement(input) }"],
-    ["scripts/check_ignored_files.mjs", "for (const path of error.paths) console.error(path);"],
+    ["scripts/check_ignored_files.mjs", "for (const path of error.paths) console.error(JSON.stringify(path));"],
     ["tools/check-schema/src/main.rs", "fn main() { check_schema(); }"],
     ["crates/proto/build.rs", "fn main() { build_protos(); }"],
   ]);
+  for (const code of [
+    "export function runtime(path) { console.error(JSON.stringify(path)); }",
+    "const console = transport; console.error(JSON.stringify(path));",
+    "console.error(JSON.stringify(payload));",
+    "const message = JSON.stringify(path); console.error(message);",
+  ]) assert.throws(() => check([["scripts/check.mjs", code]]), /handwritten (?:public API|JSON)/u);
+  for (const file of ["tools/check-schema/src/main.rs", "crates/proto/build.rs"]) {
+    assert.throws(() => check([[file, "fn main() { let data = serde_json::to_string(&path); }"]]), /handwritten JSON/u);
+  }
   for (const file of ["packages/ts/__tests__/helpers.ts", "packages/ts/scripts/build.mjs"]) {
     assert.throws(() => check([[file, "export const settings = JSON.parse(input);"]]), /handwritten/u);
   }
@@ -219,6 +231,7 @@ test("C, JNI and WebAssembly transports require the corresponding generated sign
 
 test("attributes, identical names and unverified declaration sources cannot authorize native exports", () => {
   const binding = ["src/bridge.rs", cExport];
+  assert.throws(() => checkUnverified([binding, ...nativeEvidence]), /matching generated native declaration/u);
   for (const evidence of [
     [],
     [nativeConfig],
@@ -230,7 +243,6 @@ test("attributes, identical names and unverified declaration sources cannot auth
     [nativeConfig, [nativePath, nativeSource + "mod tests {" + nativeDeclarations + "}"]],
     [nativeConfig, [nativePath, nativeSource + "ignore!(" + nativeDeclarations + ");"]],
     [nativeConfig, [nativePath, nativeSource + "#![cfg(test)]" + nativeDeclarations]],
-    [nativeConfig, [nativePath, banner + "fn noop() {}\n// source: schema/ledger.proto\n" + nativeDeclarations]],
     [nativeConfig, [nativePath, nativeSource + "// " + cExport]],
   ]) assert.throws(() => check([binding, ...evidence]), /matching generated native declaration/u);
   for (const changed of [
@@ -272,16 +284,16 @@ test("matched transports cannot exempt neighboring code or hide handwritten cont
   }
 });
 
-test("a packaged Swift copy must match a tracked generated output, independent of traversal order", () => {
+test("a packaged Swift copy needs independent coverage even for identical bytes", () => {
   const generated = "// DO NOT EDIT.\n// Generated by the Swift generator plugin for the protocol buffer compiler.\n" +
     "// Source: schema/ledger.proto\npublic struct Transfer {}\n";
   const config = ["buf.gen.yaml", "plugins:\n  - local: protoc-gen-swift\n    out: gen/swift\n"];
   const original = ["gen/swift/schema/ledger.pb.swift", generated];
   const path = "packages/swift/Sources/Ledger/Generated/LedgerProto.swift";
   const copy = [path, generated];
-  check([copy, config, original]);
-  check([original, config, copy]);
   for (const files of [
+    [copy, config, original],
+    [original, config, copy],
     [copy, config],
     [copy, original],
     [config, original, [path, generated + "public func extra() {}"]],

@@ -26,7 +26,7 @@ import {
   joseActivity,
 } from "./protobuf-runtime.mjs";
 import { authorizeCapabilityTokens } from "./architecture-capabilities.mjs";
-import { privatePackageDeclaration } from "./protobuf-package-surface.mjs";
+import { privatePackageDeclaration, verificationTool } from "./protobuf-package-surface.mjs";
 import { codecPrimitives, storageBindings } from "./protobuf-json.mjs";
 import { bindFunctions, nativeDeclarations } from "./protobuf-rust.mjs";
 import {
@@ -49,7 +49,7 @@ import {
  *   checks: {sources: ReadonlyMap<string, unknown>, methods?: ReadonlyMap<string, unknown>},
  *   references: ReturnType<typeof import("./protobuf-bindings.mjs").generatedBindings>,
  *   helpers: ReadonlyMap<string, unknown>, cryptoHelpers?: ReadonlyMap<string, unknown>,
- *   scriptHelpers?: ReadonlySet<string>, privateRustUnitStructs?: FileIndices,
+ *   primitiveSites: FileIndices, scriptHelpers?: ReadonlySet<string>, visibility: {internal: FileIndices, unknown: ReadonlySet<string>},
  *   writerExport?: number, launcher: boolean, joseFixture: boolean
  * }>} Contract
  * @typedef {Readonly<{path: string, tokens: Tokens, language: string, contract: Contract,
@@ -87,6 +87,24 @@ function rustEvidence({ path, tokens, contract, rejectAt }) {
   return { primitives, bindings, literals: rustTestLiteralIndices(tokens), fuzz: fuzzJsonUse(path, tokens, contract.fuzzManifest) };
 }
 
+// Quoting a path for a tool's stderr is diagnostic escaping. Keep the
+// entire sink closed so a return value, wrapper or rebound logger cannot
+// turn the same call into a transport codec.
+/** @param {string} path @param {Tokens} tokens */
+function pathDiagnostics(path, tokens) {
+  const sites = new Set();
+  if (!verificationTool(path)) return sites;
+  for (const [i, token] of tokens.entries()) {
+    if (["export", "exports", "module"].includes(token.value)) return new Set();
+    if (token.value !== "console") continue;
+    if (i && ![";", "{", "}", ")"].includes(tokens[i - 1].value)) return new Set();
+    const call = tokens.slice(i, i + 11).map(part => part.value).join("");
+    if (call !== "console.error(JSON.stringify(path))" || tokens[i + 11]?.value !== ";") return new Set();
+    sites.add(i + 4);
+  }
+  return sites;
+}
+
 /** @param {Source} source */
 function declarationEvidence(source) {
   const { path, tokens, language, contract, rejectAt } = source;
@@ -97,6 +115,7 @@ function declarationEvidence(source) {
     : language === "rs" ? contract.rustProjections.get(path) : contract.sdkBindings.get(path);
   const capabilities = authorizeCapabilityTokens(path, tokens, language, contract.verifiedCapabilities);
   return {
+    diagnostics: javascript ? pathDiagnostics(path, tokens) : undefined,
     javascript, nextFile, staticRoute: nextFile && nextStaticRoute(nextFile.file, tokens),
     swift: language === "swift" ? contract.references.swift(tokens) : undefined,
     kotlin: language === "kt" ? contract.references.kotlin(tokens) : undefined,
@@ -113,6 +132,7 @@ function inspectSerialization({ path, contract, language, tokens, rejectAt }, ev
   const { i, token, value, before, after, authorized } = site;
   const { rust, unreboundTomllib } = evidence;
   if (authorized || rust?.primitives?.has(i) || rust?.literals?.has(i)) return;
+  if (evidence.diagnostics?.has(i)) return;
   if (value === "serde_json" && rust?.fuzz?.(i)) return;
   if (contract.joseFixture && fixtureJson(path, tokens, i)) return;
   checkJson(token, before, after, language, rejectAt, { tokens, index: i, unreboundTomllib });
@@ -137,14 +157,15 @@ function advanceScope({ language, rejectAt }, state, { value, token, before }) {
   return true;
 }
 
-/** @param {Tokens} tokens @param {Scope} state @param {Site} site */
-function rustScope(tokens, state, { value, i, after }) {
+/** @param {Source} source @param {Scope} state @param {Site} site */
+function rustScope({ tokens, contract, path }, state, { value, i, after }) {
   if (value === "type" && state.scopes.at(-1) === "implementation" && tokens[i + 2]?.value === "=") return false;
   if (value === "impl") state.pending = "implementation";
   if (!after || !IDENTIFIER.test(after) || !state.scopes.every(scope => scope === "mod")) return true;
   if (value === "mod") state.pending = "mod";
   if (value === "struct" && state.parens === 0 &&
-      hasRestrictedRustVisibility(tokens, i, { allowQualifiers: false, allowOpenBrace: state.scopes.length > 0 })) {
+      (contract.visibility.internal.get(path)?.has(i - 1) ||
+       hasRestrictedRustVisibility(tokens, i, { allowQualifiers: false, allowOpenBrace: state.scopes.length > 0 }))) {
     state.pending = "privateStruct";
   }
   return true;
@@ -166,7 +187,8 @@ function inspectType({ tokens, language, contract, rejectAt }, evidence, state, 
 
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
 function rustApi({ path, tokens, contract }, { rust }, { scopes, parens }, { i, value, authorized, after }) {
-  if (authorized || value !== "pub") return false;
+  if (authorized || value !== "pub" || contract.visibility.internal.get(path)?.has(i)) return false;
+  if (contract.primitiveSites.get(path)?.has(i)) return false;
   if (after === "use") {
     // An unchanged re-export preserves the original declaration. Aliases
     // introduce a second interface and require their own schema authority.
@@ -178,7 +200,7 @@ function rustApi({ path, tokens, contract }, { rust }, { scopes, parens }, { i, 
     return true;
   }
   return after !== "(" && after !== "mod" && !rust?.bindings.has(i) &&
-    !isPrivateRustStructField(tokens, i, scopes, parens) && !contract.privateRustUnitStructs?.get(path)?.has(i);
+    !isPrivateRustStructField(tokens, i, scopes, parens);
 }
 
 /** @param {Source} source @param {number} index */
@@ -206,6 +228,8 @@ function approvedExport(source, { nextFile, staticRoute }, state, i) {
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
 function javascriptApi(source, evidence, state, { i, token, before, after, value, authorized }) {
   if (value === "export" && before !== "." && !authorized) {
+    // An empty module marker exports no declarations.
+    if (after === "{" && source.tokens[i + 2]?.value === "}" && source.tokens[i + 3]?.value !== "from") return false;
     return !approvedExport(source, evidence, state, i) && !directReExport(source, i);
   }
   if (value === "declare") return ["global", "module", "function", "class", "namespace"].includes(after ?? "");
@@ -330,9 +354,12 @@ export function checkSource(path, tokens, language, contract, rejectAt, generate
     const site = { i, token, value, before: tokens[i - 1]?.value, after: tokens[i + 1]?.value, authorized };
     inspectSerialization(source, evidence, site);
     if (!advanceScope(source, state, site)) continue;
-    if (language === "rs" && !rustScope(tokens, state, site)) continue;
+    if (language === "rs" && !rustScope(source, state, site)) continue;
     inspectType(source, evidence, state, site);
-    if (publicApi(source, evidence, state, site)) rejectAt(token.line, PUBLIC_API);
+    if (publicApi(source, evidence, state, site)) {
+      rejectAt(token.line, contract.visibility.unknown.has(path)
+        ? "insufficient compiler evidence to exclude a handwritten public API" : PUBLIC_API);
+    }
     inspectOperation(source, evidence, state, site);
     if (language === "kt" && KOTLIN_DECLARATIONS.has(value)) {
       state.restricted = false;

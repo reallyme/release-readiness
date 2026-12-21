@@ -10,9 +10,6 @@ import { createHash } from "node:crypto";
 // protobuf lane establishes that the listed bytes came from the generator.
 export const projectionInventory = "gen/projections/jose.json";
 const operationSchema = "crates/proto/proto/reallyme/jose/v1/jose.proto";
-const projectionHeader = "// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited\n//\n" +
-  "// SPDX-License-Identifier: MIT OR Apache-2.0\n\n" +
-  "// Derived from the protobuf contract. Change the schema and regenerate.\n";
 // Closed generator outputs that do not correspond one-to-one to a view.
 // In particular, never admit a new Rust module by directory prefix.
 const projectionRoots = [
@@ -79,21 +76,27 @@ export function verifiedProjections(files, readText, fail) {
   const expected = inputs.map(path => [path, hash(readText(path))]);
   const schema = readText(operationSchema);
   if (Buffer.byteLength(schema) > 8 * 1024 * 1024 || !/^package reallyme\.jose\.v1;$/mu.test(schema)) return invalid();
-  const destinations = schemaDestinations(schema);
-  const outputs = [];
-  let previous = "";
-  for (const entry of index.outputs) {
-    if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string") return invalid();
-    const [path] = entry;
-    if (path <= previous || !files.has(path) ||
-        (!destinations.has(path) && !projectionRoots.some(pattern => pattern.test(path)))) return invalid();
-    const source = readText(path);
-    if (!source.startsWith(projectionHeader) || Buffer.byteLength(source) > 8 * 1024 * 1024 ||
-        /[\0\uFFFD]|\b(?:no_mangle|export_name|wasm_bindgen|link_name|_cdecl|_silgen_name)\b/u.test(source)) return invalid();
-    outputs.push([path, hash(source)]);
-    previous = path;
-  }
+  const outputs = projectionOutputs(files, readText, schema, index.outputs, hash);
+  if (!outputs) return invalid();
   // Exact serialization rejects duplicate keys, reordered rows and extra data.
   if (raw !== JSON.stringify({ version: 1, inputs: expected, outputs }, null, 2) + "\n") return invalid();
   return new Set(outputs.map(([path]) => path));
+}
+
+function projectionOutputs(files, readText, schema, entries, hash) {
+  const destinations = schemaDestinations(schema);
+  const outputs = [];
+  let previous = "";
+  for (const entry of entries) {
+    if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string") return null;
+    const [path] = entry;
+    if (path <= previous || !files.has(path) ||
+        (!destinations.has(path) && !projectionRoots.some(pattern => pattern.test(path)))) return null;
+    const source = readText(path);
+    if (Buffer.byteLength(source) > 8 * 1024 * 1024 ||
+        /[\0\uFFFD]|\b(?:no_mangle|export_name|wasm_bindgen|link_name|_cdecl|_silgen_name)\b/u.test(source)) return null;
+    outputs.push([path, hash(source)]);
+    previous = path;
+  }
+  return outputs;
 }

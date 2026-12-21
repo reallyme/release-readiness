@@ -156,7 +156,9 @@ of a reviewed JSON file outside the checkout. The policy contains these fields.
   `executableDigest`, `configPath` and `configDigest`. Use absolute executable
   paths outside the checkout and repository-relative configuration paths.
 - `commands` is an ordered list of `[absoluteExecutablePath, arguments]` pairs.
-  Supply arguments as an array of strings.
+  Supply arguments as an array of strings. For `buf generate`, pass
+  `--template` followed by inline v2 JSON. Set each plugin's `local` field
+  to its absolute executable path and include its pin in `generators`.
 - `inputs` maps additional tracked inputs to lowercase SHA-256 hex digests.
   Use `{}` when the schemas and generator configurations suffice.
 - `outputDirectories` lists the repository-relative output roots. Inventory

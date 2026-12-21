@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createHash } from "node:crypto";
-import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
+import { checkBindings } from "./source-fixtures.mjs";
 
 const inventory = "gen/projections/jose.json";
 const schema = "crates/proto/proto/reallyme/jose/v1/jose.proto";
@@ -33,7 +33,7 @@ function fixture(path = output, content = source) {
 
 function diagnostics(files) {
   const failures = [];
-  assertProtobufSources({
+  checkBindings({
     trackedFiles: new Set(files.keys()), readText: path => files.get(path),
     fail: message => failures.push(message),
   });

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { ARCHITECTURE_CONTRACT_PATH, verifyArchitectureCapabilities } from "./architecture-capabilities.mjs";
+import { extractProtoPrimitiveAnnotations, verifyNativePrimitiveMappings } from "./contract-primitives.mjs";
 import { nextApplications } from "./protobuf-framework.mjs";
 import { PolicyError, POLICY_ERROR_CODES } from "./diagnostics.mjs";
 import { codecEvidence } from "./protobuf-json.mjs";
@@ -11,8 +12,6 @@ import {
   reject,
   MAX_SOURCE_BYTES,
   tokenize,
-  hasGeneratorHeader,
-  hasSchemaOrigin,
   hasNativeChecks,
   MAX_DEPTH,
   addSchema,
@@ -20,6 +19,7 @@ import {
 import { regeneratedPaths, recheckProvenance } from "./provenance.mjs";
 import { coseInventory, coseProjections, coseRustBindings } from "./protobuf-cose.mjs";
 export { coseInventory, projectionInventory };
+export { generatorPolicy } from "./isolated-regeneration.mjs";
 import { coseSdkBindings } from "./protobuf-cose-sdk.mjs";
 import { joseSdkBindings } from "./protobuf-jose-sdk.mjs";
 import {
@@ -28,10 +28,9 @@ import {
   indexGeneratedRust,
   joseRustBindings,
   schemaNativeChecks,
-  privateRustUnitStructs,
+  rustVisibility,
 } from "./protobuf-rust.mjs";
 import { posix } from "node:path";
-import { createHash } from "node:crypto";
 import { smokeRoot, joseFixture } from "./protobuf-runtime.mjs";
 import {
   privateCryptoHelpers,
@@ -41,23 +40,11 @@ import {
   writerPath,
 } from "./protobuf-typescript.mjs";
 import { checkSource } from "./protobuf-declarations.mjs";
+import { rustTestTargets } from "./rust-targets.mjs";
 import { cargoManifestReader } from "./cargo-manifests.mjs";
 import { dedicatedTest, verificationTool, packagePrivateExports, standaloneVerificationExamples } from "./protobuf-package-surface.mjs";
 
 const SOURCE = /\.(?:rs|[cm]?[jt]sx?|swift|kt|java|cs|go|py)$/iu;
-const GENERATED_DIRECTORY = /(?:^|\/)(?:gen|generated)(?:[._-][\w.-]+)?\//iu;
-
-function bufOutputDirectories(trackedFiles, readText) {
-  const outputs = new Set();
-  for (const path of trackedFiles) {
-    if (!/(?:^|\/)buf\.gen\.ya?ml$/u.test(path)) continue;
-    for (const [, out] of readText(path).matchAll(/^ +out:\s*["']?([\w./-]+)["']?[ \t]*(?:#.*)?$/gmu)) {
-      if (!out.split("/").includes("..") && !posix.isAbsolute(out)) outputs.add(posix.join(posix.dirname(path), out));
-    }
-  }
-  return outputs;
-}
-
 function indexContractSource(path, source, contract, fail, collector) {
   if (path === contract.codec?.output || (contract.codec?.outputDir && path.startsWith(contract.codec.outputDir))) {
     contract.codec.index(source, path);
@@ -72,38 +59,16 @@ function indexContractSource(path, source, contract, fail, collector) {
   }
 }
 
-function indexGeneratedSources({ trackedFiles, readText, schemas, contract, generated, authored, fail, collector }) {
-  const fingerprints = new Set();
-  const copies = new Map();
-  const outputs = bufOutputDirectories(trackedFiles, readText);
+function indexSources({ trackedFiles, readText, contract, generated, authored, fail, collector }) {
   for (const path of trackedFiles) {
     if (!SOURCE.test(path)) continue;
-    if (dedicatedTest(path, readText(path)) || contract.examplePrograms.has(path)) continue;
-    authored.add(path);
-    // A clean rebuild establishes an exact inventory. A header in another
-    // file, even under a declared output directory, cannot extend that proof.
-    const verified = contract.regenerated?.has(path);
-    if (contract.regenerated?.size && !verified) continue;
-    if (!verified && !GENERATED_DIRECTORY.test(path)) continue;
     const source = readText(path);
-    if (!verified && !hasGeneratorHeader(source)) continue;
-    if (source.includes("\uFFFD") || source.includes("\0")) reject(fail, path, 1, "invalid generated source", collector);
-    const fingerprint = posix.extname(path) + ":" + createHash("sha256").update(source).digest("hex");
-    if (verified || [...outputs].some((out) => path.startsWith(out + "/"))) {
-      if (verified || hasSchemaOrigin(source, schemas)) indexContractSource(path, source, contract, fail, collector);
-      fingerprints.add(fingerprint);
-      generated.add(path);
-    } else {
-      copies.set(path, fingerprint);
+    if (generated.has(path)) {
+      if (source.includes("\uFFFD") || source.includes("\0")) reject(fail, path, 1, "invalid generated source", collector);
+      indexContractSource(path, source, contract, fail, collector);
+    } else if (!contract.examplePrograms.has(path) && !contract.rustTests.has(path) && !dedicatedTest(path, source)) {
+      authored.add(path);
     }
-  }
-  // SDK packaging may rename a hardened Buf output. Only an identical file
-  // in the same language inherits its status, independent of Git path order.
-  for (const [path, fingerprint] of copies) {
-    if (fingerprints.has(fingerprint)) generated.add(path);
-  }
-  for (const path of generated) {
-    authored.delete(path);
   }
 }
 
@@ -120,8 +85,14 @@ function verifySourceEvidence({ trackedFiles, readText, readBytes, contract, gen
     for (const issue of provenance.diagnostics) {
       reject(fail, issue.file ?? provenanceManifestPath, 1, issue.message);
     }
-    contract.regenerated = regeneratedPaths(provenanceEvidence, provenance);
-    for (const artifactPath of contract.regenerated) generated.add(artifactPath);
+    for (const artifact of regeneratedPaths(provenanceEvidence, provenance)) generated.add(artifact);
+    if (generated.size) {
+      contract.mappings = provenance.manifest.nativePrimitiveMappings;
+      contract.buffaVersion = provenance.manifest.generators.find(gen => gen.id === "protoc-gen-reallyme-buffa")?.version;
+    }
+    if (!generated.size && !provenance.diagnostics.length) {
+      reject(fail, provenanceManifestPath, 1, "independent clean regeneration is required", collector, "PROVENANCE-005");
+    }
   }
   contract.verifiedCapabilities = null;
   if (trackedFiles.has(architectureContractPath)) {
@@ -140,6 +111,57 @@ function verifySourceEvidence({ trackedFiles, readText, readBytes, contract, gen
     } catch {
       reject(fail, architectureContractPath, 1, "invalid architecture contract JSON", collector);
     }
+  }
+}
+
+function verifyPrimitives({ trackedFiles, readText, fail, collector }, contract, mappings, schemas, generated, cargo) {
+  contract.primitiveSites = new Map();
+  if (!mappings?.length) {
+    for (const path of schemas) {
+      const source = readText(path);
+      if (!/\b(?:fixed_length|native_primitive|guarded)\b/u.test(source)) continue;
+      try {
+        if (!extractProtoPrimitiveAnnotations(path, source).length) continue;
+      } catch {
+        reject(fail, path, 1, "invalid native primitive annotation", collector, "CONTRACT-004");
+        continue;
+      }
+      reject(fail, path, 1, "schema annotation requires verified native primitive mappings", collector, "CONTRACT-004");
+    }
+    return;
+  }
+  const generatedRustPaths = [...generated].filter(path => path.endsWith(".rs"));
+  if (!generatedRustPaths.length) {
+    reject(fail, schemas[0], 1, "missing regenerated Rust primitive fields", collector, "CONTRACT-004");
+    return;
+  }
+  const result = verifyNativePrimitiveMappings({
+    mappings, protoFiles: schemas, generatedRustPaths, trackedFiles, readText, collector,
+  });
+  for (const issue of result.diagnostics) reject(fail, issue.file ?? schemas[0], 1, issue.message);
+  if (result.ok) bindOwnedPrimitives(contract, mappings, cargo(), readText, fail, collector);
+}
+
+// Owner identity comes from the nearest Cargo package. An invariant
+// verified for one declaration never authorizes its neighbours or methods.
+function bindOwnedPrimitives(contract, mappings, manifests, readText, fail, collector) {
+  for (const { sourcePath, nativeType, ownerCrate } of mappings) {
+    let dir = posix.dirname(sourcePath);
+    while (dir !== "." && !manifests.has(dir)) dir = posix.dirname(dir);
+    if (manifests.get(dir)?.package?.name !== ownerCrate) {
+      reject(fail, sourcePath, 1, "native primitive belongs to another crate", collector, "CONTRACT-004");
+      continue;
+    }
+    const tokens = tokenize(readText(sourcePath), "rs", (line, reason) => reject(fail, sourcePath, line, reason, collector));
+    const name = nativeType.split("::").at(-1);
+    const sites = tokens.flatMap((token, i) => token.value === "pub" && tokens[i + 1]?.value === "struct" &&
+      tokens[i + 2]?.value === name ? [i] : []);
+    if (sites.length !== 1) {
+      reject(fail, sourcePath, 1, "ambiguous native primitive", collector, "CONTRACT-004");
+      continue;
+    }
+    if (!contract.primitiveSites.has(sourcePath)) contract.primitiveSites.set(sourcePath, new Set());
+    contract.primitiveSites.get(sourcePath).add(sites[0]);
   }
 }
 
@@ -178,7 +200,7 @@ function indexNativeProjections({ trackedFiles, readText, contract, generated, f
   /** @param {string} message */
   const projectionError = message => reject(fail, coseInventory, 1, message, collector, "PROVENANCE-004");
   for (const path of coseProjections(trackedFiles, readText, projectionError)) {
-    generated.add(path);
+    if (!generated.has(path)) projectionError("COSE projection inventory lacks verified regeneration for " + path);
   }
   const abiInventory = trackedFiles.has(coseInventory) ? coseInventory : "gen/projections/jose.json";
   /** @param {string} reason */
@@ -243,14 +265,29 @@ export function assertProtobufSources({
     }
     return;
   }
-  const contract = { joseSdkCodes: new Set(), names: new Set(), operations: new Set(), shapes: new Set(), fieldsByName: new Set(), native: new Map() };
+  const contract = {};
+  const generated = new Set();
+  verifySourceEvidence({ trackedFiles, readText, readBytes, contract, generated,
+    provenanceEvidence, provenanceManifestPath, architectureContractPath, fail, collector });
+  analyzeProtobufBindings({ trackedFiles, readText, readPackageModule, fail, collector },
+    generated, contract);
+}
+
+// Analyze the bound declarations separately from the proof of origin. The
+// public source gate above always obtains its inventory from a fresh receipt.
+export function analyzeProtobufBindings({ trackedFiles, readText, readPackageModule, fail, collector },
+  generated, { verifiedCapabilities = null, mappings, buffaVersion } = {}) {
+  const schemas = [...trackedFiles].filter(path => path.endsWith(".proto"));
+  const contract = { verifiedCapabilities, joseSdkCodes: new Set(), names: new Set(), operations: new Set(), shapes: new Set(), fieldsByName: new Set(), native: new Map() };
   if (trackedFiles.has("fuzz/Cargo.toml")) contract.fuzzManifest = readText("fuzz/Cargo.toml");
   contract.nextApplications = nextApplications(trackedFiles, readText);
   const cargo = cargoManifestReader(trackedFiles, readText);
+  verifyPrimitives({ trackedFiles, readText, fail, collector }, contract, mappings, schemas, generated, cargo);
+  contract.rustTests = rustTestTargets({ trackedFiles, readText, cargo });
   contract.examplePrograms = standaloneVerificationExamples(trackedFiles, readText, cargo);
   contract.packagePrivate = packagePrivateExports({ trackedFiles, readText, readPackageModule });
   contract.checks = { generated: new Map(), sources: new Map() };
-  contract.codec = codecEvidence(trackedFiles, readText);
+  contract.codec = codecEvidence(trackedFiles, readText, buffaVersion);
   contract.references = generatedBindings(trackedFiles, readText, cargo, (path, source, language) => {
     const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);
     if (Buffer.byteLength(source) > MAX_SOURCE_BYTES) {
@@ -262,13 +299,16 @@ export function assertProtobufSources({
   const authored = new Set();
   // Only schema-bound JOSE projections may participate in the JOSE reader
   // and value checks. Cleanly generated files from other tools are unrelated.
-  const generated = verifiedProjections(trackedFiles, readText,
-    message => reject(fail, "gen/projections/jose.json", 1, message, collector, "PROVENANCE-004"));
-  contract.projections = new Set(generated);
-  verifySourceEvidence({ trackedFiles, readText, readBytes, contract, generated,
-    provenanceEvidence, provenanceManifestPath, architectureContractPath, fail, collector });
+  const inventory = verifiedProjections(trackedFiles, readText,
+    message => reject(fail, projectionInventory, 1, message, collector, "PROVENANCE-004"));
+  contract.projections = new Set();
+  for (const path of inventory) {
+    if (generated.has(path)) contract.projections.add(path);
+    else reject(fail, projectionInventory, 1, "JOSE projection inventory lacks verified regeneration for " + path,
+      collector, "PROVENANCE-005");
+  }
   indexNativeProjections({ trackedFiles, readText, contract, generated, fail, collector });
-  indexGeneratedSources({ trackedFiles, readText, schemas, contract, generated, authored, fail, collector });
+  indexSources({ trackedFiles, readText, contract, generated, authored, fail, collector });
   // Index inclusions before checking declarations so file iteration order
   // cannot change the result. Never accept a match in an unrelated crate.
   for (const path of authored) {
@@ -291,9 +331,7 @@ export function assertProtobufSources({
     lex: (text) => tokenize(text, "ts", () => {}),
   });
   contract.scriptHelpers = privateScriptHelpers({ trackedFiles, generated, readText, isVerificationSource });
-  contract.privateRustUnitStructs = privateRustUnitStructs({
-    trackedFiles, readText, lex: (text) => tokenize(text, "rs", () => {}),
-  });
+  contract.visibility = rustVisibility({ trackedFiles, readText, cargo }, authored);
   for (const path of [...schemas, ...authored]) {
     const source = readText(path);
     const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);

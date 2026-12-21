@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import test from "node:test";
-import { check, banner } from "./source-fixtures.mjs";
+import { check, checkUnverified, banner } from "./source-fixtures.mjs";
 import assert from "node:assert/strict";
 
 test("formal verification paths cannot authorize public codecs", () => {
@@ -403,12 +403,12 @@ mod tests {
   );
 });
 
-test("generated banners can follow retained schema notices but never code or an unbounded prefix", () => {
-  const verify = (prefix) => check([
+test("generator comments at any offset cannot establish provenance", () => {
+  const verify = (prefix) => checkUnverified([
     ["buf.gen.yaml", "plugins:\n  - local: protoc-gen-es\n    out: src/generated"],
     ["src/generated/options.ts", prefix + banner + "export const schema = {};"],
   ]);
-  verify("// " + "x".repeat(1008) + "\n");
+  assert.throws(() => verify("// " + "x".repeat(1008) + "\n"), /handwritten public API/u);
   for (const prefix of ["const x = 1;\n", "// " + "x".repeat(8200) + "\n", "// " + "x".repeat(8160) + "\n"]) {
     assert.throws(() => verify(prefix), /handwritten public API/u);
   }

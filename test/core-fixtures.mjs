@@ -421,8 +421,8 @@ ${body}`,
     { encoding: "utf8", env },
   );
 
-const runTrackedFixtureScript = (root, body) => {
-  const fixtureCoreUrl = pathToFileURL(
+const runTrackedFixtureScript = (root, body, externalCore) => {
+  const fixtureCoreUrl = externalCore ?? pathToFileURL(
     join(root, "scripts", "release-readiness", "core.mjs"),
   ).href;
   return spawnSync(
@@ -437,7 +437,9 @@ const context = createReleaseReadinessContext({
 });
 ${body}`,
     ],
-    { cwd: root, encoding: "utf8" },
+    { cwd: root, encoding: "utf8", env: externalCore ? {
+      ...process.env, RELEASE_READINESS_CORE_URL: fixtureCoreUrl, RELEASE_READINESS_ENFORCED_VERSION: manifest.version,
+    } : process.env },
   );
 };
 

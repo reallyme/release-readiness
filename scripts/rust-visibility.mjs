@@ -2,189 +2,225 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { posix } from "node:path";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, posix } from "node:path";
+import { isSafeRepoPath } from "./isolated-regeneration.mjs";
+import { tokenize, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
 
-function resolveRustModFile(parentPath, modName, pathAttr, crateFileSet) {
-  const parentDir = posix.dirname(parentPath);
-  const parentBase = posix.basename(parentPath);
-  const stemDir = parentBase === "lib.rs" || parentBase === "mod.rs"
-    ? parentDir
-    : posix.join(parentDir, parentBase.slice(0, -3));
-  if (pathAttr) {
-    const direct = posix.join(parentDir, pathAttr);
-    if (crateFileSet.has(direct)) return direct;
-    const nested = posix.join(stemDir, pathAttr);
-    if (crateFileSet.has(nested)) return nested;
-    return undefined;
-  }
-  const fileCandidate = posix.join(stemDir, `${modName}.rs`);
-  if (crateFileSet.has(fileCandidate)) return fileCandidate;
-  const dirCandidate = posix.join(stemDir, modName, "mod.rs");
-  if (crateFileSet.has(dirCandidate)) return dirCandidate;
-  return undefined;
+/** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
+ * @typedef {ReadonlyMap<string,string>} Files
+ * @typedef {Readonly<Record<string,unknown>>} RecordValue
+ * @typedef {import("./rust-targets.mjs").Sources} Sources
+ * @typedef {Map<string,Set<number>>} Sites
+ */
+
+const MAX_FEATURES = 5;
+const MAX_CRATE_BYTES = 32 * 1024 * 1024;
+
+/** @param {unknown} value @returns {value is RecordValue} */
+function record(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-// Recognize `pub struct Marker;` unit structs (needed for Rust E0446 when
-// trait-impl macros reference a crate-private marker type) ONLY when every
-// module path from the crate's `src/lib.rs` passes through a non-public `mod`
-// declaration, the file is never `include!`d, and no `pub use` in the crate
-// references the struct name or any module in its private chain.
-export function privateRustUnitStructs({ trackedFiles, readText, lex }) {
-  const allowed = new Map();
-  const crates = new Map();
+// No Cargo execution, build scripts, proc-macro dependencies or arbitrary
+// filesystem inputs. Incomplete compilations cannot certify private items.
+/** @param {Tokens} tokens @param {Set<string>} features */
+function supported(tokens, features) {
+  for (const [i, token] of tokens.entries()) {
+    const next = tokens[i + 1]?.value;
+    if (["include", "include_bytes", "include_str"].includes(token.value) && next === "!") {
+      if (!isSafeRepoPath(tokens[i + 3]?.literal) || tokens[i + 4]?.value !== ")") return false;
+    }
+    if (token.value === "path" && next === "=" && !isSafeRepoPath(tokens[i + 2]?.literal)) return false;
+    if (token.value === "feature" && next === "=") {
+      const name = tokens[i + 2]?.literal;
+      if (!name || !/^[A-Za-z0-9_+.-]+$/u.test(name)) return false;
+      features.add(name);
+    }
+    if (["cfg", "cfg_attr"].includes(token.value) && next === "(" && !knownConfiguration(tokens, i + 1)) return false;
+  }
+  return features.size <= MAX_FEATURES;
+}
+
+/** @param {Tokens} tokens @param {number} start */
+function knownConfiguration(tokens, start) {
+  let depth = 0;
+  for (let i = start; i < tokens.length; i++) {
+    const value = tokens[i]?.value;
+    if (value === "(") depth++;
+    else if (value === ")") {
+      if (!--depth) return true;
+    } else if (depth === 1 && value === "," && tokens[start - 1]?.value === "cfg_attr") return true;
+    else if (!["test", "feature", "all", "any", "not", ",", "=", "<literal>"].includes(value ?? "")) return false;
+  }
+  return false;
+}
+
+/** @param {RecordValue} span @param {Files} files */
+function singleExpansion(span, files) {
+  if (span.expansion == null) return true;
+  const expansion = span.expansion;
+  if (!record(expansion) || !record(expansion.span) || expansion.span.expansion != null ||
+      typeof expansion.macro_decl_name !== "string") return false;
+  const name = expansion.macro_decl_name.slice(0, -1);
+  let calls = 0;
+  for (const source of files.values()) {
+    if (source.includes("macro_export")) return false;
+    const tokens = tokenize(source, "rs", () => {});
+    for (const [i, token] of tokens.entries()) {
+      if (token.value === name && tokens[i + 1]?.value === "!") calls++;
+    }
+  }
+  return calls === 1;
+}
+
+/** @param {string} output @param {Files} files */
+function unreachableSites(output, files) {
+  const sites = new Set();
+  for (const line of output.trim().split("\n")) {
+    if (!line) continue;
+    /** @type {unknown} */
+    const entry = JSON.parse(line);
+    if (!record(entry) || entry.level === "error") return null;
+    if (!record(entry.code) || entry.code.code !== "unreachable_pub") continue;
+    if (!Array.isArray(entry.spans)) return null;
+    for (const span of entry.spans) {
+      if (!record(span) || !span.is_primary || typeof span.file_name !== "string" ||
+          typeof span.byte_start !== "number" || !files.has(span.file_name)) continue;
+      if (singleExpansion(span, files)) sites.add(span.file_name + ":" + span.byte_start);
+    }
+  }
+  return sites;
+}
+
+/** @param {string} dir @param {string} root @param {Files} files @param {string[]} features @param {string} edition */
+function compileConfigurations(dir, root, files, features, edition) {
+  /** @type {Set<string> | null} */
+  let privateSites = null;
+  for (let bits = 0; bits < 2 ** features.length; bits++) {
+    const cfg = features.flatMap((name, index) => bits & (1 << index) ? ["--cfg", `feature="${name}"`] : []);
+    const result = spawnSync("rustc", [
+      "--edition=" + edition, "--crate-name=visibility_check", "--crate-type=lib", "--emit=metadata",
+      "--error-format=json", "--force-warn=unreachable-pub", "--force-warn=unnameable-types",
+      "--allow=dead-code", ...cfg, root,
+    ], {
+      cwd: dir, timeout: 10_000, maxBuffer: MAX_SOURCE_BYTES, encoding: "utf8",
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, RUSTUP_HOME: process.env.RUSTUP_HOME },
+    });
+    if (result.status !== 0 || result.error) return null;
+    const sites = unreachableSites(result.stderr, files);
+    if (!sites) return null;
+    if (privateSites === null) privateSites = sites;
+    else for (const site of privateSites) if (!sites.has(site)) privateSites.delete(site);
+    if (!privateSites.size) break;
+  }
+  return privateSites;
+}
+
+/** @param {string} root @param {Files} files @param {string} edition */
+function inspectCrate(root, files, edition) {
+  const dir = mkdtempSync(join(tmpdir(), "rust-visibility-"));
+  try {
+    const features = new Set();
+    let total = 0;
+    for (const [path, source] of files) {
+      const size = Buffer.byteLength(source);
+      total += size;
+      if (!isSafeRepoPath(path) || size > MAX_SOURCE_BYTES || total > MAX_CRATE_BYTES) return null;
+      let valid = true;
+      const tokens = tokenize(source, "rs", () => { valid = false; });
+      if (!valid || !supported(tokens, features)) return null;
+      mkdirSync(join(dir, posix.dirname(path)), { recursive: true });
+      writeFileSync(join(dir, path), source, { flag: "wx" });
+    }
+    return compileConfigurations(dir, root, files, [...features], edition);
+  } catch {
+    return null;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// Rustc reports UTF-8 byte offsets. Resolve each pub token once, even if
+// several declarations share a line or a comment contains non-ASCII text.
+/** @param {string} path @param {string} source @param {ReadonlySet<string>} sites */
+function privateIndices(path, source, sites) {
+  const result = new Set();
+  let previous = 0;
+  let bytes = 0;
+  for (const [index, token] of tokenize(source, "rs", () => {}).entries()) {
+    if (token.value !== "pub" || token.offset === undefined) continue;
+    bytes += Buffer.byteLength(source.slice(previous, token.offset));
+    previous = token.offset;
+    if (sites.has(path + ":" + bytes)) result.add(index);
+  }
+  return result;
+}
+
+/** @param {string} dir @param {ReturnType<Sources["cargo"]>} manifests */
+function libraryEdition(dir, manifests) {
+  const pkg = manifests.get(dir)?.package;
+  if (!record(pkg)) return null;
+  /** @type {unknown} */
+  let edition = pkg.edition ?? "2015";
+  if (record(edition) && edition.workspace === true) {
+    for (;;) {
+      const workspace = manifests.get(dir)?.workspace;
+      if (record(workspace)) {
+        if (!record(workspace.package)) return null;
+        edition = workspace.package.edition;
+        break;
+      }
+      if (dir === ".") return null;
+      dir = posix.dirname(dir);
+    }
+  }
+  return typeof edition === "string" && ["2015", "2018", "2021", "2024"].includes(edition) ? edition : null;
+}
+
+/** @param {Sources} sources */
+function libraryRoots({ trackedFiles, cargo }) {
+  /** @type {Map<string, string | null>} */
+  const roots = new Map();
+  const manifests = cargo();
   for (const path of trackedFiles) {
-    const match = /^((?:.*\/)?src)\/.+\.rs$/u.exec(path);
-    if (!match) continue;
-    const srcRoot = match[1];
-    if (!crates.has(srcRoot)) crates.set(srcRoot, []);
-    crates.get(srcRoot).push(path);
+    if (!/(?:^|\/)src\/lib\.rs$/u.test(path)) continue;
+    const dir = posix.dirname(posix.dirname(path));
+    if (!trackedFiles.has(posix.join(dir, "Cargo.toml"))) roots.set(path, "2024");
+    else if (!manifests.has(dir)) roots.set(path, null);
   }
+  for (const [dir, manifest] of manifests) {
+    const path = record(manifest.lib) ? manifest.lib.path ?? "src/lib.rs" : "src/lib.rs";
+    if (!isSafeRepoPath(path)) continue;
+    const root = posix.join(dir, path);
+    if (trackedFiles.has(root)) roots.set(root, libraryEdition(dir, manifests));
+  }
+  return roots;
+}
 
-  for (const [srcRoot, crateFiles] of crates) {
-    const libPath = `${srcRoot}/lib.rs`;
-    if (!trackedFiles.has(libPath)) continue;
-    const crateFileSet = new Set(crateFiles);
-    const candidateFiles = crateFiles.filter(
-      (path) => path !== libPath && /\bpub\s+struct\s+(?:[A-Za-z_]\w*|\$[A-Za-z_]\w*)\s*;/u.test(readText(path)),
-    );
-    if (candidateFiles.length === 0) continue;
-
-    const parents = new Map();
-    const pubUseIdentifiers = new Set();
-    const includedPaths = new Set();
-    const unitStructs = new Map();
-
-    for (const filePath of crateFiles) {
-      const source = readText(filePath);
-      if (source.length > 8 * 1024 * 1024) continue;
-      const tokens = lex(source);
-      let depth = 0;
-      let pathAttr;
-      let hasCfgAttr = false;
-      let hasMacroExport = false;
-      let inPrivateMacro = false;
-      let macroDepth = -1;
-
-      for (let i = 0; i < tokens.length; i++) {
-        const value = tokens[i].value;
-        // Scan include!("...") anywhere in the file.
-        if (value === "include" && tokens[i + 1]?.value === "!" && tokens[i + 2]?.value === "(" &&
-            tokens[i + 3]?.quote === '"') {
-          includedPaths.add(posix.join(posix.dirname(filePath), tokens[i + 3].literal));
-        }
-        // Scan bare `pub use ...;` anywhere in the file.
-        if (value === "pub" && tokens[i + 1]?.value === "use") {
-          for (let j = i + 2; j < tokens.length && tokens[j].value !== ";"; j++) {
-            const tok = tokens[j].value;
-            if (/^[A-Za-z_]\w*$/u.test(tok)) pubUseIdentifiers.add(tok);
-          }
-        }
-        if (depth === 0 && value === "#" && tokens[i + 1]?.value === "[") {
-          let cursor = i + 2;
-          let bDepth = 1;
-          while (cursor < tokens.length && bDepth > 0) {
-            if (tokens[cursor].value === "[") bDepth++;
-            else if (tokens[cursor].value === "]") bDepth--;
-            cursor++;
-          }
-          const attr = tokens.slice(i + 2, cursor - 1);
-          if (attr[0]?.value === "path" && attr[1]?.value === "=" && attr[2]?.quote === '"') {
-            pathAttr = attr[2].literal;
-          } else if (attr[0]?.value === "cfg_attr") {
-            hasCfgAttr = true;
-          } else if (attr[0]?.value === "macro_export") {
-            hasMacroExport = true;
-          }
-          i = cursor - 1;
-          continue;
-        }
-        if (depth === 0 && value === "macro_rules" && tokens[i + 1]?.value === "!" &&
-            /^[A-Za-z_]\w*$/u.test(tokens[i + 2]?.value ?? "")) {
-          inPrivateMacro = !hasMacroExport && !hasCfgAttr;
-          macroDepth = 0;
-        }
-        if (depth === 0 && value === "mod" && tokens[i + 2]?.value === ";" &&
-            /^[A-Za-z_]\w*$/u.test(tokens[i + 1]?.value ?? "")) {
-          const modName = tokens[i + 1].value;
-          const isPublic = hasCfgAttr || tokens[i - 1]?.value === "pub";
-          const childPath = resolveRustModFile(filePath, modName, pathAttr, crateFileSet);
-          if (childPath) {
-            if (!parents.has(childPath)) parents.set(childPath, []);
-            parents.get(childPath).push({ parentPath: filePath, modName, isPublic });
-          }
-          pathAttr = undefined;
-          hasCfgAttr = false;
-          hasMacroExport = false;
-        }
-        if (depth === 0 && value === "pub" && tokens[i + 1]?.value === "struct" &&
-            /^[A-Za-z_]\w*$/u.test(tokens[i + 2]?.value ?? "") && tokens[i + 3]?.value === ";") {
-          if (!unitStructs.has(filePath)) unitStructs.set(filePath, []);
-          unitStructs.get(filePath).push({ index: i, name: tokens[i + 2].value });
-          pathAttr = undefined;
-          hasCfgAttr = false;
-          hasMacroExport = false;
-        }
-        if (inPrivateMacro && depth > 0 && value === "pub" && tokens[i + 1]?.value === "struct" &&
-            /^\$[A-Za-z_]\w*$/u.test(tokens[i + 2]?.value ?? "") && tokens[i + 3]?.value === ";") {
-          if (!unitStructs.has(filePath)) unitStructs.set(filePath, []);
-          unitStructs.get(filePath).push({ index: i, name: undefined });
-        }
-        if (depth === 0 && (value === ";" || value === "}")) {
-          pathAttr = undefined;
-          hasCfgAttr = false;
-          hasMacroExport = false;
-        }
-        if (["{", "(", "["].includes(value)) depth++;
-        else if (["}", ")", "]"].includes(value)) {
-          depth--;
-          if (inPrivateMacro && depth === macroDepth) {
-            inPrivateMacro = false;
-            macroDepth = -1;
-          }
-        }
-        if (depth < 0) break;
-      }
+/** @param {Sources} sources @param {ReadonlySet<string>} authored */
+export function rustVisibility(sources, authored) {
+  const { trackedFiles, readText } = sources;
+  /** @type {Sites} */
+  const internal = new Map();
+  /** @type {Set<string>} */
+  const unknown = new Set();
+  for (const [root, edition] of libraryRoots(sources)) {
+    const prefix = posix.dirname(root) === "." ? "" : posix.dirname(root) + "/";
+    const files = new Map();
+    for (const path of trackedFiles) {
+      if (path.startsWith(prefix) && path.endsWith(".rs")) files.set(path, readText(path));
     }
-
-    const isProvablyPrivateFile = (filePath) => {
-      const modNames = new Set();
-      let reachedRoot = false;
-      const walk = (current, sawPrivate, visited) => {
-        if (includedPaths.has(current)) return false;
-        if (current === libPath) {
-          reachedRoot = true;
-          return sawPrivate;
-        }
-        if (visited.has(current)) return false;
-        const edges = parents.get(current);
-        if (!edges || edges.length === 0) return false;
-        visited.add(current);
-        for (const { parentPath, modName, isPublic } of edges) {
-          modNames.add(modName);
-          if (!walk(parentPath, sawPrivate || !isPublic, visited)) {
-            visited.delete(current);
-            return false;
-          }
-        }
-        visited.delete(current);
-        return true;
-      };
-      const ok = walk(filePath, false, new Set()) && reachedRoot;
-      return ok ? modNames : undefined;
-    };
-
-    for (const filePath of candidateFiles) {
-      const structs = unitStructs.get(filePath);
-      if (!structs?.length) continue;
-      const modNames = isProvablyPrivateFile(filePath);
-      if (!modNames) continue;
-      if ([...modNames].some((name) => pubUseIdentifiers.has(name))) continue;
-      for (const { index, name } of structs) {
-        if (pubUseIdentifiers.has(name)) continue;
-        if (!allowed.has(filePath)) allowed.set(filePath, new Set());
-        allowed.get(filePath).add(index);
-      }
+    if (!/\bmod\b/u.test(readText(root)) ||
+        ![...files.keys()].some(path => authored.has(path) && /\bpub\b/u.test(files.get(path)))) continue;
+    const sites = edition ? inspectCrate(root, files, edition) : null;
+    for (const [path, source] of files) {
+      if (!authored.has(path)) continue;
+      if (!sites) unknown.add(path);
+      else internal.set(path, privateIndices(path, source, sites));
     }
   }
-  return allowed;
+  return { internal, unknown };
 }

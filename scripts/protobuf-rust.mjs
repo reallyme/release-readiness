@@ -8,7 +8,7 @@ import { bindAdapterProofs, bindViewAccessors, bindJweCapabilities } from "./jos
 import { bindFailureEnums, bindJoseRuntime, bindJoseClaims } from "./protobuf-jose-rust.mjs";
 export { indexGeneratedRust, nativeDeclarations } from "./rust-exports.mjs";
 export { indexFunctionChecks, checkedFunctions, bindFunctions } from "./rust-signatures.mjs";
-export { privateRustUnitStructs } from "./rust-visibility.mjs";
+export { rustVisibility } from "./rust-visibility.mjs";
 
 // A native proof binds the schema declaration, Rust function pointer and
 // implementation in the same module. Type assignments alone cannot verify a

@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { verifyCapabilityOwnership } from "../scripts/capability-ownership.mjs";
-import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
+import { checkBindings } from "./source-fixtures.mjs";
 
 const generated = "crates/proto/src/generated/buffa/reallyme.cose.v1.cose.rs";
 const request = "crates/cose/src/wire.rs";
@@ -46,7 +46,7 @@ function check(path, source, output = header, options = config) {
     ["crates/proto/Cargo.toml", "[dependencies]\nbuffa = { workspace = true }"],
     ["buf.gen.yaml", options], [generated, output], [path, source],
   ]);
-  assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: file => files.get(file), fail: assert.fail });
+  checkBindings({ trackedFiles: new Set(files.keys()), readText: file => files.get(file), fail: assert.fail });
   return files;
 }
 
@@ -177,13 +177,14 @@ function checkVisitorOwnership(files, path) {
       { id: "base64", dependencies: [] }, { id: "runtime", dependencies: [] },
     ] },
   };
-  const verify = changes => {
+  const verify = (changes, generatedFiles = new Set([generated])) => {
     const tracked = new Map([...files, ...changes]);
     return verifyCapabilityOwnership({
-      cargoMetadata, trackedFiles: new Set(tracked.keys()), readText: file => tracked.get(file),
+      cargoMetadata, generatedFiles, buffaVersion: "0.1.4", trackedFiles: new Set(tracked.keys()), readText: file => tracked.get(file),
     }).ok;
   };
   assert.equal(verify([]), true);
+  assert.equal(verify([], new Set()), false);
   assert.equal(verify([[path, files.get(path).replace("encoded.try_reserve_exact", "skip")]]), false);
   assert.equal(verify([[path, files.get(path) + " use base64::prelude::*;"]]), false);
   assert.equal(verify([[path, files.get(path) + " fn leak() { STANDARD.encode(data); }"]]), false);

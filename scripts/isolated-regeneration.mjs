@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 import {
   closeSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, openSync,
-  readdirSync, readSync, rmSync, statSync,
+  readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
@@ -15,6 +15,7 @@ import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
 /**
  * @typedef {Readonly<{path: string, sha256: string}>} Artifact
  * @typedef {Readonly<{executablePath: string, executableDigest: string}>} Pin
+ * @typedef {Pin & Readonly<{version: string, configPath: string, configDigest: string}>} Approval
  * @typedef {readonly [string, readonly string[], Readonly<{cwd?: string, timeoutMs?: number}>?]} Command
  */
 
@@ -130,39 +131,117 @@ function validCommand(tuple) {
       timeoutMs > 0 && timeoutMs <= 600_000));
 }
 
-/** @param {unknown} commands @param {ReadonlyMap<string, Pin>} pins
- * @returns {commands is Command[]}
+// The consumer manifest describes outputs. Only the operator can select
+// the executable, its configuration and arguments, and any additional inputs.
+/** @param {string} root @param {unknown} path @returns {path is string} */
+function outsideCheckout(root, path) {
+  if (typeof path !== "string" || !isAbsolute(path) || !lstatSync(path).isFile()) return false;
+  const rel = relative(realpathSync(root), realpathSync(path));
+  return (rel.startsWith(".." + sep) || isAbsolute(rel)) && statSync(path).nlink === 1;
+}
+
+/** @param {unknown} pin @returns {pin is Approval} */
+function validPin(pin) {
+  return record(pin) && typeof pin.version === "string" && Boolean(pin.version.trim()) &&
+    isSafeRepoPath(pin.configPath) && typeof pin.executablePath === "string" &&
+    typeof pin.configDigest === "string" && /^[a-f0-9]{64}$/u.test(pin.configDigest) &&
+    typeof pin.executableDigest === "string" && /^[a-f0-9]{64}$/u.test(pin.executableDigest);
+}
+
+/** @param {string} root */
+export function generatorPolicy(root) {
+  const path = process.env.RELEASE_READINESS_GENERATOR_POLICY;
+  try {
+    if (!outsideCheckout(root, path) || statSync(path).size > 256 * 1024) return null;
+    /** @type {unknown} */
+    const data = JSON.parse(readFileSync(path, "utf8"));
+    if (!record(data) || !record(data.generators) || !Array.isArray(data.outputDirectories) ||
+        !data.outputDirectories.every(isSafeRepoPath) || !Array.isArray(data.commands) ||
+        !data.commands.every(validCommand) || !record(data.inputs)) return null;
+    /** @type {Map<string, Approval>} */
+    const expectedGenerators = new Map();
+    for (const [id, pin] of Object.entries(data.generators)) {
+      if (!validPin(pin) || !outsideCheckout(root, pin.executablePath) ||
+          posix.basename(pin.executablePath) !== id) return null;
+      expectedGenerators.set(id, pin);
+    }
+    const isolatedRegeneration = {
+      extraInputs: Object.keys(data.inputs), commands: data.commands, outputDirectories: data.outputDirectories,
+    };
+    return { expectedGenerators, isolatedRegeneration, inputs: data.inputs };
+  } catch {
+    return null;
+  }
+}
+
+/** @param {Pin | undefined} declared @param {Approval} approved @param {ReadonlyMap<string,string>} inputs */
+function matchesApproval(declared, approved, inputs) {
+  return validPin(declared) && declared.version === approved.version && declared.configPath === approved.configPath &&
+    declared.configDigest === approved.configDigest && declared.executableDigest === approved.executableDigest &&
+    declared.executablePath === approved.executablePath && inputs.get(approved.configPath) === approved.configDigest &&
+    digest(approved.executablePath) === approved.executableDigest;
+}
+
+// Buf launches plugins itself. Count their independent pins alongside
+// direct commands, and never defer plugin selection to a repository file.
+/** @param {Command[]} commands */
+function invokedExecutables(commands) {
+  const used = new Set();
+  for (const [path, args] of commands) {
+    used.add(path);
+    if (posix.basename(path) !== "buf") continue;
+    const index = args.indexOf("--template");
+    const template = args[index + 1];
+    if (args[0] !== "generate" || index < 1 || index !== args.lastIndexOf("--template") || !template) return null;
+    if (args.some(arg => arg.startsWith("--template="))) return null;
+    /** @type {unknown} */
+    const config = JSON.parse(template);
+    if (!record(config) || config.version !== "v2" || !Array.isArray(config.plugins) || !config.plugins.length) return null;
+    for (const plugin of config.plugins) {
+      if (!record(plugin) || typeof plugin.local !== "string" || !isAbsolute(plugin.local) ||
+          Object.hasOwn(plugin, "remote") || Object.hasOwn(plugin, "protoc_builtin")) return null;
+      used.add(plugin.local);
+    }
+  }
+  return used;
+}
+
+/** @param {string} root @param {unknown} commands @param {ReadonlyMap<string, Pin>} pins
+ * @param {ReadonlyMap<string,string>} inputs @param {readonly string[]} outputs @param {readonly string[]} extras
  */
-function pinnedCommands(commands, pins) {
-  if (!Array.isArray(commands) || commands.length === 0 || !(pins instanceof Map) || pins.size === 0) return false;
-  const unused = new Set();
-  for (const pin of pins.values()) {
-    if (!record(pin) || typeof pin.executablePath !== "string" || !isAbsolute(pin.executablePath)) return false;
-    if (unused.has(pin.executablePath) || !statSync(pin.executablePath).isFile() ||
-        digest(pin.executablePath) !== pin.executableDigest) return false;
-    unused.add(pin.executablePath);
+function approvedCommands(root, commands, pins, inputs, outputs, extras) {
+  const policy = generatorPolicy(root);
+  if (!policy || !(pins instanceof Map) || !pins.size || policy.expectedGenerators.size !== pins.size) return null;
+  const approved = policy.isolatedRegeneration;
+  if (JSON.stringify(extras) !== JSON.stringify(approved.extraInputs) ||
+      JSON.stringify(commands) !== JSON.stringify(approved.commands) ||
+      JSON.stringify(outputs) !== JSON.stringify(approved.outputDirectories)) return null;
+  for (const [file, hash] of Object.entries(policy.inputs)) {
+    if (!isSafeRepoPath(file) || typeof hash !== "string" || inputs.get(file) !== hash) return null;
   }
-  const allowed = new Set(unused);
-  for (const tuple of commands) {
-    if (!validCommand(tuple) || !allowed.has(tuple[0])) return false;
-    unused.delete(tuple[0]);
+  const allowed = new Set();
+  for (const [id, pin] of policy.expectedGenerators) {
+    if (!matchesApproval(pins.get(id), pin, inputs)) return null;
+    allowed.add(pin.executablePath);
   }
-  return unused.size === 0;
+  const used = invokedExecutables(approved.commands);
+  if (!used || used.size !== allowed.size || [...used].some(path => !allowed.has(path))) return null;
+  return approved.commands;
 }
 
 // A fresh working directory separates inputs from outputs. These commands
 // still run with the caller's privileges and must come from reviewed policy.
 /** @param {string} scratch @param {Command[]} commands
- * @param {Readonly<Record<string, string>>} env @param {string[]} failures
+ * @param {string[]} failures
  */
-function runIsolatedCommands(scratch, commands, env, failures) {
+function runIsolatedCommands(scratch, commands, failures) {
   for (const [command, args, options = {}] of commands) {
     const timeout = options.timeoutMs ?? 120_000;
     const cwd = options.cwd === undefined ? scratch : checkedPath(scratch, options.cwd);
     const result = spawnSync(command, args, {
       cwd,
       stdio: "ignore",
-      env: { ...env, HOME: scratch, TMPDIR: scratch, REALLYME_PROVENANCE_ISOLATED: "1" },
+      env: { HOME: scratch, TMPDIR: scratch, REALLYME_PROVENANCE_ISOLATED: "1" },
       timeout,
       killSignal: "SIGKILL",
     });
@@ -210,7 +289,7 @@ function invalidInventory(inputPaths, outputDirectories, expectedArtifacts, trac
  * root: string, inputPaths: ReadonlyArray<string>, outputDirectories: ReadonlyArray<string>,
  * commands: unknown, expectedArtifacts: ReadonlyArray<Artifact>, trackedFiles: ReadonlySet<string>,
  * expectedGenerators: ReadonlyMap<string, Pin>, env?: Readonly<Record<string, string>>,
- * inputDigests?: ReadonlyMap<string, string>
+ * inputDigests?: ReadonlyMap<string, string>, extraInputs?: readonly string[]
  * }>} input
  */
 export function verifyIsolatedRegeneration({
@@ -222,7 +301,7 @@ export function verifyIsolatedRegeneration({
   trackedFiles,
   expectedGenerators,
   env = {},
-  inputDigests = new Map(),
+  extraInputs = [], inputDigests = new Map(),
 }) {
   /** @type {string[]} */
   const failures = [];
@@ -230,10 +309,11 @@ export function verifyIsolatedRegeneration({
   if (invalid) return [invalid];
   const scratch = mkdtempSync(join(tmpdir(), "reallyme-provenance-"));
   try {
-    if (!pinnedCommands(commands, expectedGenerators)) return ["unverified regeneration executable or command"];
+    const approved = approvedCommands(root, commands, expectedGenerators, inputDigests, outputDirectories, extraInputs);
+    if (!approved || Object.keys(env).length) return ["unverified regeneration executable, configuration or command"];
     const inputs = new Map(inputDigests);
     stageIsolatedInputs(root, scratch, inputPaths, inputs, failures);
-    if (failures.length > 0 || !runIsolatedCommands(scratch, commands, env, failures)) return failures;
+    if (failures.length > 0 || !runIsolatedCommands(scratch, approved, failures)) return failures;
     for (const [path, expected] of inputs) {
       const staged = checkedPath(scratch, path);
       if (!lstatSync(staged).isFile() || digest(staged) !== expected) {

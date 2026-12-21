@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { mappingShape } from "./contract-primitives.mjs";
 import { createHash } from "node:crypto";
 import { isSafeRepoPath, verifyIsolatedRegeneration } from "./isolated-regeneration.mjs";
 
@@ -16,7 +17,7 @@ import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
  * @typedef {ReturnType<typeof generateProvenanceManifest>} Manifest
  * @typedef {Parameters<typeof verifyIsolatedRegeneration>[0]} Rebuild
  * @typedef {Pick<Rebuild, "commands" | "outputDirectories" | "env"> & {extraInputs?: readonly string[]}} Plan
- * @typedef {ReadonlyMap<string, import("./isolated-regeneration.mjs").Pin & {version: string}>} Pins
+ * @typedef {ReadonlyMap<string, import("./isolated-regeneration.mjs").Approval>} Pins
  * @typedef {Readonly<{file: string, rule: string, message: string}>} Diagnostic
  * @typedef {(rule: string, message: string, extra?: Metadata) => void} Report
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readText: (path: string) => string,
@@ -140,12 +141,8 @@ function validateManifestMappings(mappings, errors) {
     return;
   }
   for (const [index, mapping] of mappings.entries()) {
-    const valid = isPlainObject(mapping) &&
-      typeof mapping.protoType === "string" && mapping.protoType.length > 0 &&
-      typeof mapping.nativeType === "string" && mapping.nativeType.length > 0 &&
-      typeof mapping.ownerCrate === "string" && mapping.ownerCrate.length > 0;
-    if (!valid) {
-      errors.push(`provenance nativePrimitiveMappings[${index}] requires protoType, nativeType, and ownerCrate`);
+    if (!mappingShape(mapping) || !isSafeRepoPath(mapping.sourcePath)) {
+      errors.push(`provenance nativePrimitiveMappings[${index}] requires a complete field, owner and invariant mapping`);
     }
   }
 }
@@ -324,7 +321,8 @@ function verifyGenerators(manifest, { isolatedRegeneration, expectedGenerators, 
     }
     const expected = expectedGenerators instanceof Map ? expectedGenerators.get(gen.id) : undefined;
     if (expectedGenerators !== null && (!expected || typeof expected.version !== "string" ||
-        !SHA256_HEX.test(expected.executableDigest ?? ""))) {
+        !SHA256_HEX.test(expected.executableDigest ?? "") || expected.configPath !== gen.configPath ||
+        expected.configDigest !== gen.configDigest)) {
       report("PROVENANCE-003", "generator identity, version and executable digest must be pinned independently");
     }
     if (expected?.version !== undefined && expected.version !== gen.version) {
@@ -413,7 +411,7 @@ export function verifyProvenanceManifest({
       for (const schema of manifest.schemas) inputDigests.set(schema.path, schema.sha256);
       for (const gen of manifest.generators) inputDigests.set(gen.configPath, gen.configDigest);
       for (const msg of verifyIsolatedRegeneration({
-        root, inputPaths: [...inputDigests.keys()], inputDigests, trackedFiles, expectedGenerators,
+        extraInputs: extras, root, inputPaths: [...inputDigests.keys()], inputDigests, trackedFiles, expectedGenerators,
         outputDirectories: isolatedRegeneration.outputDirectories,
         commands: isolatedRegeneration.commands,
         expectedArtifacts: manifest.artifacts,

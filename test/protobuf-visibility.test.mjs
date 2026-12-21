@@ -312,7 +312,6 @@ test("unexported Rust unit marker structs in private modules are allowed while a
   for (const leak of [
     "mod brainpool_parameters;\npub use brainpool_parameters::bp320::BrainpoolP320r1;\n",
     "mod brainpool_parameters;\npub use brainpool_parameters::bp320::*;\n",
-    "mod brainpool_parameters;\npub use brainpool_parameters::*;\n",
     'include!("ecdsa_explicit/portable_brainpool/bp320.rs");\n',
   ]) {
     const files = base();
@@ -328,11 +327,16 @@ test("unexported Rust unit marker structs in private modules are allowed while a
     assert.throws(() => check(files), /handwritten public API/u);
   }
 
-  // Negative: non-unit struct, crate-root unit struct, or contract-name collision.
+  // The glob cannot export a pub(crate) child. Fields do not change reachability.
   {
     const files = base();
-    files.set("crates/crypto/src/ecdsa_explicit/portable_brainpool/bp320.rs", "pub struct BrainpoolP320r1 { x: u8 }\n");
-    assert.throws(() => check(files), /handwritten public API/u);
+    files.set("crates/crypto/src/lib.rs", "mod brainpool_parameters;\npub use brainpool_parameters::*;\n");
+    check(files);
+  }
+  {
+    const files = base();
+    files.set("crates/crypto/src/ecdsa_explicit/portable_brainpool/bp320.rs", "pub struct BrainpoolP320r1 { pub x: u8 }\n");
+    check(files);
   }
   {
     const files = base();
@@ -520,6 +524,8 @@ test("private macro-generated curve markers and signature-verified pub const fn 
   {
     const files = macroBase();
     files.set("crates/crypto/src/prime_groups.rs", "mod legacy_curves;\npub use legacy_curves::*;\n");
+    check(files);
+    files.set("crates/crypto/src/lib.rs", "pub mod prime_groups;\n");
     assert.throws(() => check(files), /handwritten public API/u);
   }
 
@@ -574,4 +580,65 @@ test("checkedFunctions allows nested identifier-only directories under verified 
     ),
     /handwritten public API/u,
   );
+});
+
+test("compiler reachability is distinct from contract ownership and visible across supported features", () => {
+  const assess = (root, item = "pub struct State { pub n: u8 }") => {
+    const files = new Map([
+      ["contract.proto", "message Transfer { string account_id = 1; uint64 amount = 2; }"],
+      ["Cargo.toml", '[package]\nname = "sample"\nversion = "1.0.0"\nedition = "2024"\n[features]\nship=[]\n'],
+      ["src/lib.rs", root], ["src/inner.rs", "/* α */ " + item],
+    ]);
+    const failures = [];
+    assertProtobufSources({
+      trackedFiles: new Set(files.keys()), readText: path => files.get(path),
+      fail: message => failures.push(message),
+    });
+    return failures.filter(message => message.includes("inner.rs"));
+  };
+  assert.deepEqual(assess("mod inner;"), []);
+  assert.deepEqual(assess("mod inner;", "pub struct State; impl State { pub fn step(&mut self) {} }"), []);
+  assert.deepEqual(assess("mod inner;", "pub struct RetryPolicy { pub attempts: usize }"), []);
+  for (const root of [
+    "pub mod inner;", "mod inner; pub use inner::State;",
+    "mod inner; mod via { pub use super::inner::*; } pub use via::*;",
+    "mod inner; pub type Alias = inner::State;",
+    "mod inner; pub fn expose(_: inner::State) {}",
+    "mod inner; pub fn expose() -> inner::State { inner::State {n:0} }",
+    "mod inner; pub struct Wrapper { pub value: inner::State }",
+    "mod inner; pub trait T { type Item; } pub struct Z; impl T for Z { type Item = inner::State; }",
+    'mod inner; #[cfg(feature = "ship")] pub use inner::State;',
+    'mod inner; #[cfg(not(feature = "ship"))] pub use inner::State;',
+    "mod inner; macro_rules! show { () => {pub use inner::State;}; } show!();",
+  ]) assert.match(assess(root).join(), /handwritten public API/u, root);
+  for (const visibility of ["", "pub(crate)", "pub"]) {
+    assert.match(assess("mod inner;", visibility + " struct Transfer;").join(), /contract type/u);
+    assert.match(assess("mod inner;", visibility + " struct Cache { account_id: String, amount: u64 }").join(), /field set/u);
+  }
+  assert.match(assess("mod inner; mod missing;").join(), /insufficient compiler evidence/u);
+  const old = process.env.PATH;
+  try {
+    process.env.PATH = "";
+    assert.match(assess("mod inner;").join(), /insufficient compiler evidence/u);
+  } finally {
+    process.env.PATH = old;
+  }
+});
+
+test("custom Cargo library paths and inherited editions stay within their crate", () => {
+  const files = new Map([
+    ["schema.proto", "message Transfer {}"],
+    ["Cargo.toml", '[workspace]\nmembers=["core", "api"]\n[workspace.package]\nedition="2021"'],
+  ]);
+  for (const crate of ["core", "api"]) {
+    files.set(crate + "/Cargo.toml", `[package]\nname="${crate}"\nversion="1.0.0"\nedition.workspace=true\n[lib]\npath="native/root.rs"`);
+    files.set(crate + "/native/root.rs", "mod inner;" + (crate === "api" ? " pub use inner::State;" : ""));
+    files.set(crate + "/native/inner.rs", "pub struct State { pub gen: u8 }");
+  }
+  const errors = [];
+  assertProtobufSources({
+    trackedFiles: new Set(files.keys()), readText: path => files.get(path), fail: message => errors.push(message),
+  });
+  assert.ok(errors.some(message => message.includes("api/native/inner.rs") && message.includes("handwritten public API")));
+  assert.ok(errors.every(message => !message.includes("core/")), errors.join("\n"));
 });

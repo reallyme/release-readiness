@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import test from "node:test";
-import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
+import { checkBindings } from "./source-fixtures.mjs";
 import assert from "node:assert/strict";
 import { createTempRepo, runCoreSnippet, initGit } from "./core-improvement-fixtures.mjs";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -69,7 +69,7 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
 }`;
   const runScan = (code) => {
     const map = new Map([...baseFiles, ["crates/codec/src/json/decode.rs", code]]);
-    assertProtobufSources({
+    checkBindings({
       trackedFiles: new Set(map.keys()),
       readText: (p) => map.get(p),
       fail: (msg) => { throw new Error(msg); },

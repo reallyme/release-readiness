@@ -10,6 +10,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import manifest from "../package.json" with { type: "json" };
+import { provisionGenerator } from "./generator-fixtures.mjs";
+import { generateProvenanceManifest } from "../scripts/provenance.mjs";
 import { verifyPackagedArtifactFiles } from "../scripts/package-verification.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -37,13 +39,13 @@ test("the offline npm artifact loads in an independent consumer and runs the sou
     return name.slice("package/".length);
   });
   const localCommand = "templates/maven-central-bundle.local.sh";
-  const files = verifyPackagedArtifactFiles({
+  const inventory = verifyPackagedArtifactFiles({
     packageName: manifest.name,
     packagedFiles,
     allowedExtraFiles: [localCommand],
     requiredFiles: ["package.json", localCommand, ...manifest.files.filter(path => !path.endsWith("/"))],
   });
-  assert.equal(files.ok, true, JSON.stringify(files.diagnostics));
+  assert.equal(inventory.ok, true, JSON.stringify(inventory.diagnostics));
   run("npm", ["install", ...flags, archive], scratch);
   const installation = join(scratch, "node_modules", manifest.name);
   const api = await import(pathToFileURL(join(installation, "core.mjs")).href);
@@ -93,4 +95,26 @@ test("the offline npm artifact loads in an independent consumer and runs the sou
   assert.deepEqual(checkConsumer(), new Set(["src/helpers.ts", "src/index.ts"]));
   symlinkSync(join(root, "node_modules", "typescript"), join(scratch, "node_modules", "typescript"), "junction");
   assert.deepEqual(checkConsumer(), new Set(["src/index.ts"]));
+
+  const files = new Map([
+    ["sdk.proto", 'syntax = "proto3"; message Request {}'],
+    ["generator.cfg", "interface"],
+    ["bindings/message.ts", "export interface Request {}\n"],
+  ]);
+  const { generator } = provisionGenerator(t, files, "generator.cfg", "bindings", String.raw`
+    const name = /message (\w+)/u.exec(schema)[1];
+    fs.mkdirSync("bindings");
+    fs.writeFileSync("bindings/message.ts", "export " + config + " " + name + " {}\n");
+  `);
+  const proof = generateProvenanceManifest({
+    schemas: ["sdk.proto"], generators: [generator], artifacts: [{ path: "bindings/message.ts" }],
+    readBytes: path => Buffer.from(files.get(path)),
+  });
+  files.set("gen/provenance.json", JSON.stringify(proof));
+  for (const dir of ["bindings", "gen"]) mkdirSync(join(consumer, dir));
+  for (const [file, text] of files) writeFileSync(join(consumer, file), text);
+  run("git", ["add", "--", ...files.keys()], consumer);
+  assert.deepEqual(checkConsumer(), new Set(["src/index.ts"]));
+  delete process.env.RELEASE_READINESS_GENERATOR_POLICY;
+  assert.deepEqual(checkConsumer(), new Set(["src/index.ts", "gen/provenance.json", "bindings/message.ts"]));
 });

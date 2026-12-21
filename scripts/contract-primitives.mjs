@@ -175,7 +175,9 @@ export function verifyRustPrimitiveImplementation({ mapping, sourceText }) {
   if (!declaration || !unconditionalRustItem(scrubbed, declaration.index)) {
     return ["primitive declaration must be unconditional"];
   }
-  const storage = (declaration[1] ?? declaration[2] ?? "").trim()
+  const member = (declaration[1] ?? declaration[2] ?? "").trim();
+  if (/^pub\b/u.test(member)) issues.push("primitive storage must be private to its owner");
+  const storage = member
     .replace(/^pub(?:\([^)]*\))?\s+/u, "").replace(/^\w+\s*:(?!:)\s*/u, "")
     .replace(/,\s*$/u, "").replace(/\s+/gu, "");
   const guardedStorage = /^(?:zeroize::)?Zeroizing<(.+)>$/u.exec(storage);
@@ -218,7 +220,7 @@ function generatedFieldMatches(mapping, outputs) {
 }
 
 /** @param {unknown} value @returns {value is Mapping} */
-function mappingShape(value) {
+export function mappingShape(value) {
   if (!isPlainObject(value)) return false;
   const { protoMessage, protoField, nativeType, ownerCrate, invariant, sourcePath, guarded } = value;
   return typeof protoMessage === "string" && /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/u.test(protoMessage) &&
