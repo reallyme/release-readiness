@@ -10,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
+import { markQuotes, originalDigest } from "./javascript-output-probe.mjs";
 import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
 
 /**
@@ -378,14 +379,41 @@ function invalidInventory(inputPaths, outputDirectories, expectedArtifacts, trac
   return null;
 }
 
-/** @param {Readonly<{
+/** @typedef {Readonly<{
  * root: string, inputPaths: ReadonlyArray<string>, outputDirectories: ReadonlyArray<string>,
  * commands: unknown, expectedArtifacts: ReadonlyArray<Artifact>, trackedFiles: ReadonlySet<string>,
  * expectedGenerators: ReadonlyMap<string, Pin>, env?: Readonly<Record<string, string>>,
  * inputDigests?: ReadonlyMap<string, string>, extraInputs?: readonly string[]
- * }>} input
+ * }>} Rebuild
  */
-export function verifyIsolatedRegeneration({
+/** @type {WeakMap<ReadonlySet<string>,Rebuild>} */
+const plans = new WeakMap();
+
+/** @param {ReadonlyMap<string,string>} digests @param {Rebuild | undefined} plan */
+export function verifiedInputs(digests, plan) {
+  const files = new Set(digests.keys());
+  if (plan) plans.set(files, plan);
+  return files;
+}
+
+// A probe can only supply evidence of source roles after the original,
+// unmodified inputs have independently reproduced every approved byte.
+/** @param {ReadonlySet<string>} files @param {string} file @param {Map<number, Set<string>>} pending */
+export function observedQuotes(files, file, pending) {
+  const plan = plans.get(files);
+  const offsets = [...pending.keys()].sort((a, b) => a - b);
+  if (!plan || !offsets.length || !plan.extraInputs?.includes(file)) return [];
+  if (rebuild(plan, { file, offsets, pending }).length) return [];
+  return offsets.filter(site => pending.get(site)?.size === 0);
+}
+
+/** @param {Rebuild} input */
+export function verifyIsolatedRegeneration(input) {
+  return rebuild(input);
+}
+
+/** @param {Rebuild} input @param {import("./javascript-output-probe.mjs").Probe} [probe] */
+function rebuild({
   root,
   inputPaths,
   outputDirectories,
@@ -395,7 +423,7 @@ export function verifyIsolatedRegeneration({
   expectedGenerators,
   env = {},
   extraInputs = [], inputDigests = new Map(),
-}) {
+}, probe) {
   /** @type {string[]} */
   const failures = [];
   const invalid = invalidInventory(inputPaths, outputDirectories, expectedArtifacts, trackedFiles, inputDigests);
@@ -406,7 +434,13 @@ export function verifyIsolatedRegeneration({
     if (!approved || Object.keys(env).length) return ["unverified regeneration executable, configuration or command"];
     const inputs = new Map(inputDigests);
     stageIsolatedInputs(root, scratch, inputPaths, inputs, failures);
-    if (failures.length > 0 || !runIsolatedCommands(scratch, approved, failures)) return failures;
+    if (failures.length) return failures;
+    if (probe) {
+      const file = checkedPath(scratch, probe.file);
+      if (!inputs.has(probe.file) || !markQuotes(file, probe)) return ["invalid source projection"];
+      inputs.set(probe.file, digest(file));
+    }
+    if (!runIsolatedCommands(scratch, approved, failures)) return failures;
     for (const [path, expected] of inputs) {
       const staged = checkedPath(scratch, path);
       if (!lstatSync(staged).isFile() || digest(staged) !== expected) {
@@ -414,7 +448,7 @@ export function verifyIsolatedRegeneration({
         return failures;
       }
     }
-    compareOutputs(scratch, outputDirectories, expectedArtifacts, inputs, failures);
+    compareOutputs(scratch, outputDirectories, expectedArtifacts, inputs, failures, probe);
   } catch (error) {
     failures.push(error instanceof PolicyError ? error.message : "isolated regeneration failed unexpectedly");
   } finally {
@@ -426,9 +460,9 @@ export function verifyIsolatedRegeneration({
 
 /** @param {string} scratch @param {ReadonlyArray<string>} outputDirectories
  * @param {ReadonlyArray<Artifact>} expectedArtifacts @param {ReadonlyMap<string, string>} inputs
- * @param {string[]} failures
+ * @param {string[]} failures @param {import("./javascript-output-probe.mjs").Probe} [probe]
  */
-function compareOutputs(scratch, outputDirectories, expectedArtifacts, inputs, failures) {
+function compareOutputs(scratch, outputDirectories, expectedArtifacts, inputs, failures, probe) {
   // Account for the entire scratch tree. An unexpected side output outside
   // a declared directory must fail the same comparison as an extra sibling.
   const produced = collectDirectoryFiles(scratch);
@@ -453,7 +487,10 @@ function compareOutputs(scratch, outputDirectories, expectedArtifacts, inputs, f
   for (const [path, expectedDigest] of expectedMap) {
     const actualDigest = produced.get(path);
     if (actualDigest === undefined) failures.push(`isolated regeneration omitted tracked artifact ${path}`);
-    else if (actualDigest !== expectedDigest) failures.push(`isolated regeneration produced different bytes for ${path}`);
+    else if (actualDigest !== expectedDigest &&
+        (!probe || originalDigest(checkedPath(scratch, path), path, probe) !== expectedDigest)) {
+      failures.push(`isolated regeneration produced different bytes for ${path}`);
+    }
   }
   for (const path of produced.keys()) {
     if (!expectedMap.has(path)) failures.push(`isolated regeneration produced untracked artifact ${path}`);

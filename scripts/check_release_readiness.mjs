@@ -81,9 +81,7 @@ if (packageJson.version !== RELEASE_READINESS_VERSION) {
 if (RELEASE_READINESS_VERSION !== "0.10.0") {
   fail("package version must remain 0.10.0 for this release");
 }
-if (
-  JSON.stringify(packageJson.files) !==
-  JSON.stringify([
+if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "LICENSE-APACHE",
     "LICENSE-MIT",
     "core.mjs",
@@ -136,11 +134,13 @@ if (
     "scripts/protobuf_python_roles.py",
     "scripts/protobuf-framework.mjs",
     "scripts/javascript-evidence.mjs",
+    "scripts/javascript-output-probe.mjs",
     "scripts/javascript-projections.mjs",
     "scripts/javascript-module-scope.mjs",
     "scripts/javascript-roles.mjs",
     "scripts/javascript-rust-literals.mjs",
     "scripts/javascript-rust-output.mjs",
+    "scripts/javascript-source-output.mjs",
     "scripts/javascript-source-slots.mjs",
     "scripts/protobuf-kotlin-tests.mjs",
     "scripts/protobuf-lex.mjs",

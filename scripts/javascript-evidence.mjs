@@ -6,6 +6,7 @@ import { posix } from "node:path";
 import { constant, indexedParameters, optionQuotes, rustArrays } from "./javascript-source-slots.mjs";
 import { boundAssertions, contextBinding, destructured, exclusivePolicy, importedFrom, verifiedAssertion } from "./javascript-module-scope.mjs";
 import { sourceQuotes } from "./javascript-projections.mjs";
+import { sourceOutputQuotes } from "./javascript-source-output.mjs";
 import { rustOutputQuotes } from "./javascript-rust-output.mjs";
 import { importedFunction, parseTool } from "./typescript-compiler.mjs";
 import { MAX_DEPTH } from "./protobuf-lex.mjs";
@@ -15,7 +16,7 @@ import { MAX_DEPTH } from "./protobuf-lex.mjs";
  * @typedef {import("typescript").CallExpression} Call
  * @typedef {import("./protobuf-lex.mjs").Token} Token
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readText: (p:string) => string,
- *   generatorInputs?: ReadonlySet<string>}>} Sources
+ *   generatorInputs?: ReadonlySet<string>, generated?: ReadonlySet<string>}>} Sources
  * @typedef {typeof import("typescript")} TS
  * @typedef {NonNullable<ReturnType<typeof parseTool>>} Tool
  */
@@ -436,6 +437,7 @@ export function toolEvidence(sources, roles, edges) {
     if (role === "test") testFixtures(tool, sites, path, tokens);
     if (role === "tool" || generator) sourceQuotes(tool, sites, generator, builtIn(tool, "Buffer"), uncertain);
     if (generator && uncertain.size) rustOutputQuotes(tool, sources, path, sites, uncertain);
+    if (generator && uncertain.size) sourceOutputQuotes(tool, sources, path, sites, uncertain);
     if (generator && edges) optionQuotes(tool, sites, path, sources, roles, edges);
   }
 

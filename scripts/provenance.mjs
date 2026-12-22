@@ -7,7 +7,7 @@ import {
   computeSchemaDescriptorDigest, generateProvenanceManifest, PROVENANCE_MANIFEST_SCHEMA, sha256Buffer, sha256String,
 } from "./provenance-inventory.mjs";
 export { computeSchemaDescriptorDigest, generateProvenanceManifest, PROVENANCE_MANIFEST_SCHEMA };
-import { requiresGeneration, isSafeRepoPath, verifyIsolatedRegeneration } from "./isolated-regeneration.mjs";
+import { requiresGeneration, isSafeRepoPath, verifiedInputs, verifyIsolatedRegeneration } from "./isolated-regeneration.mjs";
 
 export { buildGeneratorPolicy, generatorEnvironment } from "./isolated-regeneration.mjs";
 export { verifyIsolatedRegeneration };
@@ -25,7 +25,7 @@ import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readText: (path: string) => string,
  *   manifestPath?: string, readBytes?: ReadBytes, collector?: {add: (entry: Diagnostic) => unknown} | null}>} Sources
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readBytes: ReadBytes, report: Report}>} Context
- * @typedef {Readonly<{manifestDigest: string, manifestPath: string, derived: string | null, verifiedArtifacts: ReadonlySet<string>,
+ * @typedef {Readonly<{rebuild?: Rebuild, manifestDigest: string, manifestPath: string, derived: string | null, verifiedArtifacts: ReadonlySet<string>,
  *   outputDirectories: readonly string[], descriptorBytes: Uint8Array | null, extraDigests: ReadonlyMap<string,string>}>} Proof
  */
 
@@ -377,6 +377,8 @@ export function verifyProvenanceManifest({
   const verifiedArtifacts = verifyManifestArtifactsEntries(manifest, { trackedFiles, readBytes, report });
   /** @type {Map<string, string>} */
   const extraDigests = new Map();
+  /** @type {Rebuild | undefined} */
+  let rebuild;
   if (isolatedRegeneration !== null && expectedGenerators !== null && diagnostics.length === 0) {
     const extras = isolatedRegeneration.extraInputs ?? [];
     if (typeof root !== "string" || root.length === 0) {
@@ -388,13 +390,14 @@ export function verifyProvenanceManifest({
       const inputDigests = new Map(extraDigests);
       for (const schema of manifest.schemas) inputDigests.set(schema.path, schema.sha256);
       for (const gen of manifest.generators) inputDigests.set(gen.configPath, gen.configDigest);
-      for (const msg of verifyIsolatedRegeneration({
+      rebuild = {
         extraInputs: extras, root, inputPaths: [...inputDigests.keys()], inputDigests, trackedFiles, expectedGenerators,
         outputDirectories: isolatedRegeneration.outputDirectories,
         commands: isolatedRegeneration.commands,
         expectedArtifacts: manifest.artifacts,
         env: isolatedRegeneration.env,
-      })) {
+      };
+      for (const msg of verifyIsolatedRegeneration(rebuild)) {
         report("PROVENANCE-005", msg);
       }
     }
@@ -408,7 +411,7 @@ export function verifyProvenanceManifest({
   if (isolatedRegeneration !== null) {
     result.verifiedArtifacts = new Set(verifiedArtifacts);
     receipts.set(result, {
-      manifestDigest, verifiedArtifacts, manifestPath, extraDigests,
+      manifestDigest, verifiedArtifacts, manifestPath, extraDigests, rebuild: structuredClone(rebuild),
       derived: trackedFiles.has(manifestPath) ? null : serialized,
       outputDirectories: [...isolatedRegeneration.outputDirectories],
       descriptorBytes: descriptorBytes === null ? null : Buffer.from(descriptorBytes),
@@ -489,5 +492,5 @@ export function regeneratedPaths(evidence, current) {
 /** @param {object | null} evidence @param {ReturnType<typeof recheckProvenance>} current */
 export function regenerationInputs(evidence, current) {
   const proof = currentProof(evidence, current);
-  return proof ? new Set(proof.extraDigests.keys()) : emptyPaths();
+  return proof ? verifiedInputs(proof.extraDigests, proof.rebuild) : emptyPaths();
 }

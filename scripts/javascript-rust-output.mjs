@@ -14,7 +14,7 @@ import { addition, constant, joined, methodCall, projection, sameBinding } from 
  * @typedef {typeof import("typescript")} TS
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readText: (path:string) => string,
  *   generatorInputs?: ReadonlySet<string>}>} Sources
- * @typedef {Readonly<{tool: Tool, formatters: ReadonlySet<Node>, seen: Set<Node>}>} Flow
+ * @typedef {Readonly<{tool: Tool, formatters: ReadonlySet<Node>, seen: Set<Node>, outputs?: Set<string>}>} Flow
  */
 
 /** @param {Tool} tool @param {Identifier} name */
@@ -186,6 +186,7 @@ function formattedFile(flow, node) {
   const name = row?.elements[0];
   if (!row || !name || !ts.isStringLiteral(name) || !/^[\w-]+\.rs$/u.test(name.text)) return false;
   const entries = row.parent;
+  flow.outputs?.add(name.text);
   return ts.isArrayLiteralExpression(entries) && ts.isNewExpression(entries.parent) &&
     entries.parent.arguments?.length === 1 && nativeMap(flow.tool, entries.parent) && ts.isReturnStatement(entries.parent.parent);
 }
@@ -407,4 +408,9 @@ export function rustOutputQuotes(tool, sources, path, sites, uncertain) {
       uncertain.delete(id.getStart());
     }
   }
+}
+
+/** @param {Tool} tool @param {Sources} sources @param {string} path @param {Node} line @param {Set<string>} outputs */
+export function rustPatternOutput(tool, sources, path, line, outputs) {
+  return outputLine({ tool, formatters: formatterBindings(tool, sources, path), outputs, seen: new Set() }, line);
 }
