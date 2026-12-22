@@ -8,6 +8,7 @@ import ast
 import re
 import tarfile
 
+from protobuf_python_errors import exception_reasons
 from protobuf_python_commands import clean_module, dotted, managed_calls, worker_inputs
 from protobuf_python_calls import binding, called_members, command_uses, function_body, functions, module_nodes, module_reads, rebound
 
@@ -480,14 +481,14 @@ def command_scope(modules, roots, users, tests, definitions, exposes):
         attrs = {n.value for n in module_nodes(modules[path]) if isinstance(n, ast.Attribute)}
         if any(isinstance(n, ast.Name) and n.id == "tarfile" and n not in attrs for n in module_nodes(modules[path])):
             continue
-        for fn in tuple(nodes):
-            if isinstance(fn, ast.FunctionDef):
-                nodes.update(archive_streams(fn))
+        for fn in [item for item in nodes if isinstance(item, ast.FunctionDef)]:
+            nodes.update(archive_streams(fn))
         for cls in reached[path] - exposed.get(path, set()):
             if isinstance(cls, ast.ClassDef) and cls.bases:
                 methods = archive_reader(modules[path], cls)
                 if methods and all(m.name not in escaped for m in methods):
                     nodes.update(methods)
+    exception_reasons(modules, bindings, reached, candidates, isolated)
     managed_calls(bindings, candidates, direct)
     called_members(bindings, candidates, direct, escaped, decorated)
     if "property" not in decorated:

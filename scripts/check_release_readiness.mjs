@@ -10,10 +10,7 @@ import { assertDependencyUpdates } from "./dependency-updates.mjs";
 assertRepositoryPrivacy();
 assertDocumentationPolicy();
 
-import {
-  createReleaseReadinessContext,
-  RELEASE_READINESS_VERSION,
-} from "../core.mjs";
+import { createReleaseReadinessContext, RELEASE_READINESS_VERSION } from "../core.mjs";
 
 const context = createReleaseReadinessContext({ scriptUrl: import.meta.url, requireTrackedFiles: false });
 assertDependencyUpdates(context, new Set([...context.loadTrackedFiles(), ...context.listFiles(".github")]));
@@ -130,6 +127,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/protobuf-python.py",
     "scripts/protobuf_python_calls.py",
     "scripts/protobuf_python_commands.py",
+    "scripts/protobuf_python_errors.py",
     "scripts/protobuf_python_probes.py",
     "scripts/protobuf_python_roles.py",
     "scripts/protobuf-framework.mjs",

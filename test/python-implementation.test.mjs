@@ -459,3 +459,44 @@ test("only a confined file object implements the archive stream reader", () => {
   assert.ok(pythonTool(body.replaceAll("Reader", "StorePolicy")).includes("CONTRACT-001"));
   assert.ok(pythonTool(body.replace("return self.stream", "json.dumps(data); return self.stream")).includes("CONTRACT-003"));
 });
+
+test("closed command exception reasons require exclusive use for raising and stderr diagnostics", () => {
+  const errors = `from enum import Enum
+class Failure(Enum):
+    INVALID = "invalid input"
+class AuditError(Exception):
+    def __init__(self, reason: Failure):
+        self.reason = reason
+        super().__init__(reason.value)
+`;
+  const run = "import sys\n" + command(`try:
+        raise AuditError(Failure.INVALID)
+    except AuditError as error:
+        print(error.reason.value, file=sys.stderr)`);
+  const local = errors + run;
+  assert.deepEqual(pythonTool(local), []);
+  const imported = "from support import AuditError, Failure\n" + run;
+  assert.deepEqual(pythonFindings(imported, [["support.py", errors]]), []);
+  const reported = (source, extra = []) => pythonFindings(source, extra)
+    .some(d => d.rule === "CONTRACT-002" && d.line === 2);
+  for (const invalid of [
+    local + "\nexported = Failure.INVALID",
+    local.replace("print(error.reason.value, file=sys.stderr)", "return error.reason.value"),
+    local.replace("print(error.reason.value, file=sys.stderr)", "register(error)"),
+    local.replace("error.reason.value,", "json.dumps(error.reason.value),"),
+    local.replace("file=sys.stderr", "file=output"),
+    local.replace("except AuditError", "except Exception").replace("print(error.reason.value, file=sys.stderr)", "return error"),
+    local.replace("raise AuditError", "sys.stderr.write = publish; raise AuditError"),
+    local.replace("raise AuditError", "return AuditError"),
+    local.replace("raise AuditError", "register(Failure); raise AuditError"),
+    local.replace("class Failure(Enum)", "class Failure(str, Enum)"),
+    local.replace("from enum import Enum", "from other import Enum"),
+    local.replace("raise AuditError", "AuditError = other; raise AuditError"),
+    local.replace("self.reason = reason", "self.reason = reason; register(reason)"),
+    local.replace("raise AuditError", "print = handler; raise AuditError"),
+  ]) assert.ok(reported(invalid), invalid);
+  assert.ok(reported(local, [["enum.py", "pass"]]));
+  assert.ok(reported(local, [["api.py", "from check import Failure"]]));
+  assert.ok(reported(imported + "\nregister(Failure.INVALID)", [["support.py", errors]]));
+  assert.ok(pythonTool(local.replaceAll("Failure", "StorePolicy")).includes("CONTRACT-001"));
+});

@@ -17,6 +17,7 @@ import sys
 sys.path.append(str(Path(__file__).resolve().parent))
 from protobuf_python_commands import command_entry, command_roots, dotted, json_consumers, resource_managers, stderr_paths
 from protobuf_python_calls import bound_pattern, function_body, functions, local_calls_only, module_nodes, rebound
+from protobuf_python_errors import local_error
 from protobuf_python_probes import probe_sources
 from protobuf_python_roles import command_scope, test_cases
 
@@ -112,17 +113,6 @@ def buf_driver(tree, program):
             if args[:2] == ["buf", "generate"] and "--template" in args:
                 return True
     return False
-
-
-def local_error(node, program):
-    if not (isinstance(node, ast.ClassDef) and not node.decorator_list and not node.keywords
-            and len(node.bases) == 1 and dotted(node.bases[0]) in {"ValueError", "RuntimeError", "Exception"}
-            and all(isinstance(n, ast.Pass) or isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)
-                    and isinstance(n.value.value, str) for n in node.body)):
-        return False
-    return any(isinstance(n, ast.Raise) and n.exc and
-               dotted(n.exc.func if isinstance(n.exc, ast.Call) else n.exc) == node.name
-               for root in program for n in ast.walk(root))
 
 
 def dependents(modules):
