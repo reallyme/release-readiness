@@ -18,7 +18,7 @@ sys.path.append(str(Path(__file__).resolve().parent))
 from protobuf_python_commands import command_entry, command_roots, dotted, resource_managers, stderr_paths, verified_json_import
 from protobuf_python_calls import bound_pattern, function_body, functions, local_calls_only, module_nodes, rebound
 from protobuf_python_probes import probe_sources
-from protobuf_python_roles import command_scope, local_inputs, test_cases
+from protobuf_python_roles import command_scope, test_cases
 
 
 def names(node):
@@ -448,7 +448,7 @@ def main():
         elif buf_driver(tree, program):
             drivers.add(path)
     eligible = command_roots(modules, commands, entry, references, exposes_names) if closed else {}
-    internal = command_scope(modules, eligible, users, tests, references, exposes_names)
+    internal, inputs = command_scope(modules, eligible, users, tests, references, exposes_names)
     evidence = []
     for filename, source in sources:
         path = PurePosixPath(filename)
@@ -473,10 +473,8 @@ def main():
                        for node in module_nodes(modules[path]) if isinstance(node, functions)
                        for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
                        if isinstance(arg.annotation, (ast.Name, ast.Attribute))]
-        helpers = set(internal.get(path, ()))
-        managed = list(resource_managers(modules[path], modules, helpers))
-        inputs = list(local_inputs(modules[path], helpers, users[path.stem])) if path in eligible else []
-        evidence.append([ignored, private, offsets, annotations, probes, managed, inputs])
+        managed = list(resource_managers(modules[path], modules, internal.get(path, ())))
+        evidence.append([ignored, private, offsets, annotations, probes, managed, inputs.get(path, [])])
     json.dump(evidence, sys.stdout)
 
 

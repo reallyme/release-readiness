@@ -112,6 +112,7 @@ if __name__ == "__main__":
     program.replace("x * y", "x * y + global_size"), program.replace("def scale", "max = external\ndef scale"),
     program.replace("def count", "@register\ndef count"), program.replace("rows, width):", "rows, width=1):"),
     program.replace("print(count", "register(count)\n    print(count"), program + "alias = count\n",
+    program + 'register(globals()["count"])\n',
     program.replace("print(count(2, 3))", "print(count(request, context))\n    print(count(*args))"),
     program.replace("2, 3", "Job(), 3"), program.replace("rows, width):", "rows, width) -> Result:"),
     program.replaceAll("rows", "taskId"), program.replaceAll("rows", "job"),
@@ -137,6 +138,62 @@ if __name__ == "__main__":
   const codec = program + "payload = json.dumps({})\nclass Job: pass\n";
   const rules = pythonTool(codec, [["service.proto", operationSchema]]);
   for (const rule of ["CONTRACT-003", "CONTRACT-001"]) assert.ok(rules.includes(rule));
+});
+
+test("a batch worker needs local dictionary entries, exclusive dispatch and status results", () => {
+  const program = `from concurrent.futures import ThreadPoolExecutor
+def entries():
+    rows = {}
+    rows["local"] = 1
+    return rows
+def count(item):
+    key, value = item
+    if not value:
+        return ("missing", key)
+    return ("ok", (key, value))
+if __name__ == "__main__":
+    rows_by_id = entries()
+    with ThreadPoolExecutor() as pool:
+        results = list(pool.map(count, rows_by_id.items()))
+    print(results)
+    raise SystemExit(0)
+`;
+  const suite = ["test_local.py", `import check
+def test_count():
+    assert check.count(("local", 1))[0] == "ok"
+`];
+  assert.deepEqual(pythonFindings(program, [["service.proto", operationSchema], suite]), []);
+  assert.deepEqual(operations(program.replace("rows_by_id.items()", "entries().items()")), []);
+  for (const source of [
+    program.replace("entries()\n    with", "request\n    with"),
+    program.replace("rows = {}", "rows = external()"),
+    program.replace("return rows", "if hidden: return request\n    return rows"),
+    program.replace("return rows", "rows = other\n    return rows"),
+    program.replace("with Thread", "rows_by_id = other\n    with Thread"),
+    program.replace("rows_by_id.items()", "rows_by_id.values()"),
+    program.replace("concurrent.futures", "custom"), program.replace("pool.map", "server.map"),
+    program.replace("pool.map(count,", "pool.map(count, other,"),
+    program.replace("print(results)", "print(count(other))"), program + "register(count)\n",
+    program.replace("key, value = item", "key, value = item\n    send(item)"),
+    program.replace("key, value = item", "record.key, value = item"),
+    program.replace("key, value = item", "key, *value = item"),
+    program.replace('("missing", key)', '("missing", key, value)'),
+    program.replace('("missing", key)', "response"),
+    program.replace('("missing", key)', '("missing", Result())'),
+    program.replace('("missing", key)', '("missing", task_id)'),
+    program.replace("if not value:", "if not value.task_id:"),
+    program.replace("if not value:", 'if not value["task_id"]:'),
+    program + 'from builtins import globals as names\nregister(names()["count"])\n',
+    program.replace("if not value:", "if not Job(value):"),
+    program.replace("def count(item)", "def count(item: Unknown)"),
+  ]) assert.equal(operations(source)[0]?.rule, "EVIDENCE-004", source);
+  for (const other of [["consumer.py", "import check"], ["concurrent/futures.py", "pass"],
+    ["api.py", "from check import count as callback"]]) {
+    assert.equal(operations(program, operationSchema, [suite, other])[0]?.rule, "EVIDENCE-004", other[0]);
+  }
+  assert.equal(operations(program.replace("def count(item)", "def count(item: Job)"))[0]?.rule, "CONTRACT-001");
+  assert.ok(pythonTool(program.replace("if not value:", "if not json.loads(value):"),
+    [["service.proto", operationSchema]]).includes("CONTRACT-003"));
 });
 
 test("a path quoted only for terminal reporting cannot be a returned or registered payload", () => {

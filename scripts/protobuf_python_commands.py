@@ -6,7 +6,7 @@
 
 import ast
 
-from protobuf_python_calls import bound_pattern, function_body, functions, module_nodes
+from protobuf_python_calls import bound_pattern, function_body, functions, module_nodes, pool_callbacks, rebound
 
 
 def dotted(node):
@@ -86,6 +86,99 @@ def clean_module(tree, name):
         or isinstance(n, (*functions, ast.ClassDef)) and n.name == name
         or isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load)
         and isinstance(n.value, ast.Name) and n.value.id == name for n in module_nodes(tree))
+
+
+def dictionary_result(fn):
+    # The receiver of items() must originate in a dictionary literal. A
+    # method with this spelling on an unknown request can return anything.
+    if not fn or list(ast.iter_child_nodes(fn.args)) or not isinstance(fn.body[-1], ast.Return):
+        return False
+    result = fn.body[-1].value
+    if any(isinstance(n, (ast.Yield, ast.YieldFrom, ast.Return)) and n is not fn.body[-1]
+           for n in function_body(fn)):
+        return False
+    if isinstance(result, ast.Dict):
+        return True
+    if not isinstance(result, ast.Name):
+        return False
+    return any(isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.value, ast.Dict)
+               and dotted(n.targets[0]) == result.id and not rebound(fn, result.id, original=n.targets[0])
+               for n in fn.body)
+
+
+def dictionary_items(tree, guard, iterable, factories):
+    if not (isinstance(iterable, ast.Call) and not iterable.args and not iterable.keywords
+            and isinstance(iterable.func, ast.Attribute) and iterable.func.attr == "items"):
+        return False
+    source = iterable.func.value
+    if isinstance(source, ast.Name):
+        writes = [n for n in guard.body if isinstance(n, ast.Assign) and len(n.targets) == 1
+                  and dotted(n.targets[0]) == source.id and n.lineno < iterable.lineno]
+        if len(writes) != 1 or rebound(tree, source.id, original=writes[0].targets[0]):
+            return False
+        source = writes[0].value
+    if isinstance(source, ast.Dict):
+        return True
+    if not (isinstance(source, ast.Call) and not source.args and not source.keywords):
+        return False
+    factory = factories.get(dotted(source.func))
+    return dictionary_result(factory) and not rebound(tree, factory.name, original=factory)
+
+
+def status_tuple(node):
+    if not (isinstance(node, ast.Tuple) and len(node.elts) >= 2
+            and isinstance(node.elts[0], ast.Constant) and isinstance(node.elts[0].value, str)):
+        return False
+    for value in ast.walk(node):
+        if isinstance(value, ast.Call):
+            if dotted(value.func) != "tuple" or value.keywords or len(value.args) != 1:
+                return False
+        elif not isinstance(value, (ast.Tuple, ast.Load, ast.Name, ast.Constant)):
+            return False
+    return True
+
+
+def status_worker(fn):
+    # One unpack of the (key, value) pair and uniform, tagged tuple returns
+    # distinguish a local batch status from a forwarded request or response.
+    if len(fn.args.args) != 1 or not isinstance(fn.body[-1], ast.Return):
+        return False
+    parameter = fn.args.args[0].arg
+    nodes = tuple(ast.walk(fn))
+    uses = [n for n in nodes if isinstance(n, ast.Name) and n.id == parameter]
+    if len(uses) != 1:
+        return False
+    pair = next((n.targets[0] for n in fn.body if isinstance(n, ast.Assign)
+                 and len(n.targets) == 1 and n.value is uses[0]), None)
+    if not isinstance(pair, ast.Tuple) or len(pair.elts) != 2:
+        return False
+    if any(not isinstance(n, (ast.Tuple, ast.Name, ast.Store)) for n in ast.walk(pair)):
+        return False
+    if any(isinstance(n, (ast.Yield, ast.YieldFrom, ast.Lambda, ast.ClassDef, *functions)) and n is not fn for n in nodes):
+        return False
+    returns = [n.value for n in nodes if isinstance(n, ast.Return)]
+    return all(status_tuple(t) for t in returns) and len({len(t.elts) for t in returns}) == 1
+
+
+def worker_inputs(tree, guard, helpers, internal):
+    callbacks = pool_callbacks(tree)
+    if not callbacks or rebound(tree, "tuple"):
+        return
+    factories = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef) and n.lineno in internal}
+    batches = {n.args[0] for n in ast.walk(guard) if isinstance(n, ast.Call) and len(n.args) == 2
+               and not n.keywords and n.args[0] in callbacks and dictionary_items(tree, guard, n.args[1], factories)}
+    for fn in helpers:
+        uses = {n for n in module_nodes(tree) if isinstance(n, ast.Name) and n.id == fn.name}
+        if not uses or not uses <= batches or rebound(tree, fn.name, original=fn) or not status_worker(fn):
+            continue
+        nodes = tuple(ast.walk(fn))
+        names = {n.id for n in nodes if isinstance(n, ast.Name)}
+        names.update(n.attr for n in nodes if isinstance(n, ast.Attribute))
+        names.update(n.arg for n in nodes if isinstance(n, ast.keyword) and n.arg)
+        names.update(n.value for n in nodes if isinstance(n, ast.Constant)
+                     and isinstance(n.value, str) and n.value.isidentifier())
+        for name in sorted(names):
+            yield fn.lineno, name
 
 
 def subprocess_status(node, value):

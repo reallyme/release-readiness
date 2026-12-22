@@ -8,7 +8,7 @@ import ast
 import re
 import tarfile
 
-from protobuf_python_commands import clean_module, dotted
+from protobuf_python_commands import clean_module, dotted, worker_inputs
 from protobuf_python_calls import binding, called_members, command_uses, function_body, functions, module_nodes, module_reads, rebound
 
 fixtures = {"setUp", "tearDown", "setUpClass", "tearDownClass", "asyncSetUp", "asyncTearDown"}
@@ -305,11 +305,17 @@ def numeric_operand(node):
     return isinstance(node, ast.Name) or isinstance(node, ast.Constant) and type(node.value) in (int, float)
 
 
-def local_inputs(tree, internal, users):
-    if not internal or users:
+def local_inputs(tree, internal, guards, users, isolated):
+    # Reflective access can register a handler without a Name load.
+    dynamic = {"eval", "exec", "getattr", "globals", "locals", "vars", "__dict__", "__import__", "__globals__"}
+    if any(isinstance(n, ast.Name) and n.id in dynamic or isinstance(n, ast.Attribute) and n.attr in dynamic
+           or isinstance(n, ast.alias) and n.name in dynamic for n in module_nodes(tree)):
         return
     helpers = [node for node in tree.body if positional_helper(node, internal)]
-    yield from calculation_inputs(tree, helpers)
+    if helpers and not users:
+        yield from calculation_inputs(tree, helpers)
+    if helpers and users <= isolated:
+        yield from worker_inputs(tree, next(iter(guards)), helpers, internal)
 
 
 def suite_helpers(path, cases, users, defs):
@@ -379,7 +385,7 @@ def tool_references(bindings, seeds):
 
 def command_scope(modules, roots, users, tests, definitions, exposes):
     if not roots or users["*"]:
-        return {}
+        return {}, {}
     isolated = {p for p in modules if not exposes(modules[p]) and suite_helpers(p, tests[p], users, definitions(modules[p]))}
     bindings = command_bindings(modules, definitions, exposes, isolated)
     reached = tool_references(bindings, ((path, n) for path in roots for n in roots[path]))
@@ -443,4 +449,7 @@ def command_scope(modules, roots, users, tests, definitions, exposes):
     if "property" not in decorated:
         for nodes in candidates.values():
             nodes.update(list(derived_fields(nodes)))
-    return {p: [n.lineno for n in nodes] for p, nodes in candidates.items()}
+    internal = {p: {n.lineno for n in nodes} for p, nodes in candidates.items()}
+    inputs = {p: list(local_inputs(modules[p], internal[p], roots[p], users[p.stem], isolated))
+              for p in internal if p in roots}
+    return internal, inputs
