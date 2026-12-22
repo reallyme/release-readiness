@@ -2,6 +2,10 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { posix } from "node:path";
+import { parseTool } from "./typescript-compiler.mjs";
+import { MAX_DEPTH } from "./protobuf-lex.mjs";
+
 /** @typedef {import("typescript").Node} Node
  * @typedef {import("typescript").Identifier} Identifier
  * @typedef {import("typescript").CallExpression} Call
@@ -316,4 +320,121 @@ export function collectedLabel(tool, call) {
   if (field.initializer !== call || !ts.isIdentifier(field.name) || !ts.isObjectLiteralExpression(field.parent)) return false;
   const read = builderRead(tool, field.parent);
   return !!read && plainRecord(ts, field.parent) && swiftCases(tool, read, field.name.text);
+}
+
+/** @param {Tool} tool @param {Identifier} arg @param {import("typescript").Block} body */
+function guardedOption(tool, arg, body) {
+  const { ts, checker } = tool;
+  const decl = checker.getSymbolAtLocation(arg)?.valueDeclaration;
+  const init = decl && constant(ts, decl)?.initializer;
+  if (!init || !ts.isElementAccessExpression(init) || !ts.isPropertyAccessExpression(init.expression) ||
+      init.expression.name.text !== "options" || !ts.isStringLiteral(init.argumentExpression) ||
+      !/^\[[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\]$/u.test(init.argumentExpression.text)) return false;
+  const guard = body.statements.at(-2);
+  if (!guard || !ts.isIfStatement(guard) || guard.elseStatement || !ts.isThrowStatement(guard.thenStatement) ||
+      decl.parent.parent !== body.statements.at(-3)) return false;
+  const test = guard.expression;
+  const check = ts.isBinaryExpression(test) && test.operatorToken.kind === ts.SyntaxKind.BarBarToken ? test.left : test;
+  return ts.isBinaryExpression(check) && check.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken &&
+    ts.isTypeOfExpression(check.left) && sameBinding(tool, arg, check.left.expression) &&
+    ts.isStringLiteral(check.right) && check.right.text === "string";
+}
+
+/** @param {Tool} tool @param {import("typescript").FunctionDeclaration} fn */
+function optionQuote(tool, fn) {
+  const { ts } = tool;
+  const body = fn.body;
+  if (!body || fn.asteriskToken || fn.modifiers?.length !== 1 ||
+      fn.modifiers[0]?.kind !== ts.SyntaxKind.ExportKeyword) return;
+  const last = body.statements.at(-1);
+  const call = last && ts.isReturnStatement(last) && last.expression;
+  if (!call || !ts.isCallExpression(call) || !ts.isPropertyAccessExpression(call.expression) ||
+      methodCall(ts, call.expression, "stringify") !== call || call.arguments.length !== 1) return;
+  const json = call.expression.expression;
+  const arg = call.arguments[0];
+  if (ts.isIdentifier(json) && json.text === "JSON" && arg && ts.isIdentifier(arg) &&
+      guardedOption(tool, arg, body)) return json.getStart();
+}
+
+/** @param {TS} ts @param {Node} value */
+function constantOutput(ts, value) {
+  const start = value.parent;
+  if (!addition(ts, start) || start.right !== value || !ts.isStringLiteral(start.left)) return false;
+  const end = start.parent;
+  if (!addition(ts, end) || !ts.isStringLiteral(end.right)) return false;
+  const before = start.left.text.trimStart();
+  if (/^const \w+: &str = $/u.test(before)) return end.right.text === ";" && sourceLine(ts, end);
+  let line = end;
+  while (addition(ts, line.parent) && line.parent.left === line) line = line.parent;
+  if (/^export const \w+ = Object\.freeze\(\{\n +\w+: $/u.test(before)) {
+    return end.right.text.startsWith(",\n") && sourceLine(ts, line);
+  }
+  return /^(?:enum \w+ \{\n +static let|internal object \w+ \{\n +const val) \w+ = $/u.test(before) &&
+    end.right.text.startsWith("\n") && ts.isBinaryExpression(line.parent) &&
+    line.parent.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken && ts.isIdentifier(line.parent.left);
+}
+
+/** @param {Tool} tool @param {Identifier} ref */
+function optionUse(tool, ref) {
+  const { ts } = tool;
+  const call = ref.parent;
+  if (!ts.isCallExpression(call) || call.expression !== ref || call.questionDotToken ||
+      call.arguments.length !== 1 || !call.arguments[0] || !ts.isIdentifier(call.arguments[0])) return false;
+  if (constantOutput(ts, call)) return true;
+  const decl = constant(ts, call.parent);
+  if (!decl || !ts.isIdentifier(decl.name) || decl.initializer !== call || !ts.isBlock(decl.parent.parent.parent)) return false;
+  const uses = tool.references(decl.name)?.filter(id => id !== decl.name);
+  return !!uses?.length && uses.every(id => constantOutput(ts, id));
+}
+
+/** @param {Tool} tool @param {string} caller @param {string} path @param {string} name */
+function optionImports(tool, caller, path, name) {
+  const { ts } = tool;
+  const requests = tool.strings.filter(lit => lit.text.startsWith(".") &&
+    posix.join(posix.dirname(caller), lit.text.split(/[?#]/u)[0] ?? "") === path);
+  const request = requests[0];
+  if (requests.length !== 1 || !request || !ts.isImportDeclaration(request.parent)) return false;
+  const clause = request.parent.importClause;
+  if (!clause?.namedBindings || clause.name || !ts.isNamedImports(clause.namedBindings)) return false;
+  const items = clause.namedBindings.elements.filter(item => (item.propertyName ?? item.name).text === name);
+  const binding = items[0]?.name;
+  if (!binding || items.length !== 1 || tool.names.some(id => id.text === "eval")) return false;
+  const refs = tool.references(binding)?.filter(id => id !== binding);
+  return !!refs?.length && refs.every(ref => optionUse(tool, ref));
+}
+
+// An exported helper returning quoted text needs evidence across the
+// module boundary. Reuse the closed import graph and the verified input
+// set. A namespace import or any additional consumer keeps it governed.
+/** @param {Tool} tool @param {Set<number>} sites @param {string} path
+ * @param {import("./javascript-evidence.mjs").Sources} sources @param {ReadonlyMap<string,string>} roles
+ * @param {ReadonlyMap<string,ReadonlySet<string>>} edges */
+export function optionQuotes(tool, sites, path, sources, roles, edges) {
+  const { ts } = tool;
+  for (const fn of tool.file.statements) {
+    if (!ts.isFunctionDeclaration(fn) || !fn.name) continue;
+    const quote = optionQuote(tool, fn);
+    if (quote === undefined || tool.references(fn.name)?.length !== 1) continue;
+    const users = [...edges].filter(([, targets]) => targets.has(path));
+    if (users.length !== 1 || !users[0]) continue;
+    const [caller] = users[0];
+    if (!roles.has(caller) || !sources.generatorInputs?.has(caller)) continue;
+    const consumer = parseTool(sources.readText(caller), MAX_DEPTH);
+    if (consumer && optionImports(consumer, caller, path, fn.name.text)) sites.add(quote);
+  }
+}
+
+// In a Rust repeat expression the semicolon terminates the value,
+// whereas a JSON array requires a comma or closing bracket.
+/** @param {Tool} tool @param {Set<number>} sites */
+export function rustArrays({ ts, strings }, sites) {
+  for (const literal of strings) {
+    if (!/^\[\d+;\s*$/u.test(literal.text)) continue;
+    const width = literal.parent;
+    if (!ts.isBinaryExpression(width) || width.operatorToken.kind !== ts.SyntaxKind.PlusToken ||
+        width.left !== literal || !ts.isIdentifier(width.right)) continue;
+    const array = width.parent;
+    if (ts.isBinaryExpression(array) && array.operatorToken.kind === ts.SyntaxKind.PlusToken &&
+        array.left === width && ts.isStringLiteral(array.right) && array.right.text === "]") sites.add(literal.getStart());
+  }
 }

@@ -464,3 +464,49 @@ test("a quoted call argument is a fixed source label only for closed literal cal
     source.replace("lines.push", 'send(invoke("a", "b")); lines.push'),
   ]) assert.match(scan(invalid).join(), codec, invalid);
 });
+
+test("a quoted option exported between generators must end in source constants at every call", () => {
+  const helper = "scripts/option.mjs";
+  const option = [
+    "export function prefix(file) {",
+    '  const value = file?.options?.["[sample.v1.prefix]"];',
+    '  if (typeof value !== "string") throw new TypeError("invalid option");',
+    "  return JSON.stringify(value);",
+    "}",
+  ].join("\n");
+  const caller = main + [
+    'import {prefix} from "./option.mjs";',
+    "function project(data) {",
+    '  lines.push("const PREFIX: &str = " + prefix(data) + ";");',
+    "  const name = prefix(data);",
+    '  swift += "enum Names {\\n  static let prefix = " + name + "\\n}";',
+    '  kotlin += "internal object Names {\\n  const val PREFIX = " + name + "\\n}";',
+    '  lines.push("export const keys = Object.freeze({\\n  prefix: " + name + ",\\n});");',
+    "}",
+  ].join("\n");
+  const scan = (body = option, consumer = caller, extra = [], approved = [script, helper]) => {
+    const files = new Map([schema, [helper, body], [script, consumer], ...extra]);
+    const errors = [];
+    analyzeProtobufBindings({ trackedFiles: new Set(files.keys()), readText: path => files.get(path),
+      fail: message => errors.push(message) }, new Set(), { generatorInputs: new Set(approved) });
+    return errors;
+  };
+  assert.deepEqual(scan(), []);
+  assert.deepEqual(scan(option, caller.replace("{prefix}", "{prefix as projectName}")
+    .replaceAll("prefix(data)", "projectName(data)")), []);
+  for (const body of [
+    option.replace("value !==", "other !=="), option.replace("options", "body"),
+    option.replace("stringify(value)", "stringify(data)"), option.replace("const value", "let value"),
+    option + "send(prefix(data));", option + "export {prefix as encode};",
+  ]) assert.match(scan(body).join(), codec, body);
+  for (const consumer of [
+    caller.replace("const PREFIX", "payload"), caller.replace("static let", "header"),
+    caller.replace("const val", "body"), caller.replace("name = prefix(data);", "name = prefix(data); send(name);"),
+    caller + "send(prefix(data));", caller + "expose({prefix});", caller + "export {prefix};",
+    caller + 'import * as other from "./option.mjs";', caller + 'await import("./option.mjs");',
+  ]) assert.match(scan(option, consumer).join(), codec, consumer);
+  for (const approved of [[helper], [script], []]) assert.match(scan(option, caller, [], approved).join(), codec);
+  for (const file of ["src/index.mjs", "scripts/second.mjs"]) {
+    assert.match(scan(option, caller, [[file, main + 'export * from "../scripts/option.mjs";']]).join(), codec);
+  }
+});

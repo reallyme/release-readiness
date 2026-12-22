@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { posix } from "node:path";
-import { constant } from "./javascript-source-slots.mjs";
+import { constant, optionQuotes, rustArrays } from "./javascript-source-slots.mjs";
 import { sourceQuotes } from "./javascript-projections.mjs";
 import { parseTool } from "./typescript-compiler.mjs";
 import { MAX_DEPTH } from "./protobuf-lex.mjs";
@@ -419,29 +419,6 @@ function temporaryManifests(tool, sites) {
   }
 }
 
-// In a Rust repeat expression the semicolon terminates the value,
-// whereas a JSON array requires a comma or closing bracket.
-/** @param {Tool} tool @param {Set<number>} sites */
-function rustArrays({ ts, strings }, sites) {
-  for (const literal of strings) {
-    if (!/^\[\d+;\s*$/u.test(literal.text)) continue;
-    const width = literal.parent;
-    if (!ts.isBinaryExpression(width) || width.operatorToken.kind !== ts.SyntaxKind.PlusToken ||
-        width.left !== literal || !ts.isIdentifier(width.right)) continue;
-    const array = width.parent;
-    if (ts.isBinaryExpression(array) && array.operatorToken.kind === ts.SyntaxKind.PlusToken &&
-        array.left === width && ts.isStringLiteral(array.right) && array.right.text === "]") sites.add(literal.getStart());
-  }
-}
-
-/** @param {Tool} tool @param {Set<number>} sites @param {string | undefined} role
- * @param {boolean} generator @param {string} path @param {readonly Token[]} tokens */
-function jsonSites(tool, sites, role, generator, path, tokens) {
-  if (!builtIn(tool, "JSON")) return;
-  if (role === "test") testFixtures(tool, sites, path, tokens);
-  if (role === "tool" || generator) sourceQuotes(tool, sites, generator, builtIn(tool, "Buffer"));
-}
-
 /** @param {Sources} sources @param {ReadonlyMap<string,string>} roles
  * @param {ReadonlyMap<string,ReadonlySet<string>> | undefined} edges */
 export function toolEvidence(sources, roles, edges) {
@@ -466,6 +443,16 @@ export function toolEvidence(sources, roles, edges) {
     return policies.get(path);
   }
 
+  /** @param {Tool} tool @param {Set<number>} sites @param {boolean} generator
+   * @param {string} path @param {readonly Token[]} tokens */
+  function jsonSites(tool, sites, generator, path, tokens) {
+    if (!builtIn(tool, "JSON")) return;
+    const role = roles.get(path);
+    if (role === "test") testFixtures(tool, sites, path, tokens);
+    if (role === "tool" || generator) sourceQuotes(tool, sites, generator, builtIn(tool, "Buffer"));
+    if (generator && edges) optionQuotes(tool, sites, path, sources, roles, edges);
+  }
+
   /** @param {string} path @param {readonly Token[]} tokens */
   return (path, tokens) => {
     const pattern = tokens.some(t => /^\[\d-\d/u.test(t.literal ?? "") && t.literal?.includes("]{"));
@@ -482,7 +469,7 @@ export function toolEvidence(sources, roles, edges) {
       /** @type {Set<number>} */
       const sites = new Set();
       if (repeat) rustArrays(tool, sites);
-      if (json) jsonSites(tool, sites, roles.get(path), generator, path, tokens);
+      if (json) jsonSites(tool, sites, generator, path, tokens);
       if (roles.get(path) !== "tool") return sites;
       if (temporary) temporaryManifests(tool, sites);
       if (config) directPolicies(tool, sources, sites, path === runner);
