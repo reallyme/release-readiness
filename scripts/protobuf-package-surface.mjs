@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 import { posix } from "node:path";
 import { extractTypeScriptPublishedApi } from "./typescript-api.mjs";
+import { privateLocalImports } from "./javascript-module-scope.mjs";
 
 /** @typedef {Readonly<Record<string, unknown>>} Metadata
  * @typedef {(path: string) => string} ReadText
@@ -433,10 +434,12 @@ function privateExampleModule(manifest, directory, trackedFiles) {
     const scripts = pkg.scripts;
     if (typeof scripts.test !== "string" || Object.keys(scripts).length !== 1) return false;
     const test = /^node --test ([\w.-]+\.test\.mjs)$/u.exec(scripts.test);
-    const entrypoints = ["main", "module", "browser", "bin", "exports", "imports", "files", "types", "typings",
+    const entrypoints = ["main", "module", "browser", "bin", "exports", "files", "types", "typings",
       "build", "typesVersions", "react-native", "directories"];
     return !!test && trackedFiles.has(directory + "/" + test[1]) &&
-      !entrypoints.some(key => Object.hasOwn(pkg, key)) && !trackedFiles.has(directory + "/index.js");
+      (!Object.hasOwn(pkg, "imports") || privateLocalImports(pkg.imports, directory, trackedFiles)) &&
+      !entrypoints.some(key => Object.hasOwn(pkg, key)) &&
+      !["index.js", "index.json", "index.node"].some(file => trackedFiles.has(directory + "/" + file));
   } catch {
     return false;
   }

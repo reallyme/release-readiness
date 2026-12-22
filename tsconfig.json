@@ -23,6 +23,7 @@
     "scripts/npm-declarations.mjs",
     "scripts/panic-safety.mjs",
     "scripts/javascript-evidence.mjs",
+    "scripts/javascript-module-scope.mjs",
     "scripts/javascript-roles.mjs",
     "scripts/protobuf-lex.mjs",
     "scripts/protobuf-ownership.mjs",

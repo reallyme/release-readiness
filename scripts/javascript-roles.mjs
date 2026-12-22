@@ -9,6 +9,7 @@ import vm from "node:vm";
 import { CONTRACT_SUFFIX, MAX_SOURCE_BYTES, nameKey, tokenize } from "./protobuf-lex.mjs";
 import { scrubJavaScriptCommentsAndStrings } from "./core-scrub.mjs";
 import { dedicatedTest, verificationTool } from "./protobuf-package-surface.mjs";
+import { aliasExposures, generatedPackageExports, privateLocalImports } from "./javascript-module-scope.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Token} Token
  * @typedef {Readonly<Record<string, unknown>>} Manifest
@@ -60,15 +61,20 @@ function distTarget(value, depth = 0) {
     Object.values(value).every(target => distTarget(target, depth + 1));
 }
 
-/** @param {Manifest} pkg */
-function packageScope(pkg) {
-  const alternate = ["bin", "browser", "typesVersions", "imports", "directories",
+/** @param {Manifest} pkg @param {string} directory @param {Sources} sources */
+function packageScope(pkg, directory, sources) {
+  const alternate = ["bin", "browser", "typesVersions", "directories",
     "react-native", "source", "unpkg", "jsdelivr", "bundledDependencies"];
   if (Object.hasOwn(pkg, "publishConfig") && (!record(pkg.publishConfig) ||
       Object.keys(pkg.publishConfig).some(key => !["access", "registry"].includes(key)))) return;
   if (alternate.some(key => Object.hasOwn(pkg, key))) return;
+  // Bare package aliases do not appear in the relative reachability graph.
+  // An alias pointing into a tool or test could make it callable by production.
+  if (Object.hasOwn(pkg, "imports") && (pkg.private !== true ||
+      !privateLocalImports(pkg.imports, directory, sources.trackedFiles,
+        file => !verificationTool(file) && !testPath(file)))) return;
   const legacy = ["main", "module", "types", "typings"].filter(key => Object.hasOwn(pkg, key));
-  if (pkg.private === true && record(pkg.exports) && !Object.keys(pkg.exports).length && !legacy.length) {
+  if (pkg.private === true && !legacy.length && generatedPackageExports(pkg.exports, directory, sources.generated)) {
     return "private";
   }
   if (pkg.private === true && !Object.hasOwn(pkg, "exports") && !legacy.length) return "command";
@@ -78,7 +84,8 @@ function packageScope(pkg) {
 }
 
 /** @param {string} path @param {Sources} sources */
-function packageBoundary(path, { trackedFiles, readText }) {
+function packageBoundary(path, sources) {
+  const { trackedFiles, readText } = sources;
   let dir = posix.dirname(path);
   let scope;
   let command = false;
@@ -93,7 +100,7 @@ function packageBoundary(path, { trackedFiles, readText }) {
         return;
       }
       if (!record(pkg)) return;
-      const kind = packageScope(pkg);
+      const kind = packageScope(pkg, dir, sources);
       if (!kind) return;
       const relative = posix.relative(dir, path);
       if (kind === "dist" && !/^(?:scripts|tools|tests?|__tests__)\//u.test(relative)) return;
@@ -250,8 +257,12 @@ function exposedModules({ trackedFiles, readText, decode }, roles, edges) {
   // previously private tool reached through a dynamic production loader.
   for (const path of exposed) {
     for (const child of edges.get(path) ?? []) exposed.add(child);
-    if (/(?:^|\/)[tj]sconfig(?:\.[^/]+)?\.json$/iu.test(path) &&
-        /"(?:paths|plugins)"\s*:/u.test(readText(path))) return roles;
+    if (/(?:^|\/)[tj]sconfig(?:\.[^/]+)?\.json$/iu.test(path)) {
+      const source = readText(path);
+      if (/"(?:paths|baseUrl|plugins|extends)"\s*:/u.test(source)) {
+        for (const target of aliasExposures(path, source, roles)) exposed.add(target);
+      }
+    }
     if (!/\.(?:[cm]?[jt]sx?|vue|svelte|astro)$/iu.test(path)) continue;
     const source = readText(path);
     if (source.length > MAX_SOURCE_BYTES) return roles;
@@ -312,18 +323,39 @@ function localList(tokens, start, schema) {
   return false;
 }
 
-/** @param {readonly Token[]} tokens @param {number} start */
-function singleConstant(tokens, start) {
+/** @param {readonly Token[]} tokens @param {number} start @param {boolean} objectOnly */
+function singleConstant(tokens, start, objectOnly = false) {
   if (tokens[start]?.value !== "=") return false;
   let depth = 0;
   for (let j = start + 1; j < tokens.length; j++) {
     const value = tokens[j]?.value ?? "";
     if (["(", "[", "{"].includes(value)) depth++;
     if ([")", "]", "}"].includes(value)) depth--;
+    if (objectOnly && depth === 0) return value === "}" && tokens[j + 1]?.value === ";";
     if (depth < 0 || !depth && [",", "export"].includes(value)) return false;
     if (!depth && value === ";") return true;
   }
   return false;
+}
+
+/** @param {readonly Token[]} tokens @param {string} name */
+function localConstantObject(tokens, name) {
+  let depth = 0;
+  for (const [i, token] of tokens.entries()) {
+    if (depth === 0 && token.value === "const" && tokens[i + 1]?.value === name &&
+        tokens[i + 3]?.value === "{" && singleConstant(tokens, i + 2, true)) return true;
+    if (["(", "[", "{"].includes(token.value)) depth++;
+    if ([")", "]", "}"].includes(token.value)) depth--;
+  }
+  return false;
+}
+
+/** @param {readonly Token[]} tokens @param {number} i @param {"test" | "tool"} role
+ * @param {Schema} schema */
+function toolDefaultExport(tokens, i, role, schema) {
+  const name = tokens[i + 2]?.value;
+  return role === "tool" && !!name && helperName(name, schema) &&
+    tokens[i + 3]?.value === ";" && localConstantObject(tokens, name);
 }
 
 // This decision applies only to an export token. A local helper can still
@@ -334,6 +366,7 @@ export function roleExport(tokens, i, role, schema) {
   if (!role) return false;
   const kind = tokens[i + 1]?.value;
   if (kind === "{") return localList(tokens, i + 2, schema);
+  if (kind === "default") return toolDefaultExport(tokens, i, role, schema);
   if (kind === "*") return role === "test" && tokens[i + 2]?.value === "from" &&
     /^\.\.\/dist\/(?:[\w-]+\/)*[\w-]+\.js(?:\?[\w-]+)?$/u.test(tokens[i + 3]?.literal ?? "");
   const index = kind === "async" ? i + 2 : i + 1;
@@ -365,6 +398,9 @@ function metadataProperty(tokens, i) {
   if (!/^[a-zA-Z_$][\w$]*$/u.test(receiver)) return false;
   const next = tokens[i + 1]?.value;
   if (next === "=") return tokens[i + 2]?.value === "=";
+  if (next === "." && ["every", "filter", "flatMap", "map", "some"].includes(tokens[i + 2]?.value ?? "")) {
+    return tokens[i + 3]?.value === "(";
+  }
   return [";", ",", ")", "]", "!", "["].includes(next ?? "");
 }
 
