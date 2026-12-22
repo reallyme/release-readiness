@@ -167,12 +167,46 @@ def derived_fields(owners):
                 yield method
 
 
-def archive_reader(tree, owner, modules):
+def archive_streams(fn):
+    # The file object is a local adapter only when the standard library
+    # consumes its sole construction and the receiver stays inside it.
+    owners = [n for n in fn.body if isinstance(n, ast.ClassDef) and not (n.bases or n.keywords or n.decorator_list)]
+    if not owners:
+        return
+    calls = [item.context_expr for n in function_body(fn) if isinstance(n, ast.With) for item in n.items
+             if isinstance(item.context_expr, ast.Call) and dotted(item.context_expr.func) == "tarfile.open"]
+    readers = {kw.value.func for call in calls for kw in call.keywords
+               if kw.arg == "fileobj" and isinstance(kw.value, ast.Call)}
+    for owner in owners:
+        if rebound(fn, owner.name, original=owner) or any(
+                isinstance(n, (ast.Global, ast.Nonlocal)) and owner.name in n.names for n in ast.walk(fn)):
+            continue
+        uses = [n for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id == owner.name]
+        if len(uses) != 1 or uses[0] not in readers or len(owner.body) != 2:
+            continue
+        init, read = owner.body
+        if not all(isinstance(m, ast.FunctionDef) and not m.decorator_list and m.args.args
+                   and m.args.args[0].arg == "self" and not m.args.posonlyargs
+                   and not (m.args.vararg or m.args.kwarg or m.args.kwonlyargs) for m in owner.body):
+            continue
+        if init.name != "__init__" or read.name != "read" or len(read.args.args) != 2:
+            continue
+        attrs = {n.value for n in ast.walk(owner) if isinstance(n, ast.Attribute)
+                 and n.attr != "read" and not n.attr.startswith("__")}
+        if any(isinstance(n, ast.Name) and (n.id == "__class__" or n.id == "self" and n not in attrs)
+               for n in ast.walk(owner)):
+            continue
+        if any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "read"
+               and isinstance(n.func.value, ast.Attribute) and dotted(n.func.value.value) == "self"
+               for n in function_body(read)):
+            yield owner
+            yield read
+
+
+def archive_reader(tree, owner):
     # Resolve the existing standard-library interface in this isolated
     # interpreter. Never import a class or execute a hook from the project.
     if len(owner.bases) != 1 or dotted(owner.bases[0]) != "tarfile.TarInfo" or owner.keywords or owner.decorator_list:
-        return
-    if any(p.stem == "tarfile" or "tarfile" in p.parts for p in modules) or not clean_module(tree, "tarfile"):
         return
     if rebound(tree, owner.name, original=owner) or rebound(tree, "super") or rebound(tree, "classmethod"):
         return
@@ -439,10 +473,19 @@ def command_scope(modules, roots, users, tests, definitions, exposes):
                 decorated.add(node.arg)
             elif isinstance(node, (*functions, ast.ClassDef)):
                 decorated.add(node.name)
+    shadowed_archive = any(p.stem == "tarfile" or "tarfile" in p.parts for p in modules)
     for path, nodes in candidates.items():
+        if shadowed_archive or not clean_module(modules[path], "tarfile"):
+            continue
+        attrs = {n.value for n in module_nodes(modules[path]) if isinstance(n, ast.Attribute)}
+        if any(isinstance(n, ast.Name) and n.id == "tarfile" and n not in attrs for n in module_nodes(modules[path])):
+            continue
+        for fn in tuple(nodes):
+            if isinstance(fn, ast.FunctionDef):
+                nodes.update(archive_streams(fn))
         for cls in reached[path] - exposed.get(path, set()):
             if isinstance(cls, ast.ClassDef) and cls.bases:
-                methods = archive_reader(modules[path], cls, modules)
+                methods = archive_reader(modules[path], cls)
                 if methods and all(m.name not in escaped for m in methods):
                     nodes.update(methods)
     managed_calls(bindings, candidates, direct)

@@ -429,3 +429,33 @@ def inspect(audit): return audit.run()
   assert.ok(pythonTool(direct.replaceAll("Audit", "StorePolicy")).includes("CONTRACT-001"));
   assert.ok(pythonTool(direct.replace("return 1", "return json.dumps(data)")).includes("CONTRACT-003"));
 });
+
+test("only a confined file object implements the archive stream reader", () => {
+  const body = "import tarfile\n" + command(`class Reader:
+        def __init__(self, stream): self.stream = stream
+        def read(self, size=-1): return self.stream.read(size)
+    with tarfile.open(fileobj=Reader(source), mode="r|") as package:
+        print(len(package.getmembers()))`);
+  assert.deepEqual(pythonTool(body), []);
+  for (const invalid of [
+    body.replace("tarfile.open", "other.open"),
+    body.replace("fileobj=", "tarinfo="),
+    body.replace("class Reader:", "@publish\n    class Reader:"),
+    body.replace("with tarfile", "register(Reader)\n    with tarfile"),
+    body.replace("with tarfile", "tarfile.open = other\n    with tarfile"),
+    body.replace("with tarfile", "setattr(tarfile, 'open', other)\n    with tarfile"),
+    body.replace("return self.stream", "register(self); return self.stream"),
+    body.replace("return self.stream", "register(self.read); return self.stream"),
+    body.replace("return self.stream", "register(__class__); return self.stream"),
+    body.replace("size=-1", "size=-1, *, payload=None"),
+    body.replace("import tarfile", "import tarfile\nproxy = tarfile\nproxy.open = other"),
+    body.replace("def read", "def export(self): pass\n        def read"),
+    body.replace("def read", "@publish\n        def read"),
+    body.replace("self.stream.read(size)", "payload"),
+    body.replace("class Reader:", "global Reader\n    class Reader:"),
+  ]) assert.ok(pythonTool(invalid).includes("CONTRACT-002"), invalid);
+  assert.ok(pythonTool(body, [["tarfile.py", "pass"]]).includes("CONTRACT-002"));
+  assert.ok(pythonTool(body, [["api.py", "from check import main"]]).includes("CONTRACT-002"));
+  assert.ok(pythonTool(body.replaceAll("Reader", "StorePolicy")).includes("CONTRACT-001"));
+  assert.ok(pythonTool(body.replace("return self.stream", "json.dumps(data); return self.stream")).includes("CONTRACT-003"));
+});
