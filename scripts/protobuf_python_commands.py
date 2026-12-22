@@ -6,7 +6,8 @@
 
 import ast
 
-from protobuf_python_calls import bound_pattern, function_body, functions, module_nodes, pool_callbacks, rebound
+from protobuf_python_calls import (binding, bound_pattern, function_body, functions, module_nodes,
+                                   parameter_use, pool_callbacks, rebound)
 
 
 def dotted(node):
@@ -367,19 +368,105 @@ def json_consumers(tree, quotes):
     return []
 
 
+def identity_methods(owner):
+    # __enter__ may return a proxy. Only the manager itself can justify a
+    # call on a method declared by this class.
+    if not isinstance(owner, ast.ClassDef) or owner.bases or owner.keywords or owner.decorator_list:
+        return None
+    methods = {}
+    for stmt in owner.body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+            continue
+        if not isinstance(stmt, ast.FunctionDef) or stmt.name in methods:
+            return None
+        methods[stmt.name] = stmt
+    if "__enter__" not in methods or "__exit__" not in methods:
+        return None
+    if methods.keys() & {"__new__", "__getattribute__"} or any(
+            methods[name].decorator_list for name in ("__enter__", "__exit__")):
+        return None
+    enter = methods["__enter__"]
+    args = enter.args.posonlyargs + enter.args.args
+    if len(args) != 1 or args[0].arg != "self" or rebound(enter, "self", original=args[0], member="__enter__"):
+        return None
+    if not isinstance(enter.body[-1], ast.Return) or any(
+            isinstance(n, (ast.Yield, ast.YieldFrom)) or
+            isinstance(n, ast.Return) and dotted(n.value) != "self" for n in function_body(enter)):
+        return None
+    for n in ast.walk(owner):
+        if isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load) and dotted(n.value) == "self":
+            if n.attr in methods or n.attr in {"__class__", "__dict__"}:
+                return None
+        if isinstance(n, ast.Call) and dotted(n.func) in {"setattr", "delattr", "object.__setattr__"}:
+            return None
+    return methods
+
+
+def managed_dispatch(scope, body, handle, path, bindings, candidates):
+    # Accept only method dispatch, optionally through one private helper.
+    # A capture, bare return or alias leaves the receiver unproven.
+    name = handle.id if isinstance(handle, ast.Name) else handle.arg
+    if rebound(body, name, original=handle) or any(
+            isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names for n in ast.walk(scope)):
+        return set()
+    reads = {n for n in ast.walk(scope) if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)}
+    members = set()
+    for call in function_body(body):
+        if not isinstance(call, ast.Call):
+            continue
+        if isinstance(call.func, ast.Attribute) and call.func.value in reads:
+            reads.remove(call.func.value)
+            members.add(call.func.attr)
+        if isinstance(handle, ast.arg) or not isinstance(call.func, ast.Name):
+            continue
+        for arg in call.args:
+            if arg not in reads or rebound(scope, call.func.id):
+                continue
+            target = parameter_use(binding(bindings, path, call.func.id), call, arg)
+            if not target:
+                continue
+            module, fn, param = target
+            if fn not in candidates.get(module, ()):
+                continue
+            formal = next(a for a in fn.args.posonlyargs + fn.args.args if a.arg == param)
+            forwarded = managed_dispatch(fn, fn, formal, module, bindings, candidates)
+            if forwarded:
+                members.update(forwarded)
+                reads.remove(arg)
+    return set() if reads else members
+
+
+def managed_calls(bindings, candidates, direct):
+    for path, nodes in candidates.items():
+        for fn in nodes:
+            if not isinstance(fn, ast.FunctionDef):
+                continue
+            for block in function_body(fn):
+                if not isinstance(block, ast.With) or len(block.items) != 1:
+                    continue
+                item = block.items[0]
+                value, handle = item.context_expr, item.optional_vars
+                if not (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
+                        and isinstance(handle, ast.Name) and not rebound(fn, value.func.id)):
+                    continue
+                target = binding(bindings, path, value.func.id)
+                if target and target[1] in candidates.get(target[0], ()) and identity_methods(target[1]):
+                    members = managed_dispatch(fn, block, handle, path, bindings, candidates)
+                    direct.setdefault(target[1], set()).update(members)
+
+
 def resource_managers(tree, modules, private):
     # Lifecycle ownership is independent of the spelling of the class. A
     # private manager must acquire and release the same temporary resource.
     if not clean_module(tree, "tempfile") or any(p.stem == "tempfile" for p in modules):
         return
     for cls in tree.body:
-        if not isinstance(cls, ast.ClassDef) or cls.lineno not in private or cls.bases or cls.decorator_list:
+        if not isinstance(cls, ast.ClassDef) or cls.lineno not in private:
             continue
-        methods = {n.name: n for n in cls.body if isinstance(n, ast.FunctionDef) and not n.decorator_list}
-        acquire = methods.get("__enter__")
-        release = methods.get("__exit__")
-        if not acquire or not release or not isinstance(acquire.body[-1], ast.Return) or dotted(acquire.body[-1].value) != "self":
+        methods = identity_methods(cls)
+        if not methods:
             continue
+        acquire, release = methods["__enter__"], methods["__exit__"]
         owned = {dotted(n.targets[0]) for n in acquire.body if isinstance(n, ast.Assign)
                  and len(n.targets) == 1 and isinstance(n.value, ast.Call)
                  and dotted(n.value.func) == "tempfile.TemporaryDirectory"}

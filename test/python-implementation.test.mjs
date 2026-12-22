@@ -237,6 +237,7 @@ if __name__ == "__main__": raise SystemExit(main())
   assert.equal(contract(program), false);
   assert.ok(contract(program.replaceAll("LocalPolicy", "StorePolicy")));
   assert.ok(contract(program.replace("self.temp.cleanup", "self.other.cleanup")));
+  assert.ok(contract(program.replace("return self", "if flag: return other\n        return self")));
   assert.ok(contract(program.replace("import tempfile", "import other as tempfile")));
   assert.ok(contract(program + "\nexported = LocalPolicy()"));
   assert.ok(contract(program, [["app.py", "from check import LocalPolicy"]]));
@@ -386,4 +387,45 @@ if __name__ == "__main__": raise SystemExit(main())
     program.replace('expected = ".".join(str(n) for n in json.loads(captured[1]))', "send(json.loads(captured[1]))"),
     program.replace("import re", "import client as re"),
   ]) assert.ok(scan(invalid) > 0, invalid);
+});
+
+test("context receivers require a closed command, identity entry and stable direct calls", () => {
+  const program = `class Audit:
+    def __enter__(self):
+        return self
+    def __exit__(self, *_): pass
+    def run(self): return self.rows()
+    def rows(self): return 1
+def inspect(audit): return audit.run()
+` + command("with Audit() as local:\n        print(inspect(local))");
+  const direct = program.replace("def inspect(audit): return audit.run()\n", "").replace("print(inspect(local))", "print(local.run())");
+  assert.deepEqual(pythonTool(program), []);
+  assert.deepEqual(pythonTool(direct), []);
+  const blocked = source => pythonTool(source).includes("CONTRACT-002");
+  for (const invalid of [
+    direct.replace("return self\n", "return other\n"),
+    direct.replace("return self\n", "if flag: return other\n        return self\n"),
+    direct.replace("return self\n", "self = other\n        return self\n"),
+    direct.replace("return self\n", "self.__class__ = Other\n        return self\n"),
+    direct.replace("return self\n", "setattr(self, 'run', other)\n        return self\n"),
+    direct.replace("def __enter__", "@wrapper\n    def __enter__"),
+    direct.replace("print(local.run())", "local = other; print(local.run())"),
+    direct.replace("print(local.run())", "register(local); print(local.run())"),
+    direct.replace("print(local.run())", "register(local.run); print(local.run())"),
+    direct.replace("with Audit()", "Audit = other\n    with Audit()"),
+    direct.replace("print(local.run())", "print(other.run())"),
+    program.replace("return audit.run()", "audit = other; return audit.run()"),
+    program.replace("return audit.run()", "register(audit); return audit.run()"),
+    program.replace("print(inspect(local))", "inspect = other; print(inspect(local))"),
+    direct.replace("def rows(self)", "def unused(self)"),
+    direct.replace("return self.rows()", "self = other; return self.rows()"),
+    direct.replace("return self.rows()", "self.rows = other; return self.rows()"),
+    direct.replace("def run(self): return self.rows()", "def run(self):\n        def invoke(self): return self.rows()"),
+    direct.replace("def __enter__(self):", "def __new__(cls): return other\n    def __enter__(self):"),
+    direct.replace("def __enter__(self):", "def __getattribute__(self, key): return other\n    def __enter__(self):"),
+    direct.replace("with Audit()", "from other import Audit\n    with Audit()"),
+  ]) assert.ok(blocked(invalid), invalid);
+  assert.ok(pythonTool(direct, [["api.py", "from check import Audit"]]).includes("CONTRACT-002"));
+  assert.ok(pythonTool(direct.replaceAll("Audit", "StorePolicy")).includes("CONTRACT-001"));
+  assert.ok(pythonTool(direct.replace("return 1", "return json.dumps(data)")).includes("CONTRACT-003"));
 });

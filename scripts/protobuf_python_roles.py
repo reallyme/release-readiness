@@ -8,7 +8,7 @@ import ast
 import re
 import tarfile
 
-from protobuf_python_commands import clean_module, dotted, worker_inputs
+from protobuf_python_commands import clean_module, dotted, managed_calls, worker_inputs
 from protobuf_python_calls import binding, called_members, command_uses, function_body, functions, module_nodes, module_reads, rebound
 
 fixtures = {"setUp", "tearDown", "setUpClass", "tearDownClass", "asyncSetUp", "asyncTearDown"}
@@ -445,6 +445,7 @@ def command_scope(modules, roots, users, tests, definitions, exposes):
                 methods = archive_reader(modules[path], cls, modules)
                 if methods and all(m.name not in escaped for m in methods):
                     nodes.update(methods)
+    managed_calls(bindings, candidates, direct)
     called_members(bindings, candidates, direct, escaped, decorated)
     if "property" not in decorated:
         for nodes in candidates.values():

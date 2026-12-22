@@ -70,10 +70,16 @@ def method_calls(owner, direct, decorated):
             continue
         seen.add(method)
         yield method
-        for call in ast.walk(method):
-            if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-                    and isinstance(call.func.value, ast.Name) and call.func.value.id == "self"):
-                pending.append(call.func.attr)
+        if method.decorator_list:
+            continue
+        # A nested function has its own receiver. Neither a shadowed self
+        # nor a replaced method establishes a call on this instance.
+        members = {call.func.attr for call in function_body(method)
+                   if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                   and isinstance(call.func.value, ast.Name) and call.func.value.id == "self"}
+        for member in members:
+            if not rebound(method, "self", original=args[0], member=member):
+                pending.append(member)
 
 
 def receiver_fields(bindings, path, owner):
