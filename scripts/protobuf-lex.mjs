@@ -256,6 +256,11 @@ function tokenize(source, language, rejectAt, rustItems) {
       rejectAt(start, "unterminated literal");
       return false;
     }
+    // Kotlin reserves the last three quotes of a raw closing run.
+    // Earlier quotes are content, including the final quote of a JSON value.
+    if (language === "kt" && end === '"""') {
+      while (source[i + end.length] === '"') advance(i + 1);
+    }
     const text = source.slice(begin, i);
     const identifier = quote === "`" && (language === "kt" || language === "swift");
     const token = { value: identifier ? text : "<literal>", literal: text, line: start, quote };
@@ -484,16 +489,7 @@ function checkPythonCodec(tokens, index, tomllib, rejectAt) {
 }
 
 export {
-  MAX_SOURCE_BYTES,
-  tokenize,
-  MAX_DEPTH,
-  hasUnreboundTomllib,
-  checkJson,
-  TYPE_KEYWORDS,
-  nameKey,
-  CONTRACT_SUFFIX,
-  reject,
-  sourceRule,
-  hasGeneratorHeader,
-  hasNativeChecks,
+  MAX_SOURCE_BYTES, MAX_DEPTH, TYPE_KEYWORDS, CONTRACT_SUFFIX,
+  tokenize, nameKey, reject, sourceRule, checkJson,
+  hasUnreboundTomllib, hasGeneratorHeader, hasNativeChecks,
 };

@@ -11,6 +11,7 @@ import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
 import assert from "node:assert/strict";
 import { cargoManifestReader } from "../scripts/cargo-manifests.mjs";
 import { rustSourceGraph } from "../scripts/rust-targets.mjs";
+import { tokenize } from "../scripts/protobuf-lex.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 
 function diagnostics(path, source) {
@@ -646,6 +647,8 @@ test("Kotlin byte encoders and Kotlin JSON serializers receive distinct checks",
   const imported = "import java.util.Base64\n";
   const scan = body => diagnostics("src/Encoding.kt", body).join();
   assert.equal(scan(imported + encode), "");
+  assert.equal(scan(imported + "private fun method(): java.lang.reflect.Method = ref\n" + encode), "");
+  assert.match(scan(imported + "private fun method(java: Injected) = java.util." + encode), /handwritten JSON/u);
   assert.equal(scan("java.util." + encode), "");
   assert.equal(scan(imported + "Base64.getEncoder().encodeToString(bytes)"), "");
   for (const invalid of [
@@ -725,4 +728,52 @@ class Suite : Instrumentation() {
   assert.ok(scan(source.replace("targetContext.assets", "request.assets")).includes("CONTRACT-003"));
   assert.ok(scan(source + "\nclass Api").includes("CONTRACT-002"));
   assert.ok(scan(source + "\nfun encode() = JSONObject(input)").includes("CONTRACT-003"));
+});
+
+test("Kotlin raw strings keep content quotes and expose all subsequent declarations", () => {
+  for (const count of [3, 4, 5, 6, 7, 1024]) {
+    const source = 'private val text = """test' + '"'.repeat(count) + '\nclass Visible\nprivate val next = "end"';
+    const tokens = tokenize(source, "kt", (line, message) => assert.fail(String(line) + message));
+    assert.equal(tokens[4].literal, "test" + '"'.repeat(count - 3));
+    assert.equal(tokens[5].value, "class");
+    assert.equal(tokens[5].line, 2);
+    assert.equal(tokens.at(-1).literal, "end");
+    assert.match(diagnostics("src/main/kotlin/Source.kt", source).join(), /handwritten public API/u);
+  }
+  const pair = 'private val text = listOf(""""k":"$a"""",\n """"k":"$b"""")';
+  assert.equal(diagnostics("src/main/kotlin/Source.kt", pair).filter(s => s.includes("handwritten JSON")).length, 2);
+  assert.match(diagnostics("src/main/kotlin/Source.kt", 'private val text = """a""').join(), /unterminated literal/u);
+});
+
+test("only a negative test assertion may consume a protected fixture mutation", () => {
+  const path = "lib/src/test/kotlin/";
+  const source = [
+    "package demo", "abstract class Cases {",
+    "    protected fun mutate(text: String, value: String): String {",
+    '        return text.replace(""""id":"$previous"""",',
+    '            """"id":"${change(value)}"""",)',
+    "    }", "}",
+  ].join("\n");
+  const suite = `package demo
+import kotlin.test.Test
+import kotlin.test.assertFailsWith
+class Suite : Cases() {
+    @Test fun reject() {
+        assertFailsWith<InvalidInput> { Service.parse(mutate(vector.text, value)) }
+    }
+}`;
+  const scan = (base, consumer) => kotlinFindings(path + "Cases.kt", base, [[path + "Suite.kt", consumer]]);
+  assert.deepEqual(scan(source, suite), []);
+  for (const consumer of [
+    suite.replace("kotlin.test.assertFailsWith", "other.assertFailsWith"),
+    suite.replace("assertFailsWith<InvalidInput>", "run"), suite.replace("Service.parse", "val saved = Service.parse"),
+    suite.replace("mutate(vector.text, value)", "vector.text"), suite.replace("    @Test", "    fun copy() = mutate(a,b)\n    @Test"),
+    suite.replace("    @Test", "    fun assertFailsWith() {}\n    @Test"),
+  ]) assert.ok(scan(source, consumer).includes("CONTRACT-003"), consumer);
+  for (const base of [
+    source.replace("text.replace", "payload.replace"), source.replace('"id"', '"key"'),
+    source.replace("return text.replace", "return builder(text.replace"),
+    source.replace("return text.replace", "val parsed = JSONObject(text)\n        return text.replace"),
+    source.replace("protected fun", "public fun"),
+  ]) assert.ok(scan(base, suite).includes("CONTRACT-003"), base);
 });

@@ -9,6 +9,13 @@ import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
  * @typedef {(index: number, parts: readonly string[]) => boolean} Matches
  */
 
+/** @param {Tokens} tokens @param {number} i @param {Matches} matches */
+function shadowsJava(tokens, i, matches) {
+  // A qualified type annotation does not bind the package name.
+  return ![".", "import"].includes(tokens[i - 1]?.value ?? "") &&
+    !matches(i - 1, [":", "java", "."]) && !matches(i + 1, [".", "util", ".", "Base64"]);
+}
+
 // Kotlin's serialization API and the JDK byte encoder share a method
 // name. Match the actual encoder chain, never encodeToString in isolation.
 /** @param {Tokens} tokens */
@@ -19,8 +26,7 @@ export function kotlinBase64Calls(tokens) {
   const matches = (i, parts) => parts.every((part, n) => tokens[i + n]?.value === part);
   let imported = false;
   for (const [i, token] of tokens.entries()) {
-    if (token.value === "java" && tokens[i - 1]?.value !== "." &&
-        tokens[i - 1]?.value !== "import" && !matches(i + 1, [".", "util", ".", "Base64"])) return;
+    if (token.value === "java" && shadowsJava(tokens, i, matches)) return;
     if (token.value !== "Base64") continue;
     const qualified = matches(i - 4, ["java", ".", "util", "."]);
     if (qualified && tokens[i - 5]?.value === "import" && !["as", "."].includes(tokens[i + 1]?.value ?? "")) {

@@ -169,7 +169,7 @@ function inspectSerialization({ path, contract, language, tokens, rejectAt }, ev
   const { i, token, value, before, after, authorized } = site;
   const { rust, unreboundTomllib } = evidence;
   if (authorized || rust?.primitives.verified?.has(i) || rust?.fixtures?.has(i)) return;
-  if (evidence.kotlinTest?.assets.has(i) || rust?.stringData?.has(i) || evidence.base64?.has(i)) return;
+  if (evidence.kotlinTest?.fixtures.has(i) || rust?.stringData?.has(i) || evidence.base64?.has(i)) return;
   if (evidence.diagnostics?.has(i) || evidence.assertions?.has(i)) return;
   if (language === "py" && token.offset !== undefined && contract.python.get(path)?.quotes.has(token.offset)) return;
   if (value === "serde_json" && rust?.fuzz?.(i)) return;

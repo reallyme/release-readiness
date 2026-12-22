@@ -6,7 +6,7 @@ import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
  * @typedef {{files: ReadonlySet<string>, read: (path: string) => string}} Sources
- * @typedef {{api: Set<number>, assets: Set<number>}} Evidence
+ * @typedef {{api: Set<number>, fixtures: Set<number>}} Evidence
  */
 
 /** @param {string} source */
@@ -54,20 +54,21 @@ function testSubclass(tokens, name, pkg) {
 
 /** @param {Sources} sources @param {string} path @param {string} name @param {string} pkg @param {string} root */
 function testConsumers({ files, read }, path, name, pkg, root) {
-  let found = false;
+  /** @type {Tokens[]} */
+  const suites = [];
   for (const file of files) {
     if (file === path || !/\.(?:java|kt|kts|scala|groovy|gradle)$/u.test(file)) continue;
     const source = read(file);
-    if (/\.(?:gradle|gradle\.kts)$/u.test(file) && source.includes(root.slice(root.lastIndexOf("src/"), -1))) return false;
+    if (/\.(?:gradle|gradle\.kts)$/u.test(file) && source.includes(root.slice(root.lastIndexOf("src/"), -1))) return;
     if (!source.includes(name)) continue;
-    if (!file.startsWith(root)) return false;
+    if (!file.startsWith(root)) return;
     const tokens = parsed(source);
-    if (!tokens) return false;
+    if (!tokens) return;
     if (!tokens.some(t => t.value === name)) continue;
-    if (!file.endsWith(".kt") || !testSubclass(tokens, name, pkg)) return false;
-    found = true;
+    if (!file.endsWith(".kt") || !testSubclass(tokens, name, pkg)) return;
+    suites.push(tokens);
   }
-  return found;
+  return suites.length ? suites : undefined;
 }
 
 /** @param {Tokens} tokens @param {number} start */
@@ -87,6 +88,61 @@ function testMembers(tokens, start) {
   return api;
 }
 
+// Negative assertions may corrupt one value in an existing fixture.
+// Authorize only that pair of literals, never the containing function.
+/** @param {Tokens} suite @param {number} i */
+function rejectionArgument(suite, i) {
+  if (suite[i + 1]?.value !== "(" || suite[i - 1]?.value !== "(") return false;
+  // The value must feed a single invocation directly inside the assertion.
+  let start = i - 2;
+  while (start > 1 && suite[start - 1]?.value === ".") start -= 2;
+  if (suite[--start]?.value !== "{") return false;
+  const head = suite.slice(Math.max(0, start - 20), start).map(t => t.value).join(" ");
+  if (!/\bassertFailsWith < \w+(?: \. \w+)* >(?: \( message = (?:\w+|<literal>) \))?$/u.test(head)) return false;
+  let arg = i + 2;
+  while (/^(?:\w+|[.,])$/u.test(suite[arg]?.value ?? "")) arg++;
+  return matches(suite, arg, ") ) }");
+}
+
+/** @param {readonly Tokens[]} suites @param {string} helper */
+function onlyRejections(suites, helper) {
+  let seen = false;
+  for (const suite of suites) {
+    const uses = suite.flatMap((t, i) => t.value === helper ? [i] : []);
+    if (!uses.length) continue;
+    if (!suite.some((_, i) => matches(suite, i, "import kotlin . test . assertFailsWith") &&
+        suite[i + 6]?.value !== "as") || suite.some((_, i) => matches(suite, i, "fun assertFailsWith"))) return false;
+    if (!uses.every(i => rejectionArgument(suite, i))) return false;
+    seen = true;
+  }
+  return seen;
+}
+
+/** @param {Tokens} tokens @param {Set<number>} api @param {readonly Tokens[]} suites */
+function negativeFixtures(tokens, api, suites) {
+  /** @type {Set<number>} */
+  const sites = new Set();
+  const member = /^"([a-zA-Z_]\w*)":"\$(?:\w+|\{\w+\(\w+\)\})"$/u;
+  for (const index of api) {
+    if (!matches(tokens, index - 1, "protected fun") || tokens[index + 2]?.value !== "(") continue;
+    const name = tokens[index + 1]?.value;
+    const input = tokens[index + 3]?.value;
+    if (!name || !input || !matches(tokens, index + 4, ": String")) continue;
+    for (let i = index + 6; i < tokens.length && !api.has(i); i++) {
+      if (tokens[i]?.value === "fun") break;
+      if (!matches(tokens, i, "return " + input + " . replace ( <literal> , <literal>")) continue;
+      const first = member.exec(tokens[i + 5]?.literal ?? "")?.[1];
+      const second = member.exec(tokens[i + 7]?.literal ?? "")?.[1];
+      if (!first || first !== second || !matches(tokens, tokens[i + 8]?.value === "," ? i + 9 : i + 8, ") }")) continue;
+      if (tokens.filter(t => t.value === name).length !== 1 || !onlyRejections(suites, name)) break;
+      sites.add(i + 5);
+      sites.add(i + 7);
+      break;
+    }
+  }
+  return sites;
+}
+
 /** @param {Sources} sources @param {string} path @param {Tokens} tokens @param {string} pkg */
 function testBase(sources, path, tokens, pkg) {
   const root = /^(?:.*\/)?src\/(?:test|commonTest|androidTest)\/(?:kotlin|java)\//u.exec(path)?.[0];
@@ -94,8 +150,10 @@ function testBase(sources, path, tokens, pkg) {
   const start = tokens.findIndex((_, i) => matches(tokens, i, "abstract class")) + 1;
   const name = tokens[start + 1]?.value;
   if (!start || !name || tokens[start + 2]?.value !== "{" || !/^[A-Za-z_]\w*$/u.test(name)) return;
-  if (!testConsumers(sources, path, name, pkg, root)) return;
-  return { api: testMembers(tokens, start), assets: new Set() };
+  const suites = testConsumers(sources, path, name, pkg, root);
+  if (!suites) return;
+  const api = testMembers(tokens, start);
+  return { api, fixtures: negativeFixtures(tokens, api, suites) };
 }
 
 /** @param {Sources} sources @param {string} root @param {string} pkg @param {string} name @param {string} sourceSet */
@@ -148,7 +206,7 @@ function instrumentation(sources, path, tokens, pkg) {
   if (!tokens.some((_, i) => matches(tokens, i, "finish ( Activity . RESULT_OK")) ||
       !tokens.some((_, i) => matches(tokens, i, "override fun onStart ( )")) ||
       !tokens.some((_, i) => matches(tokens, i, "override fun onCreate ("))) return;
-  return { api: new Set([index]), assets: assetReads(tokens) };
+  return { api: new Set([index]), fixtures: assetReads(tokens) };
 }
 
 /** @param {ReadonlySet<string>} files @param {(path: string) => string} read */
