@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { projectedField, reverseArm, rustLiteral } from "./javascript-rust-literals.mjs";
+import { descriptorAlias, projectedField, reverseArm, rustLiteral } from "./javascript-rust-literals.mjs";
 import {
   addition, collectedLabel, constant, joined, literalSlot, methodCall, projection, sameBinding, sourceLine, tableLabel, typeSlot,
 } from "./javascript-source-slots.mjs";
@@ -138,9 +138,21 @@ function closedQuoteAlias(tool, expression) {
   const declaration = constant(ts, expression.parent);
   if (!declaration || !ts.isIdentifier(declaration.name) || declaration.initializer !== expression) return false;
   const statement = declaration.parent.parent;
-  if (!ts.isVariableStatement(statement) || statement.modifiers || statement.parent !== tool.file) return false;
+  if (!ts.isVariableStatement(statement) || statement.modifiers) return false;
   const uses = tool.references(declaration.name)?.filter(id => id !== declaration.name);
-  return !!uses?.length && uses.every(name => enumLiteral(tool, name));
+  if (!uses?.length) return false;
+  if (statement.parent === tool.file) return uses.every(name => enumLiteral(tool, name));
+  if (!ts.isBlock(statement.parent) || !ts.isFunctionDeclaration(statement.parent.parent)) return false;
+  const calls = [];
+  for (const ref of uses) {
+    const call = ref.parent;
+    if (!ts.isCallExpression(call) || call.expression !== ref || call.arguments.length !== 1 || call.questionDotToken) return false;
+    const arg = call.arguments[0];
+    if (arg && ts.isPropertyAccessExpression(arg) && arg.name.text === "jsonName" &&
+        !arg.questionDotToken && sourceProjection(tool, call, true) !== undefined) continue;
+    calls.push(call);
+  }
+  return descriptorAlias(tool, calls);
 }
 
 /** @param {Tool} tool @param {Node} value */
@@ -264,19 +276,19 @@ function rustPatterns(tool, list) {
 }
 
 /** @param {Tool} tool @param {Call} call */
-function sourceProjection(tool, call) {
+function sourceProjection(tool, call, alias = false) {
   const { ts } = tool;
   const item = projection(ts, call);
   if (!item || !projectedLabel(tool, item.parameter, call.arguments[0])) return;
   const union = joined(ts, item.map, " | ");
-  if (union && (typeSlot(tool, singleUse(tool, union) ?? union) || rustPatterns(tool, union))) return call.getStart();
+  if (!alias && union && (typeSlot(tool, singleUse(tool, union) ?? union) || rustPatterns(tool, union))) return call.getStart();
   const list = joined(ts, item.map, ", ");
   if (!list || !ts.isTemplateSpan(list.parent) || !ts.isTemplateExpression(list.parent.parent)) return;
   const template = list.parent.parent;
   const spans = template.templateSpans;
   const before = spans[spans.indexOf(list.parent) - 1]?.literal.text ?? template.head.text;
   if (/const \w+: &\[&str\] = &\[$/u.test(before) && list.parent.literal.text.startsWith("];") &&
-      (template.getText().match(/\bJSON\b/gu) ?? []).length === 1) return template.getStart();
+      (template.getText().match(/\bJSON\b/gu) ?? []).length === (alias ? 0 : 1)) return template.getStart();
 }
 
 // Projections assembled as source lines must stay inside the generated

@@ -612,3 +612,46 @@ test("a Rust string method consumes all callback values in its own generated bod
     ]) assert.match(scan(invalid).join(), codec, invalid);
   }
 });
+
+test("a descriptor quote alias requires closed Rust field names and values at every use", () => {
+  const program = [
+    'function emit(fields, tag, kinds) {',
+    '  const quote = JSON.stringify;',
+    '  const label = tag.jsonName;',
+    '  const kind = kinds.get("name").jsonName;',
+    '  const decoded = [], encoded = [];',
+    '  decoded.push(`${quote(label)} => Ok(Self::${tag.name} { ${fields.map(f => `${f.name}: get(obj, ${quote(f.jsonName)})?,`).join(" ")} }),`);',
+    '  const pairs = fields.map(f => [f.jsonName, f.name]);',
+    '  pairs.push([kind, quote(label)]);',
+    '  pairs.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);',
+    '  const columns = pairs.map(([key, value]) => ({key, value, id: key === kind ? "tag" : value}));',
+    '  encoded.push(`struct Entry<\'a> { ${columns.map(({key, id}) => `#[serde(rename = ${quote(key)})] ${id}: &\'a str,`).join("\\n")} }',
+    '    let entry = Entry { ${columns.map(({id, value}) => id === value ? id : id + ": " + value).join(", ")} };`);',
+    '  const names = `const KEYS: &[&str] = &[${fields.map(f => quote(f.jsonName)).join(", ")}];',
+    '    ${fields.map(f => `pub(crate) const KEY_${f.name.toUpperCase()}: &str = ${quote(f.jsonName)};`).join("\\n")}`;',
+    '  const reader = `match get(obj, ${quote(kind)})? { ${decoded.join("\\n")} }`;',
+    '  return names + reader + encoded.join("\\n");',
+    '}',
+  ].join("\n");
+  const scan = (body, proof = true) => inspect(new Map([schema, [script, main + body]]), undefined, proof);
+  assert.deepEqual(scan(program), []);
+  assert.match(scan(program, false).join(), codec);
+  for (const invalid of [
+    program.replace("const quote", "let quote"), program.replace("const pairs", "send(quote); const pairs"),
+    program.replace("const pairs", "send(quote(payload)); const pairs"),
+    program.replace("get(obj, ${quote(f.jsonName)", "get(obj, ${quote(other.jsonName)"),
+    program.replace("tag.jsonName", "tag.payload"), program.replace("quote(kind)", "quote(kind, replacer)"),
+    program.replace("pairs.sort", "send(pairs); pairs.sort"), program.replace("([a],", "([a, extra],"),
+    program.replace("([a],", "([...a],"), program.replace("fields.map(f => [", "external.map(f => ["),
+    program.replace("[f.jsonName, f.name]", "[packet, f.name]"),
+    program.replace('"tag" : value', '"tag" : send(value)'),
+    program.replace("encoded.push", "send(columns); encoded.push"),
+    program.replace("encoded.push", "send"), program.replace("rename =", "other ="),
+    program.replace("let entry = Entry", "let entry = Other"),
+    program.replace('const reader = `match', 'send(`match').replace('")} }`;', '")} }`);'),
+    program.replace(' + ": " + value', ' + ": " + send(value)'),
+    program.replace("quote(key)", "quote(value)"), program.replace("const names", "const copy = quote; const names"),
+    program.replace("f.name.toUpperCase", "other.name.toUpperCase"),
+    program.replace("quote(label)]", "quote(payload)]"),
+  ]) assert.match(scan(invalid).join(), codec, invalid);
+});
