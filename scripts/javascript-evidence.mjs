@@ -4,7 +4,7 @@
 
 import { posix } from "node:path";
 import { constant, indexedParameters, optionQuotes, rustArrays } from "./javascript-source-slots.mjs";
-import { boundAssertions, contextBinding, destructured, exclusivePolicy, importedFrom, verifiedAssertion } from "./javascript-module-scope.mjs";
+import { boundAssertions, contextBinding, destructured, exclusivePolicy, fixtureExportMap, importedFrom, verifiedAssertion } from "./javascript-module-scope.mjs";
 import { sourceQuotes } from "./javascript-projections.mjs";
 import { sourceOutputQuotes } from "./javascript-source-output.mjs";
 import { rustOutputQuotes } from "./javascript-rust-output.mjs";
@@ -359,7 +359,9 @@ function testFixtures(tool, sites, path, tokens) {
   const { ts } = tool;
   if (!/\.(?:spec|test)\.mjs$/u.test(path) || !nodeSuite(tool)) return;
   if (tokens.some((t, i) => t.value === "export" || t.value === "module" && tokens[i + 1]?.value === "[")) return;
+  const closed = !tool.names.some(id => ["module", "arguments", "eval"].includes(id.text));
   for (const id of tool.names) {
+    if (closed && id.text === "exports" && fixtureExportMap(tool, id)) sites.add(id.getStart());
     if (id.text !== "JSON") continue;
     const member = id.parent;
     if (!ts.isPropertyAccessExpression(member) || member.expression !== id) continue;
@@ -446,7 +448,7 @@ export function toolEvidence(sources, roles, edges) {
     const pattern = tokens.some(t => /^\[\d-\d/u.test(t.literal ?? "") && t.literal?.includes("]{"));
     const config = tokens.some(t => configurationKeys.has(t.value) || t.value === "assertContains");
     const temporary = tokens.some(t => t.literal === "package.json");
-    const json = tokens.some(t =>
+    const json = tokens.some(t => roles.get(path) === "test" && t.value === "exports" ||
       t.value === "JSON" || (t.quote === "`" && t.literal?.includes("JSON.stringify")));
     const generator = !!sources.generatorInputs?.has(path);
     const arrays = generator && tokens.some(t => t.literal?.startsWith("["));

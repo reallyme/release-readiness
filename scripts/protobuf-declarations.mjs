@@ -303,7 +303,7 @@ function javascriptApi(source, evidence, state, { i, token, before, after, value
     return unverifiedExport(source, evidence, state, i, token);
   }
   if (value === "declare") return ["global", "module", "function", "class", "namespace"].includes(after ?? "");
-  if (evidence.locals?.has(i)) return false;
+  if (evidence.locals?.has(i) || value === "exports" && token.offset !== undefined && evidence.assertions?.sites.has(token.offset)) return false;
   return value === "exports" || (before === "[" && token.literal === "exports") ||
     (value === "module" && after === "[") || (value === "public" && before !== "." && after !== ":");
 }

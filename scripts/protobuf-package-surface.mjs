@@ -183,16 +183,16 @@ const CSHARP_TEST_ATTRIBUTES = new Set([
   "Test", "TestCase", "Fact", "Theory", "TestMethod", "DataTestMethod",
 ]);
 const JVM_TEST_SOURCE_SET = /(?:^|\/)src\/(?:test|androidTest|commonTest|[A-Za-z0-9_]+Test)\//u;
-
-/** @param {ReadonlyArray<{readonly value: string}>} tokens @param {number} i */
+/** @param {readonly import("./protobuf-lex.mjs").Token[]} tokens @param {number} i */
 function exposesJsApi(tokens, i) {
   const value = tokens[i]?.value ?? "";
   const before = tokens[i - 1]?.value;
   const after = tokens[i + 1]?.value;
+  if (before === "[" && tokens[i]?.literal === "exports" && tokens[i + 3]?.value !== "=" && tokens[i + 2]?.value === "=") return true;
   if (value === "export" && before !== ".") {
     return !(after === "{" && tokens[i + 2]?.value === "}" && tokens[i + 3]?.value !== "from");
   }
-  if (value === "exports") return before !== "." || tokens[i - 2]?.value === "module";
+  if (value === "exports") return before !== "." || tokens[i - 2]?.value === "module" || (after === "=" && tokens[i + 2]?.value !== "=");
   if (value === "module") return after === "[";
   if (value === "declare") return ["global", "module", "function", "class", "namespace"].includes(after ?? "");
   return (value === "public" || value === "protected") && before !== "." && after !== ":";
@@ -227,7 +227,7 @@ function exposesCSharpApi(value, before, suite) {
   return !suite && (value === "public" || value === "protected");
 }
 
-/** @param {ReadonlyArray<{readonly value: string}>} tokens @param {string} language @param {string} path @param {boolean} suite */
+/** @param {readonly import("./protobuf-lex.mjs").Token[]} tokens @param {string} language @param {string} path @param {boolean} suite */
 function exposesTestApi(tokens, language, path, suite) {
   const jvmSourceSet = JVM_TEST_SOURCE_SET.test(path);
   return tokens.some(({ value }, i) => {

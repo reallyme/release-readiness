@@ -759,3 +759,27 @@ test("shared policy fragments require a stable assertion binding and no other re
     source + "\nJSON.stringify(policy);",
   ]) assert.match(check(bad).join(), codec, bad);
 });
+
+test("package fixture writes require a proven local receiver and a closed callback", () => {
+  const path = "scripts/metadata.test.mjs";
+  const source = [
+    'import test from "node:test"; import assert from "node:assert/strict";',
+    'function build(run) { const data = { exports: {} }; run({ data }); }',
+    'test("metadata", () => build(({ data }) => { data.exports = { default: data.exports }; assert.ok(data.exports); }));',
+  ].join("\n");
+  const scan = (body) => inspect(new Map([schema, [path, body]]));
+  assert.deepEqual(scan(source), []);
+  assert.deepEqual(scan(source.replace("run({ data })", "run({ path: join(root), data })")), []);
+  assert.deepEqual(scan(source.replace("build(({ data }) => {", "build(() => { const data = { exports: {} };")), []);
+  assert.match(scan(source.replace("{ exports: {} }", "module").replace("data.exports =", 'data["exports"] =')).join(), /public API/u);
+  for (const invalid of [
+    source.replace("run({ data })", "run({ data, data: other })"),
+    source.replace("run({ data })", "run({ data, ...other })"),
+    source.replace("{ exports: {} }", "module"), source.replace("{ exports: {} }", "unknown"),
+    source.replace("const data", "let data"), source.replace("run({ data })", "run({ data: other })"),
+    source.replace("run({ data })", "run({ data }); run(other)"),
+    source.replace("data.exports =", "data = other; data.exports ="),
+    source.replace("data.exports =", "globalThis.exports ="), source + "\nbuild = other;",
+    source + "\nmodule.exports = handler;", source + "\nexports.api = handler;",
+  ]) assert.match(scan(invalid).join(), /public API/u, invalid);
+});

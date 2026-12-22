@@ -257,3 +257,61 @@ export function exclusivePolicy(tool, options) {
       "cb49198e59f3baed5076a8613ad38a295cd7f4d5e476faf7c367e6b502294837";
   });
 }
+
+// A test can deliberately replace the exports map on a package fixture.
+// Only an object with its own data property proves that the write cannot
+// replace CommonJS exports. Do not infer ownership from a variable name.
+/** @param {Tool} tool @param {Identifier} id */
+export function fixtureExportMap(tool, id) {
+  const { ts, checker } = tool;
+  const member = id.parent;
+  if (!ts.isPropertyAccessExpression(member) || member.name !== id || !ts.isIdentifier(member.expression)) return false;
+  const owner = member.parent;
+  const write = ts.isBinaryExpression(owner) && owner.left === member && owner.operatorToken.kind === ts.SyntaxKind.EqualsToken;
+  const value = ts.isPropertyAssignment(owner) && owner.initializer === member;
+  if (!write && !value) return false;
+  const receiver = member.expression;
+  const declaration = checker.getSymbolAtLocation(receiver)?.valueDeclaration;
+  if (!declaration) return false;
+  if (ts.isVariableDeclaration(declaration)) return ownsExportMap(ts, declaration);
+  if (!ts.isBindingElement(declaration) || !destructured(ts, declaration.parent)) return false;
+  const parameter = declaration.parent.parent;
+  if (!ts.isParameter(parameter) || parameter.initializer || parameter.dotDotDotToken) return false;
+  const arrow = parameter.parent;
+  if (!ts.isArrowFunction(arrow) || arrow.parameters.length !== 1 || !tool.references(receiver)?.every(ref =>
+    ref === declaration.name || ts.isPropertyAccessExpression(ref.parent) && ref.parent.expression === ref ||
+    ts.isCallExpression(ref.parent) && ref.parent.arguments[0] === ref && ref.parent.arguments.length === 1 &&
+    ref.parent.expression.getText() === "JSON.stringify")) return false;
+  const call = arrow.parent;
+  if (!ts.isCallExpression(call) || call.arguments.length !== 1 || !ts.isIdentifier(call.expression)) return false;
+  const helper = checker.getSymbolAtLocation(call.expression)?.valueDeclaration;
+  if (!helper || !ts.isFunctionDeclaration(helper) || !helper.name || helper.parent !== tool.file ||
+      !tool.references(helper.name)?.every(ref => ref === helper.name || ts.isCallExpression(ref.parent) &&
+        ref.parent.expression === ref)) return false;
+  const callback = helper.parameters[0];
+  if (!callback || helper.parameters.length !== 1 || !ts.isIdentifier(callback.name) ||
+      callback.initializer || callback.dotDotDotToken) return false;
+  const uses = tool.references(callback.name)?.filter(ref => ref !== callback.name);
+  const invocation = uses?.[0]?.parent;
+  if (!invocation || uses?.length !== 1 || !ts.isCallExpression(invocation) || invocation.expression !== uses[0]) return false;
+  const payload = invocation.arguments[0];
+  if (!payload || !ts.isObjectLiteralExpression(payload)) return false;
+  let origin;
+  for (const item of payload.properties) {
+    if (!(ts.isShorthandPropertyAssignment(item) || ts.isPropertyAssignment(item)) || !ts.isIdentifier(item.name)) return false;
+    if (item.name.text !== receiver.text) continue;
+    if (origin || !ts.isShorthandPropertyAssignment(item) || item.objectAssignmentInitializer) return false;
+    origin = checker.getShorthandAssignmentValueSymbol(item)?.valueDeclaration;
+    if (!origin) return false;
+  }
+  return !!origin && ts.isVariableDeclaration(origin) && ownsExportMap(ts, origin);
+}
+
+/** @param {TS} ts @param {Variable} declaration */
+function ownsExportMap(ts, declaration) {
+  const value = declaration.initializer;
+  return ts.isIdentifier(declaration.name) && ts.isVariableDeclarationList(declaration.parent) &&
+    !!(declaration.parent.flags & ts.NodeFlags.Const) && !!value && ts.isObjectLiteralExpression(value) &&
+    value.properties.every(prop => ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name)) &&
+    value.properties.some(field => ts.isPropertyAssignment(field) && ts.isIdentifier(field.name) && field.name.text === "exports" && ts.isObjectLiteralExpression(field.initializer));
+}
