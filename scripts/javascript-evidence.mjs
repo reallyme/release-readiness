@@ -4,6 +4,7 @@
 
 import { posix } from "node:path";
 import { constant, indexedParameters, optionQuotes, rustArrays } from "./javascript-source-slots.mjs";
+import { boundAssertions, contextBinding, destructured, exclusivePolicy, importedFrom, verifiedAssertion } from "./javascript-module-scope.mjs";
 import { sourceQuotes } from "./javascript-projections.mjs";
 import { rustOutputQuotes } from "./javascript-rust-output.mjs";
 import { importedFunction, parseTool } from "./typescript-compiler.mjs";
@@ -67,12 +68,12 @@ function consumesPattern(tool, literal) {
   return ts.isTemplateSpan(use.parent) && regexArgument(tool, use.parent.parent);
 }
 
-/** @param {TS} ts @param {Node | undefined} object @param {string} key @param {"diagnostic"} [mode] */
+/** @param {TS} ts @param {Node | undefined} object @param {string} key @param {"siblings"} [mode] */
 function property(ts, object, key, mode) {
   if (!object || !ts.isObjectLiteralExpression(object)) return;
   let result;
   for (const item of object.properties) {
-    if (mode === "diagnostic" && ts.isShorthandPropertyAssignment(item) && item.name.text !== key) continue;
+    if (mode === "siblings" && ts.isShorthandPropertyAssignment(item) && item.name.text !== key) continue;
     if (!ts.isPropertyAssignment(item) || !ts.isIdentifier(item.name)) return;
     if (item.name.text !== key) continue;
     if (result) return;
@@ -97,34 +98,6 @@ function configurationLiterals({ ts }, sources, options, key, sites) {
           actual.includes(needle.text)) sites.add(needle.getStart());
     }
   }
-}
-
-/** @param {Tool} tool @param {Node} init */
-function localImport({ ts }, init) {
-  if (!ts.isAwaitExpression(init) || !ts.isCallExpression(init.expression)) return;
-  const { expression, arguments: args } = init.expression;
-  const arg = args[0];
-  if (expression.kind !== ts.SyntaxKind.ImportKeyword || args.length !== 1 || !arg) return;
-  return arg;
-}
-
-/** @param {Tool} tool @param {Identifier} name @param {boolean} [sole] */
-function importedFrom(tool, name, sole = false) {
-  const { ts, checker } = tool;
-  const decl = checker.getSymbolAtLocation(name)?.valueDeclaration;
-  if (!decl || !ts.isBindingElement(decl) || decl.propertyName || decl.initializer || decl.dotDotDotToken) return;
-  const variable = decl.parent.parent;
-  if (!ts.isVariableDeclaration(variable) || !variable.initializer || !ts.isObjectBindingPattern(variable.name)) return;
-  if (sole && variable.name.elements.length !== 1) return;
-  if (!ts.isVariableDeclarationList(variable.parent) || !(variable.parent.flags & ts.NodeFlags.Const) ||
-      variable.parent.parent.parent !== tool.file) return;
-  return localImport(tool, variable.initializer);
-}
-
-/** @param {TS} ts @param {Node} name */
-function destructured(ts, name) {
-  return ts.isObjectBindingPattern(name) && name.elements.every(element =>
-    !element.dotDotDotToken && !element.initializer && !element.propertyName && ts.isIdentifier(element.name));
 }
 
 // A second consumer can replace a method on the shared context. Only allow
@@ -174,12 +147,27 @@ function runnerContext(tool, argument, load) {
     tool.references(argument)?.every(use => contextUse(tool, use, argument, load));
 }
 
+// The JavaScript binder creates a symbol for an assignment to an
+// undeclared global's property. It is distinct from a local process binding.
+/** @param {TS} ts @param {Node} node */
+function environmentSetting(ts, node) {
+  if (!ts.isIdentifier(node) || !ts.isPropertyAccessExpression(node.parent) ||
+      node.parent.expression !== node || node.parent.name.text !== "env") return false;
+  const key = node.parent.parent;
+  if (!ts.isPropertyAccessExpression(key) || key.name.text === "RELEASE_READINESS_CORE_URL") return false;
+  const assignment = key.parent;
+  return ts.isBinaryExpression(assignment) && assignment.left === key &&
+    assignment.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isStringLiteral(assignment.right);
+}
+
 /** @param {Tool} tool */
 function stableRunner({ ts, names, checker }) {
   for (const name of names) {
     if (name.text !== "process") continue;
     const member = name.parent;
-    if (checker.getSymbolAtLocation(name) || !ts.isPropertyAccessExpression(member)) return false;
+    const symbol = checker.getSymbolAtLocation(name);
+    if (symbol && !symbol.declarations?.every(n => environmentSetting(ts, n))) return false;
+    if (!ts.isPropertyAccessExpression(member)) return false;
     if (member.name.text !== "env") continue;
     const access = member.parent;
     if (ts.isSpreadAssignment(access) && access.expression === member) continue;
@@ -254,45 +242,35 @@ function trackedAssertion(tool, sources, call, sites) {
       ts.isStringLiteralLike(pattern) && /^\s*(?:"|\[")/u.test(text)) && sources.readText(file.text).includes(text)) sites.add(pattern.getStart());
 }
 
-/** @param {Tool} tool */
-function boundAssertions({ ts, names, checker }) {
-  let binding;
-  for (const id of names) {
-    if (id.text !== "assertContains") continue;
-    const owner = id.parent;
-    if (ts.isBindingElement(owner) && !binding) binding = owner;
-    else if (!ts.isCallExpression(owner) || owner.expression !== id ||
-        checker.getSymbolAtLocation(id)?.valueDeclaration !== binding) return false;
-  }
-  return !!binding;
-}
-
-/** @param {Tool} tool @param {Identifier} name */
-function contextBinding(tool, name) {
-  const { ts, checker } = tool;
-  const binding = checker.getSymbolAtLocation(name)?.valueDeclaration;
-  if (!binding || !ts.isBindingElement(binding) || !destructured(ts, binding.parent)) return;
-  const variable = binding.parent.parent;
-  if (!ts.isVariableDeclaration(variable) || !ts.isVariableDeclarationList(variable.parent) ||
-    !(variable.parent.flags & ts.NodeFlags.Const) || variable.parent.parent.parent !== tool.file) return;
-  return variable;
-}
-
 // Exact matches through an unverified loader supply context only, never permission.
-/** @param {Tool} tool @param {Sources} sources */
-function assertionCandidates(tool, sources) {
+/** @param {Tool} tool @param {Sources} sources @param {Set<number>} [sites] */
+function assertionCandidates(tool, sources, sites) {
   const { ts } = tool;
   /** @type {Set<number>} */
   const matches = new Set();
+  /** @type {Map<import("typescript").VariableDeclaration,boolean>} */
+  const cache = new Map();
+  /** @param {import("typescript").VariableDeclaration} binding */
+  function checked(binding) {
+    if (!cache.has(binding)) cache.set(binding, verifiedAssertion(tool, binding, sources));
+    return cache.get(binding);
+  }
   for (const id of tool.names) {
     const call = id.parent;
-    if (!ts.isCallExpression(call) || call.expression !== id || !contextBinding(tool, id)) continue;
-    if (id.text === "assertContains") trackedAssertion(tool, sources, call, matches);
+    if (!ts.isCallExpression(call) || call.expression !== id || call.questionDotToken) continue;
     const key = configurationKeys.get(id.text);
+    if (!key && id.text !== "assertContains") continue;
+    const binding = contextBinding(tool, id);
+    if (!binding) continue;
+    const target = sites && checked(binding) ? sites : matches;
+    if (!key) {
+      trackedAssertion(tool, sources, call, target);
+      continue;
+    }
     const options = call.arguments[0];
-    if (!key || !options || !ts.isPropertyAccessExpression(options)) continue;
-    const config = property(ts, boundConstant(tool, options.expression)?.initializer, options.name.text, "diagnostic");
-    if (config) configurationLiterals(tool, sources, config, key, matches);
+    if (!options || !ts.isPropertyAccessExpression(options) || call.arguments.length !== 1) continue;
+    const config = property(ts, boundConstant(tool, options.expression)?.initializer, options.name.text, "siblings");
+    if (config) configurationLiterals(tool, sources, config, key, target === sites && exclusivePolicy(tool, options) ? target : matches);
   }
   return matches;
 }
@@ -491,7 +469,9 @@ export function toolEvidence(sources, roles, edges) {
       }
       const policies = config && approvedPolicy(path);
       if (policies) checkPolicies(tool, sources, policies, sites);
-      return { sites, uncertain, assertions: config ? assertionCandidates(tool, sources) : undefined };
+      if (!config) return { sites, uncertain };
+      const trusted = path === runner && stableRunner(tool) && boundAssertions(tool);
+      return { sites, uncertain, assertions: assertionCandidates(tool, sources, trusted ? sites : undefined) };
     } catch {
       // An unavailable compiler or unsupported syntax supplies no permission.
       return;

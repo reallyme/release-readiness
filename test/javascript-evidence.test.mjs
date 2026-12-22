@@ -729,3 +729,33 @@ test("tracked fragments explain an unverified assertion without trusting its loa
   assert.equal(findings.filter(d => d.rootCause === "unverified-codec-fragment").length, 4);
   assert.equal(findings.find(d => d.line === 10).classification, "policy-violation");
 });
+
+test("shared policy fragments require a stable assertion binding and no other readers", () => {
+  const source = main + [
+    'process.env.NO_COLOR = "1";',
+    "const url = process.env.RELEASE_READINESS_CORE_URL;",
+    "const { createReleaseReadinessContext } = await import(url);",
+    "const context = createReleaseReadinessContext({scriptUrl: import.meta.url, requireTrackedFiles: true});",
+    "const { assertContains, assertTypeScriptSourcePolicy } = context;",
+    "assertContains('lock.json', '\"enabled\": true');",
+    "const policy = { mode, typescriptSource: { staticAnalysis: { files: [",
+    "  { path: 'lock.json', required: ['\"enabled\": true'] },",
+    "] } } };",
+    "if (check) assertTypeScriptSourcePolicy(policy.typescriptSource);",
+  ].join("\n");
+  const check = body => inspect(new Map([schema, [runner, body], ["lock.json", '{"enabled": true}']]));
+  assert.deepEqual(check(source), []);
+  for (const bad of [
+    source.replace("process.env.NO_COLOR", "process.env.RELEASE_READINESS_CORE_URL"),
+    source.replace("const url", "const process = local; const url"),
+    source.replace("import(url)", "import('./unreviewed.mjs')"),
+    source.replace("const { assertContains", "patch(context); const { assertContains"),
+    source.replace("requireTrackedFiles: true", "requireTrackedFiles: false"),
+    source.replace("const policy", "let policy"),
+    source.replace("{ mode,", "{ ...mode,"),
+    source.replace("enabled", "missing"),
+    source + "\nsend(policy);", source + "\nsend(policy.typescriptSource);",
+    source + "\nconst assertNoTemplateMarkers = send; assertNoTemplateMarkers(policy);",
+    source + "\nJSON.stringify(policy);",
+  ]) assert.match(check(bad).join(), codec, bad);
+});

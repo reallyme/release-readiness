@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { createHash } from "node:crypto";
 import { posix } from "node:path";
 
 /** @param {unknown} value @returns {value is Readonly<Record<string, unknown>>} */
@@ -101,4 +102,158 @@ export function aliasExposures(config, source, candidates) {
   } catch {
     return candidates;
   }
+}
+
+/** @typedef {NonNullable<ReturnType<typeof import("./typescript-compiler.mjs").parseTool>>} Tool
+ * @typedef {typeof import("typescript")} TS
+ * @typedef {import("typescript").Node} Node
+ * @typedef {import("typescript").Identifier} Identifier
+ * @typedef {import("typescript").VariableDeclaration} Variable
+ * @typedef {{trackedFiles: ReadonlySet<string>, readText: (name: string) => string}} Sources
+ */
+
+// This legacy loader verifies the entire published v0.9.24 module closure
+// before importing it. Pin both the loader and its only non-builtin import.
+// Its own table, a version string or the loader's filename cannot attest it.
+/** @param {Sources} sources @param {string} specifier */
+function pinnedLoader({ trackedFiles, readText }, specifier) {
+  if (!/^\.\/[\w-]+\.mjs$/u.test(specifier)) return false;
+  const loader = posix.join("scripts", specifier);
+  const reader = "scripts/read_bounded_file.mjs";
+  if (!trackedFiles.has(loader) || !trackedFiles.has(reader)) return false;
+  return createHash("sha256").update(readText(loader)).update("\0").update(readText(reader)).digest("hex") ===
+    "6fe613c5fa3a65ccda10a3f657d70500038189143f0304d379f0bba1fdd7ada3";
+}
+
+/** @param {Tool} tool @param {Node | undefined} value */
+function managedUrl({ ts, checker }, value) {
+  if (!value) return false;
+  if (!ts.isIdentifier(value)) return value.getText() === "process.env.RELEASE_READINESS_CORE_URL";
+  const binding = checker.getSymbolAtLocation(value)?.valueDeclaration;
+  return !!binding && ts.isVariableDeclaration(binding) && ts.isVariableDeclarationList(binding.parent) &&
+    !!(binding.parent.flags & ts.NodeFlags.Const) && binding.parent.parent.parent === value.getSourceFile() &&
+    binding.initializer?.getText() === "process.env.RELEASE_READINESS_CORE_URL";
+}
+
+/** @param {Tool} tool @param {Identifier} core @param {Sources} sources */
+function loadedCore(tool, core, sources) {
+  const { ts, references, checker } = tool;
+  const uses = references(core);
+  const declaration = checker.getSymbolAtLocation(core)?.valueDeclaration;
+  if (!declaration || !ts.isVariableDeclaration(declaration) || declaration.initializer ||
+      declaration.parent.parent.parent !== tool.file || uses?.length !== 3) return false;
+  const assignment = uses.find(ref => ref !== core && ref !== declaration.name);
+  const write = assignment?.parent;
+  if (!write || !ts.isBinaryExpression(write) || write.left !== assignment || write.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
+      !ts.isAwaitExpression(write.right) || !ts.isCallExpression(write.right.expression)) return false;
+  const call = write.right.expression;
+  if (!ts.isIdentifier(call.expression) || call.expression.text !== "loadReleaseReadinessCore" ||
+      references(call.expression)?.length !== 2 || call.arguments.length !== 1) return false;
+  if (!managedUrl(tool, call.arguments[0])) return false;
+  const path = importedFrom(tool, call.expression, true);
+  return !!path && ts.isStringLiteral(path) && pinnedLoader(sources, path.text);
+}
+
+/** @param {Tool} tool @param {Node} init */
+function localImport({ ts }, init) {
+  if (!ts.isAwaitExpression(init) || !ts.isCallExpression(init.expression)) return;
+  const { expression, arguments: args } = init.expression;
+  const arg = args[0];
+  if (expression.kind !== ts.SyntaxKind.ImportKeyword || args.length !== 1 || !arg) return;
+  return arg;
+}
+
+/** @param {Tool} tool @param {Identifier} name @param {boolean} [sole] */
+export function importedFrom(tool, name, sole = false) {
+  const { ts, checker } = tool;
+  const decl = checker.getSymbolAtLocation(name)?.valueDeclaration;
+  if (!decl || !ts.isBindingElement(decl) || decl.propertyName || decl.initializer || decl.dotDotDotToken) return;
+  const variable = decl.parent.parent;
+  if (!ts.isVariableDeclaration(variable) || !variable.initializer || !ts.isObjectBindingPattern(variable.name)) return;
+  if (sole && variable.name.elements.length !== 1) return;
+  if (!ts.isVariableDeclarationList(variable.parent) || !(variable.parent.flags & ts.NodeFlags.Const) ||
+      variable.parent.parent.parent !== tool.file) return;
+  return localImport(tool, variable.initializer);
+}
+
+/** @param {TS} ts @param {Node} name */
+export function destructured(ts, name) {
+  return ts.isObjectBindingPattern(name) && name.elements.every(element =>
+    !element.dotDotDotToken && !element.initializer && !element.propertyName && ts.isIdentifier(element.name));
+}
+
+/** @param {Tool} tool */
+export function boundAssertions({ ts, names, checker }) {
+  let binding;
+  for (const id of names) {
+    if (id.text !== "assertContains") continue;
+    const owner = id.parent;
+    if (ts.isBindingElement(owner) && !binding) binding = owner;
+    else if (!ts.isCallExpression(owner) || owner.expression !== id ||
+        checker.getSymbolAtLocation(id)?.valueDeclaration !== binding) return false;
+  }
+  return !!binding;
+}
+
+/** @param {Tool} tool @param {Identifier} name */
+export function contextBinding(tool, name) {
+  const { ts, checker } = tool;
+  const binding = checker.getSymbolAtLocation(name)?.valueDeclaration;
+  if (!binding || !ts.isBindingElement(binding) || !destructured(ts, binding.parent)) return;
+  const variable = binding.parent.parent;
+  if (!ts.isVariableDeclaration(variable) || !ts.isVariableDeclarationList(variable.parent) ||
+    !(variable.parent.flags & ts.NodeFlags.Const) || variable.parent.parent.parent !== tool.file) return;
+  return variable;
+}
+
+/** @param {TS} ts @param {Node | undefined} options */
+function trackedOptions(ts, options) {
+  if (!options || !ts.isObjectLiteralExpression(options) || options.properties.length !== 2) return false;
+  const values = new Map();
+  for (const property of options.properties) {
+    if (!ts.isPropertyAssignment(property) || !ts.isIdentifier(property.name)) return false;
+    values.set(property.name.text, property.initializer.getText());
+  }
+  return values.get("scriptUrl") === "import.meta.url" && values.get("requireTrackedFiles") === "true";
+}
+
+// No helper can replace the method between creating the context and binding
+// the assertion. Later calls receive the context only after destructuring.
+/** @param {Tool} tool @param {Variable} variable @param {Sources} sources */
+export function verifiedAssertion(tool, variable, sources) {
+  const { ts, checker } = tool;
+  const context = variable.initializer;
+  if (!context || !ts.isIdentifier(context)) return false;
+  const declaration = checker.getSymbolAtLocation(context)?.valueDeclaration;
+  if (!declaration || !ts.isVariableDeclaration(declaration) || !ts.isVariableDeclarationList(declaration.parent) ||
+      !(declaration.parent.flags & ts.NodeFlags.Const) || declaration.parent.declarations.length !== 1 ||
+      declaration.parent.parent.end !== variable.parent.parent.pos ||
+      !ts.isVariableDeclarationList(variable.parent) || variable.parent.declarations.length !== 1) return false;
+  const init = declaration.initializer;
+  if (!init || !ts.isCallExpression(init) || !ts.isIdentifier(init.expression) ||
+      init.expression.text !== "createReleaseReadinessContext" || init.arguments.length !== 1) return false;
+  if (!trackedOptions(ts, init.arguments[0])) return false;
+  const imported = importedFrom(tool, init.expression);
+  if (imported) return managedUrl(tool, imported);
+  const source = contextBinding(tool, init.expression)?.initializer;
+  return !!source && ts.isIdentifier(source) && loadedCore(tool, source, sources);
+}
+
+/** @param {Tool} tool @param {import("typescript").PropertyAccessExpression} options */
+export function exclusivePolicy(tool, options) {
+  const { ts, checker } = tool;
+  if (!ts.isIdentifier(options.expression) || options.questionDotToken) return false;
+  return tool.references(options.expression)?.every(ref => {
+    const parent = ref.parent;
+    if (ref === options.expression || ts.isVariableDeclaration(parent) && parent.name === ref) return true;
+    if (ts.isPropertyAccessExpression(parent) && parent.expression === ref) return parent.name.text !== options.name.text;
+    if (!ts.isCallExpression(parent) || parent.arguments.length !== 1 || parent.arguments[0] !== ref ||
+        !ts.isIdentifier(parent.expression) || parent.expression.text !== "assertNoTemplateMarkers") return false;
+    const decl = checker.getSymbolAtLocation(parent.expression)?.valueDeclaration;
+    // The published template walks the entire policy for unresolved markers.
+    if (!decl || !ts.isVariableDeclaration(decl) || !ts.isVariableDeclarationList(decl.parent) ||
+        !(decl.parent.flags & ts.NodeFlags.Const)) return false;
+    return createHash("sha256").update(decl.parent.parent.getText() + "\n").digest("hex") ===
+      "cb49198e59f3baed5076a8613ad38a295cd7f4d5e476faf7c367e6b502294837";
+  });
 }
