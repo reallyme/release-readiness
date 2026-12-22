@@ -550,3 +550,25 @@ test("LLVM array initializer comparisons cannot hide JSON arrays or document rea
     assert.match(inspect("check.py", bad).join(), /handwritten JSON/u);
   }
 });
+
+test("a command may dispatch local work to an unmodified standard executor", () => {
+  const path = "verify.py";
+  const workflow = commandWorkflow("python3 verify.py");
+  const source = `from concurrent.futures import ThreadPoolExecutor
+def check(item): return item
+if __name__ == "__main__":
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        values = list(pool.map(check, entries))
+    if not values: raise SystemExit(1)
+`;
+  const scan = (body, other = []) => inspect(path, body, [workflow, ...other]);
+  assert.deepEqual(scan(source), []);
+  for (const invalid of [
+    source.replace("concurrent.futures", "service"), source.replace("pool.map", "service.map"),
+    source.replace("pool.map", "pool.register"), source.replace("values = ", "pool = service\n        values = "),
+    source + "register(check)", source + "ThreadPoolExecutor = service",
+    source + "ThreadPoolExecutor.map = register", source + "register(pool)",
+    source.replace("list(pool.map(check, entries))", "check"),
+  ]) assert.ok(scan(invalid).length, invalid);
+  assert.ok(scan(source, [["concurrent/futures.py", "def ThreadPoolExecutor(): pass"]]).length);
+});

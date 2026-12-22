@@ -179,6 +179,7 @@ function stableRunner({ ts, names, checker }) {
     if (checker.getSymbolAtLocation(name) || !ts.isPropertyAccessExpression(member)) return false;
     if (member.name.text !== "env") continue;
     const access = member.parent;
+    if (ts.isSpreadAssignment(access) && access.expression === member) continue;
     if (!ts.isPropertyAccessExpression(access)) return false;
     if (access.name.text !== "RELEASE_READINESS_CORE_URL") continue;
     const operation = access.parent;

@@ -219,6 +219,8 @@ test("direct policy bindings require the managed context and matching tracked se
   ].join("\n");
   const scan = program => inspect(new Map([schema, config, [runner, program]]));
   assert.deepEqual(scan(source), []);
+  assert.deepEqual(scan(source + "run({ ...process.env });"), []);
+  assert.match(scan(source + "run(process.env);").join(), codec);
   for (const invalid of [
     source.replace("import(url)", 'import("./untrusted.mjs")'),
     source.replace("const url", "let url"), source.replace("const { assert", "let { assert"),
