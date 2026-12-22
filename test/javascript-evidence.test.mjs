@@ -284,3 +284,41 @@ test("verified generator case labels require a consistent loop binding", () => {
     cases[3].replace("[0;", "[0,"), cases[3].replace("width", "JSON.stringify(payload)"),
   ]) assert.match(scan(bad).join(), codec, bad);
 });
+
+test("a tracked configuration assertion must resolve every interpolated value", () => {
+  const source = main + [
+    "const url = process.env.RELEASE_READINESS_CORE_URL;",
+    "const { createReleaseReadinessContext } = await import(url);",
+    "const { assertContains } = createReleaseReadinessContext({scriptUrl: import.meta.url, requireTrackedFiles: true});",
+    'const version = "1.2.3"; const expected = version;',
+    'assertContains("lock.json", `"version": "${expected}"`);',
+  ].join("\n");
+  const scan = body => inspect(new Map([schema, ["lock.json", '{"version": "1.2.3"}'], [runner, body]]));
+  assert.deepEqual(scan(source), []);
+  assert.deepEqual(scan(source.replace("${expected}", "1.2.3")), []);
+  for (const invalid of [
+    source.replace("import(url)", 'import("./untrusted.mjs")'), source.replace("const version", "let version"),
+    source.replace("1.2.3", "1.2.4"), source.replace("${expected}", "${input}"),
+    source.replace('assertContains("lock', 'send("lock'), source.replace("lock.json", "other.json"),
+    source.replace("const { assertContains", "const { other: assertContains"),
+    source.replace("true});", "false});"),
+  ]) assert.match(scan(invalid).join(), codec, invalid);
+});
+
+test("private module markers require a fresh temporary package and bound Node builtins", () => {
+  const source = main + [
+    'import { writeFileSync, mkdtempSync } from "node:fs";',
+    'import { tmpdir } from "node:os"; import { join } from "node:path";',
+    'const dir = mkdtempSync(join(tmpdir(), "package-"));',
+    'writeFileSync(join(dir, "package.json"), \'{"private":true,"type":"module"}\\n\');',
+  ].join("\n");
+  const scan = body => inspect(new Map([schema, [script, body]]));
+  assert.deepEqual(scan(source), []);
+  for (const invalid of [
+    source.replace("node:fs", "./fs.mjs"), source.replace("node:path", "./path.mjs"),
+    source.replace("node:os", "./os.mjs"), source.replace("package-", "../publish"),
+    source.replace("const dir", "let dir"), source.replace("join(dir", "join(other"),
+    source.replace("package.json", "message.json"), source.replace("true", "false"),
+    source.replace('"type"', '"value":1,"type"'), source + '\nsend(\'{"private":true,"type":"module"}\');',
+  ]) assert.match(scan(invalid).join(), codec, invalid);
+});

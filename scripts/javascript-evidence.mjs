@@ -219,22 +219,83 @@ const configurationKeys = new Map([
   ["assertTypeScriptSourcePolicy", "staticAnalysis"],
 ]);
 
-/** @param {Tool} tool @param {Sources} sources @param {Set<number>} sites */
-function directPolicies(tool, sources, sites) {
+// Resolve immutable scalar aliases, without executing any consumer code.
+// A dynamic value or an assertion against an untracked file is insufficient.
+/** @param {Tool} tool @param {Node} expr */
+function scalarText(tool, expr) {
+  const { ts } = tool;
+  const seen = new Set();
+  while (ts.isIdentifier(expr) && !seen.has(expr) && seen.size < MAX_DEPTH) {
+    seen.add(expr);
+    const declaration = boundConstant(tool, expr);
+    if (!declaration?.initializer || declaration.getStart() >= expr.getStart()) return;
+    expr = declaration.initializer;
+  }
+  if (ts.isStringLiteral(expr)) return expr.text;
+}
+
+/** @param {Tool} tool @param {Sources} sources @param {Call} call @param {Set<number>} sites */
+function trackedAssertion(tool, sources, call, sites) {
+  const { ts } = tool;
+  const [file, pattern] = call.arguments;
+  if (call.arguments.length !== 2 || !file || !pattern || !ts.isStringLiteral(file) ||
+      !sources.trackedFiles.has(file.text) || !file.text.endsWith(".json")) return;
+  let text;
+  if (ts.isStringLiteralLike(pattern)) text = pattern.text;
+  if (ts.isTemplateExpression(pattern) && pattern.templateSpans.length === 1) {
+    const span = pattern.templateSpans[0];
+    const value = span && scalarText(tool, span.expression);
+    if (span && value !== undefined) text = pattern.head.text + value + span.literal.text;
+  }
+  if (text && /^"[^"\\\r\n]{1,256}"\s*:\s*(?:true|false|null|-?\d+|"[^"\\\r\n]*")$/u.test(text) &&
+      sources.readText(file.text).includes(text)) sites.add(pattern.getStart());
+}
+
+/** @param {Tool} tool */
+function boundAssertions({ ts, names, checker }) {
+  let binding;
+  for (const id of names) {
+    if (id.text !== "assertContains") continue;
+    const owner = id.parent;
+    if (ts.isBindingElement(owner) && !binding) binding = owner;
+    else if (!ts.isCallExpression(owner) || owner.expression !== id ||
+        checker.getSymbolAtLocation(id)?.valueDeclaration !== binding) return false;
+  }
+  return !!binding;
+}
+
+/** @param {Tool} tool @param {Identifier} name */
+function contextBinding(tool, name) {
   const { ts, checker } = tool;
+  const binding = checker.getSymbolAtLocation(name)?.valueDeclaration;
+  if (!binding || !ts.isBindingElement(binding) || !destructured(ts, binding.parent)) return;
+  const variable = binding.parent.parent;
+  if (!ts.isVariableDeclaration(variable) || !ts.isVariableDeclarationList(variable.parent) ||
+    !(variable.parent.flags & ts.NodeFlags.Const) || variable.parent.parent.parent !== tool.file) return;
+  return variable;
+}
+
+/** @param {Tool} tool @param {Sources} sources @param {Set<number>} sites @param {boolean} runner */
+function directPolicies(tool, sources, sites, runner) {
+  const { ts } = tool;
   if (!stableRunner(tool)) return;
+  const assertions = boundAssertions(tool);
   for (const statement of tool.file.statements) {
     if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) continue;
     const { expression: name, arguments: args } = statement.expression;
-    if (!ts.isIdentifier(name) || args.length !== 1 || !args[0]) continue;
+    if (!ts.isIdentifier(name) || !args[0] || statement.expression.questionDotToken) continue;
     const key = configurationKeys.get(name.text);
-    if (!key) continue;
-    const binding = checker.getSymbolAtLocation(name)?.valueDeclaration;
-    if (!binding || !ts.isBindingElement(binding) || !destructured(ts, binding.parent)) continue;
-    const variable = binding.parent.parent;
-    if (!ts.isVariableDeclaration(variable) || !ts.isVariableDeclarationList(variable.parent) ||
-        !(variable.parent.flags & ts.NodeFlags.Const) || variable.parent.parent.parent !== tool.file) continue;
-    if (createsContext(tool, variable.initializer)) configurationLiterals(tool, sources, args[0], key, sites);
+    if (key ? !runner : !assertions || name.text !== "assertContains") continue;
+    const variable = contextBinding(tool, name);
+    if (!variable) continue;
+    if (!key) {
+      const init = variable.initializer;
+      if (createsContext(tool, init) || init && runnerContext(tool, init, () => undefined)) {
+        trackedAssertion(tool, sources, statement.expression, sites);
+      }
+    } else if (args.length === 1 && createsContext(tool, variable.initializer)) {
+      configurationLiterals(tool, sources, args[0], key, sites);
+    }
   }
 }
 
@@ -327,6 +388,36 @@ function testFixtures(tool, sites, path, tokens) {
   }
 }
 
+/** @param {Tool} tool @param {Node | undefined} node @param {string} module @param {string} name @param {number} count
+ * @returns {node is Call} */
+function builtinCall(tool, node, module, name, count) {
+  return !!node && tool.ts.isCallExpression(node) && !node.questionDotToken && node.arguments.length === count &&
+    importedFunction(tool, node.expression, "node:" + module, name);
+}
+
+// A static private module marker written inside a fresh Node sandbox is
+// local loader configuration. Reject even one additional manifest field.
+/** @param {Tool} tool @param {Set<number>} sites */
+function temporaryManifests(tool, sites) {
+  const { ts } = tool;
+  for (const literal of tool.strings) {
+    if (!/^\{\s*"private"\s*:\s*true\s*,\s*"type"\s*:\s*"module"\s*\}\s*$/u.test(literal.text)) continue;
+    const write = literal.parent;
+    if (!builtinCall(tool, write, "fs", "writeFileSync", 2) || write.arguments[1] !== literal) continue;
+    const target = write.arguments[0];
+    if (!builtinCall(tool, target, "path", "join", 2)) continue;
+    const [root, file] = target.arguments;
+    if (!root || !file || !ts.isStringLiteral(file) || file.text !== "package.json") continue;
+    const make = boundConstant(tool, root)?.initializer;
+    if (!builtinCall(tool, make, "fs", "mkdtempSync", 1)) continue;
+    const prefix = make.arguments[0];
+    if (!builtinCall(tool, prefix, "path", "join", 2)) continue;
+    const [temporary, label] = prefix.arguments;
+    if (builtinCall(tool, temporary, "os", "tmpdir", 0) && label && ts.isStringLiteral(label) &&
+        /^[A-Za-z0-9_-]+$/u.test(label.text)) sites.add(literal.getStart());
+  }
+}
+
 // In a Rust repeat expression the semicolon terminates the value,
 // whereas a JSON array requires a comma or closing bracket.
 /** @param {Tool} tool @param {Set<number>} sites */
@@ -377,12 +468,13 @@ export function toolEvidence(sources, roles, edges) {
   /** @param {string} path @param {readonly Token[]} tokens */
   return (path, tokens) => {
     const pattern = tokens.some(t => /^\[\d-\d/u.test(t.literal ?? "") && t.literal?.includes("]{"));
-    const config = tokens.some(t => configurationKeys.has(t.value));
+    const config = tokens.some(t => configurationKeys.has(t.value) || t.value === "assertContains");
+    const temporary = tokens.some(t => t.literal === "package.json");
     const json = tokens.some(t =>
       t.value === "JSON" || (t.quote === "`" && t.literal?.includes("JSON.stringify")));
     const generator = !!sources.generatorInputs?.has(path);
     const repeat = generator && tokens.some(t => t.literal?.startsWith("[") && t.literal.includes(";"));
-    if (![pattern, config, json, repeat].some(Boolean)) return;
+    if (![pattern, config, json, repeat, temporary].some(Boolean)) return;
     try {
       const tool = parseTool(sources.readText(path), MAX_DEPTH);
       if (!tool) return;
@@ -391,7 +483,8 @@ export function toolEvidence(sources, roles, edges) {
       if (repeat) rustArrays(tool, sites);
       if (json) jsonSites(tool, sites, roles.get(path), generator, path, tokens);
       if (roles.get(path) !== "tool") return sites;
-      if (config && path === runner) directPolicies(tool, sources, sites);
+      if (temporary) temporaryManifests(tool, sites);
+      if (config) directPolicies(tool, sources, sites, path === runner);
       if (pattern && builtIn(tool, "RegExp")) for (const literal of tool.strings) {
         if (consumesPattern(tool, literal)) sites.add(literal.getStart());
       }
