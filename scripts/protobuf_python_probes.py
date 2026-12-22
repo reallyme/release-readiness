@@ -165,7 +165,85 @@ def fixture_sources(scope, directory, after, roots, functions):
                 yield path
 
 
-def probe_sources(path, modules, private):
+def version_literal(match, scope, roots, statements):
+    # The capture is restricted to decimal digits, separators and spaces
+    # inside a JavaScript constant. Never infer this from a variable name.
+    if not (isinstance(match, ast.Call) and dotted(match.func) == "re.search"
+            and len(match.args) == 2 and not match.keywords and isinstance(match.args[1], ast.Name)):
+        return False
+    pattern, input_ = match.args
+    suffix = r" = (\[[\d, ]+\]);"
+    text = constant(pattern)
+    if not text.endswith(suffix) or not re.fullmatch(r"const [A-Z][A-Z0-9_]*", text[:-len(suffix)]):
+        return False
+    for node in statements:
+        target = assignment(node)
+        if not target or target.id != input_.id or node.lineno >= match.lineno or rebound(scope, target.id, original=target):
+            continue
+        call = node.value
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "read_text"
+                and not call.args and not call.keywords):
+            continue
+        if any((relative(call.func.value, root) or "").endswith((".js", ".mjs", ".ts")) for root in roots):
+            return True
+    return False
+
+
+def version_reads(scope, roots):
+    # Require the read, capture and conversion in order in the same suite.
+    # A branch that never executes cannot establish the origin of a value.
+    yield from version_conversions(scope, roots, scope.body)
+    for block in function_body(scope):
+        if isinstance(block, (ast.With, ast.If)):
+            yield from version_conversions(scope, roots, block.body)
+
+
+def version_conversions(scope, roots, statements):
+    captures = set()
+    for statement in statements:
+        target = assignment(statement)
+        if not target:
+            continue
+        node = statement.value
+        if version_literal(node, scope, roots, statements) and not rebound(scope, target.id, original=target):
+            captures.add(target.id)
+            continue
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "join"
+                and constant(node.func.value) == "." and len(node.args) == 1 and not node.keywords):
+            continue
+        seq = node.args[0]
+        if not isinstance(seq, ast.GeneratorExp) or len(seq.generators) != 1:
+            continue
+        step = seq.generators[0]
+        if not (isinstance(step.target, ast.Name) and not step.ifs and isinstance(seq.elt, ast.Call)
+                and dotted(seq.elt.func) == "str" and len(seq.elt.args) == 1 and not seq.elt.keywords
+                and dotted(seq.elt.args[0]) == step.target.id):
+            continue
+        call = step.iter
+        if not (isinstance(call, ast.Call) and dotted(call.func) == "json.loads" and not call.keywords and len(call.args) == 1):
+            continue
+        capture = call.args[0]
+        if (isinstance(capture, ast.Subscript) and dotted(capture.value) in captures
+                and isinstance(capture.slice, ast.Constant) and capture.slice.value == 1):
+            yield call.func.end_lineno, call.func.end_col_offset - len("loads")
+
+
+def probe_configuration(tree, modules, block, directory, after, roots):
+    # Within the scratch build this literal only selects Node's loader.
+    # Additional fields, computed paths and non-temporary writes stay in scope.
+    for call in function_body(block):
+        if not (isinstance(call, ast.Call) and call.lineno > after and isinstance(call.func, ast.Attribute)
+                and call.func.attr == "write_text" and len(call.args) == 1 and not call.keywords):
+            continue
+        path = relative(call.func.value, directory)
+        if path and PurePosixPath(path).name == "package.json" and constant(call.args[0]).strip() == '{"type":"module"}':
+            yield call.args[0].lineno, call.args[0].col_offset
+    if not any(p.stem in {"json", "re"} or set(p.parts) & {"json", "re"} for p in modules):
+        if clean_module(tree, "json") and clean_module(tree, "re") and not rebound(tree, "str"):
+            yield from version_reads(block, roots)
+
+
+def probe_sources(path, modules, private, quotes):
     tree = modules[path]
     if any(p.stem in {"pathlib", "tempfile", "subprocess"} for p in modules):
         return []
@@ -189,7 +267,10 @@ def probe_sources(path, modules, private):
             if not isinstance(block, ast.With):
                 continue
             for directory, after in temporary_packages(block):
-                found.update(fixture_sources(block, directory, after, roots, functions))
+                inputs = set(fixture_sources(block, directory, after, roots, functions))
+                if inputs:
+                    quotes.extend(probe_configuration(tree, modules, block, directory, after, roots))
+                    found.update(inputs)
                 # A helper may populate an additional inspection build in
                 # the same workspace. Require a single direct call site.
                 for call in function_body(block):

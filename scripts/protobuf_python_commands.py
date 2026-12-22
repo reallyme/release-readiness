@@ -221,7 +221,6 @@ def stderr_paths(tree, modules):
     if any(isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load)
            and dotted(n).startswith("sys.stderr") for n in ast.walk(tree)):
         return
-    escaped = set()
     for handler in ast.walk(tree):
         if not isinstance(handler, ast.ExceptHandler) or not handler.name or len(handler.body) != 3:
             continue
@@ -247,10 +246,22 @@ def stderr_paths(tree, modules):
         if ast.unparse(conditional) != f"'' if {path} is None else ': ' + json.dumps(os.fsdecode({path}))":
             continue
         attribute = conditional.orelse.right.func
-        escaped.add(attribute.value)
         yield attribute.end_lineno, attribute.end_col_offset - len(attribute.attr)
-    # The import is resolved only if every read is one of the proved sites.
-    if escaped and all(n in escaped for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "json"):
+
+
+def verified_json_import(tree, quotes):
+    # The same command may quote terminal paths and inspect build settings.
+    # Keep the import in scope if even one read has another purpose.
+    if not quotes or not clean_module(tree, "json"):
+        return
+    uses = {n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "json"}
+    if not uses:
+        return
+    approved = set(quotes)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and (node.end_lineno, node.end_col_offset - len(node.attr)) in approved:
+            uses.discard(node.value)
+    if not uses:
         for n in tree.body:
             if isinstance(n, ast.Import) and len(n.names) == 1 and n.names[0].name == "json":
                 yield n.end_lineno, n.end_col_offset - len("json")

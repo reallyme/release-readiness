@@ -163,3 +163,44 @@ test("dispatch through self follows a stable, closed helper parameter", () => {
   assert.ok(scan(direct, body.replace("return 0", "return json.dumps(self)")).length);
   assert.ok(scan(direct, body, [["other.py", "from driver import dispatch"]]).length);
 });
+
+test("temporary build configuration is distinct from a manifest or an input parser", () => {
+  const program = String.raw`import json
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+ROOT = Path(__file__).resolve().parents[0]
+def run(args, directory):
+    subprocess.run(args, cwd=directory, check=True)
+def main() -> int:
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp)
+        (work / "src").mkdir()
+        (work / "Cargo.toml").write_text('[package]\nname="test"\nversion="0.0.0"\npublish=false\n[workspace]\n')
+        fixture = (ROOT / "input.rs").read_text()
+        (work / "src/lib.rs").write_text(fixture)
+        run(["cargo", "build", "--offline"], work)
+        (work / "pkg").mkdir()
+        (work / "pkg/package.json").write_text('{"type":"module"}\n')
+        config = (ROOT / "build.mjs").read_text()
+        captured = re.search(r"const TOOL_VERSION = (\[[\d, ]+\]);", config)
+        expected = ".".join(str(n) for n in json.loads(captured[1]))
+    return 0
+if __name__ == "__main__": raise SystemExit(main())
+`;
+  const scan = body => pythonTool(body, [["input.rs", "fn run() {}"], ["build.mjs", "const TOOL_VERSION = [1, 2];"]])
+    .filter(rule => rule === "CONTRACT-003").length;
+  assert.equal(scan(program), 0);
+  assert.equal(scan(program + "print(json.dumps(payload))\n"), 2);
+  for (const invalid of [
+    program.replace("publish=false", "publish=true"), program.replace("Path(temp)", "ROOT"),
+    program.replace("pkg/package.json", "../package.json"), program.replace("pkg/package.json", "result.json"),
+    program.replace('{"type"', '{"name":"publish","type"'), program.replace("build.mjs", "payload.json"),
+    program.replace("[\\d, ]+", ".*"), program.replace("captured[1]", "captured[0]"),
+    program.replace("captured = re.search", "if False: captured = re.search"),
+    program.replace("expected =", "captured = data\n        expected ="),
+    program.replace('expected = ".".join(str(n) for n in json.loads(captured[1]))', "send(json.loads(captured[1]))"),
+    program.replace("import re", "import client as re"),
+  ]) assert.ok(scan(invalid) > 0, invalid);
+});
