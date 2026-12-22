@@ -608,3 +608,35 @@ test("bounded generated Rust indexing preserves late modules, attributes and dyn
   assert.throws(() => inspect("mod nested {" + body + "}"), /token limit/u);
   assert.throws(() => inspect(body + 'include!("'), /unterminated/u);
 });
+
+test("only fixed input slices in exclusively symbolic Rust proofs are fixtures", () => {
+  const guard = "#[cfg(kani)] mod witness;";
+  const proof = [
+    "#[kani::proof] #[kani::unwind(40)] fn malformed() {",
+    '  const PREFIX: &[u8] = br#"{"hash":{"message":""#;',
+    "  let value: u8 = kani::any();",
+    "  let mut request = [value; PREFIX.len()];",
+    "  request.copy_from_slice(PREFIX);",
+    "  assert!(reject(&request));",
+    "}",
+  ].join("\n");
+  function scan(body, root = guard, extra = []) {
+    const files = new Map([["schema.proto", "message Request {}"], ["src/lib.rs", root],
+      ["src/witness.rs", body], ...extra]);
+    const errors = [];
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: path => files.get(path),
+      fail: reason => errors.push(reason) });
+    return errors.join("\n");
+  }
+  assert.equal(scan(proof), "");
+  assert.equal(scan(proof.replace("#[kani::unwind(40)]", "")), "");
+  for (const invalid of [
+    proof.replace("fn malformed", "pub fn malformed"), proof.replace("assert!", "consume!"),
+    proof.replace("kani::any", "read"), proof.replace("kani::proof", "test"),
+    proof.replace("copy_from_slice", "write"), proof.replace("assert!", "send(PREFIX); assert!"),
+    proof.replace("assert!", "serde_json::to_vec(&request); assert!"), "wrap!{" + proof + "}",
+    proof + '\nconst OTHER: &[u8] = br#"{"field":1}"#;',
+  ]) assert.match(scan(invalid), /handwritten JSON/u, invalid);
+  assert.match(scan(proof, "mod witness;"), /handwritten JSON/u);
+  assert.match(scan(proof, guard, [["other/src/lib.rs", 'include!("../../src/witness.rs");']]), /handwritten JSON/u);
+});

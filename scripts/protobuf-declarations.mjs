@@ -17,7 +17,6 @@ export { addSchema, ownershipEvidence, outputEvidence } from "./protobuf-ownersh
 import { nextApplicationFile, nextStaticRoute, nextFrameworkExport } from "./protobuf-framework.mjs";
 import {
   kotlinJoseExceptions,
-  rustTestFixtureIndices,
   fuzzJsonUse,
   fixtureJson,
   hasRestrictedRustVisibility,
@@ -27,6 +26,7 @@ import {
   launcher,
   joseActivity,
 } from "./protobuf-runtime.mjs";
+import { rustTestFixtureIndices } from "./rust-fixtures.mjs";
 import { authorizeCapabilityTokens } from "./architecture-capabilities.mjs";
 import { privatePackageDeclaration, verificationTool } from "./protobuf-package-surface.mjs";
 import { codecPrimitives, storageBindings } from "./protobuf-json.mjs";
@@ -100,7 +100,8 @@ function rustEvidence({ path, tokens, contract, rejectAt }) {
   contract.references.constants(path, tokens, bindings);
   bindFunctions(tokens, contract.checks.sources.get(path), bindings, contract.checks.methods?.get(path));
   storageBindings(path, tokens, contract, lex, bindings);
-  return { primitives, bindings, fixtures: rustTestFixtureIndices(tokens), stringData: contract.stringData(path, tokens),
+  return { primitives, bindings, fixtures: rustTestFixtureIndices(tokens, contract.proofs?.has(path)),
+    stringData: contract.stringData(path, tokens),
     fuzz: fuzzJsonUse(path, tokens, contract.fuzzManifest) };
 }
 

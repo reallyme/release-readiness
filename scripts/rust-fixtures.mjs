@@ -1,0 +1,201 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { chainedJsonMethod } from "./protobuf-lex.mjs";
+
+/** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
+ * @typedef {(index: number, parts: readonly string[]) => boolean} Matches
+ */
+
+const FIXTURE_CALLS = new Set(["from_slice", "from_str", "to_value", "to_string", "to_vec"]);
+const NESTED_ITEMS = new Set(["#", "fn", "impl", "struct", "union", "enum", "trait", "mod", "extern",
+  "pub", "static", "type", "macro_rules", "macro", "include"]);
+
+/** @param {Tokens} tokens @param {number} open @param {number} limit */
+function fixtureBodyEnd(tokens, open, limit) {
+  let depth = 1;
+  let asserted = false;
+  for (let i = open + 1; i < limit; i++) {
+    const value = tokens[i]?.value ?? "";
+    if (NESTED_ITEMS.has(value)) return undefined;
+    if (value === "{") depth++;
+    if (value === "}" && --depth === 0) return asserted ? i : undefined;
+    if (["assert", "assert_eq", "assert_ne"].includes(value) && tokens[i + 1]?.value === "!") asserted = true;
+  }
+  return undefined;
+}
+
+/** @param {Tokens} tokens @param {number} i */
+function fixtureCall(tokens, i) {
+  const name = tokens[i]?.value;
+  if (name === "json") return tokens[i + 1]?.value === "!";
+  if (name !== "serde_json" || tokens[i + 1]?.value !== ":" || tokens[i + 2]?.value !== ":") return false;
+  const operation = tokens[i + 3]?.value ?? "";
+  if (operation === "json") return tokens[i + 4]?.value === "!";
+  if (!FIXTURE_CALLS.has(operation)) return false;
+  return tokens[i + 4]?.value === "(" || [":", ":", "<"].every((v, n) => tokens[i + 4 + n]?.value === v);
+}
+
+/** @param {Tokens} tokens @param {number} i */
+function fixtureImport(tokens, i) {
+  if (tokens[i + 1]?.value !== "serde_json") return false;
+  return [
+    [":", ":", "json", ";"], [":", ":", "Value", ";"],
+    [":", ":", "{", "Value", ",", "json", "}", ";"],
+    [":", ":", "{", "json", ",", "Value", "}", ";"],
+  ].some(parts => parts.every((value, n) => tokens[i + 2 + n]?.value === value));
+}
+
+/** @param {Tokens} tokens @param {number} start */
+function fixtureCase(tokens, start) {
+  /** @type {Matches} */
+  const matches = (i, parts) => parts.every((part, n) => tokens[i + n]?.value === part);
+  let i = start;
+  if (matches(i, ["#", "[", "cfg", "(", "feature", "=", "<literal>", ")", "]"])) i += 9;
+  if (matches(i, ["#", "[", "test", "]", "fn"])) i += 5;
+  else if (matches(i, ["#", "[", "tokio", ":", ":", "test", "]", "async", "fn"])) i += 9;
+  else return undefined;
+  return matches(i + 1, ["(", ")", "{"]) ? i + 3 : undefined;
+}
+
+// An unrelated item can contain what looks like a test, especially inside
+// a macro. Resume at a direct sibling, never within the item's token tree.
+/** @param {Tokens} tokens @param {number} start @param {number} limit */
+function afterItem(tokens, start, limit) {
+  let depth = 0;
+  for (let i = start; i < limit; i++) {
+    const value = tokens[i]?.value ?? "";
+    if (["(", "[", "{"].includes(value)) depth++;
+    if ([")", "]", "}"].includes(value)) depth--;
+    if (!depth && (value === ";" || value === "}" && tokens[i + 1]?.value !== ";")) return i + 1;
+  }
+  return limit;
+}
+
+// Only private, assertion-bearing unit tests may construct expected values
+// and decode actual results. A sibling helper keeps its own checks and
+// prevents the tests from authorizing imports shared across the module.
+/** @param {Tokens} tokens @param {number} start @param {number} end @param {Set<number>} allowed */
+function fixtureCalls(tokens, start, end, allowed) {
+  const imports = [];
+  let closed = true;
+  let usesFixtures = false;
+  let i = start;
+  while (i < end) {
+    if (tokens[i]?.value === "#" && tokens[i + 1]?.value === "!" && tokens[i + 2]?.value === "[" &&
+        tokens[i + 3]?.value === "allow") {
+      while (i < end && tokens[i]?.value !== "]") i++;
+      i++;
+      continue;
+    }
+    const open = fixtureCase(tokens, i);
+    const close = open === undefined ? undefined : fixtureBodyEnd(tokens, open, end);
+    if (open === undefined || close === undefined) {
+      if (tokens[i]?.value !== "use") closed = false;
+      else if (fixtureImport(tokens, i)) imports.push(i + 1);
+      i = afterItem(tokens, i, end);
+      continue;
+    }
+    for (let j = open + 1; j < close; j++) {
+      if (fixtureCall(tokens, j)) {
+        usesFixtures = true;
+        allowed.add(j);
+      } else if (chainedJsonMethod(tokens, j)) allowed.add(j);
+    }
+    i = close + 1;
+  }
+  if (closed && usesFixtures) {
+    for (const index of imports) allowed.add(index);
+  }
+}
+
+/** @param {Tokens} tokens @param {number} start @param {Matches} matches */
+function proofBody(tokens, start, matches) {
+  if (!matches(start, ["#", "[", "kani", ":", ":", "proof", "]"])) return;
+  let i = start + 7;
+  if (matches(i, ["#", "[", "kani", ":", ":", "unwind", "("])) {
+    i += 7;
+    const begin = i;
+    while (/^\d$/u.test(tokens[i]?.value ?? "")) i++;
+    if (begin === i || !matches(i, [")", "]"])) return;
+    i += 2;
+  }
+  if (tokens[i]?.value === "fn" && matches(i + 2, ["(", ")", "{"])) return i + 4;
+}
+
+// A proof can assemble malformed input out of fixed byte slices. Account
+// for every reference to each slice so that an encoder, escaped constant
+// or unrelated literal keeps its own serialization check.
+/** @param {Tokens} tokens @param {number} open @param {number} end
+ * @param {Matches} matches @param {Set<number>} allowed */
+function proofSlices(tokens, open, end, matches, allowed) {
+  /** @type {Map<string, {site: number, copied: boolean} | null>} */
+  const slices = new Map();
+  let symbolic = false;
+  let i = open + 1;
+  while (i < end && tokens[i]?.value === "const") {
+    const name = tokens[i + 1]?.value;
+    if (name && matches(i + 2, [":", "&", "[", "u8", "]", "=", "<literal>", ";"]) &&
+        tokens[i + 8]?.quote === "b") {
+      slices.set(name, slices.has(name) ? null : { site: i + 8, copied: false });
+    }
+    i = afterItem(tokens, i, end);
+  }
+  for (let j = open + 1; j < end; j++) {
+    if (matches(j, ["kani", ":", ":", "any", "(", ")"])) symbolic = true;
+    const name = tokens[j]?.value ?? "";
+    const slice = slices.get(name);
+    if (!slice || j === slice.site - 7 || matches(j + 1, [".", "len", "(", ")"])) continue;
+    if (matches(j - 3, [".", "copy_from_slice", "("]) && tokens[j + 1]?.value === ")") slice.copied = true;
+    else slices.set(name, null);
+  }
+  if (symbolic) for (const slice of slices.values()) if (slice?.copied) allowed.add(slice.site);
+}
+
+/** @param {Tokens} tokens @param {Set<number>} allowed */
+function proofFixtures(tokens, allowed) {
+  /** @type {Matches} */
+  const matches = (i, parts) => parts.every((part, n) => tokens[i + n]?.value === part);
+  for (let i = 0; i < tokens.length; i = afterItem(tokens, i, tokens.length)) {
+    const open = proofBody(tokens, i, matches);
+    if (open === undefined) continue;
+    const end = fixtureBodyEnd(tokens, open, tokens.length);
+    if (end !== undefined) proofSlices(tokens, open, end, matches, allowed);
+  }
+}
+
+// Match a direct module at file scope. A macro can accept a guarded module
+// as input and emit an unguarded item, so never treat its tokens as proof.
+/** @param {Tokens} tokens @param {boolean} [exclusiveProof] */
+export function rustTestFixtureIndices(tokens, exclusiveProof = false) {
+  const prefix = ["#", "[", "cfg", "(", "test", ")", "]", "mod"];
+  /** @type {Set<number>} */
+  const allowed = new Set();
+  if (exclusiveProof) proofFixtures(tokens, allowed);
+  let depth = 0;
+  let body = -1;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (!token) return undefined;
+    if (depth === 0 && token.value === "#" && tokens[i + 9]?.value === "{" &&
+        /^[\p{ID_Start}_][\p{ID_Continue}]*$/u.test(tokens[i + 8]?.value ?? "") &&
+        (i === 0 || [";", "}"].includes(tokens[i - 1]?.value ?? "")) &&
+        prefix.every((part, offset) => tokens[i + offset]?.value === part)) {
+      i += 9;
+      depth = 1;
+      body = i + 1;
+      continue;
+    }
+    if (["(", "[", "{"].includes(token.value)) depth++;
+    if ([")", "]", "}"].includes(token.value)) {
+      if (--depth < 0) return undefined;
+      if (!depth && body >= 0) {
+        fixtureCalls(tokens, body, i, allowed);
+        body = -1;
+      }
+    }
+    if (body >= 0 && token.literal !== undefined) allowed.add(i);
+  }
+  return depth === 0 ? allowed : undefined;
+}
