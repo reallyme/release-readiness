@@ -10,7 +10,7 @@ import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
  * @typedef {Readonly<{parent: string, test: boolean, module?: string, proof?: boolean}>} Edge
  * @typedef {Map<string, Edge[]>} Graph
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readText: (path:string) => string,
- * cargo: ReturnType<typeof import("./cargo-manifests.mjs").cargoManifestReader>}>} Sources
+ * generated?: ReadonlySet<string>, cargo: ReturnType<typeof import("./cargo-manifests.mjs").cargoManifestReader>}>} Sources
  */
 
 /** @param {Graph} graph @param {string} path @param {string} parent @param {boolean} test
@@ -333,8 +333,7 @@ function fuzzEntry(tokens) {
 /** @param {Sources} sources @param {(path: string, reason: string) => void} reject */
 export function rustSourceGraph(sources, reject) {
   /** @type {Graph} */
-  const graph = new Map();
-  for (const path of sources.trackedFiles) if (path.endsWith(".rs")) graph.set(path, []);
+  const graph = new Map([...sources.trackedFiles].filter(path => path.endsWith(".rs")).map(path => [path, []]));
   if (!graph.size) return { tests: new Set(), shared: new Set(), inclusions: graph };
   const roots = targets(graph, sources);
   /** @type {Map<string, number>} */
@@ -352,9 +351,12 @@ export function rustSourceGraph(sources, reject) {
       reject(path, "oversized Rust source prevents module verification");
       continue;
     }
-    const tokens = tokenize(text, "rs", (_line, reason) => reject(path, reason));
-    const unresolved = collectEdges(graph, path, tokens, roots.has(path));
-    if (unresolved !== undefined) dynamic.set(path, unresolved);
+    /** @param {Tokens} items */
+    const index = items => {
+      const unresolved = collectEdges(graph, path, items, roots.has(path));
+      if (unresolved !== undefined && !dynamic.has(path)) dynamic.set(path, unresolved);
+    };
+    index(tokenize(text, "rs", (_line, reason) => reject(path, reason), sources.generated?.has(path) ? index : undefined));
   }
   const tests = resolveTests(graph);
   const shared = sharedSources(graph, tests);
@@ -362,8 +364,7 @@ export function rustSourceGraph(sources, reject) {
   // dependency. A test harness may itself load files from its build output.
   for (const file of [...dynamic.keys()].sort()) {
     if (tests.has(file)) continue;
-    // Keep every production check active. Candidate paths provide diagnostic
-    // context only and must never authorize test limits or exemptions.
+    // Unresolved paths give diagnostic context but cannot prove test-only reachability.
     const unverified = { candidates: tests, file, line: dynamic.get(file) };
     return { tests: new Set(), shared, unverified, inclusions: graph };
   }

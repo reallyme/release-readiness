@@ -389,7 +389,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
   contract.nextApplications = nextApplications(trackedFiles, readText);
   const cargo = cargoManifestReader(trackedFiles, readText);
   verifyPrimitives({ trackedFiles, readText, fail, collector }, contract, mappings, schemas, generated, cargo);
-  const graph = rustSourceGraph({ trackedFiles, readText, cargo },
+  const graph = rustSourceGraph({ trackedFiles, readText, cargo, generated },
     (path, reason) => reject(fail, path, 1, reason, collector, "EVIDENCE-004"));
   contract.rustTests = graph.tests;
   contract.proofs = graph.proofs;

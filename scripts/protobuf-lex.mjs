@@ -192,10 +192,27 @@ function literalDelimiter(source, start, language) {
 
 // A diagnostic sink may collect failures and return. Stop scanning at
 // structural limits even with such a sink, without handing out partial tokens.
-/** @param {string} source @param {string} language @param {RejectAt} rejectAt @returns {Token[]} */
-function tokenize(source, language, rejectAt) {
+/** @param {string} source @param {string} language @param {RejectAt} rejectAt
+ * @param {(items: Tokens) => void} [rustItems] @returns {Token[]} */
+function tokenize(source, language, rejectAt, rustItems) {
   /** @type {Token[]} */
-  const tokens = [];
+  let tokens = [];
+  const closing = new Map([["(", ")"], ["[", "]"], ["{", "}"]]);
+  /** @type {string[]} */
+  const nesting = [];
+  /** @param {(items: Tokens) => void} consume */
+  function finishRustItem(consume) {
+    // Keep attributes and nested token trees together. A malformed or
+    // incomplete item cannot restart the token budget.
+    const value = tokens.at(-1)?.value ?? "";
+    const end = closing.get(value);
+    if (end) nesting.push(end);
+    else if (value === nesting.at(-1)) nesting.pop();
+    if (!nesting.length && tokens.length >= MAX_TOKENS / 4 && (value === "}" || value === ";")) {
+      consume(tokens);
+      tokens = [];
+    }
+  }
   let i = 0;
   let line = 1;
   let lineStart = 0;
@@ -300,7 +317,10 @@ function tokenize(source, language, rejectAt) {
         rejectAt(line, problem);
         return [];
       }
-    } else if (!atom()) return [];
+    } else {
+      if (!atom()) return [];
+      if (rustItems && language === "rs") finishRustItem(rustItems);
+    }
   }
   return tokens;
 }

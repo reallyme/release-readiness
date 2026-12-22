@@ -442,8 +442,10 @@ function compareOutputs(scratch, outputDirectories, expectedArtifacts, inputs, f
       failures.push(`isolated regeneration did not create output directory ${outputDir}`);
       continue;
     }
-    if (!stat.isDirectory()) {
-      failures.push(`isolated regeneration output ${outputDir} is not a directory`);
+    // An exact path can share its parent with authored files. Only the
+    // regular file enumerated in this rebuild can satisfy the path.
+    if (!stat.isDirectory() && !(stat.isFile() && produced.has(outputDir))) {
+      failures.push(`isolated regeneration output ${outputDir} is not a directory or a generated file`);
       continue;
     }
   }

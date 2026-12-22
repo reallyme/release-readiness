@@ -308,7 +308,7 @@ function deriveInventory({ trackedFiles, readBytes, report }, pins, plan, descri
     const files = [...trackedFiles];
     const generators = [...pins].map(([id, pin]) => ({ id, ...pin }));
     const schemas = files.filter(path => path.endsWith(".proto"));
-    const artifacts = files.filter(path => plan.outputDirectories.some(dir => path.startsWith(dir + "/")))
+    const artifacts = files.filter(path => plan.outputDirectories.some(dir => path === dir || path.startsWith(dir + "/")))
       .map(path => ({ path }));
     if (!schemas.length || !artifacts.length || !generators.length ||
         generators.some(gen => !isSafeRepoPath(gen.configPath) || !trackedFiles.has(gen.configPath)) ||

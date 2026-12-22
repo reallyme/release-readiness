@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
 import assert from "node:assert/strict";
+import { cargoManifestReader } from "../scripts/cargo-manifests.mjs";
+import { rustSourceGraph } from "../scripts/rust-targets.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 
 function diagnostics(path, source) {
@@ -582,4 +584,27 @@ test("only an isolated symbolic proof witness can disambiguate incompatible prot
     proof.replace("impl Inputs", "impl Unrelated"), proof.replace("pub(crate)", "pub"),
   ]) assert.match(scan(guard, body), /duplicate contract field set/u);
   assert.match(scan(guard, proof + "\nfn store() { serde_json::to_string(&1); }"), /handwritten JSON/u);
+});
+
+test("bounded generated Rust indexing preserves late modules, attributes and dynamic inclusions", () => {
+  const root = "src/lib.rs";
+  const body = "const _: () = ();\n".repeat(72_000);
+  function inspect(source, verified = true) {
+    const files = new Map([[root, source], ["src/check.rs", ""], ["src/real.rs", ""]]);
+    const trackedFiles = new Set(files.keys());
+    const readText = path => files.get(path);
+    return rustSourceGraph({
+      trackedFiles, readText, cargo: cargoManifestReader(trackedFiles, readText),
+      generated: verified ? new Set([root]) : new Set(),
+    }, (_path, message) => assert.fail(message));
+  }
+  const module = '#[cfg(test)] #[path = "check.rs"] mod helper;';
+  const graph = inspect(body + module + 'include!("real.rs");');
+  assert.ok(graph.tests.has("src/check.rs"));
+  assert.ok(graph.inclusions.get("src/real.rs").some(edge => edge.parent === root && !edge.test));
+  assert.ok(!inspect(module + body + 'include!("check.rs");').tests.has("src/check.rs"));
+  assert.equal(inspect(body + "include!(unknown!());").unverified.file, root);
+  assert.throws(() => inspect(body + module, false), /token limit/u);
+  assert.throws(() => inspect("mod nested {" + body + "}"), /token limit/u);
+  assert.throws(() => inspect(body + 'include!("'), /unterminated/u);
 });

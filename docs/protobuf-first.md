@@ -149,12 +149,12 @@ return types. Keep internal validation helpers out of package entry points.
 Use a protected CI launcher to pass `generatorEnvironment(approvedSpec)` from
 `scripts/provenance.mjs` in the runner's startup environment. The shared job
 supplies the reviewed `buildGeneratorPolicy` inputs, including the approved
-configuration root, pinned tools, commands and output directories. Build
+configuration root, pinned tools, commands and output paths. Build
 this environment from independently reviewed inputs before running candidate
 code. Never take the approval from the checkout being verified.
 
-The runner inventories tracked schemas and every tracked file under the
-approved output directories in memory. It stages only the declared inputs
+The runner inventories tracked schemas and tracked files at or below the
+approved output paths in memory. It stages only the declared inputs
 and compares the clean rebuild's exact paths and bytes, including packaged
 copies. No per-repository JSON file is required. A tracked inventory, if
 present, must also pass. Use the same trusted launcher for local verification.
@@ -183,8 +183,9 @@ The policy contains these fields.
   to its absolute executable path and include its pin in `generators`.
 - `inputs` maps additional tracked inputs to lowercase SHA-256 hex digests.
   Use `{}` when the schemas and generator configurations suffice.
-- `outputDirectories` lists the repository-relative output roots. Inventory
-  every file under each root, including files produced by packaging steps.
+- `outputDirectories` accepts repository-relative directories and exact file
+  paths. List individual outputs that share a directory with handwritten
+  source. A directory covers every tracked file beneath it, including packaged copies.
 
 Keep the policy, executables, interpreters and plugins under operator control.
 Pin the entire toolchain and review every argument. Commands run with the

@@ -259,6 +259,19 @@ test("trusted CI derives the complete inventory and binds the receipt to the ori
     assert.deepEqual(result.verified, []);
     assert.ok(result.errors.includes("PROVENANCE-005"));
   }
+
+  // The receipt for a file must neither cover nor require its siblings.
+  spec.outputDirectories = ["gen/api.ts"];
+  assert.deepEqual(run(generate), { verified: ["gen/api.ts"], changed: [], extra: ["gen/api.ts"], errors: [] });
+  for (const body of [
+    "", generate.replace("api.ts", "other.ts"), generate.replace("interface", "class"),
+    generate + "fs.writeFileSync('gen/extra.ts', '');", generate + "fs.writeFileSync('side.ts', '');",
+    "fs.mkdirSync('gen/api.ts', {recursive:true});", "fs.mkdirSync('gen'); fs.copyFileSync('saved', 'gen/api.ts');",
+  ]) {
+    const result = run(body);
+    assert.deepEqual(result.verified, []);
+    assert.ok(result.errors.includes("PROVENANCE-005"));
+  }
 });
 
 test("named Buf templates can target the project or repository without trusting unrelated output keys", () => {
