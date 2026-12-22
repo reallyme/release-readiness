@@ -193,3 +193,47 @@ test("only a rechecked generator input receives source quoting evidence", t => {
   files.set("bindings/api.ts", "interface Edited {}");
   assert.match(inspect(files, proof).join(), codec);
 });
+
+test("an inventory comparison consumes two direct, unmodified built-in calls", () => {
+  const match = "JSON.stringify(actual) !== JSON.stringify(expected)";
+  const scan = (source, extra = []) => inspect(new Map([schema, [script, main + source], ...extra]));
+  assert.deepEqual(scan(match), []);
+  assert.deepEqual(scan(match.replace("!==", "===")), []);
+  for (const invalid of [
+    "JSON.stringify(actual) !== expected", "JSON.stringify(actual) == JSON.stringify(expected)",
+    match.replace("actual", "...items"), match.replace("expected", "data, callback"),
+    match.replace("expected", "JSON.parse(request)"), match.replace("JSON.", "JSON?."),
+    "const JSON = transport; " + match, "JSON.stringify = send; " + match,
+    "const bytes = JSON.stringify(actual); bytes !== JSON.stringify(expected);",
+    match + "; send(JSON.stringify(actual))",
+  ]) assert.match(scan(invalid).join(), codec, invalid);
+  assert.match(scan(match, [["src/service.mjs", 'import "../scripts/verify.mjs";']]).join(), codec);
+});
+
+test("direct policy bindings require the managed context and matching tracked settings", () => {
+  const source = main + [
+    "const url = process.env.RELEASE_READINESS_CORE_URL;",
+    "const { createReleaseReadinessContext } = await import(url);",
+    "const { assertSwiftSourcePolicy } = createReleaseReadinessContext({scriptUrl: import.meta.url, requireTrackedFiles: true});",
+    policy.slice(policy.indexOf("ctx.") + 4, policy.lastIndexOf("}")),
+  ].join("\n");
+  const scan = program => inspect(new Map([schema, config, [runner, program]]));
+  assert.deepEqual(scan(source), []);
+  for (const invalid of [
+    source.replace("import(url)", 'import("./untrusted.mjs")'),
+    source.replace("const url", "let url"), source.replace("const { assert", "let { assert"),
+    source.replace("{ assert", "{ forward: assert"), source.replace("true});", "false});"),
+    source.replace("ForbidTrap", "Other"), source.replace(".swift-format", ".untracked"),
+    source.replace("configuration:", "...options, configuration:"), source.replace("required:", "other:"),
+    source + "send(JSON.stringify(config));",
+  ]) assert.match(scan(invalid).join(), codec, invalid);
+});
+
+test("test imports do not invalidate independently verified generator projections", () => {
+  const files = new Map([schema, [script, main + matchSource], ["scripts/verify.test.mjs",
+    'import { test } from "node:test"; import "./verify.mjs"; test("generator", () => {});']]);
+  assert.deepEqual(inspect(files, undefined, true), []);
+  assert.match(inspect(files).join(), codec);
+  files.set("src/consumer.mjs", 'import "../scripts/verify.mjs";');
+  assert.match(inspect(files, undefined, true).join(), codec);
+});

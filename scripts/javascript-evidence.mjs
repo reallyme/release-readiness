@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { posix } from "node:path";
+import { constant, sourceQuotes } from "./javascript-projections.mjs";
 import { parseTool } from "./typescript-compiler.mjs";
 import { MAX_DEPTH } from "./protobuf-lex.mjs";
 
@@ -15,12 +16,6 @@ import { MAX_DEPTH } from "./protobuf-lex.mjs";
  * @typedef {typeof import("typescript")} TS
  * @typedef {NonNullable<ReturnType<typeof parseTool>>} Tool
  */
-
-/** @param {TS} ts @param {Node} node */
-function constant(ts, node) {
-  return ts.isVariableDeclaration(node) && ts.isVariableDeclarationList(node.parent) &&
-    !!(node.parent.flags & ts.NodeFlags.Const) && ts.isIdentifier(node.name) ? node : undefined;
-}
 
 /** @param {Tool} tool @param {Node} expr */
 function boundConstant({ ts, checker }, expr) {
@@ -41,8 +36,12 @@ function builtIn({ ts, names, checker }, name) {
     if (["globalThis", "global", "eval"].includes(id.text)) return false;
     if (id.text !== name) return true;
     if (checker.getSymbolAtLocation(id)) return false;
-    return name === "RegExp" ? ts.isNewExpression(id.parent) && id.parent.expression === id :
-      ts.isPropertyAccessExpression(id.parent) && id.parent.expression === id;
+    if (name === "RegExp") return ts.isNewExpression(id.parent) && id.parent.expression === id;
+    const property = id.parent;
+    if (!ts.isPropertyAccessExpression(property) || property.expression !== id || property.questionDotToken) return false;
+    const use = property.parent;
+    return (ts.isCallExpression(use) && use.expression === property && !use.questionDotToken) ||
+      constant(ts, use)?.initializer === property;
   });
 }
 
@@ -154,16 +153,21 @@ function contextUse(tool, use, input, load) {
   return helper && readsContext(helper, parent.expression);
 }
 
-/** @param {Tool} tool @param {Node} argument @param {LoadHelper} load */
-function runnerContext(tool, argument, load) {
+/** @param {Tool} tool @param {Node | undefined} init */
+function createsContext(tool, init) {
   const { ts } = tool;
-  const init = boundConstant(tool, argument)?.initializer;
   if (!init || !ts.isCallExpression(init) || !ts.isIdentifier(init.expression)) return false;
-  if (init.expression.text !== "createReleaseReadinessContext" ||
-      importedFrom(tool, init.expression)?.getText() !== "process.env.RELEASE_READINESS_CORE_URL") return false;
+  if (init.expression.text !== "createReleaseReadinessContext") return false;
+  const url = importedFrom(tool, init.expression);
+  if (!url || (boundConstant(tool, url)?.initializer ?? url).getText() !== "process.env.RELEASE_READINESS_CORE_URL") return false;
   const options = init.arguments[0];
   return init.arguments.length === 1 && property(ts, options, "scriptUrl")?.getText() === "import.meta.url" &&
-    property(ts, options, "requireTrackedFiles")?.kind === ts.SyntaxKind.TrueKeyword && ts.isIdentifier(argument) &&
+    property(ts, options, "requireTrackedFiles")?.kind === ts.SyntaxKind.TrueKeyword;
+}
+
+/** @param {Tool} tool @param {Node} argument @param {LoadHelper} load */
+function runnerContext(tool, argument, load) {
+  return tool.ts.isIdentifier(argument) && createsContext(tool, boundConstant(tool, argument)?.initializer) &&
     tool.references(argument)?.every(use => contextUse(tool, use, argument, load));
 }
 
@@ -214,6 +218,25 @@ const configurationKeys = new Map([
   ["assertTypeScriptSourcePolicy", "staticAnalysis"],
 ]);
 
+/** @param {Tool} tool @param {Sources} sources @param {Set<number>} sites */
+function directPolicies(tool, sources, sites) {
+  const { ts, checker } = tool;
+  if (!stableRunner(tool)) return;
+  for (const statement of tool.file.statements) {
+    if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) continue;
+    const { expression: name, arguments: args } = statement.expression;
+    if (!ts.isIdentifier(name) || args.length !== 1 || !args[0]) continue;
+    const key = configurationKeys.get(name.text);
+    if (!key) continue;
+    const binding = checker.getSymbolAtLocation(name)?.valueDeclaration;
+    if (!binding || !ts.isBindingElement(binding) || !destructured(ts, binding.parent)) continue;
+    const variable = binding.parent.parent;
+    if (!ts.isVariableDeclaration(variable) || !ts.isVariableDeclarationList(variable.parent) ||
+        !(variable.parent.flags & ts.NodeFlags.Const) || variable.parent.parent.parent !== tool.file) continue;
+    if (createsContext(tool, variable.initializer)) configurationLiterals(tool, sources, args[0], key, sites);
+  }
+}
+
 /** @param {Tool} tool @param {Sources} sources @param {Set<string>} approved
  * @param {Set<number>} sites */
 function checkPolicies(tool, sources, approved, sites) {
@@ -241,189 +264,6 @@ function policyCall(ts, use) {
   if (!key || !ts.isCallExpression(call) || call.expression !== member || call.arguments.length !== 1) return;
   if (!ts.isExpressionStatement(call.parent) || !call.arguments[0]) return;
   return { options: call.arguments[0], key };
-}
-
-// A successful rebuild pins the program, not the purpose of every JSON
-// operation in it. Only grant quoting at the exact source expression. Never
-// skip a second use, a returned codec, or a whole generator module.
-/** @param {TS} ts @param {Node} expression @param {string} method */
-function methodCall(ts, expression, method) {
-  if (!ts.isPropertyAccessExpression(expression) || expression.name.text !== method) return;
-  const call = expression.parent;
-  if (ts.isCallExpression(call) && call.expression === expression && !call.questionDotToken) return call;
-}
-
-/** @param {TS} ts @param {Node} body */
-function projection(ts, body) {
-  const arrow = body.parent;
-  if (!ts.isArrowFunction(arrow) || arrow.body !== body || arrow.parameters.length !== 1) return;
-  const map = arrow.parent;
-  if (!ts.isCallExpression(map) || map.arguments.length !== 1 || map.arguments[0] !== arrow ||
-      methodCall(ts, map.expression, "map") !== map) return;
-  return { parameter: arrow.parameters[0]?.name, map };
-}
-
-/** @param {TS} ts @param {Node} expression @param {string} separator */
-function joined(ts, expression, separator) {
-  const join = methodCall(ts, expression.parent, "join");
-  if (join?.arguments.length === 1 && join.arguments[0] && ts.isStringLiteral(join.arguments[0]) &&
-      join.arguments[0].text === separator) return join;
-}
-
-/** @param {Tool} tool @param {Node | undefined} parameter @param {Node | undefined} value */
-function projectedField({ ts, references }, parameter, value) {
-  if (!parameter || !ts.isObjectBindingPattern(parameter) || !value || !ts.isIdentifier(value)) return false;
-  return parameter.elements.some(item => !item.dotDotDotToken && !item.initializer &&
-    ts.isIdentifier(item.name) && references(item.name)?.includes(value));
-}
-
-/** @param {TS} ts @param {Node} node @returns {node is import("typescript").BinaryExpression} */
-function addition(ts, node) {
-  return ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken;
-}
-
-/** @param {TS} ts @param {Call} list */
-function setDeclaration(ts, list) {
-  if (!addition(ts, list.parent) || list.parent.right !== list) return false;
-  const prefix = list.parent.left;
-  const suffix = list.parent.parent;
-  const emit = suffix.parent;
-  return addition(ts, prefix) && ts.isStringLiteral(prefix.right) &&
-    /:\s*ReadonlySet<string>\s*=\s*new Set\(\[$/u.test(prefix.right.text) &&
-    addition(ts, suffix) && ts.isStringLiteral(suffix.right) && suffix.right.text === "]);" &&
-    ts.isCallExpression(emit) && methodCall(ts, emit.expression, "push") === emit && emit.arguments.length === 1;
-}
-
-/** @param {Tool} tool @param {Call} call */
-function fieldNames(tool, call) {
-  const { ts } = tool;
-  const result = projection(ts, call);
-  if (!result || !projectedField(tool, result.parameter, call.arguments[0])) return;
-  const decl = constant(ts, result.map.parent);
-  if (!decl || !ts.isIdentifier(decl.name) || decl.initializer !== result.map) return;
-  const statement = decl.parent.parent;
-  if (!ts.isVariableStatement(statement) || statement.modifiers) return;
-  const uses = tool.references(decl.name)?.filter(item => item !== decl.name);
-  if (!uses?.[0] || uses.length !== 1) return;
-  const list = joined(ts, uses[0], ", ");
-  return list && setDeclaration(ts, list);
-}
-
-/** @param {Tool} tool @param {Call} call */
-function matchArm(tool, call) {
-  const { ts } = tool;
-  const template = containingTemplate(ts, call);
-  if (template?.head.text !== "Self::") return;
-  const [key, label] = template.templateSpans;
-  if (!key || !label || !ts.isPropertyAccessExpression(key.expression) || key.literal.text !== " => " ||
-      label.expression !== call || label.literal.text !== "," || template.templateSpans.length !== 2) return;
-  const item = projection(ts, template);
-  const value = call.arguments[0];
-  if (!item?.parameter || !ts.isIdentifier(item.parameter) || !value || !ts.isElementAccessExpression(value)) return;
-  const refs = tool.references(item.parameter);
-  const owner = key.expression.expression;
-  if (ts.isIdentifier(value.argumentExpression) && refs?.some(ref => ref === owner) &&
-      refs.some(ref => ref === value.expression) && sourceList(ts, item.map)) {
-    return template.getStart();
-  }
-}
-
-/** @param {TS} ts @param {Node} expression */
-function containingTemplate(ts, expression) {
-  const span = expression.parent;
-  if (ts.isTemplateSpan(span) && ts.isTemplateExpression(span.parent)) return span.parent;
-}
-
-/** @param {Tool} tool @param {Node | undefined} parameter @param {Node | undefined} value */
-function labelProjection(tool, parameter, value) {
-  const { ts } = tool;
-  if (!value || !ts.isCallExpression(value)) return false;
-  const fn = value.expression;
-  if (ts.isIdentifier(fn)) return value.arguments.length === 1 && projectedField(tool, parameter, value.arguments[0]);
-  if (!ts.isPropertyAccessExpression(fn)) return false;
-  const [from, to] = value.arguments;
-  if (!from || !ts.isStringLiteral(from)) return false;
-  if (fn.name.text === "replaceAll") {
-    return value.arguments.length === 2 && from.text === "_" && to && ts.isStringLiteral(to) &&
-      to.text === " " && projectedField(tool, parameter, fn.expression);
-  }
-  const words = fn.expression;
-  return fn.name.text === "join" && value.arguments.length === 1 && from.text === " " &&
-    ts.isCallExpression(words) && ts.isIdentifier(words.expression) && words.arguments.length === 1 &&
-    projectedField(tool, parameter, words.arguments[0]);
-}
-
-/** @param {TS} ts @param {Call} map */
-function sourceList(ts, map) {
-  const joinedList = joined(ts, map, "\n");
-  if (!joinedList) return false;
-  if (containingTemplate(ts, joinedList)) return true;
-  const variable = constant(ts, joinedList.parent);
-  if (variable?.initializer !== joinedList) return false;
-  const statement = variable.parent.parent;
-  return ts.isVariableStatement(statement) && !statement.modifiers;
-}
-
-/** @param {Tool} tool @param {Identifier} name */
-function enumLiteral(tool, name) {
-  const { ts } = tool;
-  const call = name.parent;
-  if (!ts.isCallExpression(call) || call.expression !== name || call.arguments.length !== 1) return false;
-  const inner = containingTemplate(ts, call);
-  if (!inner) return false;
-  const parent = inner.parent;
-  const template = ts.isConditionalExpression(parent) ? containingTemplate(ts, parent) : inner;
-  if (!template) return false;
-  const item = projection(ts, template);
-  if (!item || !labelProjection(tool, item.parameter, call.arguments[0]) || !sourceList(ts, item.map)) return false;
-  return quotePosition(ts, template, inner, call);
-}
-
-/** @param {TS} ts @param {import("typescript").TemplateExpression} template
- * @param {import("typescript").TemplateExpression} inner @param {Call} call */
-function quotePosition(ts, template, inner, call) {
-  const parent = inner.parent;
-  // Distinguish the quoted field (#) from the other interpolations (@).
-  // Only the source-language string position can consume the projection.
-  const spans = template.templateSpans;
-  if (/[#@]/u.test(template.head.text) || spans.some(span => /[#@]/u.test(span.literal.text))) return false;
-  const target = inner === template ? call : parent;
-  const syntax = (template.head.text + spans.map(span =>
-    (span.expression === target ? "#" : "@") + span.literal.text).join("")).trim();
-  if (inner !== template) {
-    if (!ts.isConditionalExpression(parent) || parent.whenTrue !== inner || inner.templateSpans.length !== 1 ||
-        !ts.isStringLiteral(parent.whenFalse) || parent.whenFalse.text !== "") return false;
-    const quote = inner.head.text + "@" + inner.templateSpans[0]?.literal.text;
-    return (syntax === "case @#" && quote === " = @") || (syntax === "@#," && quote === "(@)");
-  }
-  return /^(?:[A-Za-z_]\w*\.@ -> #|#:\s*@\.@,|\[(?:[A-Za-z_]\w*|@)\.@\]: #,)$/u.test(syntax);
-}
-
-/** @param {Tool} tool @param {Node} expression */
-function closedQuoteAlias(tool, expression) {
-  const { ts } = tool;
-  const declaration = constant(ts, expression.parent);
-  if (!declaration || !ts.isIdentifier(declaration.name) || declaration.initializer !== expression) return false;
-  const statement = declaration.parent.parent;
-  if (!ts.isVariableStatement(statement) || statement.modifiers || statement.parent !== tool.file) return false;
-  const uses = tool.references(declaration.name)?.filter(id => id !== declaration.name);
-  return !!uses?.length && uses.every(name => enumLiteral(tool, name));
-}
-
-/** @param {Tool} tool @param {Set<number>} sites */
-function sourceQuotes(tool, sites) {
-  const { ts } = tool;
-  for (const id of tool.names) {
-    if (id.text !== "JSON") continue;
-    const member = id.parent;
-    if (!ts.isPropertyAccessExpression(member) || member.expression !== id || member.name.text !== "stringify") continue;
-    if (closedQuoteAlias(tool, member)) sites.add(id.getStart());
-    const call = methodCall(ts, member, "stringify");
-    if (call?.arguments.length !== 1) continue;
-    if (fieldNames(tool, call)) sites.add(id.getStart());
-    const position = matchArm(tool, call);
-    if (position !== undefined) sites.add(position);
-  }
 }
 
 /** @param {Sources} sources @param {ReadonlyMap<string,string>} roles
@@ -454,15 +294,16 @@ export function toolEvidence(sources, roles, edges) {
   return (path, tokens) => {
     const pattern = tokens.some(t => /^\[\d-\d/u.test(t.literal ?? "") && t.literal?.includes("]{"));
     const config = tokens.some(t => configurationKeys.has(t.value));
-    const generator = sources.generatorInputs?.has(path) && tokens.some(t =>
+    const json = tokens.some(t =>
       t.value === "JSON" || (t.quote === "`" && t.literal?.includes("JSON.stringify")));
-    if (!pattern && !config && !generator) return;
+    if (!pattern && !config && !json) return;
     try {
       const tool = parseTool(sources.readText(path), MAX_DEPTH);
       if (!tool) return;
       /** @type {Set<number>} */
       const sites = new Set();
-      if (generator && builtIn(tool, "JSON")) sourceQuotes(tool, sites);
+      if (json && builtIn(tool, "JSON")) sourceQuotes(tool, sites, !!sources.generatorInputs?.has(path));
+      if (config && path === runner) directPolicies(tool, sources, sites);
       if (pattern && builtIn(tool, "RegExp")) for (const literal of tool.strings) {
         if (consumesPattern(tool, literal)) sites.add(literal.getStart());
       }
