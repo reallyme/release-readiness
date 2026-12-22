@@ -248,11 +248,17 @@ def callback_reads(owner, function):
                 pending.extend(generator.ifs)
             if shadowed:
                 continue
-        if isinstance(node, ast.For) and node.lineno > function.lineno and node in owner.body:
-            first = node.body[0]
-            if isinstance(first, ast.Assign) and len(first.targets) == 1 and isinstance(first.targets[0], ast.Name) and first.targets[0].id == name:
-                pending.extend([node.iter, first.value, *node.orelse])
-                continue
+        if isinstance(node, ast.For) and node.lineno > function.lineno:
+            # A direct assignment dominates the remaining loop body, but
+            # not the iterable or else branch (the loop may be empty).
+            pending.extend([node.iter, *node.orelse])
+            for statement in node.body:
+                if (isinstance(statement, ast.Assign) and len(statement.targets) == 1
+                        and isinstance(statement.targets[0], ast.Name) and statement.targets[0].id == name):
+                    pending.append(statement.value)
+                    break
+                pending.append(statement)
+            continue
         pending.extend(ast.iter_child_nodes(node))
 
 

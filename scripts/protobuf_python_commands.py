@@ -208,3 +208,90 @@ def command_roots(modules, commands, entry, references, exposes_names):
             elif "sys" not in shadowed and argv_entry(tree, guard, defs):
                 roots[path] = guards
     return roots
+
+
+def stderr_paths(tree, modules):
+    # Quoting a filesystem path prevents control characters from reaching
+    # the terminal. The result must go to stderr once, then the process exits.
+    names = {"os", "sys", "json"}
+    if any(p.stem in names or set(p.parts) & names for p in modules):
+        return
+    if not all(clean_module(tree, module) for module in names):
+        return
+    if any(isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load)
+           and dotted(n).startswith("sys.stderr") for n in ast.walk(tree)):
+        return
+    escaped = set()
+    for handler in ast.walk(tree):
+        if not isinstance(handler, ast.ExceptHandler) or not handler.name or len(handler.body) != 3:
+            continue
+        assign, report, stop = handler.body
+        if not (isinstance(assign, ast.Assign) and len(assign.targets) == 1 and isinstance(assign.targets[0], ast.Name)
+                and isinstance(report, ast.Expr) and isinstance(report.value, ast.Call)
+                and dotted(report.value.func) == "sys.stderr.write" and len(report.value.args) == 1
+                and not report.value.keywords and isinstance(stop, ast.Expr) and isinstance(stop.value, ast.Call)
+                and dotted(stop.value.func) == "sys.exit"):
+            continue
+        conditional = assign.value
+        name = assign.targets[0].id
+        uses = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == name and n is not assign.targets[0]]
+        if len(uses) != 1 or not isinstance(conditional, ast.IfExp):
+            continue
+        suffix = report.value.args[0]
+        if not (isinstance(suffix, ast.BinOp) and isinstance(suffix.op, ast.Add)
+                and isinstance(suffix.right, ast.Constant) and suffix.right.value == "\n"
+                and isinstance(suffix.left, ast.BinOp) and isinstance(suffix.left.op, ast.Add)
+                and suffix.left.right is uses[0]):
+            continue
+        path = handler.name + ".path"
+        if ast.unparse(conditional) != f"'' if {path} is None else ': ' + json.dumps(os.fsdecode({path}))":
+            continue
+        attribute = conditional.orelse.right.func
+        escaped.add(attribute.value)
+        yield attribute.end_lineno, attribute.end_col_offset - len(attribute.attr)
+    # The import is resolved only if every read is one of the proved sites.
+    if escaped and all(n in escaped for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "json"):
+        for n in tree.body:
+            if isinstance(n, ast.Import) and len(n.names) == 1 and n.names[0].name == "json":
+                yield n.end_lineno, n.end_col_offset - len("json")
+
+
+def resource_managers(tree, modules, private):
+    # Lifecycle ownership is independent of the spelling of the class. A
+    # private manager must acquire and release the same temporary resource.
+    if not clean_module(tree, "tempfile") or any(p.stem == "tempfile" for p in modules):
+        return
+    for cls in tree.body:
+        if not isinstance(cls, ast.ClassDef) or cls.lineno not in private or cls.bases or cls.decorator_list:
+            continue
+        methods = {n.name: n for n in cls.body if isinstance(n, ast.FunctionDef) and not n.decorator_list}
+        acquire = methods.get("__enter__")
+        release = methods.get("__exit__")
+        if not acquire or not release or not isinstance(acquire.body[-1], ast.Return) or dotted(acquire.body[-1].value) != "self":
+            continue
+        owned = {dotted(n.targets[0]) for n in acquire.body if isinstance(n, ast.Assign)
+                 and len(n.targets) == 1 and isinstance(n.value, ast.Call)
+                 and dotted(n.value.func) == "tempfile.TemporaryDirectory"}
+        if not any(isinstance(n, ast.Expr) and isinstance(n.value, ast.Call) and
+                   dotted(n.value.func) in {name + ".cleanup" for name in owned if name.startswith("self.")}
+                   for n in release.body):
+            continue
+        # Reject even one bare constructor or reference outside a with
+        # statement, including references through a local import alias.
+        if exclusively_managed(cls.name, modules):
+            yield cls.lineno
+
+
+def exclusively_managed(name, modules):
+    used = False
+    for tree in modules.values():
+        if any(isinstance(n, ast.alias) and n.name == name and n.asname for n in ast.walk(tree)):
+            return False
+        consumers = {n.context_expr.func for n in ast.walk(tree)
+                     if isinstance(n, ast.withitem) and isinstance(n.context_expr, ast.Call)}
+        for ref in ast.walk(tree):
+            if (isinstance(ref, ast.Name) and ref.id == name) or (isinstance(ref, ast.Attribute) and ref.attr == name):
+                if ref not in consumers:
+                    return False
+                used = True
+    return used

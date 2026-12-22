@@ -726,3 +726,71 @@ class Suite : Instrumentation() {
   assert.ok(scan(source + "\nclass Api").includes("CONTRACT-002"));
   assert.ok(scan(source + "\nfun encode() = JSONObject(input)").includes("CONTRACT-003"));
 });
+
+function pythonTool(source, extra = []) {
+  const files = new Map([["service.proto", "message StorePolicy { string key = 1; }"], ["check.py", source],
+    [".github/workflows/verify.yml", "jobs:\n  checks:\n    steps:\n      - run: python3 check.py\n"], ...extra]);
+  const collector = createDiagnosticCollector();
+  assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: key => files.get(key), collector, fail: () => {} });
+  return collector.all().filter(d => d.file === "check.py").map(d => d.rule);
+}
+
+test("a path quoted only for terminal reporting cannot be a returned or registered payload", () => {
+  const program = `import json
+import os
+import sys
+def main() -> int: return 0
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except OSError as error:
+        detail = "" if error.path is None else ": " + json.dumps(os.fsdecode(error.path))
+        sys.stderr.write("failure" + detail + "\\n")
+        sys.exit(1)
+`;
+  const codec = source => pythonTool(source).includes("CONTRACT-003");
+  assert.equal(codec(program), false);
+  for (const invalid of [
+    program.replace("stderr", "stdout"), program.replace("os.fsdecode(error.path)", "error.payload"),
+    program.replace("sys.exit(1)", "send(detail)"), program + "\nsend(detail)",
+    program.replace("import os", "import client as os"), program + "\nsys.stderr.write = send",
+  ]) assert.ok(codec(invalid), invalid);
+});
+
+test("a temporary context manager still requires independent contract ownership checks", () => {
+  const program = `import tempfile
+class LocalPolicy:
+    def __enter__(self):
+        self.temp = tempfile.TemporaryDirectory()
+        return self
+    def __exit__(self, *_): self.temp.cleanup()
+def main() -> int:
+    with LocalPolicy() as local:
+        pass
+    return 0
+if __name__ == "__main__": raise SystemExit(main())
+`;
+  const contract = (source, extras) => pythonTool(source, extras).includes("CONTRACT-001");
+  assert.equal(contract(program), false);
+  assert.ok(contract(program.replaceAll("LocalPolicy", "StorePolicy")));
+  assert.ok(contract(program.replace("self.temp.cleanup", "self.other.cleanup")));
+  assert.ok(contract(program.replace("import tempfile", "import other as tempfile")));
+  assert.ok(contract(program + "\nexported = LocalPolicy()"));
+  assert.ok(contract(program, [["app.py", "from check import LocalPolicy"]]));
+});
+
+test("a later loop can overwrite a local function only after evaluating its input", () => {
+  const program = `def main() -> int:
+    for row in rows:
+        def field(): return row
+        field()
+    for item in data:
+        field = item
+        inspect(field)
+    return 0
+if __name__ == "__main__": raise SystemExit(main())
+`;
+  assert.deepEqual(pythonTool(program), []);
+  assert.ok(pythonTool(program.replace("field = item", "field = save(field)")).length);
+  assert.ok(pythonTool(program.replace("in data", "in register(field)")).length);
+});

@@ -75,7 +75,8 @@ const IDENTIFIER = /^[A-Za-z_]\w*$/u;
 const PUBLIC_API = "handwritten public API";
 
 /** @param {Source} source @param {Scope} state @param {number} i @param {string} name */
-function contractMatch({ contract: { names }, tokens, language }, state, i, name) {
+function contractMatch({ contract, tokens, language, path }, state, i, name) {
+  const { names } = contract;
   const key = nameKey(name);
   if (names.has(key) || names.has(key.replace(/(?:dto|model|wire|record|data)$/u, ""))) return "schema";
   if (!CONTRACT_SUFFIX.test(name)) return;
@@ -88,6 +89,7 @@ function contractMatch({ contract: { names }, tokens, language }, state, i, name
     }
     if (name.endsWith("Service")) return "service";
   }
+  if (language === "py" && name.endsWith("Policy") && contract.python.get(path)?.managed.has(tokens[i]?.line ?? 0)) return;
   if (language === "kt" && state.scopes.length === 0 && internalPolicyObject(tokens, i)) return;
   return "suffix";
 }
