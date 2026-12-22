@@ -180,7 +180,7 @@ function inspectSerialization({ path, contract, language, tokens, rejectAt }, ev
   /** @type {Reject} */
   const report = (line, reason, conflict) => {
     const assertion = conflict === "codec-fragment" && token.offset !== undefined && script?.assertions?.has(token.offset);
-    rejectAt(line, reason, dependency ?? (assertion ? "codec-assertion" : conflict));
+    rejectAt(line, reason, dependency ?? (assertion ? "codec-assertion" : conflict), i);
   };
   checkJson(token, before, after, language, report, { tokens, index: i, unreboundTomllib, rustImport: site.rustImport });
 }

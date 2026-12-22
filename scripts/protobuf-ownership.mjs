@@ -10,7 +10,7 @@ import { MAX_DEPTH, TYPE_KEYWORDS, nameKey } from "./protobuf-lex.mjs";
  * @typedef {readonly Owner[] | "shape"} RecordEvidence
  * @typedef {readonly Owner[] | "service" | "options" | "operation" | "generator-quote" | "codec-import" | "codec-receiver" | "codec-fragment" | Readonly<{derive: string}>
  *   | "codec-assertion" | Readonly<{dependency: string}> | Readonly<{guardedCodec: string}>} Conflict
- * @typedef {(line: number, reason: string, conflict?: Conflict) => void} Report
+ * @typedef {(line: number, reason: string, conflict?: Conflict, index?: number) => void} Report
  */
 
 // An AST call can be hidden inside a formatted string. Keep the import

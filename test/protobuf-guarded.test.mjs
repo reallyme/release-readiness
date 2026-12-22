@@ -3,11 +3,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import test from "node:test";
-import { check, checkUnverified, banner } from "./source-fixtures.mjs";
+import { check, checkBindings, checkUnverified, banner } from "./source-fixtures.mjs";
 import assert from "node:assert/strict";
 
 test("formal verification paths cannot authorize public codecs", () => {
-  assert.throws(() => check([["formal/hpke/verify.py", "import json\ndef verify(s): return json.loads(s)\n"]]), /handwritten JSON/u);
+  const files = new Map([["schema.proto", "message Entry {}"],
+    ["formal/hpke/verify.py", "import json\ndef verify(s): return json.loads(s)\n"]]);
+  const errors = [];
+  checkBindings({ trackedFiles: new Set(files.keys()), readText: file => files.get(file), fail: error => errors.push(error) });
+  assert.ok(errors.some(message => /handwritten public API/u.test(message)));
+  assert.ok(errors.some(message => /verify.py":2 .*handwritten JSON/u.test(message)));
   check([["formal/hpke/check_schedule_vectors.py", "def _check(): pass\n"]]);
   for (const badPath of [
     "formal/src/check_payment.py",

@@ -27,14 +27,14 @@ export { codecEvidence } from "./codec-framing.mjs";
 
 // A bare derive in the included module needs the host import. Qualified
 // derives, conditional attributes and nested declarations cannot prove that.
-function modelDerives(tokens, start) {
+function modelDerives(tokens, start, found) {
   const at = offset => tokens[offset]?.value;
   if (at(start) !== "#" || at(start + 1) !== "[" || at(start + 2) !== "derive" || at(start + 3) !== "(") return [];
-  const names = [];
+  const indices = [];
   let i = start + 4;
   while (at(i) !== ")") {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(at(i) ?? "")) return [];
-    if (["Deserialize", "Serialize"].includes(at(i))) names.push(at(i));
+    if (["Deserialize", "Serialize"].includes(at(i))) indices.push(i);
     i++;
     if (at(i) === ",") i++;
     else if (at(i) !== ")") return [];
@@ -47,7 +47,9 @@ function modelDerives(tokens, start) {
     i++;
     if (at(i) === "(" && ["crate", "super", "self"].includes(at(i + 1)) && at(i + 2) === ")") i += 3;
   }
-  return ["struct", "enum"].includes(at(i)) ? names : [];
+  if (!["struct", "enum"].includes(at(i))) return [];
+  for (const index of indices) found?.(index, i);
+  return indices.map(at);
 }
 
 function includedDerives(path, { generated, pending, readText, cache }) {
@@ -64,18 +66,18 @@ function includedDerives(path, { generated, pending, readText, cache }) {
   return traits;
 }
 
-function serdeImports(path, tokens, { projections, serde }, lex, rejectAt) {
-  if (!tokens.some(t => t.value === "include") || !tokens.some(t => t.value === "serde")) return [];
+function serdeScope(tokens, lex, derives) {
   const starts = new Set();
   const included = [];
   if (!topLevel(tokens, i => {
     if (tokens[i].value === "use") starts.add(i);
+    if (derives && tokens[i].value === "#") modelDerives(tokens, i, (index, item) => derives.set(index, item));
     if (tokens[i].value !== "include" || tokens[i + 1]?.value !== "!" ||
         tokens[i + 2]?.value !== "(" || tokens[i + 3]?.quote !== '"' ||
         tokens[i + 4]?.value !== ")" || tokens[i + 5]?.value !== ";") return;
     const relative = tokens[i + 3].literal;
-    if (!posix.isAbsolute(relative) && !relative.includes("\\")) included.push(posix.join(posix.dirname(path), relative));
-  })) return [];
+    if (!posix.isAbsolute(relative) && !relative.includes("\\")) included.push(relative);
+  })) return;
   const { find } = matcher(tokens, lex);
   const ranges = [
     find("use serde::Deserialize;"),
@@ -83,9 +85,75 @@ function serdeImports(path, tokens, { projections, serde }, lex, rejectAt) {
     find("use serde::{Deserialize, Serialize};"),
     find("use serde::{Serialize, Deserialize};"),
   ].filter(range => range && starts.has(range.start));
-  if (!ranges.length || !included.length) return [];
+  const value = find("use serde_json::Value;");
+  return { ranges, included, value: value && starts.has(value.start) ? value : undefined };
+}
+
+function serdeImports(path, tokens, { projections, serde }, lex, rejectAt) {
+  if (!tokens.some(t => t.value === "include") || !tokens.some(t => t.value === "serde")) return [];
+  const scope = serdeScope(tokens, lex);
+  if (!scope?.ranges.length || !scope.included.length) return [];
+  const { ranges } = scope;
+  const included = scope.included.map(file => posix.join(posix.dirname(path), file));
   if (included.some(file => file.endsWith(".reader.rs") && projections.has(file))) return ranges;
   return modelImports(tokens, ranges, included, serde, rejectAt);
+}
+
+// A Value import belongs to a reported model only when it supplies a
+// field type on that model. An unrelated derive is insufficient.
+function recordValueFields(tokens, item, fields) {
+  if (tokens[item].value !== "struct" || tokens[item + 2]?.value !== "{") return;
+  for (let i = item + 3; i < tokens.length; i++) {
+    if (["{", "}"].includes(tokens[i].value)) return;
+    if (tokens[i].value !== ":" || tokens[i - 1]?.value === ":") continue;
+    const optional = tokens[i + 1]?.value === "Option" && tokens[i + 2]?.value === "<";
+    const index = i + (optional ? 3 : 1);
+    if (tokens[index]?.value !== "Value" || (optional && tokens[index + 1]?.value !== ">")) continue;
+    if ([",", "}"].includes(tokens[index + (optional ? 2 : 1)]?.value)) fields.add(index);
+  }
+}
+
+// Coalesce a private import only with a blocking violation on the actual
+// derive in this module. A generated or included model, unrelated codec,
+// qualified derive or conditional item cannot supply that evidence.
+export function serdeReport(tokens, report) {
+  if (!tokens.some(t => t.value === "serde") ||
+      !tokens.some(t => t.value === "derive") ||
+      tokens.some(t => ["macro_rules", "macro_use", "serialize", "deserialize"].includes(t.value))) return;
+  const derives = new Map();
+  const scope = serdeScope(tokens, code => tokenize(code, "rs", () => {}), derives);
+  if (!scope?.ranges.length || !derives.size) return;
+  const imports = new Map();
+  for (const { start, end } of scope.ranges) {
+    for (let i = start; i < end; i++) {
+      if (["Serialize", "Deserialize"].includes(tokens[i].value)) imports.set(i, tokens[i].value);
+    }
+  }
+  if (scope.value !== undefined) imports.set(scope.value.start + 1, "Value");
+  const confirmed = new Set();
+  const fields = new Set();
+  const pending = [];
+  return {
+    record(line, reason, conflict, index) {
+      if (conflict === "codec-import" && imports.has(index)) {
+        pending.push({ line, reason, name: imports.get(index) });
+        return;
+      }
+      if (!conflict && derives.has(index)) {
+        confirmed.add(tokens[index].value);
+        if (scope.value !== undefined) recordValueFields(tokens, derives.get(index), fields);
+      }
+      report(line, reason, conflict);
+    },
+    flush() {
+      if (fields.size && tokens.every((t, i) => t.value !== "Value" || fields.has(i) || i === scope.value.end - 2)) {
+        confirmed.add("Value");
+      }
+      for (const { line, reason, name } of pending) {
+        if (!confirmed.has(name)) report(line, reason, "codec-import");
+      }
+    },
+  };
 }
 
 // A method named include is in the value namespace. A second macro call

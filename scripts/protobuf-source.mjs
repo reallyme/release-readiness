@@ -6,7 +6,7 @@ import { ARCHITECTURE_CONTRACT_PATH, verifyArchitectureCapabilities } from "./ar
 import { extractProtoPrimitiveAnnotations, verifyNativePrimitiveMappings } from "./contract-primitives.mjs";
 import { nextApplications } from "./protobuf-framework.mjs";
 import { PolicyError, POLICY_ERROR_CODES } from "./diagnostics.mjs";
-import { codecEvidence } from "./protobuf-json.mjs";
+import { codecEvidence, serdeReport } from "./protobuf-json.mjs";
 import { generatedBindings, projectionInventory, verifiedProjections } from "./protobuf-bindings.mjs";
 import {
   reject,
@@ -486,7 +486,9 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
       });
       reject(fail, path, line, evidence.message, null, rule);
     };
-    checkSource(path, tokens, language, contract, report);
+    const serde = language === "rs" ? serdeReport(tokens, report) : undefined;
+    checkSource(path, tokens, language, contract, serde?.record ?? report);
+    serde?.flush();
   }
   if (python.failure) {
     const finding = pythonRoleFinding(python.failure);

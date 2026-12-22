@@ -56,3 +56,43 @@ test("only fully traced Python imports collapse into their blocking call sites",
   }
   assert.deepEqual(findings('text = f"{json.dumps(value)}"'), [[1, "unverified-codec-import"]]);
 });
+
+function rustFindings(source) {
+  const files = new Map([["spec.proto", "message Entry {}"], ["src/main.rs", source]]);
+  const collector = createDiagnosticCollector();
+  const errors = [];
+  assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: file => files.get(file),
+    collector, fail: message => errors.push(message) });
+  const findings = collector.all();
+  assert.equal(findings.length, errors.length);
+  assert.ok(findings.every(d => d.severity === "error"));
+  return findings.filter(d => d.rule === "CONTRACT-003");
+}
+
+test("private Serde imports are resolved only by matching, independently blocked derives", () => {
+  const imported = "use serde::{Deserialize, Serialize};\n";
+  const row = "#[derive(Debug, Deserialize, Serialize)] struct Row { text: String }";
+  for (const [text, line] of [[imported + row, 2], [row + "\n" + imported, 1]]) {
+    assert.deepEqual(rustFindings(text).map(d => [d.line, d.rootCause]), [[line, "handwritten-wire-codec"]]);
+  }
+  const output = "fn save() { serde_json::to_vec(&row); }";
+  for (const source of [
+    imported + output, imported + row.replace(", Serialize", ""), imported + row.replace("Deserialize", "serde::Deserialize"),
+    imported + "#[cfg(test)] " + row, imported + "mod nested { " + row + " }",
+    "pub " + imported + row, "#[cfg(unix)] " + imported + row, imported + "fn f() { body.serialize(out); }" + row,
+    imported.replace("Serialize", "Serialize as Write") + row, imported + 'include!("model.rs");',
+    imported + 'const SOURCE: &str = "#[derive(Deserialize, Serialize)]";',
+  ]) assert.ok(rustFindings(source).some(d => d.rootCause === "unverified-codec-import"), source);
+  assert.equal(rustFindings(imported + row + "\n" + output).filter(d => d.rootCause === "handwritten-wire-codec").length, 2);
+});
+
+test("a JSON Value import must serve only fields of the reported models", () => {
+  const imported = "use serde::Deserialize;\nuse serde_json::Value;\n";
+  const row = "#[derive(Deserialize)] struct Row { a: Value, b: Option<Value> }";
+  assert.deepEqual(rustFindings(imported + row).map(d => d.line), [3]);
+  for (const source of [row.replaceAll("Value", "String"), row + " fn get() -> Value { data }",
+    row + " struct Other { v: Value }", row + " fn send() { Value::from(data); }",
+    row.replace("Deserialize", "Debug"), row.replace("a: Value, b: Option<Value>", "a: crate::Value")]) {
+    assert.ok(rustFindings(imported + source).some(d => d.line === 2 && d.rootCause === "unverified-codec-import"), source);
+  }
+});
