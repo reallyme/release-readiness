@@ -17,6 +17,7 @@ export { addSchema, ownershipEvidence, outputEvidence } from "./protobuf-ownersh
 import { nextApplicationFile, nextStaticRoute, nextFrameworkExport } from "./protobuf-framework.mjs";
 import {
   kotlinJoseExceptions,
+  kotlinBase64Calls,
   fuzzJsonUse,
   fixtureJson,
   hasRestrictedRustVisibility,
@@ -142,6 +143,7 @@ function declarationEvidence(source) {
     diagnostics: javascript ? pathDiagnostics(path, tokens) : undefined,
     javascript, nextFile, staticRoute: nextFile && nextStaticRoute(nextFile.file, tokens),
     swift: language === "swift" ? contract.references.swift(tokens) : undefined,
+    base64: language === "kt" ? kotlinBase64Calls(tokens) : undefined,
     kotlin: language === "kt" ? contract.references.kotlin(tokens) : undefined,
     rust: language === "rs" ? rustEvidence(source) : undefined,
     unreboundTomllib: language === "py" && hasUnreboundTomllib(tokens),
@@ -161,7 +163,7 @@ function inspectSerialization({ path, contract, language, tokens, rejectAt }, ev
   const { i, token, value, before, after, authorized } = site;
   const { rust, unreboundTomllib } = evidence;
   if (authorized || rust?.primitives.verified?.has(i) || rust?.fixtures?.has(i)) return;
-  if (rust?.stringData?.has(i)) return;
+  if (rust?.stringData?.has(i) || evidence.base64?.has(i)) return;
   if (evidence.diagnostics?.has(i) || evidence.assertions?.has(i)) return;
   if (language === "py" && token.offset !== undefined && contract.python.get(path)?.quotes.has(token.offset)) return;
   if (value === "serde_json" && rust?.fuzz?.(i)) return;

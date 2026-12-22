@@ -9,6 +9,36 @@ import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
  * @typedef {(index: number, parts: readonly string[]) => boolean} Matches
  */
 
+// Kotlin's serialization API and the JDK byte encoder share a method
+// name. Match the actual encoder chain, never encodeToString in isolation.
+/** @param {Tokens} tokens */
+export function kotlinBase64Calls(tokens) {
+  /** @type {Set<number>} */
+  const sites = new Set();
+  /** @type {Matches} */
+  const matches = (i, parts) => parts.every((part, n) => tokens[i + n]?.value === part);
+  let imported = false;
+  for (const [i, token] of tokens.entries()) {
+    if (token.value === "java" && tokens[i - 1]?.value !== "." &&
+        tokens[i - 1]?.value !== "import" && !matches(i + 1, [".", "util", ".", "Base64"])) return;
+    if (token.value !== "Base64") continue;
+    const qualified = matches(i - 4, ["java", ".", "util", "."]);
+    if (qualified && tokens[i - 5]?.value === "import" && !["as", "."].includes(tokens[i + 1]?.value ?? "")) {
+      if (imported) return;
+      imported = true;
+      continue;
+    }
+    if (qualified ? tokens[i - 5]?.value === "." : !imported || tokens[i - 1]?.value === ".") return;
+    if (tokens[i + 1]?.value !== "." || !matches(i + 3, ["(", ")", "."])) return;
+    const method = tokens[i + 2]?.value ?? "";
+    if (["getDecoder", "getUrlDecoder", "getMimeDecoder"].includes(method)) continue;
+    if (!["getEncoder", "getUrlEncoder", "getMimeEncoder"].includes(method)) return;
+    const next = matches(i + 6, ["withoutPadding", "(", ")", "."]) ? i + 10 : i + 6;
+    if (matches(next, ["encodeToString", "("])) sites.add(next);
+  }
+  return sites;
+}
+
 // Android must instantiate this launcher by its manifest name. Authorize only
 // its exact top-level declaration, leaving every member subject to the scan.
 const smokeRoot = "packages/kotlin-android/consumer-r8-runtime/src/main/";

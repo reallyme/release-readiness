@@ -640,3 +640,18 @@ test("only fixed input slices in exclusively symbolic Rust proofs are fixtures",
   assert.match(scan(proof, "mod witness;"), /handwritten JSON/u);
   assert.match(scan(proof, guard, [["other/src/lib.rs", 'include!("../../src/witness.rs");']]), /handwritten JSON/u);
 });
+
+test("Kotlin byte encoders and Kotlin JSON serializers receive distinct checks", () => {
+  const encode = "Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)";
+  const imported = "import java.util.Base64\n";
+  const scan = body => diagnostics("src/Encoding.kt", body).join();
+  assert.equal(scan(imported + encode), "");
+  assert.equal(scan("java.util." + encode), "");
+  assert.equal(scan(imported + "Base64.getEncoder().encodeToString(bytes)"), "");
+  for (const invalid of [
+    encode, "import protocol.Base64\n" + encode, imported + "val Base64 = codec\n" + encode,
+    "val java = injected\njava.util." + encode, imported + "other." + encode, "other.java.util." + encode,
+    imported + encode.replace("getUrlEncoder", "getJsonEncoder"), imported + encode + "\nJson.encodeToString(data)",
+    imported + encode.replace("bytes", "serializer.encodeToString(data)"),
+  ]) assert.match(scan(invalid), /handwritten JSON/u, invalid);
+});
