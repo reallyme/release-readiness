@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 import { tokenize, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
-import { stagedInputs } from "./rust-fixtures.mjs";
+import { commandOptions, stagedInputs } from "./rust-fixtures.mjs";
 import { metadataDepth, testModuleBody } from "./rust-targets.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
@@ -402,7 +402,7 @@ function locateStaging(unknown, scopes) {
 
 /** @param {Sources} sources @param {ReadonlySet<string>} authored
  * @param {ReturnType<typeof import("./rust-targets.mjs").rustSourceGraph>} graph @param {PythonScopes} scopes
- * @param {ReturnType<typeof import("./rust-build-evidence.mjs").compiledTests>} [builds] */
+ * @param {ReturnType<typeof import("./rust-build-evidence.mjs").compiledRoles>} [builds] */
 export function rustVisibility(sources, authored, graph, scopes, builds = []) {
   const { shared, tests, reachable, unverified } = graph;
   /** @type {Sites} */
@@ -444,7 +444,8 @@ export function rustVisibility(sources, authored, graph, scopes, builds = []) {
     locateStaging(unknown, scopes);
   }
   const staged = stagedInputs(sources, graph, scopes, builds, unknown);
-  return { internal, unknown, roots, staged };
+  const options = commandOptions(graph, builds);
+  return { internal, unknown, roots, staged, options };
 }
 
 /** @param {ReadonlyMap<string, UnknownVisibility>} unknown @param {ReadonlySet<string>} pending */

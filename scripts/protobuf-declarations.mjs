@@ -53,7 +53,7 @@ import { privateCryptoHelperExport } from "./protobuf-typescript.mjs";
  *     assertions: (path: string, tokens: Tokens) => {sites: Indices, uncertain: Indices, assertions?: Indices} | undefined
  *   }>, proofs?: ReadonlySet<string>,
  *   stringData: ReturnType<typeof import("./rust-string-data.mjs").rustStringData>,
- *   visibility: {internal: FileIndices, staged: ReadonlyMap<string, ReadonlySet<string>>,
+ *   visibility: {internal: FileIndices, options: ReadonlyMap<string,string>, staged: ReadonlyMap<string, ReadonlySet<string>>,
  *     unknown: ReadonlyMap<string, import("./rust-visibility.mjs").UnknownVisibility>},
  *   recordUnknownVisibility: (path: string, token: Token) => void,
  *   python: import("./protobuf-package-surface.mjs").PythonAnalysis,
@@ -83,7 +83,7 @@ function contractMatch({ contract, tokens, language, path }, state, i, name) {
   // Schema identity, field shapes and serialization take precedence.
   if (language === "rs" && tokens[i]?.value === "struct") {
     if (state.pending === "privateStruct") {
-      if (name.endsWith("Policy")) return;
+      if (name.endsWith("Policy") || contract.visibility.options.get(path) === name) return;
       if (name.endsWith("Options")) return "options";
     }
     if (name.endsWith("Service")) return "service";

@@ -26,7 +26,7 @@ export { requiresGeneration, generatorPolicy };
 import { coseSdkBindings } from "./protobuf-cose-sdk.mjs";
 import { joseSdkBindings } from "./protobuf-jose-sdk.mjs";
 import {
-  checkedFunctions, compiledTests,
+  checkedFunctions, compiledRoles,
   createUnknownVisibilityTracker,
   indexFunctionChecks,
   indexGeneratedRust,
@@ -366,7 +366,7 @@ export function assertProtobufSources({
   const generated = new Set();
   verifySourceEvidence({ root, trackedFiles, readText, readBytes, contract, generated,
     provenanceEvidence, provenanceManifestPath, architectureContractPath, fail, collector });
-  if (rustBuilds.length && readBytes) contract.tests = compiledTests({ trackedFiles, readBytes }, rustBuilds);
+  if (rustBuilds.length && readBytes) contract.rustRoles = compiledRoles({ trackedFiles, readBytes }, rustBuilds);
   analyzeProtobufBindings({ trackedFiles, readText, readPackageModule, fail, collector },
     generated, contract);
 }
@@ -381,7 +381,7 @@ function validSource(source, rejectAt) {
 // public source gate above always obtains its inventory from a fresh receipt.
 export function analyzeProtobufBindings({ trackedFiles, readText, readPackageModule, fail, collector },
   generated, { verifiedCapabilities = null, mappings, buffaVersion, generatorInputs, pending = new Set(),
-    provenanceManifestPath = "gen/provenance.json", generationFailure, tests = [] } = {}) {
+    provenanceManifestPath = "gen/provenance.json", generationFailure, rustRoles = [] } = {}) {
   const schemas = [...trackedFiles].filter(path => path.endsWith(".proto"));
   const contract = {
     verifiedCapabilities, joseSdkCodes: new Set(), names: new Map(), operations: new Set(),
@@ -450,7 +450,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
   contract.kotlinTests = kotlinTestEvidence(trackedFiles, readText);
   const python = pythonScopes({ trackedFiles, readText }, new Set(contract.shapes.keys()), commands);
   contract.python = python;
-  contract.visibility = rustVisibility({ trackedFiles, readText, cargo }, authored, graph, python.scopes, tests);
+  contract.visibility = rustVisibility({ trackedFiles, readText, cargo }, authored, graph, python.scopes, rustRoles);
   contract.stringData = rustStringData(graph, contract.visibility.roots, readText);
   const visibilityTracker = createUnknownVisibilityTracker(contract.visibility.unknown, pending);
   contract.recordUnknownVisibility = visibilityTracker.record;

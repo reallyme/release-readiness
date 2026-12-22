@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import test from "node:test";
 import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
-import { compileStagedTest } from "../scripts/rust-build-evidence.mjs";
+import { compileCommandLibrary, compileStagedTest } from "../scripts/rust-build-evidence.mjs";
 
 const driver = "probes/build.py";
 const observer = "probes/observer.rs";
@@ -96,4 +96,53 @@ test("independent request, record and wire checks survive a real test build", t 
     .replace("expected > 0", "!expected.id.is_empty()") + "\n#[cfg(test)] fn wire() { serde_json::to_vec(&1); }";
   const { files, spec } = prepare(t, module, integration.replace("data::VALUE", 'stage::observe::Request { id: "x".into() }'));
   assert.deepEqual(scan(files, compileStagedTest(spec)), ["CONTRACT-001", "CONTRACT-001", "CONTRACT-003"]);
+});
+
+const cli = new Map([
+  ["Cargo.toml", '[package]\nname="example"\nversion="0.1.0"\nedition="2024"\n'],
+  ["src/main.rs", "fn main() -> Result<(), example::Failure> { example::run(std::env::args_os().skip(1)) }"],
+  ["src/lib.rs", `mod arguments;
+#[derive(Debug)]
+pub struct Failure;
+fn consume(input: &arguments::Options) -> Result<(), Failure> {
+    if input.out.is_empty() { Err(Failure) } else { Ok(()) }
+}
+pub fn run(args: impl IntoIterator<Item=std::ffi::OsString>) -> Result<(), Failure> {
+    let options = arguments::parse(args)?;
+    consume(&options)
+}`],
+  ["src/arguments.rs", `use std::ffi::{OsString, OsStr};
+use crate::Failure;
+pub(super) struct Options { pub(super) out: OsString }
+pub(super) fn parse(args: impl IntoIterator<Item=OsString>) -> Result<Options, Failure> {
+    let mut iter = args.into_iter();
+    if iter.next().as_deref() != Some(OsStr::new("--output")) { return Err(Failure); }
+    Ok(Options { out: iter.next().ok_or(Failure)? })
+}`],
+  ["contract.proto", "message Label { string text = 1; }"],
+]);
+
+function command(t, ...changes) {
+  const root = mkdtempSync(join(tmpdir(), "command-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const files = new Map([...cli, ...changes]);
+  mkdirSync(join(root, "src"));
+  for (const [path, text] of files) writeFileSync(join(root, path), text);
+  const cargo = execFileSync("which", ["cargo"], { encoding: "utf8" }).trim();
+  execFileSync(cargo, ["generate-lockfile", "--offline"], { cwd: root });
+  const spec = { root, trackedFiles: new Set(files.keys()), cargo, binary: "example", manifest: "Cargo.toml" };
+  const proof = compileCommandLibrary(spec);
+  return scan(files, proof).filter(rule => rule === "CONTRACT-001");
+}
+
+test("a private options record needs an exclusive compiled command pipeline", t => {
+  assert.ok(scan(cli).includes("CONTRACT-001"));
+  assert.deepEqual(command(t), []);
+  for (const change of [
+    ["src/main.rs", "fn main() {}"],
+    ["src/lib.rs", cli.get("src/lib.rs") + "\nfn save(_: &arguments::Options) {}"],
+    ["src/lib.rs", '#[cfg(not(target_arch = "wasm32"))]\n' + cli.get("src/lib.rs")],
+    ["src/arguments.rs", cli.get("src/arguments.rs").replace('"--output"', '"ordinary"')],
+    ["contract.proto", "message Options { string remote = 1; }"],
+  ]) assert.ok(command(t, change).length, change[0]);
 });

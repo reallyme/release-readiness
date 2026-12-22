@@ -221,7 +221,7 @@ export function isolatedRustProbes(files, readText, graph, scopes) {
 
 /** @typedef {Pick<import("./rust-targets.mjs").Sources, "trackedFiles" | "readText">} Inputs
  * @typedef {ReturnType<typeof import("./rust-targets.mjs").rustSourceGraph>} Graph
- * @typedef {ReturnType<typeof import("./rust-build-evidence.mjs").compiledTests>} Tests
+ * @typedef {ReturnType<typeof import("./rust-build-evidence.mjs").compiledRoles>} Tests
  */
 
 /** @param {Inputs} sources @param {Graph} graph @param {string} driver @param {string} path */
@@ -245,7 +245,9 @@ export function stagedInputs(sources, graph, scopes, builds, unknown) {
   /** @type {Map<string, Set<string>>} */
   const result = new Map();
   if (!graph.proofs || graph.unverified) return result;
-  for (const { driver, test, modules, calls } of builds) {
+  for (const build of builds) {
+    if (!build.test) continue;
+    const { driver, test, modules, calls } = build.test;
     const inputs = new Map();
     for (const files of scopes.get(driver)?.copies.values() ?? []) {
       for (const path of files) {
@@ -283,4 +285,19 @@ export function stagedCallback(tokens, fn, calls) {
   const suffix = [":", "impl", "FnOnce", "(", ")", "-", ">", generic, ")", "-", ">", generic, "{"];
   return signature[0] === "<" && signature[2] === ">" && signature[3] === "(" &&
     suffix.every((value, i) => signature.at(i - suffix.length) === value);
+}
+
+/** @param {Graph} graph @param {Tests} builds */
+export function commandOptions(graph, builds) {
+  /** @type {Map<string, string>} */
+  const found = new Map();
+  if (graph.unverified) return found;
+  for (const { command } of builds) {
+    if (!command) continue;
+    const { file, name, owner } = command;
+    const edges = graph.inclusions.get(file);
+    if (edges?.length === 1 && edges[0]?.parent === owner && !graph.shared.has(owner) &&
+        !graph.shared.has(file) && graph.reachable.has(file)) found.set(file, name);
+  }
+  return found;
 }
