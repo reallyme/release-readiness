@@ -157,12 +157,22 @@ def exit_call(guard):
     return None
 
 
-def command_entry(node, roots, tree):
+def status_tail(node):
+    if isinstance(node, ast.Return):
+        return True
+    return (isinstance(node, ast.Try) and node.handlers and not node.orelse and not node.finalbody
+            and isinstance(node.body[-1], ast.Return)
+            and all(isinstance(handler.body[-1], ast.Return) for handler in node.handlers))
+
+
+def command_entry(node, roots, tree, invoked=False):
     # A fixed integer returned solely to the OS is not a data API. Never
     # extend this evidence to other functions, models, or serialization.
-    if node.name != "main" or len(roots) != 1 or not isinstance(node.returns, ast.Name) or node.returns.id != "int":
+    if node.name != "main" or len(roots) != 1:
         return False
-    if list(ast.iter_child_nodes(node.args)) or getattr(node, "type_params", ()) or not isinstance(node.body[-1], ast.Return):
+    if not (invoked and node.returns is None) and not (isinstance(node.returns, ast.Name) and node.returns.id == "int"):
+        return False
+    if list(ast.iter_child_nodes(node.args)) or getattr(node, "type_params", ()) or not status_tail(node.body[-1]):
         return False
     call = exit_call(next(iter(roots)))
     if not call:
@@ -191,3 +201,117 @@ def command_entry(node, roots, tree):
     return (bool(statuses) and all(isinstance(n, ast.Constant) and type(n.value) is int
                                    and 0 <= n.value <= 255 for n in statuses)
             and not any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(node)))
+
+
+def private_helper(tree, node):
+    if isinstance(node, ast.FunctionDef):
+        return not node.decorator_list and not getattr(node, "type_params", ())
+    if not isinstance(node, ast.ClassDef) or node.keywords:
+        return False
+    # Enums, public framework types and arbitrary decorators can define
+    # external interfaces even if their only direct caller is a command.
+    if node.bases and not (len(node.bases) == 1 and isinstance(node.bases[0], ast.Name)
+                           and node.bases[0].id in {"Exception", "RuntimeError", "ValueError"}):
+        return False
+    if node.decorator_list:
+        imports = [item for n in tree.body if isinstance(n, ast.ImportFrom)
+                   and n.module == "dataclasses" and not n.level for item in n.names
+                   if item.name == "dataclass" and not item.asname]
+        if len(node.decorator_list) != 1 or len(imports) != 1 or any(
+                (isinstance(n, ast.alias) and n not in imports and (n.asname or n.name) == "dataclass")
+                or (isinstance(n, ast.Name) and n.id == "dataclass" and isinstance(n.ctx, ast.Store))
+                or (isinstance(n, (*functions, ast.ClassDef)) and n.name == "dataclass") for n in ast.walk(tree)):
+            return False
+        decorator = node.decorator_list[0]
+        if not (isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Name)
+                and decorator.func.id == "dataclass" and not decorator.args
+                and len(decorator.keywords) == 1 and decorator.keywords[0].arg == "frozen"
+                and isinstance(decorator.keywords[0].value, ast.Constant)
+                and decorator.keywords[0].value.value is True):
+            return False
+    return any(isinstance(n, (ast.FunctionDef, ast.AnnAssign)) for n in node.body)
+
+
+def suite_helpers(path, cases, users, defs):
+    """A test imported from another module can expose its dependencies."""
+    if not cases or users[path.stem] - {path}:
+        return False
+    helpers = {n for n in defs.values() if isinstance(n, (ast.ClassDef, *functions))} - cases
+    calls = {n.func.id for case in cases for n in ast.walk(case) if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Name)}
+    return all(isinstance(n, ast.FunctionDef) and not n.decorator_list and n.name in calls for n in helpers)
+
+
+def command_bindings(modules, definitions, exposes):
+    files, bindings = {}, {}
+    for path in modules:
+        files[path.stem] = None if path.stem in files else path
+    for path, tree in modules.items():
+        if (not files[path.stem] or exposes(tree) or any(p / "__init__.py" in modules for p in path.parents)
+                or any(part.lower() in {"adapter", "adapters", "facade", "facades", "wrapper", "wrappers"}
+                       for part in path.parts)):
+            continue
+        # Only unambiguous same-directory imports can confer tool ownership.
+        # Ambiguous, dynamic and package imports still count as consumers.
+        bound = {key: (path, node) for key, node in definitions(tree).items() if node}
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom) or node.level or not node.module:
+                continue
+            target = files.get(node.module)
+            if target is None or target.parent != path.parent:
+                continue
+            for item in node.names:
+                key = item.asname or item.name
+                bound[key] = None if key in bound else (target, item.name)
+        bindings[path] = bound
+    return bindings
+
+
+def tool_references(bindings, seeds):
+    reached, seen = {}, set()
+    pending = list(seeds)
+    while pending:
+        path, node = pending.pop()
+        if path not in bindings or (path, node) in seen:
+            continue
+        seen.add((path, node))
+        if isinstance(node, str):
+            edge = bindings[path].get(node)
+            if edge:
+                pending.append(edge)
+            continue
+        reached.setdefault(path, set()).add(node)
+        for use in ast.walk(node):
+            if isinstance(use, ast.Name) and isinstance(use.ctx, ast.Load):
+                edge = bindings[path].get(use.id)
+                if edge:
+                    pending.append(edge)
+    return reached
+
+
+def command_scope(modules, roots, users, tests, definitions, exposes):
+    if not roots or users["*"]:
+        return {}
+    bindings = command_bindings(modules, definitions, exposes)
+    reached = tool_references(bindings, ((path, n) for path in roots for n in roots[path]))
+    isolated = {p for p in bindings if suite_helpers(p, tests[p], users, definitions(modules[p]))}
+    # Start with every consumer outside the proven invocation graph and
+    # propagate the veto through imports, including cycles and re-exports.
+    external = set(modules) - set(reached) - isolated
+    imports = {}
+    for path in reached:
+        for parent in users[path.stem]:
+            imports.setdefault(parent, set()).add(path)
+    pending = list(external)
+    while pending:
+        parent = pending.pop()
+        for child in imports.get(parent, ()):
+            if child not in external:
+                external.add(child)
+                pending.append(child)
+    # A callback or alias outside the command can expose individual bindings.
+    # Only veto what escapes, keeping unrelated implementation helpers private.
+    unrelated = ((p, n) for p in reached for n in modules[p].body if n not in reached[p])
+    exposed = tool_references(bindings, unrelated)
+    return {path: [n.lineno for n in nodes - exposed.get(path, set()) if private_helper(modules[path], n)]
+            for path, nodes in reached.items() if path not in external}

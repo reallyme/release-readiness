@@ -14,7 +14,7 @@ import sys
 # Isolated mode excludes the checked project from the module search path.
 # Only the installed policy package supplies the role classifier.
 sys.path.append(str(Path(__file__).resolve().parent))
-from protobuf_python_roles import command_entry, functions, test_cases
+from protobuf_python_roles import command_entry, command_scope, functions, test_cases
 
 
 def names(node):
@@ -328,10 +328,11 @@ def regex_positions(tree):
     if not (unshadowed(tree, {"re"}) and any(isinstance(n, ast.Import) and any(
             a.name == "re" and not a.asname for a in n.names) for n in tree.body)):
         return []
+    ranges = r"\[0-9[A-Za-z0-9-]*\](?:\{\d+\}|\+)"
+    pattern = re.compile(ranges + r"(?:\\\." + ranges + r")*(?:\(\?:" + ranges + r"\)\?)?(?:\\Z)?")
     return [(arg.lineno, arg.col_offset + 1) for call in calls([tree])
-            if dotted(call.func) == "re.compile" for arg in call.args[:1]
-            if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
-            and re.fullmatch(r"\[0-9[A-Za-z0-9-]*\]\{\d+\}(?:\\Z)?", arg.value)]
+            if dotted(call.func) in ("re.compile", "re.fullmatch") for arg in call.args[:1]
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and pattern.fullmatch(arg.value)]
 
 
 def local_calls_only(owner, function):
@@ -348,7 +349,7 @@ def command_helpers(tree, roots, program, defs):
         return set()
     main = defs.get("main")
     if main is not None:
-        if not (isinstance(main, ast.FunctionDef) and not main.decorator_list and command_entry(main, roots, tree)):
+        if not (isinstance(main, ast.FunctionDef) and not main.decorator_list and command_entry(main, roots, tree, invoked=True)):
             return set()
     elif not any(isinstance(n, ast.Raise) and isinstance(n.exc, ast.Call)
                  and dotted(n.exc.func) == "SystemExit" and len(n.exc.args) == 1
@@ -358,7 +359,7 @@ def command_helpers(tree, roots, program, defs):
     return program
 
 
-def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes, closed, commands):
+def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes, closed, internal):
     tree = modules[path]
     cases = tests[path]
     ignored = set()
@@ -385,9 +386,7 @@ def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes,
     isolated = not dependents_by_name["*"] and all(
         tests[user] and not (dependents_by_name[user.stem] - {user}) for user in users)
     standalone = isolated and not any(parent / "__init__.py" in modules for parent in path.parents)
-    command = (command_helpers(tree, roots, program, defs)
-               if standalone and str(path) in commands and not external else set())
-    private = []
+    private = list(internal.get(path, ()))
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and private_record(node, path, modules, users, shapes):
             private.append(node.lineno)
@@ -397,18 +396,16 @@ def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes,
             private.append(node.lineno)
         if not isinstance(node, ast.FunctionDef) or defs.get(node.name) != node:
             continue
+        if node.lineno in private or (standalone and node in suite):
+            private.extend(n.lineno for n in node.body if isinstance(n, ast.FunctionDef)
+                           and not n.decorator_list and local_calls_only(node, n))
         if standalone and node in program and command_entry(node, roots, tree):
             private.append(node.lineno)
             continue
-        scope = program if plugin_role or path in drivers else command or suite
+        scope = program if plugin_role or path in drivers else suite
         if node in scope and not any(node.name in names(other) for other in tree.body if other not in scope):
             private.append(node.lineno)
-            # A local definition cannot be imported from the module. An
-            # escaping callback or a decorated binding still needs evidence.
-            if command:
-                private.extend(n.lineno for n in node.body if isinstance(n, ast.FunctionDef)
-                               and not n.decorator_list and local_calls_only(node, n))
-    quotes = regex_positions(tree)
+    quotes = regex_positions(tree) if not any(p.name == "re.py" for p in modules) else []
     if plugin_role and not external:
         validators = string_validators(tree)
         for source in plugins - {path}:
@@ -441,13 +438,23 @@ def main():
             plugins.add(path)
         elif buf_driver(tree, program):
             drivers.add(path)
+    eligible = {}
+    for path, tree in modules.items():
+        if not closed or str(path) not in commands or exposes_names(tree):
+            continue
+        roots = {n for n in tree.body if entry(n)}
+        defs = references(tree)
+        program = command_helpers(tree, roots, reachable(roots, defs), defs)
+        if program:
+            eligible[path] = program
+    internal = command_scope(modules, eligible, users, tests, references, exposes_names)
     evidence = []
     for filename, source in sources:
         path = PurePosixPath(filename)
         if path not in modules or any(re.fullmatch("adapters?|wrappers?|facades?", p, re.I) for p in path.parts):
             evidence.append([[], [], [], []])
             continue
-        ignored, private, quotes = classify(path, modules, tests, plugins, drivers, users, shapes, closed, commands)
+        ignored, private, quotes = classify(path, modules, tests, plugins, drivers, users, shapes, closed, internal)
         lines = source.split("\n")
         ignored = [i for i in ignored if lines[i - 1].strip() == "import json" or
                    any(n.lineno <= i <= n.end_lineno for n in tests[path])]

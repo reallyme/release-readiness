@@ -478,3 +478,45 @@ class ProbeTests(unittest.TestCase):
   ]) assert.ok(inspect(path, invalid).length, invalid);
   assert.ok(inspect(path, source, [["api.py", "from test_probe import ProbeTests"]]).length);
 });
+
+test("command imports require a closed consumer graph and leave independent contracts governed", () => {
+  const workflow = commandWorkflow("python3 -B verify.py --profile '${{ matrix.profile }}'");
+  const source = `from helper import inspect as check
+def main() -> int:
+    try:
+        check()
+        return 0
+    except ValueError:
+        return 1
+if __name__ == "__main__":
+    raise SystemExit(main())
+`;
+  const helper = "from tools import read\ndef inspect(): return read()\n";
+  const tools = "def read(): return 42\n";
+  const scan = (text, extra = [], entry = source, via = helper) =>
+    inspect("tools.py", text, [["helper.py", via], ["verify.py", entry], workflow, ...extra]);
+  assert.deepEqual(scan(tools), []);
+  assert.deepEqual(scan(tools, [["test_local.py", "from tools import read\ndef test_ok(): assert read()"]]), []);
+  for (const consumer of [
+    ["api.py", "import helper"], ["api.py", "from tools import read as exported"],
+    ["api.py", "from verify import main"], ["api.py", "import importlib; importlib.import_module(variable)"],
+    ["test_export.py", "from tools import read\ndef test_ok(): assert read()\ndef expose(): return read"],
+    ["setup.cfg", "[metadata]"], ["other/tools.py", "def read(): return 0"],
+  ]) assert.match(scan(tools, [consumer]).join(), /public API/u);
+  for (const invalid of [tools + "__all__ = ['read']", tools + "exposed = read", "@endpoint\n" + tools,
+    tools + "def unused(): pass", tools + "class Transfer: pass", tools.replace("42", "json.loads(data)")]) {
+    assert.ok(scan(invalid).length, invalid);
+  }
+  assert.ok(scan(tools, [], source.replace("return 1", "return data")).length);
+  assert.ok(scan(tools, [], source, helper + "publish = read").length);
+});
+
+test("counted regex comparisons are confined to an unshadowed pattern argument", () => {
+  const source = 'import re\nre.fullmatch(r"[0-9a-f]{64}", value)\n';
+  assert.deepEqual(inspect("check.py", source), []);
+  assert.deepEqual(inspect("check.py", source.replace("[0-9a-f]{64}", "[0-9]+\\.[0-9]+")), []);
+  for (const bad of [source + "value = json.loads(data)", source.replace("re.fullmatch", "report"),
+    source.replace("re.fullmatch", "re = remote\nre.fullmatch"), source.replace("[0-9a-f]{64}", "[0,1]")]) {
+    assert.match(inspect("check.py", bad).join(), /handwritten JSON/u);
+  }
+});

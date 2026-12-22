@@ -54,7 +54,7 @@ export function workflowCommands(trackedFiles, readText) {
     if (/^\s*["']?defaults["']?\s*:/mu.test(source)) continue;
     for (const { run, directory } of requiredSteps(path, source)) {
       if (directory !== null) continue;
-      const match = /^(?:node +(?:\.\/)?([\w./-]+\.mjs)|python3 +(?:\.\/)?([\w./-]+\.py))(?: +(?:[\w=./-]+|"\$\{?\w+\}?"))*$/u.exec(run);
+      const match = /^(?:node +(?:\.\/)?([\w./-]+\.mjs)|python3 +(?:-B +)?(?:\.\/)?([\w./-]+\.py))(?: +(?:[\w=./-]+|"\$\{?\w+\}?"|'\$\{\{ +matrix\.[\w-]+ +\}\}'))*$/u.exec(run);
       if (match) commands.add(match[1] ?? match[2]);
     }
   }
