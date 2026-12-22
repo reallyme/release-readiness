@@ -2,6 +2,10 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import {
+  addition, constant, joined, literalSlot, methodCall, projection, sameBinding, sourceLine, tableLabel, typeSlot,
+} from "./javascript-source-slots.mjs";
+
 /** @typedef {import("typescript").Node} Node
  * @typedef {import("typescript").Identifier} Identifier
  * @typedef {import("typescript").CallExpression} Call
@@ -9,49 +13,11 @@
  * @typedef {NonNullable<ReturnType<typeof import("./typescript-compiler.mjs").parseTool>>} Tool
  */
 
-/** @param {TS} ts @param {Node} node */
-export function constant(ts, node) {
-  return ts.isVariableDeclaration(node) && ts.isVariableDeclarationList(node.parent) &&
-    !!(node.parent.flags & ts.NodeFlags.Const) && ts.isIdentifier(node.name) ? node : undefined;
-}
-
-// A successful rebuild pins the program, not the purpose of every JSON
-// operation in it. Only grant quoting at the exact source expression. Never
-// skip a second use, a returned codec, or a whole generator module.
-/** @param {TS} ts @param {Node} expression @param {string} method */
-function methodCall(ts, expression, method) {
-  if (!ts.isPropertyAccessExpression(expression) || expression.name.text !== method) return;
-  const call = expression.parent;
-  if (ts.isCallExpression(call) && call.expression === expression && !call.questionDotToken) return call;
-}
-
-/** @param {TS} ts @param {Node} body */
-function projection(ts, body) {
-  const arrow = body.parent;
-  if (!ts.isArrowFunction(arrow) || arrow.body !== body || arrow.parameters.length !== 1) return;
-  const map = arrow.parent;
-  if (!ts.isCallExpression(map) || map.arguments.length !== 1 || map.arguments[0] !== arrow ||
-      methodCall(ts, map.expression, "map") !== map) return;
-  return { parameter: arrow.parameters[0]?.name, map };
-}
-
-/** @param {TS} ts @param {Node} expression @param {string} separator */
-function joined(ts, expression, separator) {
-  const join = methodCall(ts, expression.parent, "join");
-  if (join?.arguments.length === 1 && join.arguments[0] && ts.isStringLiteral(join.arguments[0]) &&
-      join.arguments[0].text === separator) return join;
-}
-
 /** @param {Tool} tool @param {Node | undefined} parameter @param {Node | undefined} value */
 function projectedField({ ts, references }, parameter, value) {
   if (!parameter || !ts.isObjectBindingPattern(parameter) || !value || !ts.isIdentifier(value)) return false;
   return parameter.elements.some(item => !item.dotDotDotToken && !item.initializer &&
     ts.isIdentifier(item.name) && references(item.name)?.includes(value));
-}
-
-/** @param {TS} ts @param {Node} node @returns {node is import("typescript").BinaryExpression} */
-function addition(ts, node) {
-  return ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken;
 }
 
 /** @param {TS} ts @param {Call} list */
@@ -252,22 +218,6 @@ function labelSyntax(ts, prefix, suffix, refs) {
     ["Self::@ => @,", "case @:", "case @.@: return @;"].includes((prefix.text + syntax).trim());
 }
 
-/** @param {TS} ts @param {Node} value */
-function sourceLine(ts, value) {
-  const parent = value.parent;
-  if (ts.isArrayLiteralExpression(parent)) return true;
-  return ts.isCallExpression(parent) && methodCall(ts, parent.expression, "push") === parent;
-}
-
-/** @param {TS} ts @param {Node} value */
-function literalSlot(ts, value) {
-  const start = value.parent;
-  if (!addition(ts, start) || start.right !== value || !ts.isStringLiteral(start.left)) return;
-  const line = start.parent;
-  if (!addition(ts, line) || line.left !== start || !ts.isStringLiteral(line.right) || !sourceLine(ts, line)) return;
-  return start.left.text.trimStart() + "@" + line.right.text.trimEnd();
-}
-
 // A generated Rust size constant consumes only a numeric measurement.
 // The serialized bytes must not be assigned, returned, or passed elsewhere.
 /** @param {Tool} tool @param {Call} call */
@@ -276,11 +226,6 @@ function byteCount({ ts }, call) {
   if (!ts.isCallExpression(count) || count.arguments.length !== 1 || count.arguments[0] !== call ||
       count.expression.getText() !== "Buffer.byteLength" || count.questionDotToken) return false;
   return /^const [A-Za-z_]\w*: usize = @;$/u.test(literalSlot(ts, count) ?? "");
-}
-
-/** @param {Tool} tool @param {Node} name @param {Node} value */
-function sameBinding({ ts, references }, name, value) {
-  return ts.isIdentifier(name) && ts.isIdentifier(value) && !!references(name)?.includes(value);
 }
 
 /** @param {Tool} tool @param {Node | undefined} parameter @param {Node | undefined} value */
@@ -302,21 +247,6 @@ function singleUse({ ts, references }, node) {
   if (!ts.isVariableStatement(statement) || statement.modifiers) return;
   const uses = references(declaration.name)?.filter(id => id !== declaration.name);
   if (uses?.length === 1) return uses[0];
-}
-
-/** @param {Tool} tool @param {Node} node */
-function typeSlot({ ts }, node) {
-  const syntax = literalSlot(ts, node);
-  if (syntax) return /^(?:export )?type [A-Za-z_]\w* = (?:@|Pick<[A-Za-z_]\w*, @>);$/u.test(syntax);
-  const start = node.parent;
-  if (!addition(ts, start) || start.right !== node || !ts.isStringLiteral(start.left) || start.left.text.trim()) return false;
-  const emit = start.parent;
-  if (!ts.isCallExpression(emit) || methodCall(ts, emit.expression, "push") !== emit) return false;
-  const index = emit.arguments.findIndex(arg => arg === start);
-  const [prefix, key, end] = [emit.arguments[index - 2], emit.arguments[index - 1], emit.arguments[index + 1]];
-  return !!prefix && addition(ts, prefix) && ts.isStringLiteral(prefix.right) && prefix.right.text.endsWith(" = Extract<") &&
-    !!key && ts.isStringLiteral(key) && /^\s*[A-Za-z_]\w*,$/u.test(key.text) &&
-    !!end && ts.isStringLiteral(end) && end.text === ">;";
 }
 
 /** @param {Tool} tool @param {Call} list */
@@ -443,6 +373,8 @@ function comparison(ts, node) {
     stringify(ts, node.left) && stringify(ts, node.right);
 }
 
+// A verified generator can still implement a wire codec. Grant quoting
+// only at the exact source expression so a second use remains visible.
 /** @param {Tool} tool @param {Set<number>} sites @param {boolean} generator @param {boolean} buffer */
 export function sourceQuotes(tool, sites, generator, buffer) {
   const { ts } = tool;
@@ -456,7 +388,7 @@ export function sourceQuotes(tool, sites, generator, buffer) {
     if (comparison(ts, call.parent)) sites.add(id.getStart());
     if (!generator || !stringify(ts, call)) continue;
     if (fieldNames(tool, call) || caseLabel(tool, call) || buffer && byteCount(tool, call)) sites.add(id.getStart());
-    if (mappedLine(tool, call) || generatedBinding(tool, call)) sites.add(id.getStart());
+    if (mappedLine(tool, call) || generatedBinding(tool, call) || tableLabel(tool, call)) sites.add(id.getStart());
     const position = matchArm(tool, call) ?? sourceProjection(tool, call);
     if (position !== undefined) sites.add(position);
   }

@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { posix } from "node:path";
-import { constant, sourceQuotes } from "./javascript-projections.mjs";
+import { constant } from "./javascript-source-slots.mjs";
+import { sourceQuotes } from "./javascript-projections.mjs";
 import { parseTool } from "./typescript-compiler.mjs";
 import { MAX_DEPTH } from "./protobuf-lex.mjs";
 

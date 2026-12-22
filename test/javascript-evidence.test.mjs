@@ -377,3 +377,27 @@ const {assertContains} = createReleaseReadinessContext({scriptUrl: import.meta.u
     assert.match(scan("other").join(), codec);
   }
 });
+
+test("a shared enum label stays inside type and switch projections", () => {
+  const table = [
+    'const rows = [...keys].map(k => ({text: JSON.stringify(k.toLowerCase().replaceAll("_", "-")), value: "State." + k}));',
+    'if (!rows.length) throw new TypeError("empty");',
+    'const lines = ["export type State = " + rows.map(r => r.text).join(" | ") + ";",',
+    '  ...rows.map(({text, value}) => "  case " + text + ": return " + value + ";"),',
+    '  ...rows.map(({text, value}) => "  case " + value + ": return " + text + ";")];',
+  ].join("\n");
+  const scan = (body, verified = true) => inspect(new Map([schema, [script, main + body]]), undefined, verified);
+  assert.deepEqual(scan(table), []);
+  assert.match(scan(table, false).join(), codec);
+  for (const invalid of [
+    table.replace("k.toLowerCase", "body.toLowerCase"), table.replace("k.toLowerCase()", "encode(k)"),
+    table.replace("map(k =>", "map(async k =>"), table.replace("map(k =>", "map((k = body) =>"),
+    table.replace('value: "State."', 'text: "State."'), table.replace('value: "State."', '__proto__: "State."'),
+    table.replace("rows.map", "rows?.map"), table.replace("r.text", "r.value"),
+    table.replace("case ", "body "), table.replace(" + text + ", " + payload + "),
+    table.replace("const rows", "export const rows"), table.replace("const rows", "let rows"),
+    table.replace("[...keys]", "transport"),
+    table + "\nsend(rows);", table + "\nsend({rows});", table + "\nexport {rows as payload};",
+    table + "\nrows[0].text = body;", table + "\nrows.length = 0;", table + "\nJSON.stringify(body);",
+  ]) assert.match(scan(invalid).join(), codec, invalid);
+});
