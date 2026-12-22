@@ -239,7 +239,7 @@ function trackedAssertion(tool, sources, call, sites) {
   const { ts } = tool;
   const [file, pattern] = call.arguments;
   if (call.arguments.length !== 2 || !file || !pattern || !ts.isStringLiteral(file) ||
-      !sources.trackedFiles.has(file.text) || !file.text.endsWith(".json")) return;
+      !sources.trackedFiles.has(file.text)) return;
   let text;
   if (ts.isStringLiteralLike(pattern)) text = pattern.text;
   if (ts.isTemplateExpression(pattern) && pattern.templateSpans.length === 1) {
@@ -247,8 +247,8 @@ function trackedAssertion(tool, sources, call, sites) {
     const value = span && scalarText(tool, span.expression);
     if (span && value !== undefined) text = pattern.head.text + value + span.literal.text;
   }
-  if (text && /^"[^"\\\r\n]{1,256}"\s*:\s*(?:true|false|null|-?\d+|"[^"\\\r\n]*")$/u.test(text) &&
-      sources.readText(file.text).includes(text)) sites.add(pattern.getStart());
+  if (text && (/^"[^"\\\r\n]{1,256}"\s*:\s*(?:true|false|null|-?\d+|"[^"\\\r\n]*")$/u.test(text) ||
+      ts.isStringLiteralLike(pattern) && /^\s*(?:"|\[")/u.test(text)) && sources.readText(file.text).includes(text)) sites.add(pattern.getStart());
 }
 
 /** @param {Tool} tool */
@@ -438,7 +438,7 @@ function rustArrays({ ts, strings }, sites) {
 function jsonSites(tool, sites, role, generator, path, tokens) {
   if (!builtIn(tool, "JSON")) return;
   if (role === "test") testFixtures(tool, sites, path, tokens);
-  if (role === "tool" || generator) sourceQuotes(tool, sites, generator);
+  if (role === "tool" || generator) sourceQuotes(tool, sites, generator, builtIn(tool, "Buffer"));
 }
 
 /** @param {Sources} sources @param {ReadonlyMap<string,string>} roles

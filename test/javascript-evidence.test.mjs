@@ -322,3 +322,58 @@ test("private module markers require a fresh temporary package and bound Node bu
     source.replace('"type"', '"value":1,"type"'), source + '\nsend(\'{"private":true,"type":"module"}\');',
   ]) assert.match(scan(invalid).join(), codec, invalid);
 });
+
+test("generator measurements, type projections and Rust patterns retain their exact sinks", () => {
+  const scan = (body, proof = true) => inspect(new Map([schema, [script, main + body]]), undefined, proof);
+  const length = 'lines.push("const SIZE: usize = " + Buffer.byteLength(JSON.stringify(skeleton)) + ";");';
+  const union = 'lines.push("export type Key = " + values.map(v => JSON.stringify(v.name)).join(" | ") + ";");';
+  const pick = 'const tags = rows.map(([key]) => JSON.stringify(key)).join(" | "); const code = ["type Data = Pick<All, " + tags + ">;"];';
+  const arms = 'function emit() { function keys() { return values.map(v => JSON.stringify(v.key)).join(" | "); } return `matches!(key, ${keys("keys")})`; }';
+  const names = 'const src = `pub const KEYS: &[&str] = &[${values.map(v => JSON.stringify(v.key)).join(", ")}];`;';
+  const label = 'for (const {text} of rows) cases.push(" case " + JSON.stringify(text) + ":");';
+  for (const body of [length, union, pick, arms, names, label]) {
+    assert.deepEqual(scan(body), [], body);
+    assert.match(scan(body, false).join(), codec, body);
+    assert.match(scan(body + " send(JSON.stringify(payload));").join(), codec, body);
+  }
+  for (const invalid of [
+    length.replace("byteLength", "from"), length.replace("skeleton", "skeleton, replacer"),
+    "const Buffer = transport; " + length, length.replace("lines.push", "send"),
+    union.replace("v.name", "request.name"), union.replace("export type", "record"),
+    union.replace(" | ", ","), pick + " send(tags);", pick.replace("const tags", "export const tags"),
+    arms.replace("matches!", "publish"), arms.replace("return `", "send(keys); return `"),
+    names.replace("v.key", "body"), names.replace("];", "]; ${JSON.stringify(payload)}"),
+    label.replace("const {text}", "const text"), label.replace("const", "let"),
+  ]) assert.match(scan(invalid).join(), codec, invalid);
+});
+
+test("only matching labels and binding arguments in generated source receive evidence", () => {
+  const scan = (body, proof = true) => inspect(new Map([schema, [script, main + body]]), undefined, proof);
+  const binding = 'render(document, name => { lines.push("  const " + name + " = resolve(" + JSON.stringify(name) + ");"); });';
+  const named = 'const item = label(key) + "Open"; const lines = ["export const sample = " + JSON.stringify(item) + ";"];';
+  const branch = 'const lines = [...rows.map(({key}) => " case " + JSON.stringify(key) + ":")];';
+  const union = 'const lines = [...rows.map(({key}, i) => " | " + JSON.stringify(key) + (i === rows.length - 1 ? ";" : ""))];';
+  const result = 'const lines = [...rows.flatMap(({key}) => [" return " + JSON.stringify(key) + ";"])];';
+  for (const body of [binding, named, branch, union, result]) {
+    assert.deepEqual(scan(body), [], body);
+    assert.match(scan(body, false).join(), codec);
+    assert.match(scan(body + " JSON.stringify(payload);").join(), codec);
+  }
+  for (const bad of [
+    binding.replace(' + name + ', ' + other + '), binding.replace("lines.push", "send"),
+    named.replace('label(key) + "Open"', "payload"), branch.replace("stringify(key)", "stringify(payload)"),
+    branch.replace("...rows.map", "...rows.forEach"), union.replace('";" : ""', '";" : value'),
+    result.replace("return ", "payload "), result.replace("...rows.flatMap", "rows.flatMap"),
+  ]) assert.match(scan(bad).join(), codec, bad);
+});
+
+test("tracked source assertions also accept exact command lists and header literals", () => {
+  const direct = main + `const {createReleaseReadinessContext} = await import(process.env.RELEASE_READINESS_CORE_URL);
+const {assertContains} = createReleaseReadinessContext({scriptUrl: import.meta.url, requireTrackedFiles: true});`;
+  for (const text of ['["verify", "--strict"]', '"If-None-Match": "*"']) {
+    const source = direct + "\nassertContains('other.mjs', '" + text + "');";
+    const scan = body => inspect(new Map([schema, [runner, source], ["other.mjs", "// " + body]]));
+    assert.deepEqual(scan(text), []);
+    assert.match(scan("other").join(), codec);
+  }
+});

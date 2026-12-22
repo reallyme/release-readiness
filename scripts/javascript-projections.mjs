@@ -198,10 +198,23 @@ function loopValue(tool, value) {
 /** @param {Tool} tool @param {Identifier} name */
 function boundLoopName({ ts, checker }, name) {
   const declaration = checker.getSymbolAtLocation(name)?.valueDeclaration;
-  const variable = declaration && constant(ts, declaration);
-  if (!variable || !ts.isVariableDeclarationList(variable.parent)) return;
+  if (!declaration) return;
+  const variable = ts.isBindingElement(declaration) && !declaration.dotDotDotToken && !declaration.initializer ?
+    declaration.parent.parent : declaration;
+  if (!ts.isVariableDeclaration(variable) || !ts.isVariableDeclarationList(variable.parent) ||
+      !(variable.parent.flags & ts.NodeFlags.Const)) return;
   const loop = variable.parent.parent;
   if (ts.isForOfStatement(loop) && loop.initializer === variable.parent) return loop;
+}
+
+/** @param {Tool} tool @param {Node} arg */
+function caseValue({ ts, checker }, arg) {
+  if (ts.isIdentifier(arg)) {
+    const field = checker.getSymbolAtLocation(arg)?.valueDeclaration;
+    return field && ts.isBindingElement(field) ? arg : undefined;
+  }
+  if (ts.isPropertyAccessExpression(arg)) return arg.expression;
+  if (ts.isCallExpression(arg) && ts.isIdentifier(arg.expression) && arg.arguments.length === 1) return arg.arguments[0];
 }
 
 // Recognize the syntactic slot in a generated match arm or case label.
@@ -211,8 +224,7 @@ function caseLabel(tool, call) {
   const { ts } = tool;
   const arg = call.arguments[0];
   if (!arg) return false;
-  const value = ts.isPropertyAccessExpression(arg) ? arg.expression :
-    ts.isCallExpression(arg) && ts.isIdentifier(arg.expression) && arg.arguments.length === 1 ? arg.arguments[0] : undefined;
+  const value = caseValue(tool, arg);
   if (!value || !ts.isIdentifier(value) || !loopValue(tool, value)) return false;
   const refs = tool.references(value);
   const inside = call.parent;
@@ -240,6 +252,177 @@ function labelSyntax(ts, prefix, suffix, refs) {
     ["Self::@ => @,", "case @:", "case @.@: return @;"].includes((prefix.text + syntax).trim());
 }
 
+/** @param {TS} ts @param {Node} value */
+function sourceLine(ts, value) {
+  const parent = value.parent;
+  if (ts.isArrayLiteralExpression(parent)) return true;
+  return ts.isCallExpression(parent) && methodCall(ts, parent.expression, "push") === parent;
+}
+
+/** @param {TS} ts @param {Node} value */
+function literalSlot(ts, value) {
+  const start = value.parent;
+  if (!addition(ts, start) || start.right !== value || !ts.isStringLiteral(start.left)) return;
+  const line = start.parent;
+  if (!addition(ts, line) || line.left !== start || !ts.isStringLiteral(line.right) || !sourceLine(ts, line)) return;
+  return start.left.text.trimStart() + "@" + line.right.text.trimEnd();
+}
+
+// A generated Rust size constant consumes only a numeric measurement.
+// The serialized bytes must not be assigned, returned, or passed elsewhere.
+/** @param {Tool} tool @param {Call} call */
+function byteCount({ ts }, call) {
+  const count = call.parent;
+  if (!ts.isCallExpression(count) || count.arguments.length !== 1 || count.arguments[0] !== call ||
+      count.expression.getText() !== "Buffer.byteLength" || count.questionDotToken) return false;
+  return /^const [A-Za-z_]\w*: usize = @;$/u.test(literalSlot(ts, count) ?? "");
+}
+
+/** @param {Tool} tool @param {Node} name @param {Node} value */
+function sameBinding({ ts, references }, name, value) {
+  return ts.isIdentifier(name) && ts.isIdentifier(value) && !!references(name)?.includes(value);
+}
+
+/** @param {Tool} tool @param {Node | undefined} parameter @param {Node | undefined} value */
+function projectedLabel(tool, parameter, value) {
+  const { ts } = tool;
+  if (!parameter || !value) return false;
+  if (ts.isPropertyAccessExpression(value) && !value.questionDotToken) value = value.expression;
+  if (ts.isIdentifier(parameter)) return sameBinding(tool, parameter, value);
+  if (!ts.isObjectBindingPattern(parameter) && !ts.isArrayBindingPattern(parameter)) return false;
+  return parameter.elements.some(item => ts.isBindingElement(item) && !item.dotDotDotToken &&
+    !item.initializer && sameBinding(tool, item.name, value));
+}
+
+/** @param {Tool} tool @param {Node} node */
+function singleUse({ ts, references }, node) {
+  const declaration = constant(ts, node.parent);
+  if (!declaration || declaration.initializer !== node || !ts.isIdentifier(declaration.name)) return;
+  const statement = declaration.parent.parent;
+  if (!ts.isVariableStatement(statement) || statement.modifiers) return;
+  const uses = references(declaration.name)?.filter(id => id !== declaration.name);
+  if (uses?.length === 1) return uses[0];
+}
+
+/** @param {Tool} tool @param {Node} node */
+function typeSlot({ ts }, node) {
+  const syntax = literalSlot(ts, node);
+  if (syntax) return /^(?:export )?type [A-Za-z_]\w* = (?:@|Pick<[A-Za-z_]\w*, @>);$/u.test(syntax);
+  const start = node.parent;
+  if (!addition(ts, start) || start.right !== node || !ts.isStringLiteral(start.left) || start.left.text.trim()) return false;
+  const emit = start.parent;
+  if (!ts.isCallExpression(emit) || methodCall(ts, emit.expression, "push") !== emit) return false;
+  const index = emit.arguments.findIndex(arg => arg === start);
+  const [prefix, key, end] = [emit.arguments[index - 2], emit.arguments[index - 1], emit.arguments[index + 1]];
+  return !!prefix && addition(ts, prefix) && ts.isStringLiteral(prefix.right) && prefix.right.text.endsWith(" = Extract<") &&
+    !!key && ts.isStringLiteral(key) && /^\s*[A-Za-z_]\w*,$/u.test(key.text) &&
+    !!end && ts.isStringLiteral(end) && end.text === ">;";
+}
+
+/** @param {Tool} tool @param {Call} list */
+function rustPatterns(tool, list) {
+  const { ts } = tool;
+  if (!ts.isReturnStatement(list.parent) || !ts.isBlock(list.parent.parent)) return false;
+  const fn = list.parent.parent.parent;
+  if (!ts.isFunctionDeclaration(fn) || !fn.name || fn.modifiers || !ts.isBlock(fn.parent)) return false;
+  const uses = tool.references(fn.name)?.filter(id => id !== fn.name);
+  return !!uses?.length && uses.every(id => {
+    const call = id.parent;
+    if (!ts.isCallExpression(call) || call.expression !== id || call.arguments.length !== 1) return false;
+    const span = call.parent;
+    if (!ts.isTemplateSpan(span) || !ts.isTemplateExpression(span.parent)) return false;
+    const spans = span.parent.templateSpans;
+    const previous = spans[spans.indexOf(span) - 1]?.literal.text ?? span.parent.head.text;
+    return (/matches!\(\w+, $/u.test(previous) && span.literal.text.startsWith(")")) ||
+      (/^\s*=> \{/u.test(span.literal.text) && !previous.trim());
+  });
+}
+
+/** @param {Tool} tool @param {Call} call */
+function sourceProjection(tool, call) {
+  const { ts } = tool;
+  const item = projection(ts, call);
+  if (!item || !projectedLabel(tool, item.parameter, call.arguments[0])) return;
+  const union = joined(ts, item.map, " | ");
+  if (union && (typeSlot(tool, singleUse(tool, union) ?? union) || rustPatterns(tool, union))) return call.getStart();
+  const list = joined(ts, item.map, ", ");
+  if (!list || !ts.isTemplateSpan(list.parent) || !ts.isTemplateExpression(list.parent.parent)) return;
+  const template = list.parent.parent;
+  const spans = template.templateSpans;
+  const before = spans[spans.indexOf(list.parent) - 1]?.literal.text ?? template.head.text;
+  if (/const \w+: &\[&str\] = &\[$/u.test(before) && list.parent.literal.text.startsWith("];") &&
+      (template.getText().match(/\bJSON\b/gu) ?? []).length === 1) return template.getStart();
+}
+
+// Projections assembled as source lines must stay inside the generated
+// array. A callback returned to a caller or used as a codec is not a label.
+/** @param {Tool} tool @param {Call} call */
+function mappedLine(tool, call) {
+  const { ts } = tool;
+  const prefix = call.parent;
+  if (!addition(ts, prefix) || !ts.isStringLiteral(prefix.left) || prefix.right !== call) return false;
+  const line = prefix.parent;
+  if (!addition(ts, line) || line.left !== prefix) return false;
+  const label = prefix.left.text.trim();
+  return mappedSuffix(tool, call, line, label);
+}
+
+/** @param {Tool} tool @param {Call} call @param {import("typescript").BinaryExpression} line @param {string} label */
+function mappedSuffix(tool, call, line, label) {
+  const { ts } = tool;
+  const suffix = line.right;
+  let body = line.parent;
+  if (label === "return" && ts.isStringLiteral(suffix) && suffix.text === ";" && ts.isArrayLiteralExpression(body)) {
+    body = body.parent;
+  } else if (label === "|") {
+    if (!ts.isParenthesizedExpression(suffix) || !ts.isConditionalExpression(suffix.expression)) return false;
+    const { whenTrue, whenFalse } = suffix.expression;
+    if (!ts.isStringLiteral(whenTrue) || whenTrue.text !== ";" || !ts.isStringLiteral(whenFalse) || whenFalse.text) return false;
+  } else if (label !== "case" || !ts.isStringLiteral(suffix) || suffix.text !== ":") return false;
+  return spreadProjection(tool, call, body, label === "return" ? "flatMap" : "map");
+}
+
+/** @param {Tool} tool @param {Call} call @param {Node} body @param {string} method */
+function spreadProjection(tool, call, body, method) {
+  const { ts } = tool;
+  if (!ts.isArrowFunction(body) || !body.parameters[0] || body.parameters[0].initializer) return false;
+  const map = body.parent;
+  if (!ts.isCallExpression(map) || map.arguments.length !== 1 || !ts.isSpreadElement(map.parent) ||
+      !ts.isArrayLiteralExpression(map.parent.parent) || methodCall(ts, map.expression, method) !== map) return false;
+  return projectedLabel(tool, body.parameters[0].name, call.arguments[0]);
+}
+
+/** @param {Tool} tool @param {Call} call */
+function generatedBinding(tool, call) {
+  const { ts, checker } = tool;
+  const arg = call.arguments[0];
+  if (!arg || !ts.isIdentifier(arg)) return false;
+  const variable = checker.getSymbolAtLocation(arg)?.valueDeclaration;
+  if (!variable) return false;
+  // A concatenated name and a nonempty string suffix give a string
+  // constant. An arbitrary exported object would be a payload.
+  const init = constant(ts, variable)?.initializer;
+  if (init && addition(ts, init) && ts.isStringLiteral(init.right) && /^[A-Za-z_]\w*$/u.test(init.right.text)) {
+    return /^export const [A-Za-z_]\w* = @;$/u.test(literalSlot(ts, call) ?? "");
+  }
+  return ts.isParameter(variable) && !variable.initializer && ts.isArrowFunction(variable.parent) &&
+    bindingAssignment(tool, call, arg);
+}
+
+/** @param {Tool} tool @param {Call} call @param {Identifier} arg */
+function bindingAssignment(tool, call, arg) {
+  const { ts } = tool;
+  const prefix = call.parent;
+  if (!addition(ts, prefix) || prefix.right !== call || !addition(ts, prefix.left)) return false;
+  const assign = prefix.left;
+  const name = assign.left;
+  if (!addition(ts, name) || !ts.isStringLiteral(name.left) || name.left.text.trim() !== "const" ||
+      !sameBinding(tool, arg, name.right) || !ts.isStringLiteral(assign.right) ||
+      !/^ = [A-Za-z_]\w*\($/u.test(assign.right.text)) return false;
+  const end = prefix.parent;
+  return addition(ts, end) && ts.isStringLiteral(end.right) && end.right.text === ");" && sourceLine(ts, end);
+}
+
 // Strict equality consumes both strings immediately. A replacer, spread,
 // assignment or separate serialization would give the bytes another use.
 /** @param {TS} ts @param {Node} node */
@@ -260,8 +443,8 @@ function comparison(ts, node) {
     stringify(ts, node.left) && stringify(ts, node.right);
 }
 
-/** @param {Tool} tool @param {Set<number>} sites @param {boolean} generator */
-export function sourceQuotes(tool, sites, generator) {
+/** @param {Tool} tool @param {Set<number>} sites @param {boolean} generator @param {boolean} buffer */
+export function sourceQuotes(tool, sites, generator, buffer) {
   const { ts } = tool;
   for (const id of tool.names) {
     if (id.text !== "JSON") continue;
@@ -271,9 +454,10 @@ export function sourceQuotes(tool, sites, generator) {
     const call = methodCall(ts, member, "stringify");
     if (call?.arguments.length !== 1) continue;
     if (comparison(ts, call.parent)) sites.add(id.getStart());
-    if (!generator) continue;
-    if (fieldNames(tool, call) || caseLabel(tool, call)) sites.add(id.getStart());
-    const position = matchArm(tool, call);
+    if (!generator || !stringify(ts, call)) continue;
+    if (fieldNames(tool, call) || caseLabel(tool, call) || buffer && byteCount(tool, call)) sites.add(id.getStart());
+    if (mappedLine(tool, call) || generatedBinding(tool, call)) sites.add(id.getStart());
+    const position = matchArm(tool, call) ?? sourceProjection(tool, call);
     if (position !== undefined) sites.add(position);
   }
 }
