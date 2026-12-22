@@ -87,6 +87,10 @@ test("only a fresh isolated Cargo test and compiled callback resolve both copies
 test("a second consumer and a compiled but unused observer remain blocking", t => {
   const { files, spec } = prepare(t, callback, integration, [["publish.sh", "cp probes/observer.rs release"]]);
   assert.deepEqual(scan(files, compileStagedTest(spec)), ["CONTRACT-001", "EVIDENCE-004"]);
+  const escaped = script.replace('        subprocess.run(["cargo"',
+    '        subprocess.run(["cp", str(source), "deploy.rs"], check=True)\n        subprocess.run(["cargo"');
+  const shared = prepare(t, callback, integration, [[driver, escaped]]);
+  assert.deepEqual(scan(shared.files, compileStagedTest(shared.spec)), missing);
   const unused = prepare(t, callback, integration.replace("stage::observe::verify(data::VALUE, || 2)", "2"));
   assert.deepEqual(scan(unused.files, compileStagedTest(unused.spec)), ["CONTRACT-001", "EVIDENCE-004"]);
 });

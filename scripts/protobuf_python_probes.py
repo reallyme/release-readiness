@@ -287,6 +287,31 @@ def probe_configuration(tree, modules, block, directory, after, roots):
             yield from version_reads(block, roots)
 
 
+def exclusive_test_input(function, source, copy):
+    # The path itself must never escape to a second consumer. Cargo can
+    # use its filename for the copy, the test declaration and --test.
+    allowed = {source}
+    destination = copy.func.value
+    if isinstance(destination, ast.BinOp) and isinstance(destination.op, ast.Div):
+        name = destination.right
+        if isinstance(name, ast.Attribute) and name.attr == "name":
+            allowed.add(name.value)
+    for node in ast.walk(function):
+        if isinstance(node, ast.List) and [constant(a) for a in node.elts[:2]] == ["cargo", "test"]:
+            for flag, value in zip(node.elts, node.elts[1:]):
+                if constant(flag) == "--test" and isinstance(value, ast.Attribute) and value.attr == "stem":
+                    allowed.add(value.value)
+        if isinstance(node, ast.JoinedStr):
+            template = "".join(constant(part) or "?" for part in node.values)
+            if template.strip() != '[[test]]\nname = "?"\npath = "tests/?"':
+                continue
+            for part in node.values:
+                if isinstance(part, ast.FormattedValue) and isinstance(part.value, ast.Attribute) and part.value.attr in {"name", "stem"}:
+                    allowed.add(part.value.value)
+    return all(node in allowed for node in ast.walk(function) if isinstance(node, ast.Name)
+               and node.id == source.id and isinstance(node.ctx, ast.Load))
+
+
 def copied_sources(path, tree, functions, roots):
     # A byte copy can explain an untracked target. It cannot establish a
     # private build, or rule out another consumer of the destination.
@@ -311,7 +336,7 @@ def copied_sources(path, tree, functions, roots):
             if isinstance(source, ast.Name):
                 node = next((n for n in function_body(fn) if assignment(n) and assignment(n).id == source.id
                              and n.lineno < call.lineno), None)
-                if not node or rebound(fn, source.id, original=assignment(node)):
+                if not node or rebound(fn, source.id, original=assignment(node)) or not exclusive_test_input(fn, source, call):
                     continue
                 source = node.value
             for root, directory in stable.items():
