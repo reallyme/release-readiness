@@ -9,7 +9,7 @@ import { MAX_DEPTH, TYPE_KEYWORDS, nameKey } from "./protobuf-lex.mjs";
  * @typedef {Readonly<{names: Map<string, Owner[]>, shapes: Map<string, Owner[]>}>} Ownership
  * @typedef {readonly Owner[] | "shape"} RecordEvidence
  * @typedef {readonly Owner[] | "service" | "options" | "operation" | "generator-quote" | "codec-import" | "codec-receiver" | "codec-fragment" | Readonly<{derive: string}>
- *   | Readonly<{dependency: string}> | Readonly<{guardedCodec: string}>} Conflict
+ *   | "codec-assertion" | Readonly<{dependency: string}> | Readonly<{guardedCodec: string}>} Conflict
  * @typedef {(line: number, reason: string, conflict?: Conflict) => void} Report
  */
 
@@ -61,6 +61,13 @@ export function ownershipEvidence(reason, conflict, visibility) {
     return {
       message: "possible " + reason + ". Trace the quoted fragment to its consumer and verify whether it " +
         "checks source text or constructs wire data.",
+      authoritativeSource: null, rootCause: "unverified-codec-fragment", remediation: "verify-codec-ownership",
+    };
+  }
+  if (conflict === "codec-assertion") {
+    return {
+      message: "possible " + reason + ". The fragment matches tracked text, but the assertion is unverified. " +
+        "Trace its binding to the managed RELEASE_READINESS_CORE_URL and verify exclusive assertion use.",
       authoritativeSource: null, rootCause: "unverified-codec-fragment", remediation: "verify-codec-ownership",
     };
   }

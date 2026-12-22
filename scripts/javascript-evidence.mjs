@@ -67,11 +67,12 @@ function consumesPattern(tool, literal) {
   return ts.isTemplateSpan(use.parent) && regexArgument(tool, use.parent.parent);
 }
 
-/** @param {TS} ts @param {Node | undefined} object @param {string} key */
-function property(ts, object, key) {
+/** @param {TS} ts @param {Node | undefined} object @param {string} key @param {"diagnostic"} [mode] */
+function property(ts, object, key, mode) {
   if (!object || !ts.isObjectLiteralExpression(object)) return;
   let result;
   for (const item of object.properties) {
+    if (mode === "diagnostic" && ts.isShorthandPropertyAssignment(item) && item.name.text !== key) continue;
     if (!ts.isPropertyAssignment(item) || !ts.isIdentifier(item.name)) return;
     if (item.name.text !== key) continue;
     if (result) return;
@@ -277,6 +278,25 @@ function contextBinding(tool, name) {
   return variable;
 }
 
+// Exact matches through an unverified loader supply context only, never permission.
+/** @param {Tool} tool @param {Sources} sources */
+function assertionCandidates(tool, sources) {
+  const { ts } = tool;
+  /** @type {Set<number>} */
+  const matches = new Set();
+  for (const id of tool.names) {
+    const call = id.parent;
+    if (!ts.isCallExpression(call) || call.expression !== id || !contextBinding(tool, id)) continue;
+    if (id.text === "assertContains") trackedAssertion(tool, sources, call, matches);
+    const key = configurationKeys.get(id.text);
+    const options = call.arguments[0];
+    if (!key || !options || !ts.isPropertyAccessExpression(options)) continue;
+    const config = property(ts, boundConstant(tool, options.expression)?.initializer, options.name.text, "diagnostic");
+    if (config) configurationLiterals(tool, sources, config, key, matches);
+  }
+  return matches;
+}
+
 /** @param {Tool} tool @param {Sources} sources @param {Set<number>} sites @param {boolean} runner */
 function directPolicies(tool, sources, sites, runner) {
   const { ts } = tool;
@@ -471,7 +491,7 @@ export function toolEvidence(sources, roles, edges) {
       }
       const policies = config && approvedPolicy(path);
       if (policies) checkPolicies(tool, sources, policies, sites);
-      return { sites, uncertain };
+      return { sites, uncertain, assertions: config ? assertionCandidates(tool, sources) : undefined };
     } catch {
       // An unavailable compiler or unsupported syntax supplies no permission.
       return;

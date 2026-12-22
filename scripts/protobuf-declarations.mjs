@@ -52,7 +52,7 @@ import {
  *   cryptoHelpers?: ReadonlyMap<string, unknown>,
  *   primitiveSites: FileIndices, scriptHelpers?: Readonly<{
  *     roles: ReadonlyMap<string, "test" | "tool">,
- *     assertions: (path: string, tokens: Tokens) => {sites: Indices, uncertain: Indices} | undefined
+ *     assertions: (path: string, tokens: Tokens) => {sites: Indices, uncertain: Indices, assertions?: Indices} | undefined
  *   }>, proofs?: ReadonlySet<string>,
  *   stringData: ReturnType<typeof import("./rust-string-data.mjs").rustStringData>,
  *   visibility: {internal: FileIndices, unknown: ReadonlyMap<string, import("./rust-visibility.mjs").UnknownVisibility>},
@@ -179,7 +179,10 @@ function inspectSerialization({ path, contract, language, tokens, rejectAt }, ev
   const dependency = token.offset !== undefined && script?.uncertain.has(token.offset)
     ? "generator-quote" : pendingGuard(evidence, i);
   /** @type {Reject} */
-  const report = dependency ? (line, reason) => rejectAt(line, reason, dependency) : rejectAt;
+  const report = (line, reason, conflict) => {
+    const assertion = conflict === "codec-fragment" && token.offset !== undefined && script?.assertions?.has(token.offset);
+    rejectAt(line, reason, dependency ?? (assertion ? "codec-assertion" : conflict));
+  };
   checkJson(token, before, after, language, report, { tokens, index: i, unreboundTomllib, rustImport: site.rustImport });
 }
 

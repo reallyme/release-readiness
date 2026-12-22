@@ -703,3 +703,29 @@ test("uncertain generator projections block release and leave direct codecs inde
     assert.equal(issues.at(-1).classification, "policy-violation", codec);
   }
 });
+
+test("tracked fragments explain an unverified assertion without trusting its loader", () => {
+  const body = main + [
+    "const context = fetchPolicy();",
+    "const { assertContains, assertTypeScriptSourcePolicy } = context;",
+    "assertContains('lock.json', '\"pinned\": true');",
+    "const policy = { mode, typescriptSource: { staticAnalysis: { files: [",
+    "  { path: 'lock.json', required: ['\"pinned\": true'] },",
+    "] } } };",
+    "assertTypeScriptSourcePolicy(policy.typescriptSource);",
+    "assertContains('lock.json', '\"stale\": true');",
+    "assertContains('lock.json', JSON.stringify(payload));",
+    "send('\"pinned\": true');",
+  ].join("\n");
+  const files = new Map([schema, [runner, body], ["lock.json", '{"pinned": true}']]);
+  const collector = createDiagnosticCollector();
+  assertProtobufSources({
+    trackedFiles: new Set(files.keys()), readText: p => files.get(p), collector, fail: () => {},
+  });
+  const findings = collector.all().filter(d => d.rule === "CONTRACT-003");
+  assert.equal(findings.length, 5);
+  assert.ok(findings.every(d => d.severity === "error"));
+  assert.deepEqual(findings.filter(d => d.message.includes("RELEASE_READINESS_CORE_URL")).map(d => d.line), [4, 6]);
+  assert.equal(findings.filter(d => d.rootCause === "unverified-codec-fragment").length, 4);
+  assert.equal(findings.find(d => d.line === 10).classification, "policy-violation");
+});
