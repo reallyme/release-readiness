@@ -275,6 +275,19 @@ test("nested templates and logical regex operands preserve following declaration
   assert.deepEqual(next.map(d => d.rule).sort(), ["CONTRACT-002", "CONTRACT-003"]);
   assert.ok(next.every(d => d.line === 7));
   assert.deepEqual(inspect(template.replace("header", "JSON report")), []);
+  const projection = expression => 'const source = `JSON.parse(input)\n${' + expression + '}`;';
+  assert.deepEqual(inspect(projection('[...validators.values()].join("\\n")')), []);
+  assert.deepEqual(inspect(projection('[ /* fields */ ...fields ].join(",")')), []);
+  for (const expression of [
+    '[...JSON.parse(input)]', '[...response.json()]',
+    '[...globalThis["JSON"].parse(input)]', '[...fields][key]',
+    '[...fields, Reflect.get(globalThis, "JSON").parse(input)]',
+    '[...fields, Reflect.get(globalThis, "JS" + "ON").parse(input)]',
+    '[...fields, Reflect.get(globalThis, "JSON")]',
+    '[...fields.map(k => `${globalThis[k]["stringify"](data)}`)]',
+  ]) {
+    assert.equal(inspect(projection(expression))[0]?.rule, "CONTRACT-003", expression);
+  }
   for (const expr of ["JSON.stringify(k)", "response.json()", "JSONEncoder.encode(k)",
     'globalThis["JSON"].parse(k)', 'globalThis[/* key */"JSON"].parse(k)', "response['json']()"]) {
     const [codec] = inspect(template.replace('k.replace(/[}`]/g, "")', expr));

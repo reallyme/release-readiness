@@ -403,10 +403,13 @@ function plainSubstitutions(literal) {
 function templateCodec(literal) {
   if (!literal.includes("${")) return false;
   const code = scrubJavaScriptCommentsAndStrings("`" + literal + "`");
-  // Scrubbing erases computed keys. Keep those ambiguous accesses blocking,
-  // including nested templates and escaped property names.
-  if (/\.\s*json\s*\(/u.test(code) ||
-      code.includes("[") && /\b(?:JSON|json|parse|stringify)\b|\\[ux]/u.test(literal)) return true;
+  // A spread can start an array, never a computed property. Check every
+  // other bracket, including lookups inside the spread. Scrubbing erases
+  // quoted keys, so retain evidence of reflective or escaped access.
+  const computed = /\[(?!\s*\.\.\.)/u.test(code);
+  if (/\.\s*json\s*\(/u.test(code)) return true;
+  if (code.includes("[") && (/\b(?:JSON|json|parse|stringify)\b/u.test(computed ? literal : code) ||
+      /["'`]\s*(?:JSON|json|parse|stringify)\b|\\[ux]/u.test(literal))) return true;
   for (const [name] of code.matchAll(/[\p{ID_Start}_$][\p{ID_Continue}$]*/gu)) {
     if (CODECS.has(name) || name === "Json") return true;
   }
