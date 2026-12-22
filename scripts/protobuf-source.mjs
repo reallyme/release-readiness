@@ -46,7 +46,7 @@ import {
 import { addSchema, checkSource, ownershipEvidence, outputEvidence } from "./protobuf-declarations.mjs";
 import { rustSourceGraph, swiftTestExecutables } from "./rust-targets.mjs";
 import { cargoManifestReader } from "./cargo-manifests.mjs";
-import { dedicatedTest, vendoredPolicyCore, pythonScopes, verificationTool, packagePrivateExports, standaloneVerificationExamples } from "./protobuf-package-surface.mjs";
+import { kotlinTestEvidence, dedicatedTest, vendoredPolicyCore, pythonScopes, verificationTool, packagePrivateExports, standaloneVerificationExamples } from "./protobuf-package-surface.mjs";
 
 const SOURCE = /\.(?:rs|[cm]?[jt]sx?|swift|kt|java|cs|go|py)$/iu;
 
@@ -449,6 +449,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
       contract.joseSdkCodes = positiveEnumDiscriminators(schemaTokens, "JoseSdkErrorCode");
     }
   }
+  contract.kotlinTests = kotlinTestEvidence(trackedFiles, readText);
   contract.python = pythonScopes({ trackedFiles, readText }, new Set(contract.shapes.keys()), commands);
   for (const path of authored) {
     const source = contract.python.get(path)?.source ?? readText(path);

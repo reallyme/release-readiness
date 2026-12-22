@@ -138,6 +138,7 @@ if (
     "scripts/javascript-projections.mjs",
     "scripts/javascript-module-scope.mjs",
     "scripts/javascript-roles.mjs",
+    "scripts/protobuf-kotlin-tests.mjs",
     "scripts/protobuf-lex.mjs",
     "scripts/protobuf-ownership.mjs",
     "scripts/protobuf-projections.mjs",

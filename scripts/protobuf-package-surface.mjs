@@ -5,6 +5,7 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+export { kotlinTestEvidence } from "./protobuf-kotlin-tests.mjs";
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 import { posix } from "node:path";
 import { extractTypeScriptPublishedApi } from "./typescript-api.mjs";

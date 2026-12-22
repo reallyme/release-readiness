@@ -655,3 +655,74 @@ test("Kotlin byte encoders and Kotlin JSON serializers receive distinct checks",
     imported + encode.replace("bytes", "serializer.encodeToString(data)"),
   ]) assert.match(scan(invalid), /handwritten JSON/u, invalid);
 });
+
+function kotlinFindings(path, source, extras) {
+  const files = new Map([["api.proto", "message Payment { string owner_id = 1; uint32 amount = 2; }"],
+    [path, source], ...extras]);
+  const collector = createDiagnosticCollector();
+  assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: key => files.get(key),
+    collector, fail: () => {} });
+  return collector.all().filter(d => d.file === path).map(d => d.rule);
+}
+
+test("Kotlin class literals neither declare an API nor change the scope of the next declaration", () => {
+  const source = 'internal val marker = Thing::class.java\n';
+  assert.deepEqual(diagnostics("src/main/kotlin/Name.kt", source), []);
+  assert.ok(diagnostics("src/main/kotlin/Name.kt", source + "class Visible").length);
+});
+
+test("Kotlin protected helpers require actual test subclasses and no production callers", () => {
+  const root = "lib/src/test/kotlin/";
+  const base = "package demo\nabstract class Helpers { protected val samples = 1\nprotected fun item() = samples }";
+  const suite = "package demo\nimport kotlin.test.Test\nclass Suite : Helpers() { @Test fun example() { check(item() == 1) } }";
+  const scan = (source = base, consumer = suite, extra = []) => kotlinFindings(root + "Helpers.kt", source,
+    [[root + "Suite.kt", consumer], ...extra]);
+  assert.deepEqual(scan(), []);
+  for (const invalid of [suite.replace("@Test", ""), suite.replace("kotlin.test", "custom"),
+    suite.replace("demo", "other"), suite.replace("Helpers()", "Other()")]) {
+    assert.ok(scan(base, invalid).includes("CONTRACT-002"), invalid);
+  }
+  for (const extra of [["lib/src/main/java/Other.java", "class App extends Helpers {}"],
+    ["lib/src/main/kotlin/Other.kt", "class App : Helpers() {}"],
+    ["lib/build.gradle.kts", 'sourceSets.main.kotlin.srcDir("src/test/kotlin")']]) {
+    assert.ok(scan(base, suite, [extra]).includes("CONTRACT-002"));
+  }
+  assert.ok(scan(base + "\nfun library() = 1").includes("CONTRACT-002"));
+  assert.ok(scan(base.replace("protected fun", "public fun")).includes("CONTRACT-002"));
+  assert.ok(scan(base.replace("protected fun", "protected external fun")).includes("CONTRACT-002"));
+  assert.ok(scan(base.replace("= samples", "= JSONObject(text)")).includes("CONTRACT-003"));
+  assert.ok(scan(base.replace("protected val samples = 1",
+    "protected data class Payment(val ownerId: String, val amount: Int)")).includes("CONTRACT-001"));
+});
+
+test("Android instrumentation requires a registered component and a direct bundled asset read", () => {
+  const path = "app/src/runtimeTest/kotlin/Suite.kt";
+  const manifest = '<manifest xmlns:android="http://schemas.android.com/apk/res/android"> <application /> ' +
+    '<instrumentation android:name=".Suite" android:targetPackage="demo" /> </manifest>';
+  const build = 'plugins { id("com.android.application") }\nandroid { namespace = "demo"\n' +
+    'defaultConfig { applicationId = "demo" }\nsourceSets.named("main") { kotlin.directories.add("src/runtimeTest/kotlin") } }';
+  const source = `package demo
+import android.app.Instrumentation
+import org.json.JSONObject
+class Suite : Instrumentation() {
+  override fun onCreate(arguments: Bundle) { start() }
+  override fun onStart() {
+    val text = targetContext.assets.open("vectors.json").bufferedReader().use { it.readText() }
+    val cases = JSONObject(text).getJSONArray("cases")
+    finish(Activity.RESULT_OK, Bundle())
+  }
+}`;
+  const scan = (file = source, gradle = build, xml = manifest) => kotlinFindings(path, file,
+    [["app/build.gradle.kts", gradle], ["app/src/main/AndroidManifest.xml", xml]]);
+  assert.deepEqual(scan(), []);
+  for (const result of [scan(source, build, manifest.replace(".Suite", ".Other")),
+    scan(source, build.replace("com.android.application", "com.android.library")),
+    scan(source, build.replace("runtimeTest", "other")), scan(source.replace("onStart", "run"))]) {
+    assert.ok(result.includes("CONTRACT-002"));
+    assert.ok(result.includes("CONTRACT-003"));
+  }
+  assert.ok(scan(source.replace("JSONObject(text)", "JSONObject(input)")).includes("CONTRACT-003"));
+  assert.ok(scan(source.replace("targetContext.assets", "request.assets")).includes("CONTRACT-003"));
+  assert.ok(scan(source + "\nclass Api").includes("CONTRACT-002"));
+  assert.ok(scan(source + "\nfun encode() = JSONObject(input)").includes("CONTRACT-003"));
+});

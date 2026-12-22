@@ -58,6 +58,7 @@ import {
  *   visibility: {internal: FileIndices, unknown: ReadonlyMap<string, import("./rust-visibility.mjs").UnknownVisibility>},
  *   recordUnknownVisibility: (path: string, token: Token) => void,
  *   python: ReturnType<typeof import("./protobuf-package-surface.mjs").pythonScopes>,
+ *   kotlinTests: ReturnType<typeof import("./protobuf-kotlin-tests.mjs").kotlinTestEvidence>,
  *   launcher: boolean, joseFixture: boolean
  * }> & import("./protobuf-ownership.mjs").Ownership} Contract
  * @typedef {Readonly<{path: string, tokens: Tokens, language: string, contract: Contract,
@@ -143,6 +144,7 @@ function declarationEvidence(source) {
     diagnostics: javascript ? pathDiagnostics(path, tokens) : undefined,
     javascript, nextFile, staticRoute: nextFile && nextStaticRoute(nextFile.file, tokens),
     swift: language === "swift" ? contract.references.swift(tokens) : undefined,
+    kotlinTest: language === "kt" ? contract.kotlinTests.get(path) : undefined,
     base64: language === "kt" ? kotlinBase64Calls(tokens) : undefined,
     kotlin: language === "kt" ? contract.references.kotlin(tokens) : undefined,
     rust: language === "rs" ? rustEvidence(source) : undefined,
@@ -163,7 +165,7 @@ function inspectSerialization({ path, contract, language, tokens, rejectAt }, ev
   const { i, token, value, before, after, authorized } = site;
   const { rust, unreboundTomllib } = evidence;
   if (authorized || rust?.primitives.verified?.has(i) || rust?.fixtures?.has(i)) return;
-  if (rust?.stringData?.has(i) || evidence.base64?.has(i)) return;
+  if (evidence.kotlinTest?.assets.has(i) || rust?.stringData?.has(i) || evidence.base64?.has(i)) return;
   if (evidence.diagnostics?.has(i) || evidence.assertions?.has(i)) return;
   if (language === "py" && token.offset !== undefined && contract.python.get(path)?.quotes.has(token.offset)) return;
   if (value === "serde_json" && rust?.fuzz?.(i)) return;
@@ -302,7 +304,7 @@ function kotlinApi(state, { i, value, after, authorized }, evidence) {
   const local = state.scopes.includes("block") || state.scopes.includes("private");
   if (value === "fun") state.pending = "block";
   return !local && !state.restricted && !state.override && state.parens === 0 &&
-    !(value === "object" && after === ":") && !authorized && !evidence.kotlin?.has(i);
+    !(value === "object" && after === ":") && !authorized && !evidence.kotlin?.has(i) && !evidence.kotlinTest?.api.has(i);
 }
 
 /** @param {Source} source @param {Scope} state @param {Site} site */
@@ -419,6 +421,11 @@ function inspectOperation(source, evidence, state, site) {
   }
 }
 
+/** @param {Source} source @param {Site} site */
+function classLiteral({ language, tokens }, { value, i, before }) {
+  return language === "kt" && value === "class" && before === ":" && tokens[i - 2]?.value === ":";
+}
+
 /** @param {string} path @param {Tokens} tokens @param {string} language @param {Contract} contract
  * @param {Reject} rejectAt
  */
@@ -441,6 +448,7 @@ export function checkSource(path, tokens, language, contract, rejectAt) {
     inspectSerialization(source, evidence, site);
     if (!advanceScope(source, state, site)) continue;
     if (language === "rs" && !rustScope(source, state, site)) continue;
+    if (classLiteral(source, site)) continue;
     inspectType(source, evidence, state, site);
     if (publicApi(source, evidence, state, site)) {
       if (contract.visibility.unknown.has(path)) contract.recordUnknownVisibility(path, token);
