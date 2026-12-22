@@ -520,3 +520,33 @@ test("counted regex comparisons are confined to an unshadowed pattern argument",
     assert.match(inspect("check.py", bad).join(), /handwritten JSON/u);
   }
 });
+
+test("private command class methods require direct callers and no external binding", () => {
+  const workflow = commandWorkflow("python3 verify.py");
+  const caller = 'from worker import Worker\ndef main() -> int:\n    Worker().run()\n    return 0\n' +
+    'if __name__ == "__main__": raise SystemExit(main())\n';
+  const source = "class Worker:\n    def run(self):\n        def normalize(x): return x.strip()\n        return normalize('a')\n";
+  const scan = (body, entry = caller, extras = []) => inspect("worker.py", body, [["verify.py", entry], workflow, ...extras]);
+  assert.deepEqual(scan(source), []);
+  assert.deepEqual(scan(source.replace("return normalize('a')", "return self.trim(normalize('a'))") +
+    "    def trim(self, value): return value.strip()\n"), []);
+  assert.ok(scan(source, caller.replace("Worker().run()", "Worker(); other.run()")).length);
+  for (const invalid of [
+    source + "    def unused(self): pass", source.replace("def run", "@service\n    def run"),
+    source.replace("class Worker", "class Worker(Service)"), source.replace("Worker", "Transfer"),
+    source.replace("normalize('a')", "normalize"), source.replace("x.strip()", "json.loads(x)"),
+  ]) assert.ok(scan(invalid).length, invalid);
+  assert.ok(scan(source, caller.replace("Worker().run()", "register(Worker().run)")).length);
+  assert.ok(scan(source, caller, [["client.py", "from worker import Worker"]]).length);
+  const registration = caller.replace("Worker().run()", "register(Worker)");
+  assert.ok(scan("def Worker(): pass", registration).length);
+});
+
+test("LLVM array initializer comparisons cannot hide JSON arrays or document readers", () => {
+  const source = "if value == '[1 x i8] zeroinitializer' or field != ('[7 x i8] undef' if wasm else '[4 x i8] undef'): pass";
+  assert.deepEqual(inspect("check.py", source), []);
+  for (const bad of [source.replace("[1 x i8] zeroinitializer", "[1,2]"),
+    source.replace("value", "json.loads(data)"), "send('[1 x i8] zeroinitializer')"]) {
+    assert.match(inspect("check.py", bad).join(), /handwritten JSON/u);
+  }
+});

@@ -14,7 +14,7 @@ import sys
 # Isolated mode excludes the checked project from the module search path.
 # Only the installed policy package supplies the role classifier.
 sys.path.append(str(Path(__file__).resolve().parent))
-from protobuf_python_roles import command_entry, command_scope, functions, test_cases
+from protobuf_python_roles import bound_pattern, command_entry, command_scope, functions, test_cases
 
 
 def names(node):
@@ -76,6 +76,7 @@ def unshadowed(tree, names):
     return not any(
         isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.id in names
         or isinstance(n, ast.arg) and n.arg in names
+        or bound_pattern(n) in names
         or isinstance(n, (ast.ClassDef, *functions)) and n.name in names
         or isinstance(n, ast.alias) and n.asname in names and n.name != "plugin_pb2"
         or isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del))
@@ -335,6 +336,20 @@ def regex_positions(tree):
             if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and pattern.fullmatch(arg.value)]
 
 
+def ir_comparisons(tree):
+    # An LLVM array type followed by its initializer cannot be a JSON
+    # array. Restrict this to literal operands of equality comparisons.
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Compare) or len(node.ops) != 1 or not isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
+            continue
+        other = node.comparators[0]
+        operands = (other.body, other.orelse) if isinstance(other, ast.IfExp) else (other,)
+        for value in operands:
+            if (isinstance(value, ast.Constant) and isinstance(value.value, str)
+                    and re.fullmatch(r"\[[0-9]+ x i[0-9]+\] (?:zeroinitializer|undef)", value.value)):
+                yield value.lineno, value.col_offset
+
+
 def local_calls_only(owner, function):
     calls_to = {c.func for c in calls([owner]) if dotted(c.func) == function.name}
     return bool(calls_to) and all(n in calls_to for n in ast.walk(owner)
@@ -396,16 +411,18 @@ def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes,
             private.append(node.lineno)
         if not isinstance(node, ast.FunctionDef) or defs.get(node.name) != node:
             continue
-        if node.lineno in private or (standalone and node in suite):
-            private.extend(n.lineno for n in node.body if isinstance(n, ast.FunctionDef)
-                           and not n.decorator_list and local_calls_only(node, n))
         if standalone and node in program and command_entry(node, roots, tree):
             private.append(node.lineno)
             continue
         scope = program if plugin_role or path in drivers else suite
         if node in scope and not any(node.name in names(other) for other in tree.body if other not in scope):
             private.append(node.lineno)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and (node.lineno in private or (standalone and node in suite)):
+            private.extend(n.lineno for n in node.body if isinstance(n, ast.FunctionDef)
+                           and not n.decorator_list and local_calls_only(node, n))
     quotes = regex_positions(tree) if not any(p.name == "re.py" for p in modules) else []
+    quotes.extend(ir_comparisons(tree))
     if plugin_role and not external:
         validators = string_validators(tree)
         for source in plugins - {path}:

@@ -165,6 +165,15 @@ def status_tail(node):
             and all(isinstance(handler.body[-1], ast.Return) for handler in node.handlers))
 
 
+def bound_pattern(node):
+    # Structural pattern matching first appeared in Python 3.10.
+    if isinstance(node, ast.ExceptHandler) or type(node).__name__ in {"MatchAs", "MatchStar"}:
+        return node.name
+    if type(node).__name__ == "MatchMapping":
+        return node.rest
+    return None
+
+
 def command_entry(node, roots, tree, invoked=False):
     # A fixed integer returned solely to the OS is not a data API. Never
     # extend this evidence to other functions, models, or serialization.
@@ -189,9 +198,7 @@ def command_entry(node, roots, tree, invoked=False):
                 return False
         if isinstance(item, (ast.ClassDef, *functions)) and item is not node and item.name in protected:
             return False
-        if isinstance(item, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and item.name in protected:
-            return False
-        if isinstance(item, ast.MatchMapping) and item.rest in protected:
+        if bound_pattern(item) in protected:
             return False
         if isinstance(item, ast.Attribute) and isinstance(item.ctx, (ast.Store, ast.Del)) and item.attr == "exit":
             return False
@@ -289,6 +296,56 @@ def tool_references(bindings, seeds):
     return reached
 
 
+def binding(bindings, path, name):
+    target = bindings[path].get(name)
+    if target and isinstance(target[1], str):
+        target = bindings.get(target[0], {}).get(target[1])
+    return target
+
+
+def method_calls(owner, direct):
+    # Start with methods called on an actual constructor result and follow
+    # direct self calls. An unrelated object's method name proves nothing.
+    methods = {n.name: n for n in owner.body if isinstance(n, ast.FunctionDef)}
+    if len(methods) != sum(isinstance(n, ast.FunctionDef) for n in owner.body):
+        return
+    pending, seen = list(direct), set()
+    while pending:
+        name = pending.pop()
+        method = methods.get(name)
+        if not method or method in seen or method.decorator_list or getattr(method, "type_params", ()):
+            continue
+        args = method.args.posonlyargs + method.args.args
+        if not args or args[0].arg != "self":
+            continue
+        seen.add(method)
+        yield method
+        for call in ast.walk(method):
+            if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                    and isinstance(call.func.value, ast.Name) and call.func.value.id == "self"):
+                pending.append(call.func.attr)
+
+
+def command_uses(bindings, reached, exposed):
+    direct, escaped = {}, set()
+    for path, nodes in reached.items():
+        for node in nodes:
+            callees = {n.func for n in ast.walk(node) if isinstance(n, ast.Call)}
+            for use in ast.walk(node):
+                if isinstance(use, ast.Attribute):
+                    if use not in callees:
+                        escaped.add(use.attr)
+                    elif isinstance(use.value, ast.Call) and isinstance(use.value.func, ast.Name):
+                        target = binding(bindings, path, use.value.func.id)
+                        if target and isinstance(target[1], ast.ClassDef):
+                            direct.setdefault(target[1], set()).add(use.attr)
+                if isinstance(use, ast.Name) and use not in callees and isinstance(use.ctx, ast.Load):
+                    target = binding(bindings, path, use.id)
+                    if target and isinstance(target[1], functions):
+                        exposed.setdefault(target[0], set()).add(target[1])
+    return direct, escaped
+
+
 def command_scope(modules, roots, users, tests, definitions, exposes):
     if not roots or users["*"]:
         return {}
@@ -313,5 +370,13 @@ def command_scope(modules, roots, users, tests, definitions, exposes):
     # Only veto what escapes, keeping unrelated implementation helpers private.
     unrelated = ((p, n) for p in reached for n in modules[p].body if n not in reached[p])
     exposed = tool_references(bindings, unrelated)
-    return {path: [n.lineno for n in nodes - exposed.get(path, set()) if private_helper(modules[path], n)]
-            for path, nodes in reached.items() if path not in external}
+    direct, escaped = command_uses(bindings, reached, exposed)
+    shadowed = any(path.name == "dataclasses.py" for path in modules)
+    candidates = {p: {n for n in nodes - exposed.get(p, set())
+                      if private_helper(modules[p], n) and not (shadowed and n.decorator_list)}
+                  for p, nodes in reached.items() if p not in external}
+    for nodes in candidates.values():
+        members = {m for n in nodes if isinstance(n, ast.ClassDef) and not n.bases
+                   for m in method_calls(n, direct.get(n, ())) if m.name not in escaped}
+        nodes.update(members)
+    return {p: [n.lineno for n in nodes] for p, nodes in candidates.items()}
