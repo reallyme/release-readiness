@@ -274,32 +274,59 @@ export function fixtureExportMap(tool, id) {
   const declaration = checker.getSymbolAtLocation(receiver)?.valueDeclaration;
   if (!declaration) return false;
   if (ts.isVariableDeclaration(declaration)) return ownsExportMap(ts, declaration);
-  if (!ts.isBindingElement(declaration) || !destructured(ts, declaration.parent)) return false;
+  if (!ts.isBindingElement(declaration)) return false;
+  const call = fixtureCallback(tool, receiver, declaration);
+  const helper = call && fixtureHelper(tool, call);
+  const payload = helper && fixturePayload(tool, helper);
+  return !!payload && fixtureField(tool, payload, receiver.text);
+}
+
+/** @param {Tool} tool @param {Identifier} receiver @param {import("typescript").BindingElement} declaration */
+function fixtureCallback(tool, receiver, declaration) {
+  const { ts } = tool;
+  if (!destructured(ts, declaration.parent)) return;
   const parameter = declaration.parent.parent;
-  if (!ts.isParameter(parameter) || parameter.initializer || parameter.dotDotDotToken) return false;
+  if (!ts.isParameter(parameter) || parameter.initializer || parameter.dotDotDotToken) return;
   const arrow = parameter.parent;
   if (!ts.isArrowFunction(arrow) || arrow.parameters.length !== 1 || !tool.references(receiver)?.every(ref =>
     ref === declaration.name || ts.isPropertyAccessExpression(ref.parent) && ref.parent.expression === ref ||
     ts.isCallExpression(ref.parent) && ref.parent.arguments[0] === ref && ref.parent.arguments.length === 1 &&
-    ref.parent.expression.getText() === "JSON.stringify")) return false;
-  const call = arrow.parent;
-  if (!ts.isCallExpression(call) || call.arguments.length !== 1 || !ts.isIdentifier(call.expression)) return false;
+    ref.parent.expression.getText() === "JSON.stringify")) return;
+  return arrow.parent;
+}
+
+/** @param {Tool} tool @param {Node} call */
+function fixtureHelper(tool, call) {
+  const { ts, checker } = tool;
+  if (!ts.isCallExpression(call) || call.arguments.length !== 1 || !ts.isIdentifier(call.expression)) return;
   const helper = checker.getSymbolAtLocation(call.expression)?.valueDeclaration;
   if (!helper || !ts.isFunctionDeclaration(helper) || !helper.name || helper.parent !== tool.file ||
       !tool.references(helper.name)?.every(ref => ref === helper.name || ts.isCallExpression(ref.parent) &&
-        ref.parent.expression === ref)) return false;
+        ref.parent.expression === ref)) return;
+  return helper;
+}
+
+// The callback must have a single, statically known invocation. A second
+// invocation could supply an unrelated object to the same property write.
+/** @param {Tool} tool @param {import("typescript").FunctionDeclaration} helper */
+function fixturePayload(tool, helper) {
+  const { ts } = tool;
   const callback = helper.parameters[0];
   if (!callback || helper.parameters.length !== 1 || !ts.isIdentifier(callback.name) ||
-      callback.initializer || callback.dotDotDotToken) return false;
+      callback.initializer || callback.dotDotDotToken) return;
   const uses = tool.references(callback.name)?.filter(ref => ref !== callback.name);
   const invocation = uses?.[0]?.parent;
-  if (!invocation || uses?.length !== 1 || !ts.isCallExpression(invocation) || invocation.expression !== uses[0]) return false;
-  const payload = invocation.arguments[0];
-  if (!payload || !ts.isObjectLiteralExpression(payload)) return false;
+  if (!invocation || uses?.length !== 1 || !ts.isCallExpression(invocation) || invocation.expression !== uses[0]) return;
+  return invocation.arguments[0];
+}
+
+/** @param {Tool} tool @param {Node} payload @param {string} name */
+function fixtureField({ts, checker}, payload, name) {
+  if (!ts.isObjectLiteralExpression(payload)) return false;
   let origin;
   for (const item of payload.properties) {
     if (!(ts.isShorthandPropertyAssignment(item) || ts.isPropertyAssignment(item)) || !ts.isIdentifier(item.name)) return false;
-    if (item.name.text !== receiver.text) continue;
+    if (item.name.text !== name) continue;
     if (origin || !ts.isShorthandPropertyAssignment(item) || item.objectAssignmentInitializer) return false;
     origin = checker.getShorthandAssignmentValueSymbol(item)?.valueDeclaration;
     if (!origin) return false;

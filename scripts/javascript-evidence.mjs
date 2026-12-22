@@ -356,12 +356,19 @@ function nodeSuite(tool) {
 // file and subprocess fixtures. Keep other codecs and contracts in scope.
 /** @param {Tool} tool @param {Set<number>} sites @param {string} path @param {readonly Token[]} tokens */
 function testFixtures(tool, sites, path, tokens) {
-  const { ts } = tool;
   if (!/\.(?:spec|test)\.mjs$/u.test(path) || !nodeSuite(tool)) return;
   if (tokens.some((t, i) => t.value === "export" || t.value === "module" && tokens[i + 1]?.value === "[")) return;
   const closed = !tool.names.some(id => ["module", "arguments", "eval"].includes(id.text));
   for (const id of tool.names) {
     if (closed && id.text === "exports" && fixtureExportMap(tool, id)) sites.add(id.getStart());
+  }
+  fixtureCodecs(tool, sites);
+}
+
+/** @param {Tool} tool @param {Set<number>} sites */
+function fixtureCodecs(tool, sites) {
+  const { ts } = tool;
+  for (const id of tool.names) {
     if (id.text !== "JSON") continue;
     const member = id.parent;
     if (!ts.isPropertyAccessExpression(member) || member.expression !== id) continue;
