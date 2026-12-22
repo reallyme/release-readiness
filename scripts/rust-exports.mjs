@@ -164,7 +164,17 @@ export function indexGeneratedRust(tokens, index, rejectAt, maxDepth) {
   }
 }
 
-export function nativeDeclarations(tokens, rejectAt, maxDepth, index) {
+// Only explicit function entry points belong to the isolated harness.
+// Other exports, duplicate records and serialization remain governed.
+function probeFunction(tokens, item, attributes) {
+  if (tokens[item]?.value !== "pub") return false;
+  const head = tokens.slice(item + 1, item + 4);
+  if (head[0]?.value !== "fn" && !(head[0]?.value === "extern" && head[1]?.literal === "C" && head[2]?.value === "fn")) return false;
+  const links = attributes.map(parts => parts.map(t => t.value).join(" ")).filter(attr => !attr.startsWith("cfg ("));
+  return links.length === 1 && ["unsafe ( no_mangle )", "no_mangle", "wasm_bindgen : : prelude : : wasm_bindgen"].includes(links[0]);
+}
+
+export function nativeDeclarations(tokens, rejectAt, maxDepth, index, isolatedProbe = false) {
   const exports = new Set();
   for (let i = 0; i < tokens.length; i++) {
     if (tokens[i].value !== "#" || tokens[i + 1]?.value !== "[") continue;
@@ -173,6 +183,10 @@ export function nativeDeclarations(tokens, rejectAt, maxDepth, index) {
     i = item - 1;
     const link = linkage(attributes);
     if (!link) continue;
+    if (isolatedProbe && probeFunction(tokens, item, attributes)) {
+      exports.add(item);
+      continue;
+    }
     const declaration = exportedFunction(tokens, item, link);
     if (!declaration || tokens[declaration.end].value !== "{" ||
         index.get(declaration.key) !== declaration.signature) {

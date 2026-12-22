@@ -713,3 +713,55 @@ if __name__ == "__main__": raise SystemExit(main())
   assert.ok(scan("export = inspect_value").length);
   assert.ok(scan("", [["app.py", "from command import inspect_value"]]).length);
 });
+
+test("native inspection entry points require an isolated build and no other inclusion", () => {
+  const target = "checks/inputs/inspect.rs";
+  const driver = `import subprocess
+import tempfile
+from pathlib import Path
+ROOT = Path(__file__).resolve().parents[1]
+def compile_probe(args, directory):
+    subprocess.run(args, cwd=directory, check=True)
+def main() -> int:
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        (directory / "src").mkdir()
+        (directory / "Cargo.toml").write_text('[package]\\nname="probe"\\nversion="0.0.0"\\npublish=false\\n[workspace]\\n')
+        source = (ROOT / "checks/inputs/inspect.rs").read_text()
+        (directory / "src/lib.rs").write_text(source)
+        compile_probe(["cargo", "build", "--offline"], directory)
+    return 0
+if __name__ == "__main__": raise SystemExit(main())
+`;
+  const rust = '#[unsafe(no_mangle)] pub extern "C" fn inspect() -> u32 { 0 }';
+  const scan = (source = rust, script = driver, others = []) => inspect(target, source,
+    [["checks/run.py", script], commandWorkflow("python3 checks/run.py"), ...others]);
+  assert.deepEqual(scan(), []);
+  const indirect = driver.replace("def main()", "def build(directory):\n    " +
+    driver.slice(driver.indexOf("source ="), driver.indexOf("    return 0")).trim().replaceAll("\n        ", "\n    ") +
+    "\ndef main()").replace(/        source = [\s\S]*?    return 0/u, "        build(directory)\n    return 0");
+  assert.deepEqual(scan(rust, indirect), []);
+  for (const invalid of [
+    driver.replace("publish=false", "publish=true"), driver.replace("[workspace]", "[dependencies]"),
+    driver.replace("Path(tmp)", "ROOT"), driver.replace("src/lib.rs", "export.rs"),
+    driver.replace("TemporaryDirectory()", 'TemporaryDirectory(dir="/shared")'),
+    driver.replace('["cargo"', '["export"'), driver.replace('"build"', '"publish"'),
+    driver.replace('"build"', '"publish", "build"'), driver.replace('"--offline"', '"--offline", "--manifest-path", "Cargo.toml"'),
+    driver.replace("cwd=directory", "cwd=ROOT"), driver + "\napi = main",
+    driver.replace("write_text(source)", "write_text(source); publish(source)"),
+    driver.replace("source = ", "source = other\n        source = "),
+    driver.replace("import tempfile", "import other as tempfile"),
+    driver.replace("directory = Path(tmp)", "directory = Path(tmp)\n        directory = ROOT"),
+    indirect + "\nbuild(ROOT)",
+  ]) assert.match(scan(rust, invalid).join(), /handwritten public API/u, invalid);
+  for (const additional of [
+    ["lib/src/lib.rs", 'include!("../../checks/inputs/inspect.rs");'],
+    ["lib/src/lib.rs", '#[path = "../../checks/inputs/inspect.rs"] mod inspect;'],
+    ["src/lib.rs", "include!(computed!());"],
+    ["copy.py", 'ship("checks/inputs/inspect.rs")'],
+    ["Cargo.toml", '[package]\nname = "example"\nversion = "1.0.0"\n[lib]\npath = "checks/inputs/inspect.rs"'],
+  ]) assert.ok(scan(rust, driver, [additional]).length, additional[0]);
+  assert.ok(scan(rust + "\npub fn api() {}").length);
+  assert.ok(scan(rust + "\nstruct Transfer { owner_id: String, amount: u32 }").length);
+  assert.ok(scan(rust + "\nfn write() { serde_json::to_vec(&data); }").length);
+});

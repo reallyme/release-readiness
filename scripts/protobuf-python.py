@@ -16,6 +16,7 @@ import sys
 sys.path.append(str(Path(__file__).resolve().parent))
 from protobuf_python_commands import command_entry, command_roots, dotted
 from protobuf_python_calls import bound_pattern, function_body, functions, local_calls_only, rebound
+from protobuf_python_probes import probe_sources
 from protobuf_python_roles import command_scope, test_cases
 
 
@@ -447,7 +448,7 @@ def main():
     for filename, source in sources:
         path = PurePosixPath(filename)
         if path not in modules or any(re.fullmatch("adapters?|wrappers?|facades?", p, re.I) for p in path.parts):
-            evidence.append([[], [], [], []])
+            evidence.append([[], [], [], [], []])
             continue
         ignored, private, quotes = classify(path, modules, tests, plugins, drivers, users, shapes, closed, internal)
         lines = source.split("\n")
@@ -463,7 +464,8 @@ def main():
                        for node in ast.walk(modules[path]) if isinstance(node, functions)
                        for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
                        if isinstance(arg.annotation, (ast.Name, ast.Attribute))]
-        evidence.append([ignored, private, offsets, annotations])
+        probes = probe_sources(path, modules, internal.get(path, ())) if path in eligible else []
+        evidence.append([ignored, private, offsets, annotations, probes])
     json.dump(evidence, sys.stdout)
 
 

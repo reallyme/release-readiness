@@ -132,6 +132,7 @@ if (
     "scripts/protobuf-python.py",
     "scripts/protobuf_python_calls.py",
     "scripts/protobuf_python_commands.py",
+    "scripts/protobuf_python_probes.py",
     "scripts/protobuf_python_roles.py",
     "scripts/protobuf-framework.mjs",
     "scripts/javascript-evidence.mjs",

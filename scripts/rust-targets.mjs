@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+export { isolatedRustProbes } from "./rust-fixtures.mjs";
 import { posix } from "node:path";
 
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";

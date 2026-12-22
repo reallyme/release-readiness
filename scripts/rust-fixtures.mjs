@@ -199,3 +199,32 @@ export function rustTestFixtureIndices(tokens, exclusiveProof = false) {
   }
   return depth === 0 ? allowed : undefined;
 }
+
+// A temporary crate has no tracked target. The command must own its only
+// input reference. Any Cargo edge, include, or additional build consumer
+// invalidates that inference, even if the command still builds the probe.
+/** @param {ReadonlySet<string>} files @param {(file:string) => string} readText
+ * @param {ReturnType<typeof import("./rust-targets.mjs").rustSourceGraph>} graph
+ * @param {ReadonlyMap<string, {probes: readonly string[]}>} scopes */
+export function isolatedRustProbes(files, readText, graph, scopes) {
+  /** @type {Set<string>} */
+  const found = new Set();
+  if (!graph.proofs || graph.unverified) return found;
+  for (const [driver, scope] of scopes) {
+    for (const path of scope.probes) {
+      if (graph.inclusions.get(path)?.length !== 0) continue;
+      const name = path.slice(path.lastIndexOf("/") + 1);
+      if (readText(driver).split(name).length !== 2) continue;
+      let shared = false;
+      for (const file of files) {
+        if (file === driver || file === path || !/\.(?:rs|py|toml|[cm]?[jt]s|sh|bash|ya?ml|json|gradle|kts|rb|cmake|bzl|swift)$|(?:^|\/)(?:Makefile|BUILD)$/iu.test(file)) continue;
+        if (readText(file).includes(name)) {
+          shared = true;
+          break;
+        }
+      }
+      if (!shared) found.add(path);
+    }
+  }
+  return found;
+}

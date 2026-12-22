@@ -49,7 +49,7 @@ export function verificationTool(path) {
 }
 
 /** @typedef {Readonly<{source:string, implementation:ReadonlySet<number>, quotes:ReadonlySet<number>,
- * parameters:ReadonlyMap<number,ReadonlySet<string>>}>} PythonScope */
+ * probes:readonly string[], parameters:ReadonlyMap<number,ReadonlySet<string>>}>} PythonScope */
 
 /** @param {unknown} values @param {number} limit @returns {values is number[]} */
 function positions(values, limit) {
@@ -58,8 +58,9 @@ function positions(values, limit) {
 
 /** @param {string} source @param {unknown} data @returns {PythonScope | undefined} */
 function pythonScope(source, data) {
-  if (!Array.isArray(data) || data.length !== 4) return;
-  const [excluded, implementation, quotes, annotations] = data;
+  if (!Array.isArray(data) || data.length !== 5) return;
+  const [excluded, implementation, quotes, annotations, probes] = data;
+  if (!Array.isArray(probes) || probes.some(p => typeof p !== "string" || !p.endsWith(".rs"))) return;
   const lines = source.split("\n");
   if (!positions(excluded, lines.length + 1) || !positions(implementation, lines.length + 1) ||
       !positions(quotes, source.length) || excluded.includes(0) || implementation.includes(0)) return;
@@ -74,7 +75,7 @@ function pythonScope(source, data) {
     parameters.get(line)?.add(name);
   }
   for (const line of excluded) lines[line - 1] = "";
-  return { source: lines.join("\n"), implementation: new Set(implementation), quotes: new Set(quotes), parameters };
+  return { source: lines.join("\n"), implementation: new Set(implementation), quotes: new Set(quotes), parameters, probes };
 }
 
 // Analyze the tracked Python graph in one isolated process. No imported user

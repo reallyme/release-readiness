@@ -44,7 +44,7 @@ import {
   workflowCommands,
 } from "./protobuf-typescript.mjs";
 import { addSchema, checkSource, ownershipEvidence, outputEvidence } from "./protobuf-declarations.mjs";
-import { rustSourceGraph, swiftTestExecutables } from "./rust-targets.mjs";
+import { isolatedRustProbes, rustSourceGraph, swiftTestExecutables } from "./rust-targets.mjs";
 import { cargoManifestReader } from "./cargo-manifests.mjs";
 import { kotlinTestEvidence, dedicatedTest, vendoredPolicyCore, pythonScopes, verificationTool, packagePrivateExports, standaloneVerificationExamples } from "./protobuf-package-surface.mjs";
 
@@ -451,6 +451,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
   }
   contract.kotlinTests = kotlinTestEvidence(trackedFiles, readText);
   contract.python = pythonScopes({ trackedFiles, readText }, new Set(contract.shapes.keys()), commands);
+  contract.rustProbes = isolatedRustProbes(trackedFiles, readText, graph, contract.python);
   for (const path of authored) {
     const source = contract.python.get(path)?.source ?? readText(path);
     const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);

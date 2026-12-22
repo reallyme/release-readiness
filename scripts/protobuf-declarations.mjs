@@ -58,6 +58,7 @@ import {
  *   visibility: {internal: FileIndices, unknown: ReadonlyMap<string, import("./rust-visibility.mjs").UnknownVisibility>},
  *   recordUnknownVisibility: (path: string, token: Token) => void,
  *   python: ReturnType<typeof import("./protobuf-package-surface.mjs").pythonScopes>,
+ *   rustProbes: ReadonlySet<string>,
  *   kotlinTests: ReturnType<typeof import("./protobuf-kotlin-tests.mjs").kotlinTestEvidence>,
  *   launcher: boolean, joseFixture: boolean
  * }> & import("./protobuf-ownership.mjs").Ownership} Contract
@@ -98,7 +99,8 @@ function rustEvidence({ path, tokens, contract, rejectAt }) {
   const primitives = codecPrimitives(path, tokens, contract, lex, rejectAt);
   // Calling convention alone cannot establish visibility. A linkage attribute
   // on a private function may still expose an ABI symbol.
-  const bindings = nativeDeclarations(tokens, rejectAt, MAX_DEPTH, contract.schemaNative.get(path) ?? contract.native);
+  const bindings = nativeDeclarations(tokens, rejectAt, MAX_DEPTH, contract.schemaNative.get(path) ?? contract.native,
+    contract.rustProbes.has(path));
   contract.references.constants(path, tokens, bindings);
   bindFunctions(tokens, contract.checks.sources.get(path), bindings, contract.checks.methods?.get(path));
   storageBindings(path, tokens, contract, lex, bindings);
