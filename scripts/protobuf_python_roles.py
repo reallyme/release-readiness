@@ -236,6 +236,82 @@ def private_helper(tree, node):
     return any(isinstance(n, (ast.FunctionDef, ast.AnnAssign)) for n in node.body)
 
 
+def positional_helper(node, internal):
+    if not isinstance(node, ast.FunctionDef) or node.lineno not in internal or node.returns or node.decorator_list:
+        return False
+    args = node.args
+    return (bool(args.args) and not (args.vararg or args.kwarg or args.kwonlyargs or args.defaults or args.posonlyargs)
+            and all(not arg.annotation for arg in args.args))
+
+
+def calculation_dependencies(fn):
+    # Limit the whole call tree to local numeric expressions. An attribute
+    # lookup, container read, free variable or indirect call loses this proof.
+    nodes = tuple(n for statement in fn.body for n in ast.walk(statement))
+    if not any(isinstance(n, ast.BinOp) for n in nodes) or not any(isinstance(n, ast.Return) for n in nodes):
+        return None
+    local = {arg.arg for arg in fn.args.args}
+    local.update(n.id for n in nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+    calls = {n.func for n in nodes if isinstance(n, ast.Call)}
+    if any(not isinstance(n, ast.Name) or n.id in local for n in calls):
+        return None
+    for n in nodes:
+        if isinstance(n, ast.Constant) and n.value is not None and type(n.value) not in (int, float):
+            return None
+        if isinstance(n, ast.Name) and n not in calls and n.id not in local:
+            return None
+        if not isinstance(n, (ast.Assign, ast.AugAssign, ast.If, ast.While, ast.Return, ast.Name, ast.Tuple,
+                              ast.Constant, ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Compare, ast.Call,
+                              ast.operator, ast.unaryop, ast.boolop, ast.cmpop, ast.expr_context)):
+            return None
+    return {n.id for n in calls}
+
+
+def calculation_inputs(tree, helpers):
+    # Only direct positional calls are evidence. A callback registration,
+    # alias or redefinition must not turn an RPC into a local calculation.
+    available = set()
+    pending, inputs = {}, {}
+    for fn in helpers:
+        dependencies = calculation_dependencies(fn)
+        if dependencies is None or rebound(tree, fn.name, original=fn):
+            continue
+        refs = {n for n in module_nodes(tree) if isinstance(n, ast.Name) and n.id == fn.name}
+        direct = [n for n in module_nodes(tree) if isinstance(n, ast.Call) and n.func in refs]
+        if not direct or len(direct) != len(refs):
+            continue
+        if any(call.keywords or len(call.args) != len(fn.args.args)
+               or any(not numeric_operand(a) for a in call.args) for call in direct):
+            continue
+        pending[fn] = dependencies
+        inputs[fn] = {arg.arg for arg in fn.args.args}
+        inputs[fn].update(a.id for call in direct for a in call.args if isinstance(a, ast.Name))
+    dependencies = set().union(*pending.values())
+    for name in dependencies & {"abs", "divmod", "max", "min", "pow"}:
+        if not rebound(tree, name):
+            available.add(name)
+    while pending:
+        ready = [fn for fn in pending if pending[fn] <= available]
+        if not ready:
+            break
+        for fn in ready:
+            del pending[fn]
+            available.add(fn.name)
+            for name in sorted(inputs[fn]):
+                yield fn.lineno, name
+
+
+def numeric_operand(node):
+    return isinstance(node, ast.Name) or isinstance(node, ast.Constant) and type(node.value) in (int, float)
+
+
+def local_inputs(tree, internal, users):
+    if not internal or users:
+        return
+    helpers = [node for node in tree.body if positional_helper(node, internal)]
+    yield from calculation_inputs(tree, helpers)
+
+
 def suite_helpers(path, cases, users, defs):
     """A test imported from another module can expose its dependencies."""
     if not cases or users[path.stem] - {path}:

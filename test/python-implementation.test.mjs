@@ -56,7 +56,9 @@ test("an unreadable Python consumer invalidates the graph and identifies the fai
 });
 
 test("a timeout or malformed Python response cannot grant partial implementation evidence", t => {
-  const partial = JSON.stringify([[[], [1], [], [], [], []], [[], [0], [], [], [], []]]);
+  const valid = [[], [1], [], [], [], [], []];
+  const partial = JSON.stringify([valid, [[], [0], [], [], [], [], []]]);
+  const foreign = JSON.stringify([valid, [[], [], [], [], [], [], [[1, "field"]]]]);
   const spawn = childProcess.spawnSync;
   let response;
   const stub = t.mock.method(childProcess, "spawnSync", (tool, args, options) =>
@@ -68,6 +70,7 @@ test("a timeout or malformed Python response cannot grant partial implementation
       [{ status: 1, stderr: "private context" }, /analyzer failed/u],
       [{ status: 0, stdout: "{" }, /Invalid Python analyzer response/u],
       [{ status: 0, stdout: partial }, /Invalid Python analyzer response/u],
+      [{ status: 0, stdout: foreign }, /Invalid Python analyzer response/u],
     ]) {
       response = result;
       const issues = pythonFindings("def first(): pass", [["other.py", "def last(): pass"]]);
@@ -81,6 +84,59 @@ test("a timeout or malformed Python response cannot grant partial implementation
     stub.mock.restore();
     syncBuiltinESMExports();
   }
+});
+
+const operationSchema = `message Job { string task_id = 1; }
+message Result { int32 status = 1; }
+service Queue { rpc Count(Job) returns (Result); }`;
+
+function operations(program, schema = operationSchema, extra = []) {
+  return pythonFindings(program, [["service.proto", schema], ...extra])
+    .filter(d => d.file === "check.py" && d.message.includes("parallel protobuf operation"));
+}
+
+test("only a closed calculation with distinct inputs disambiguates a command's RPC name", () => {
+  const program = `def scale(x, y):
+    return max(x * y, 0)
+def count(rows, width):
+    return scale(rows, width) + 1
+if __name__ == "__main__":
+    print(count(2, 3))
+    raise SystemExit(0)
+`;
+  assert.deepEqual(pythonFindings(program, [["service.proto", operationSchema]]), []);
+  for (const source of [
+    program.replace("max", "external"), program.replace("rows, width) +", "rows, width) + item.offset +"),
+    program.replace("x * y", "x[0] * y"), program.replace("2, 3", "task_id, 3"),
+    program.replace("2, 3", '"id", 3'), program.replace("x * y", "count(x, y) * y"),
+    program.replace("x * y", "x * y + global_size"), program.replace("def scale", "max = external\ndef scale"),
+    program.replace("def count", "@register\ndef count"), program.replace("rows, width):", "rows, width=1):"),
+    program.replace("print(count", "register(count)\n    print(count"), program + "alias = count\n",
+    program.replace("print(count(2, 3))", "print(count(request, context))\n    print(count(*args))"),
+    program.replace("2, 3", "Job(), 3"), program.replace("rows, width):", "rows, width) -> Result:"),
+    program.replaceAll("rows", "taskId"), program.replaceAll("rows", "job"),
+    program.replace("x * y", "x * y + (lambda: publish())"),
+  ]) {
+    const findings = operations(source);
+    assert.equal(findings.length, 1, source);
+    assert.equal(findings[0].rule, "EVIDENCE-004", source);
+    assert.equal(findings[0].severity, "error");
+  }
+  for (const schema of [
+    operationSchema.replace("task_id", "rows"), operationSchema.replace("Job)", "Missing)"),
+    operationSchema.replace("string task_id = 1;", ""), operationSchema + " message Job { int32 id = 1; }",
+    operationSchema.replace("task_id = 1;", "task_id = 1; oneof item { int32 rows = 2; }"),
+    operationSchema + " message Args { int32 width = 1; } service Other { rpc Count(Args) returns (Result); }",
+  ]) assert.equal(operations(program, schema)[0]?.rule, "EVIDENCE-004", schema);
+  for (const consumer of [["pyproject.toml", ""], ["consumer.py", "from check import count"],
+    [".github/workflows/verify.yml", ""]]) {
+    assert.equal(operations(program, operationSchema, [consumer])[0]?.rule, "EVIDENCE-004", consumer[0]);
+  }
+  const typed = program.replace("rows, width):", "rows: pb.Job, width):");
+  assert.equal(operations(typed)[0]?.rule, "CONTRACT-001");
+  const codec = program + "payload = json.dumps({})\nclass Job: pass\n";
+  const rules = pythonTool(codec, [["service.proto", operationSchema]]);
+  for (const rule of ["CONTRACT-003", "CONTRACT-001"]) assert.ok(rules.includes(rule));
 });
 
 test("a path quoted only for terminal reporting cannot be a returned or registered payload", () => {

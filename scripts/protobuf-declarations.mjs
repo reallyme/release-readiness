@@ -12,7 +12,7 @@ import {
   CONTRACT_SUFFIX,
 } from "./protobuf-lex.mjs";
 import { localModuleNames, roleExport } from "./javascript-roles.mjs";
-import { checkRecordShapes } from "./protobuf-ownership.mjs";
+import { checkRecordShapes, distinctRequestInputs } from "./protobuf-ownership.mjs";
 export { addSchema, ownershipEvidence, outputEvidence } from "./protobuf-ownership.mjs";
 import { nextApplicationFile, nextStaticRoute, nextFrameworkExport } from "./protobuf-framework.mjs";
 import {
@@ -414,7 +414,10 @@ function reportPublicApi({ contract, language, path, rejectAt }, token) {
 /** @param {Source} source @param {string} operation @param {number} line */
 function operationFinding({ path, language, contract }, operation, line) {
   if (language === "py") {
-    const parameters = contract.python.scopes.get(path)?.parameters.get(line);
+    const scope = contract.python.scopes.get(path);
+    const parameters = scope?.parameters.get(line);
+    const inputs = scope?.localInputs.get(line);
+    if (!parameters && inputs && distinctRequestInputs(contract, operation, inputs)) return;
     if (!parameters || ![...parameters].some(type => contract.requests.has(operation + ":" + type))) {
       return "insufficient evidence to exclude a parallel protobuf operation";
     }
@@ -450,7 +453,8 @@ function inspectOperation(source, evidence, state, site) {
       !(language === "rs" && hasRestrictedRustVisibility(tokens, i))) {
     const operation = nameKey(after);
     const conflict = uncertainOperation(source, operation, i + 2) ? "operation" : undefined;
-    rejectAt(token.line, operationFinding(source, operation, token.line), conflict);
+    const reason = operationFinding(source, operation, token.line);
+    if (reason) rejectAt(token.line, reason, conflict);
   }
 }
 

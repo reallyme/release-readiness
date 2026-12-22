@@ -5,7 +5,7 @@
 import { MAX_DEPTH, TYPE_KEYWORDS, nameKey } from "./protobuf-lex.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
- * @typedef {Readonly<{path: string, line: number, kind: string, name: string, fields: Map<string,string>}>} Owner
+ * @typedef {Readonly<{path: string, line: number, kind: string, name: string, fields: Map<string,string>}> & {partial?: boolean}} Owner
  * @typedef {Readonly<{names: Map<string, Owner[]>, shapes: Map<string, Owner[]>}>} Ownership
  * @typedef {readonly Owner[] | "shape"} RecordEvidence
  * @typedef {readonly Owner[] | "service" | "options" | "operation" | "generator-quote" | "codec-import" | "codec-receiver" | "codec-fragment" | Readonly<{derive: string}>
@@ -139,6 +139,26 @@ function requestName(tokens, start) {
   return tokens[cursor + 1]?.value === ")" ? tokens[cursor]?.value : undefined;
 }
 
+// Only a proved implementation role can supply these inputs. A name collision
+// is still ambiguous when any overload is missing or shares request fields.
+/** @param {Ownership & { requests: ReadonlySet<string> }} schema
+ * @param {string} operation @param {ReadonlySet<string>} inputs */
+export function distinctRequestInputs({ names, requests }, operation, inputs) {
+  const keys = new Set([...inputs].map(nameKey));
+  let matched = false;
+  for (const request of requests) {
+    if (!request.startsWith(operation + ":")) continue;
+    const type = nameKey(request.slice(operation.length + 1));
+    const owners = names.get(type);
+    if (keys.has(type) || owners?.length !== 1) return false;
+    const owner = owners[0];
+    if (owner?.kind !== "message" || owner.partial || !owner.fields.size) return false;
+    for (const field of owner.fields.keys()) if (keys.has(field)) return false;
+    matched = true;
+  }
+  return matched;
+}
+
 /** @param {string} path @param {Tokens} tokens
  * @param {Ownership & { operations: Set<string>, requests: Set<string>, fieldsByName: Set<string> }} schema
  */
@@ -158,6 +178,10 @@ export function addSchema(path, tokens, { names, operations, requests, shapes, f
     } else if (kind === "}") {
       const owner = bodies.pop();
       if (owner?.kind === "message" && owner.fields.size > 1) remember(shapes, shape(owner.fields.keys()), owner);
+    } else if (kind === "oneof" || kind === "extensions" || kind === "group") {
+      // Nested and extensible fields are not fully indexed by this pass.
+      const owner = bodies.at(-1);
+      if (owner?.kind === "message") owner.partial = true;
     } else if (kind === "=" && /^\d+$/u.test(name)) {
       const owner = bodies.at(-1);
       const field = tokens[i - 1]?.value;
@@ -169,7 +193,7 @@ export function addSchema(path, tokens, { names, operations, requests, shapes, f
     if (kind === "rpc" && tokens[i + 2]?.value === "(") {
       operations.add(name);
       const request = requestName(tokens, i + 3);
-      if (request) requests.add(name + ":" + request);
+      requests.add(name + ":" + (request ?? ""));
     }
   }
 }
