@@ -15,7 +15,8 @@ import sys
 # Only the installed policy package supplies the role classifier.
 sys.path.append(str(Path(__file__).resolve().parent))
 from protobuf_python_commands import command_entry, command_roots, dotted
-from protobuf_python_roles import bound_pattern, command_scope, functions, test_cases
+from protobuf_python_calls import bound_pattern, function_body, functions, local_calls_only, rebound
+from protobuf_python_roles import command_scope, test_cases
 
 
 def names(node):
@@ -343,10 +344,19 @@ def ir_comparisons(tree):
                 yield value.lineno, value.col_offset
 
 
-def local_calls_only(owner, function):
-    calls_to = {c.func for c in calls([owner]) if dotted(c.func) == function.name}
-    return bool(calls_to) and all(n in calls_to for n in ast.walk(owner)
-                                  if isinstance(n, ast.Name) and n.id == function.name)
+def regex_callbacks(tree, modules):
+    if any(p.name == "re.py" or "re" in p.parts for p in modules) or not unshadowed(tree, {"re"}):
+        return {}
+    if not any(isinstance(n, ast.Import) and any(a.name == "re" and not a.asname for a in n.names) for n in tree.body):
+        return {}
+    patterns = {"re": 1}
+    for n in tree.body:
+        if (isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
+                and isinstance(n.value, ast.Call) and dotted(n.value.func) == "re.compile"):
+            name = n.targets[0].id
+            if not rebound(tree, name, original=n.targets[0]):
+                patterns[name] = 0
+    return patterns
 
 
 def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes, closed, internal):
@@ -392,10 +402,11 @@ def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes,
         scope = program if plugin_role or path in drivers else suite
         if node in scope and not any(node.name in names(other) for other in tree.body if other not in scope):
             private.append(node.lineno)
+    patterns = regex_callbacks(tree, modules)
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and (node.lineno in private or (standalone and node in suite)):
-            private.extend(n.lineno for n in node.body if isinstance(n, ast.FunctionDef)
-                           and not n.decorator_list and local_calls_only(node, n))
+            private.extend(n.lineno for n in function_body(node, declarations=True) if isinstance(n, ast.FunctionDef)
+                           and not n.decorator_list and local_calls_only(node, n, patterns))
     quotes = regex_positions(tree) if not any(p.name == "re.py" for p in modules) else []
     quotes.extend(ir_comparisons(tree))
     if plugin_role and not external:

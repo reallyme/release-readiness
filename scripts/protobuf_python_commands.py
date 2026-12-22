@@ -6,7 +6,7 @@
 
 import ast
 
-from protobuf_python_roles import bound_pattern, functions
+from protobuf_python_calls import bound_pattern, function_body, functions
 
 
 def dotted(node):
@@ -112,7 +112,7 @@ def command_entry(node, roots, tree, invoked=False, process=False):
     guard = next(iter(roots))
     if any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(node)):
         return False
-    statuses = [n.value for n in ast.walk(node) if isinstance(n, ast.Return)]
+    statuses = [n.value for n in function_body(node) if isinstance(n, ast.Return)]
     call = exit_call(guard)
     if not call:
         if not process or statuses or len(guard.body) != 1 or node.returns is not None:
@@ -140,7 +140,7 @@ def process_entry(tree, node, shadowed):
     def available(module):
         return module not in shadowed and clean_module(tree, module)
 
-    calls = [n for n in ast.walk(node) if isinstance(n, ast.Call)]
+    calls = [n for n in function_body(node) if isinstance(n, ast.Call)]
     operations = {dotted(n.func) for n in calls}
     if operations & {"subprocess.run", "subprocess.check_output"} and available("subprocess"):
         return True

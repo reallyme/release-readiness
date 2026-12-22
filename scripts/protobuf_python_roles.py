@@ -7,7 +7,8 @@
 import ast
 import re
 
-functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+from protobuf_python_calls import binding, command_uses, function_body, functions, method_calls, module_reads
+
 fixtures = {"setUp", "tearDown", "setUpClass", "tearDownClass", "asyncSetUp", "asyncTearDown"}
 
 
@@ -22,15 +23,7 @@ def assertion(node):
 # A callback used as a mock may return a value. Only returns from
 # the discovered case itself make it a possible runtime API.
 def returns_value(method):
-    pending = list(method.body)
-    while pending:
-        node = pending.pop()
-        if isinstance(node, (ast.ClassDef, *functions)):
-            continue
-        if isinstance(node, ast.Return) and node.value is not None:
-            return True
-        pending.extend(ast.iter_child_nodes(node))
-    return False
+    return any(isinstance(n, ast.Return) and n.value is not None for n in function_body(method))
 
 
 def fixture_data(node):
@@ -128,15 +121,6 @@ def test_cases(tree, path, isolated):
     return tests
 
 
-def bound_pattern(node):
-    # Structural pattern matching first appeared in Python 3.10.
-    if isinstance(node, ast.ExceptHandler) or type(node).__name__ in {"MatchAs", "MatchStar"}:
-        return node.name
-    if type(node).__name__ == "MatchMapping":
-        return node.rest
-    return None
-
-
 def private_helper(tree, node):
     if isinstance(node, ast.FunctionDef):
         return not node.decorator_list and not getattr(node, "type_params", ())
@@ -147,6 +131,10 @@ def private_helper(tree, node):
     if node.bases and not (len(node.bases) == 1 and isinstance(node.bases[0], ast.Name)
                            and node.bases[0].id in {"Exception", "RuntimeError", "ValueError"}):
         return False
+    if node.bases and not node.decorator_list and all(
+            isinstance(n, ast.Pass) or isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)
+            and isinstance(n.value.value, str) for n in node.body):
+        return True
     if node.decorator_list:
         imports = [item for n in tree.body if isinstance(n, ast.ImportFrom)
                    and n.module == "dataclasses" and not n.level for item in n.names
@@ -176,7 +164,15 @@ def suite_helpers(path, cases, users, defs):
     return all(isinstance(n, ast.FunctionDef) and not n.decorator_list and n.name in calls for n in helpers)
 
 
-def command_bindings(modules, definitions, exposes):
+def parent_imports(tree):
+    # A test runner may explicitly insert its parent directory before
+    # importing the code under test. Do not infer a search path by basename.
+    return any(isinstance(n, ast.Expr) and isinstance(n.value, ast.Call) and
+               ast.unparse(n.value) == "sys.path.insert(0, str(Path(__file__).resolve().parents[1]))"
+               for n in tree.body)
+
+
+def command_bindings(modules, definitions, exposes, isolated):
     files, bindings = {}, {}
     for path in modules:
         files[path.stem] = None if path.stem in files else path
@@ -185,14 +181,15 @@ def command_bindings(modules, definitions, exposes):
                 or any(part.lower() in {"adapter", "adapters", "facade", "facades", "wrapper", "wrappers"}
                        for part in path.parts)):
             continue
-        # Only unambiguous same-directory imports can confer tool ownership.
-        # Ambiguous, dynamic and package imports still count as consumers.
+        directories = {path.parent}
+        if path in isolated and parent_imports(tree):
+            directories.add(path.parent.parent)
         bound = {key: (path, node) for key, node in definitions(tree).items() if node}
         for node in ast.walk(tree):
             if not isinstance(node, ast.ImportFrom) or node.level or not node.module:
                 continue
             target = files.get(node.module)
-            if target is None or target.parent != path.parent:
+            if target is None or target.parent not in directories:
                 continue
             for item in node.names:
                 key = item.asname or item.name
@@ -215,137 +212,24 @@ def tool_references(bindings, seeds):
                 pending.append(edge)
             continue
         reached.setdefault(path, set()).add(node)
-        local = local_bindings(node)
-        for use in ast.walk(node):
-            if isinstance(use, ast.Name) and use.id not in local and isinstance(use.ctx, ast.Load):
-                edge = bindings[path].get(use.id)
-                if edge:
-                    pending.append(edge)
+        for use in module_reads(node):
+            edge = bindings[path].get(use.id)
+            if edge:
+                pending.append(edge)
     return reached
-
-
-def binding(bindings, path, name):
-    target = bindings[path].get(name)
-    if target and isinstance(target[1], str):
-        target = bindings.get(target[0], {}).get(target[1])
-    return target
-
-
-def method_calls(owner, direct):
-    # Start with methods called on an actual constructor result and follow
-    # direct self calls. An unrelated object's method name proves nothing.
-    methods = {n.name: n for n in owner.body if isinstance(n, ast.FunctionDef)}
-    if len(methods) != sum(isinstance(n, ast.FunctionDef) for n in owner.body):
-        return
-    pending, seen = list(direct), set()
-    while pending:
-        name = pending.pop()
-        method = methods.get(name)
-        if not method or method in seen or method.decorator_list or getattr(method, "type_params", ()):
-            continue
-        args = method.args.posonlyargs + method.args.args
-        if not args or args[0].arg != "self":
-            continue
-        seen.add(method)
-        yield method
-        for call in ast.walk(method):
-            if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-                    and isinstance(call.func.value, ast.Name) and call.func.value.id == "self"):
-                pending.append(call.func.attr)
-
-
-def pool_callbacks(tree):
-    # A standard executor consumed inside its own context manager cannot
-    # register the callback on an application object. Reject other executors,
-    # arbitrary receivers and rebinding of either the import or the instance.
-    imports = [a for n in tree.body if isinstance(n, ast.ImportFrom)
-               and n.module == "concurrent.futures" and not n.level for a in n.names
-               if a.name == "ThreadPoolExecutor" and not a.asname]
-    if len(imports) != 1:
-        return set()
-    reserved = {"ThreadPoolExecutor", "list"}
-    callbacks, references = set(), set()
-    for block in ast.walk(tree):
-        if not isinstance(block, ast.With) or len(block.items) != 1 or len(block.body) != 1:
-            continue
-        item = block.items[0]
-        manager, handle = item.context_expr, item.optional_vars
-        if not (isinstance(manager, ast.Call) and isinstance(manager.func, ast.Name)
-                and manager.func.id == "ThreadPoolExecutor" and isinstance(handle, ast.Name)):
-            continue
-        statement = block.body[0]
-        if not isinstance(statement, ast.Assign) or not isinstance(statement.value, ast.Call):
-            continue
-        consume = statement.value
-        if not (isinstance(consume.func, ast.Name) and consume.func.id == "list"
-                and len(consume.args) == 1 and not consume.keywords):
-            continue
-        call = consume.args[0]
-        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-                and isinstance(call.func.value, ast.Name) and call.func.value.id == handle.id
-                and call.func.attr == "map" and len(call.args) >= 2):
-            continue
-        if handle.id in reserved:
-            return set()
-        reserved.add(handle.id)
-        references.update((manager.func, handle, call.func.value))
-        callbacks.add(call.args[0])
-    if not callbacks:
-        return set()
-    for n in ast.walk(tree):
-        if isinstance(n, ast.alias) and n not in imports and (n.asname or n.name.split(".")[0]) in reserved:
-            return set()
-        if (isinstance(n, (*functions, ast.ClassDef)) and n.name in reserved) or bound_pattern(n) in reserved:
-            return set()
-        if isinstance(n, ast.arg) and n.arg in reserved:
-            return set()
-        if isinstance(n, ast.Name) and n.id in reserved and n not in references:
-            if n.id != "list" or not isinstance(n.ctx, ast.Load):
-                return set()
-    return callbacks
-
-
-def local_bindings(node):
-    if not isinstance(node, functions):
-        return set()
-    # Default arguments are evaluated before local variables exist.
-    locals_ = {n.arg for n in ast.iter_child_nodes(node.args) if isinstance(n, ast.arg)}
-    locals_.update(n.targets[0].id for n in node.body if isinstance(n, ast.Assign)
-                   and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name))
-    outer = {name for n in ast.walk(node) if isinstance(n, (ast.Global, ast.Nonlocal)) for name in n.names}
-    outer.update(n.id for n in ast.walk(node.args) if isinstance(n, ast.Name))
-    return locals_ - outer
-
-
-def command_uses(bindings, reached, exposed, modules):
-    direct, escaped = {}, set()
-    shadowed = any(p.stem == "concurrent" or "concurrent" in p.parts for p in modules)
-    for path, nodes in reached.items():
-        callbacks = set() if shadowed else pool_callbacks(modules[path])
-        for node in nodes:
-            local = local_bindings(node)
-            callees = {n.func for n in ast.walk(node) if isinstance(n, ast.Call)} | callbacks
-            for use in ast.walk(node):
-                if isinstance(use, ast.Attribute):
-                    if use not in callees:
-                        escaped.add(use.attr)
-                    elif isinstance(use.value, ast.Call) and isinstance(use.value.func, ast.Name):
-                        target = binding(bindings, path, use.value.func.id)
-                        if target and isinstance(target[1], ast.ClassDef):
-                            direct.setdefault(target[1], set()).add(use.attr)
-                if isinstance(use, ast.Name) and use not in callees and use.id not in local and isinstance(use.ctx, ast.Load):
-                    target = binding(bindings, path, use.id)
-                    if target and isinstance(target[1], functions):
-                        exposed.setdefault(target[0], set()).add(target[1])
-    return direct, escaped
 
 
 def command_scope(modules, roots, users, tests, definitions, exposes):
     if not roots or users["*"]:
         return {}
-    bindings = command_bindings(modules, definitions, exposes)
-    reached = tool_references(bindings, ((path, n) for path in roots for n in roots[path] if isinstance(n, ast.If)))
-    isolated = {p for p in bindings if suite_helpers(p, tests[p], users, definitions(modules[p]))}
+    isolated = {p for p in modules if not exposes(modules[p]) and suite_helpers(p, tests[p], users, definitions(modules[p]))}
+    bindings = command_bindings(modules, definitions, exposes, isolated)
+    reached = tool_references(bindings, ((path, n) for path in roots for n in roots[path]))
+    # Tests can exercise extra branches of an established tool. They
+    # cannot turn an otherwise unrelated library into a private tool.
+    suite = tool_references(bindings, ((p, n) for p in isolated for n in tests[p]))
+    for path in reached:
+        reached[path].update(suite.get(path, ()))
     # Start with every consumer outside the proven invocation graph and
     # propagate the veto through imports, including cycles and re-exports.
     external = set(modules) - set(reached) - isolated
@@ -362,15 +246,35 @@ def command_scope(modules, roots, users, tests, definitions, exposes):
                 pending.append(child)
     # A callback or alias outside the command can expose individual bindings.
     # Only veto what escapes, keeping unrelated implementation helpers private.
-    unrelated = ((p, n) for p in reached for n in modules[p].body if n not in reached[p])
-    exposed = tool_references(bindings, unrelated)
+    exposed = {}
+    for path in reached:
+        for node in modules[path].body:
+            if node in reached[path]:
+                continue
+            # Unused declarations remain governed. Within a closed tool,
+            # calling a helper is not the same as exporting its binding.
+            destinations = {n.func for n in ast.walk(node) if isinstance(n, ast.Call)}
+            for use in ast.walk(node):
+                if isinstance(use, ast.Name) and use not in destinations and isinstance(use.ctx, ast.Load):
+                    target = binding(bindings, path, use.id)
+                    if target:
+                        exposed.setdefault(target[0], set()).add(target[1])
     direct, escaped = command_uses(bindings, reached, exposed, modules)
     shadowed = any(path.name == "dataclasses.py" for path in modules)
     candidates = {p: {n for n in nodes - exposed.get(p, set())
                       if private_helper(modules[p], n) and not (shadowed and n.decorator_list)}
                   for p, nodes in reached.items() if p not in external}
+    decorated = set()
+    for tree in modules.values():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+                decorated.add(node.id)
+            elif isinstance(node, ast.alias):
+                decorated.add(node.asname or node.name)
+            elif isinstance(node, (*functions, ast.ClassDef)):
+                decorated.add(node.name)
     for nodes in candidates.values():
         members = {m for n in nodes if isinstance(n, ast.ClassDef) and not n.bases
-                   for m in method_calls(n, direct.get(n, ())) if m.name not in escaped}
+                   for m in method_calls(n, direct.get(n, ()), decorated) if m.name not in escaped}
         nodes.update(members)
     return {p: [n.lineno for n in nodes] for p, nodes in candidates.items()}

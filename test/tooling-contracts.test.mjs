@@ -632,3 +632,84 @@ if __name__ == "__main__":
     source + "expose = prepare", source.replace("prepare(Path", "send(Path"),
   ]) assert.ok(inspect("run.py", invalid).length);
 });
+
+test("closed commands distinguish instance calls, unused methods and callbacks which escape", () => {
+  const entry = `from worker import Worker
+def main() -> int:
+    service = Worker()
+    def execute(): return service.run()
+    execute()
+    return 0
+if __name__ == "__main__": raise SystemExit(main())
+`;
+  const body = "class Worker:\n    def run(self): return 2\n";
+  const workflow = commandWorkflow("python3 entry.py");
+  const scan = (source, runner = entry, extra = []) => inspect("worker.py", source, [["entry.py", runner], workflow, ...extra]);
+  assert.deepEqual(scan(body), []);
+  for (const replacement of [
+    "service = Worker(); service = other", "service = other; Worker()", "service = Worker(); register(service.run)",
+  ]) assert.ok(scan(body, entry.replace("service = Worker()", replacement)).length, replacement);
+  assert.ok(scan(body, entry.replace("execute():", "execute(service):")).length);
+  assert.ok(scan(body + "    def other(self): pass").length);
+  assert.ok(scan(body, entry, [["app.py", "from entry import Worker"]]).length);
+  assert.ok(scan(body.replace("run", "send"), entry.replace(".run()", ".send()")).length);
+});
+
+test("a forwarded callback must terminate exclusively in calls to a closed local parameter", () => {
+  const entry = `from worker import examine
+def execute(value, *, check): return check(value)
+def dispatch(fn): return execute(1, check=fn)
+def main() -> int:
+    dispatch(examine)
+    return 0
+if __name__ == "__main__": raise SystemExit(main())
+`;
+  const scan = (program, source = "def examine(item): return item") => inspect("worker.py", source,
+    [["entry.py", program], commandWorkflow("python3 entry.py")]);
+  assert.deepEqual(scan(entry), []);
+  for (const replacement of ["return check", "register(check); return check(value)", "return dispatch(check)"]) {
+    assert.ok(scan(entry.replace("return check(value)", replacement)).length, replacement);
+  }
+  assert.ok(scan(entry.replace("dispatch(examine)", "register(examine)")).length);
+  assert.ok(scan(entry.replace("dispatch(fn)", "dispatch(fn, execute=register)")).length);
+  assert.ok(scan(entry.replace("return execute(1", "execute = register; return execute(1")).length);
+  assert.ok(scan(entry, "def examine(item): return json.loads(item)").length);
+});
+
+test("only the replacement slot of a bound regular expression consumes a local callback", () => {
+  const program = `import re
+pattern = re.compile("a")
+def main() -> int:
+    def replace(token): return token[0]
+    pattern.sub(replace, text)
+    return 0
+if __name__ == "__main__": raise SystemExit(main())
+`;
+  const scan = source => inspect("entry.py", source, [commandWorkflow("python3 entry.py")]);
+  assert.deepEqual(scan(program), []);
+  assert.deepEqual(scan(program.replace("pattern.sub(replace", 're.sub("a", replace')), []);
+  for (const bad of [
+    program.replace("pattern.sub", "client.sub"), program.replace("replace, text", "text, replace"),
+    program.replace("return 0", "register(replace)\n    return 0"), program.replace("re.compile", "remote.compile"),
+    program.replace("token[0]", "json.loads(token)"),
+    program.replace("pattern.sub", "pattern = client; pattern.sub"),
+    program.replace("pattern.sub", "pattern.sub = client; pattern.sub"),
+    program.replace("main() ->", "main(pattern=client) ->"),
+    program.replace("pattern.sub(replace", 're.sub(*args, replace'),
+  ]) assert.ok(scan(bad).length, bad);
+});
+
+test("an unused caller does not export the implementation it invokes", () => {
+  const command = `def inspect_value(): return 1
+def main() -> int:
+    inspect_value()
+    return 0
+if __name__ == "__main__": raise SystemExit(main())
+`;
+  const scan = (extra, imports = []) => inspect("command.py", command + extra,
+    [commandWorkflow("python3 command.py"), ...imports]);
+  assert.equal(scan("def dormant(): return inspect_value()").length, 1);
+  assert.equal(scan("def dormant(): return inspect_value").length, 2);
+  assert.ok(scan("export = inspect_value").length);
+  assert.ok(scan("", [["app.py", "from command import inspect_value"]]).length);
+});

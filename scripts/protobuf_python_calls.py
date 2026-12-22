@@ -1,0 +1,348 @@
+# SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+"""Resolve Python calls within closed verification commands."""
+
+import ast
+
+functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def function_body(node, *, declarations=False):
+    # A return from a nested callback is not the caller's result.
+    pending = list(node.body)
+    while pending:
+        item = pending.pop()
+        if isinstance(item, (*functions, ast.ClassDef, ast.Lambda)):
+            if declarations and isinstance(item, ast.FunctionDef):
+                yield item
+            continue
+        yield item
+        pending.extend(ast.iter_child_nodes(item))
+
+
+def bound_pattern(node):
+    # Structural pattern matching first appeared in Python 3.10.
+    if isinstance(node, ast.ExceptHandler) or type(node).__name__ in {"MatchAs", "MatchStar"}:
+        return node.name
+    if type(node).__name__ == "MatchMapping":
+        return node.rest
+    return None
+
+
+def binding(bindings, path, name):
+    target = bindings[path].get(name)
+    if target and isinstance(target[1], str):
+        target = bindings.get(target[0], {}).get(target[1])
+    return target
+
+
+def method_calls(owner, direct, decorated):
+    # Start with methods called on an actual constructor result and follow
+    # direct self calls. An unrelated object's method name proves nothing.
+    methods = {n.name: n for n in owner.body if isinstance(n, ast.FunctionDef)}
+    if len(methods) != sum(isinstance(n, ast.FunctionDef) for n in owner.body):
+        return
+    pending, seen = list(direct), set()
+    while pending:
+        name = pending.pop()
+        method = methods.get(name)
+        if not method or method in seen or getattr(method, "type_params", ()):
+            continue
+        args = method.args.posonlyargs + method.args.args
+        if method.decorator_list:
+            if (len(method.decorator_list) != 1 or not isinstance(method.decorator_list[0], ast.Name)
+                    or method.decorator_list[0].id != "staticmethod" or "staticmethod" in decorated):
+                continue
+        elif not args or args[0].arg != "self":
+            continue
+        seen.add(method)
+        yield method
+        for call in ast.walk(method):
+            if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                    and isinstance(call.func.value, ast.Name) and call.func.value.id == "self"):
+                pending.append(call.func.attr)
+
+
+def pool_callbacks(tree):
+    # A standard executor consumed inside its own context manager cannot
+    # register the callback on an application object. Reject other executors,
+    # arbitrary receivers and rebinding of either the import or the instance.
+    imports = [a for n in tree.body if isinstance(n, ast.ImportFrom)
+               and n.module == "concurrent.futures" and not n.level for a in n.names
+               if a.name == "ThreadPoolExecutor" and not a.asname]
+    if len(imports) != 1:
+        return set()
+    reserved = {"ThreadPoolExecutor", "list"}
+    callbacks, references = set(), set()
+    for block in ast.walk(tree):
+        if not isinstance(block, ast.With) or len(block.items) != 1 or len(block.body) != 1:
+            continue
+        item = block.items[0]
+        manager, handle = item.context_expr, item.optional_vars
+        if not (isinstance(manager, ast.Call) and isinstance(manager.func, ast.Name)
+                and manager.func.id == "ThreadPoolExecutor" and isinstance(handle, ast.Name)):
+            continue
+        statement = block.body[0]
+        if not isinstance(statement, ast.Assign) or not isinstance(statement.value, ast.Call):
+            continue
+        consume = statement.value
+        if not (isinstance(consume.func, ast.Name) and consume.func.id == "list"
+                and len(consume.args) == 1 and not consume.keywords):
+            continue
+        call = consume.args[0]
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                and isinstance(call.func.value, ast.Name) and call.func.value.id == handle.id
+                and call.func.attr == "map" and len(call.args) >= 2):
+            continue
+        if handle.id in reserved:
+            return set()
+        reserved.add(handle.id)
+        references.update((manager.func, handle, call.func.value))
+        callbacks.add(call.args[0])
+    if not callbacks:
+        return set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.alias) and n not in imports and (n.asname or n.name.split(".")[0]) in reserved:
+            return set()
+        if (isinstance(n, (*functions, ast.ClassDef)) and n.name in reserved) or bound_pattern(n) in reserved:
+            return set()
+        if isinstance(n, ast.arg) and n.arg in reserved:
+            return set()
+        if isinstance(n, ast.Name) and n.id in reserved and n not in references:
+            if n.id != "list" or not isinstance(n.ctx, ast.Load):
+                return set()
+    return callbacks
+
+
+def local_bindings(node):
+    if not isinstance(node, functions):
+        return set()
+    # Default arguments are evaluated before local variables exist.
+    locals_ = {n.arg for n in ast.iter_child_nodes(node.args) if isinstance(n, ast.arg)}
+    locals_.update(n.targets[0].id for n in node.body if isinstance(n, ast.Assign)
+                   and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name))
+    outer = {name for n in ast.walk(node) if isinstance(n, (ast.Global, ast.Nonlocal)) for name in n.names}
+    outer.update(n.id for n in ast.walk(node.args) if isinstance(n, ast.Name))
+    return locals_ - outer
+
+
+def module_reads(node):
+    """Follow free names into nested functions but not shadowing locals."""
+    pending = [(node, set())]
+    while pending:
+        item, hidden = pending.pop()
+        if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Load) and item.id not in hidden:
+            yield item
+        if isinstance(item, functions):
+            shadowed = hidden | local_bindings(item)
+            statements = set(item.body)
+            for child in ast.iter_child_nodes(item):
+                pending.append((child, shadowed if child in statements else hidden))
+        else:
+            pending.extend((child, hidden) for child in ast.iter_child_nodes(item))
+
+
+def instance_calls(bindings, path, node, direct):
+    # Resolve single-assignment instances and closures over them. A
+    # reassignment or parameter with the same name invalidates the binding.
+    if not isinstance(node, functions):
+        return
+    stores, ambiguous = {}, set()
+    for n in ast.walk(node):
+        if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
+            stores[n.id] = stores.get(n.id, 0) + 1
+        if isinstance(n, ast.arg):
+            ambiguous.add(n.arg)
+        if isinstance(n, (ast.Nonlocal, ast.Global)):
+            ambiguous.update(n.names)
+        if isinstance(n, (*functions, ast.ClassDef)) and n is not node:
+            ambiguous.add(n.name)
+        if isinstance(n, ast.alias):
+            ambiguous.add(n.asname or n.name)
+        ambiguous.add(bound_pattern(n))
+    instances = {}
+    for item in function_body(node):
+        if not (isinstance(item, ast.Assign) and len(item.targets) == 1 and isinstance(item.targets[0], ast.Name)
+                and isinstance(item.value, ast.Call) and isinstance(item.value.func, ast.Name)):
+            continue
+        name = item.targets[0].id
+        constructor = item.value.func.id
+        if constructor in stores or name in ambiguous or stores[name] != 1:
+            continue
+        if constructor in ambiguous and not any(
+                isinstance(statement, ast.ImportFrom) and statement.lineno < item.lineno
+                and any((alias.asname or alias.name) == constructor for alias in statement.names)
+                for statement in node.body):
+            continue
+        owner = binding(bindings, path, constructor)
+        if owner and isinstance(owner[1], ast.ClassDef):
+            instances[name] = (owner[1], item.lineno)
+    if not instances:
+        return
+    for item in ast.walk(node):
+        if isinstance(item, ast.Call) and isinstance(item.func, ast.Attribute) and isinstance(item.func.value, ast.Name):
+            receiver = instances.get(item.func.value.id)
+            if receiver and receiver[1] < item.lineno:
+                direct.setdefault(receiver[0], set()).add(item.func.attr)
+
+
+def parameter_use(target, call, argument):
+    if not target or not isinstance(target[1], (ast.FunctionDef, ast.ClassDef)):
+        return
+    owner, fn = target
+    receiver = isinstance(fn, ast.ClassDef)
+    if receiver:
+        constructors = [n for n in fn.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"]
+        if len(constructors) != 1 or fn.bases or fn.decorator_list:
+            return
+        fn = constructors[0]
+    if fn.decorator_list or any(isinstance(arg, ast.Starred) for arg in call.args):
+        return
+    params = fn.args.posonlyargs + fn.args.args
+    if argument in call.args:
+        index = call.args.index(argument) + int(receiver)
+        if index < len(params):
+            return owner, fn, params[index].arg
+    else:
+        for keyword in call.keywords:
+            if keyword.value == argument and keyword.arg in {p.arg for p in params + fn.args.kwonlyargs}:
+                return owner, fn, keyword.arg
+
+
+def rebound(scope, name, *, original=None):
+    for n in ast.walk(scope):
+        if n is original:
+            continue
+        if isinstance(n, ast.Name) and n.id == name and not isinstance(n.ctx, ast.Load):
+            return True
+        if isinstance(n, ast.arg) and n.arg == name or bound_pattern(n) == name:
+            return True
+        if isinstance(n, (*functions, ast.ClassDef)) and n.name == name:
+            return True
+        if isinstance(n, ast.alias) and (n.asname or n.name.split(".")[0]) in {name, "*"}:
+            return True
+        if isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load) and isinstance(n.value, ast.Name) and n.value.id == name:
+            return True
+    return False
+
+
+def callback_reads(owner, function):
+    # Comprehension targets are local to their expression. A later loop
+    # that first assigns a different value also has no read of this binding.
+    name = function.name
+    pending = list(owner.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load):
+            yield node
+        if isinstance(node, (ast.DictComp, ast.SetComp, ast.ListComp, ast.GeneratorExp)):
+            shadowed = False
+            for generator in node.generators:
+                pending.append(generator.iter)
+                if any(isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Store)
+                       for n in ast.walk(generator.target)):
+                    shadowed = True
+                    break
+                pending.extend(generator.ifs)
+            if shadowed:
+                continue
+        if isinstance(node, ast.For) and node.lineno > function.lineno and node in owner.body:
+            first = node.body[0]
+            if isinstance(first, ast.Assign) and len(first.targets) == 1 and isinstance(first.targets[0], ast.Name) and first.targets[0].id == name:
+                pending.extend([node.iter, first.value, *node.orelse])
+                continue
+        pending.extend(ast.iter_child_nodes(node))
+
+
+def local_calls_only(owner, function, patterns):
+    # Follow only direct local calls and the bound replacement argument
+    # of re.sub. Another use, even in a closure, can expose the callback.
+    uses = set(callback_reads(owner, function))
+    if not uses:
+        return False
+    for call in ast.walk(owner):
+        if not isinstance(call, ast.Call):
+            continue
+        uses.discard(call.func)
+        if isinstance(call.func, ast.Attribute) and call.func.attr == "sub" and isinstance(call.func.value, ast.Name):
+            index = patterns.get(call.func.value.id)
+            if index is not None and len(call.args) > index and not any(isinstance(a, ast.Starred) for a in call.args):
+                uses.discard(call.args[index])
+    return not uses
+
+
+def consumed_callback(bindings, path, call, argument, budget):
+    # A reference forwarded to a known local parameter is a callback only
+    # when every use ends in a call. Cycles or unknown consumers cannot prove it.
+    if budget <= 0 or not isinstance(call.func, ast.Name):
+        return False
+    parameter = parameter_use(binding(bindings, path, call.func.id), call, argument)
+    if not parameter:
+        return False
+    owner, fn, name = parameter
+    uses = {n for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id == name}
+    if not uses or any(isinstance(n, (*functions, ast.ClassDef, ast.Lambda)) and n is not fn
+                       and not uses.isdisjoint(ast.walk(n)) for n in ast.walk(fn)):
+        return False
+    downstream = []
+    for use in ast.walk(fn):
+        if not isinstance(use, ast.Call):
+            continue
+        uses.discard(use.func)
+        downstream.extend((use, arg) for arg in (*use.args, *(k.value for k in use.keywords)) if arg in uses)
+    if not uses:
+        return True
+    if len(uses) != 1 or len(downstream) != 1:
+        return False
+    child, arg = downstream[0]
+    if not isinstance(child.func, ast.Name) or receiver_shadowed(fn, child.func.id):
+        return False
+    return consumed_callback(bindings, owner, child, arg, budget - 1)
+
+
+def receiver_shadowed(scope, name):
+    # command_bindings already rejects ambiguous imports and only resolves
+    # local named definitions. A unique local import may be the target itself.
+    imports = [item for statement in ast.walk(scope) if isinstance(statement, ast.ImportFrom)
+               and not statement.level for item in statement.names if (item.asname or item.name) == name]
+    return rebound(scope, name, original=imports[0] if len(imports) == 1 else None)
+
+
+def command_uses(bindings, reached, exposed, modules):
+    direct, escaped = {}, set()
+    shadowed = any(p.stem == "concurrent" or "concurrent" in p.parts for p in modules)
+    for path, nodes in reached.items():
+        callbacks = set() if shadowed else pool_callbacks(modules[path])
+        for node in nodes:
+            instance_calls(bindings, path, node, direct)
+            reads = set(module_reads(node))
+            callees = {n.func for n in ast.walk(node) if isinstance(n, ast.Call)} | callbacks
+            for call in ast.walk(node):
+                if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func not in reads:
+                    continue
+                for arg in (*call.args, *(k.value for k in call.keywords)):
+                    if not isinstance(arg, ast.Name) or arg not in reads:
+                        continue
+                    value = binding(bindings, path, arg.id)
+                    if (value and isinstance(value[1], ast.FunctionDef) and not receiver_shadowed(node, call.func.id)
+                            and consumed_callback(bindings, path, call, arg, 8)):
+                        callees.add(arg)
+            for use in ast.walk(node):
+                if isinstance(use, ast.Call) and isinstance(use.func, ast.Name) and use.func in reads:
+                    target = binding(bindings, path, use.func.id)
+                    if target and isinstance(target[1], ast.ClassDef):
+                        direct.setdefault(target[1], set()).add("__init__")
+                if isinstance(use, ast.Attribute):
+                    if use not in callees:
+                        escaped.add(use.attr)
+                    elif isinstance(use.value, ast.Call) and isinstance(use.value.func, ast.Name):
+                        target = binding(bindings, path, use.value.func.id)
+                        if target and isinstance(target[1], ast.ClassDef):
+                            direct.setdefault(target[1], set()).add(use.attr)
+                if isinstance(use, ast.Name) and use not in callees and use in reads:
+                    target = binding(bindings, path, use.id)
+                    if target and isinstance(target[1], functions):
+                        exposed.setdefault(target[0], set()).add(target[1])
+    return direct, escaped
