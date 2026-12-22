@@ -299,9 +299,9 @@ def parameter_use(target, call, argument):
                 return owner, fn, keyword.arg
 
 
-def rebound(scope, name, *, original=None, member=None):
+def rebound(scope, name, *, original=None, member=None, verified_writes=()):
     for n in ast.walk(scope):
-        if n is original:
+        if n is original or n in verified_writes:
             continue
         if isinstance(n, ast.Name) and n.id == name and not isinstance(n.ctx, ast.Load):
             return True

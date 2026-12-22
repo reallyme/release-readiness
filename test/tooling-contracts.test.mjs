@@ -741,12 +741,26 @@ if __name__ == "__main__": raise SystemExit(main())
     driver.slice(driver.indexOf("source ="), driver.indexOf("    return 0")).trim().replaceAll("\n        ", "\n    ") +
     "\ndef main()").replace(/        source = [\s\S]*?    return 0/u, "        build(directory)\n    return 0");
   assert.deepEqual(scan(rust, indirect), []);
+  const local = driver.replace('compile_probe(["cargo", "build", "--offline"], directory)', "compile_probe(directory)")
+    .replace("compile_probe(args, directory):", 'compile_probe(directory, emit=True):\n    args = ["cargo", "rustc" if emit else "check", "--offline"]')
+    .replace("    subprocess.run", '    if emit: args += ["--", "--emit=llvm-ir"]\n    subprocess.run');
+  assert.deepEqual(scan(rust, local), []);
   for (const invalid of [
     driver.replace("publish=false", "publish=true"), driver.replace("[workspace]", "[dependencies]"),
     driver.replace("Path(tmp)", "ROOT"), driver.replace("src/lib.rs", "export.rs"),
     driver.replace("TemporaryDirectory()", 'TemporaryDirectory(dir="/shared")'),
     driver.replace('["cargo"', '["export"'), driver.replace('"build"', '"publish"'),
     driver.replace('"build"', '"publish", "build"'), driver.replace('"--offline"', '"--offline", "--manifest-path", "Cargo.toml"'),
+    ...["--target-dir", "--config", "--artifact-dir", "--out-dir"].map(flag =>
+      driver.replace('"--offline"', '"--offline", "' + flag + '", "dist"')),
+    driver.replace("check=True", "check=True, shell=True"),
+    driver.replace("check=True", 'executable="other"'),
+    driver.replace("subprocess.run", 'args.append("--target-dir=dist"); subprocess.run'),
+    local.replace("--emit=llvm-ir", "--emit=llvm-ir=dist/ir"),
+    local.replace('["--", "--emit=llvm-ir"]', '["--target-dir", "dist"]'),
+    local.replace("subprocess.run", "publish(args); subprocess.run"),
+    local.replace("subprocess.run", "import other as args; subprocess.run"),
+    local.replace("subprocess.run", 'args[1] = "publish"; subprocess.run'),
     driver.replace("cwd=directory", "cwd=ROOT"), driver + "\napi = main",
     driver.replace("write_text(source)", "write_text(source); publish(source)"),
     driver.replace("source = ", "source = other\n        source = "),

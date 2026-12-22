@@ -96,18 +96,58 @@ def cargo_command(command, cwd=None):
     if not (constant(action) == "build" or isinstance(action, ast.IfExp)
             and constant(action.body) == "rustc" and constant(action.orelse) == "check"):
         return False
-    if "--offline" not in {constant(arg) for arg in args}:
-        return False
-    for i, arg in enumerate(args):
+    # Only allow options whose effects on the selected crate and output
+    # directory are known. In particular, reject cargo config overrides.
+    flags = set()
+    options = iter(args[1:])
+    for arg in options:
         flag = constant(arg)
-        if flag.startswith("--manifest-path"):
-            if flag != "--manifest-path" or not cwd or i + 1 == len(args):
+        if flag in flags:
+            return False
+        flags.add(flag)
+        if flag in {"--offline", "--locked", "--release"}:
+            continue
+        value = next(options, None)
+        if flag in {"--target", "--profile"}:
+            if not isinstance(value, ast.Name) and not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", constant(value)):
                 return False
-            manifest = args[i + 1]
-            if not (isinstance(manifest, ast.Call) and dotted(manifest.func) == "str"
-                    and len(manifest.args) == 1 and relative(manifest.args[0], cwd) == "Cargo.toml"):
+        elif flag == "--manifest-path":
+            if not (cwd and isinstance(value, ast.Call) and dotted(value.func) == "str" and not value.keywords
+                    and len(value.args) == 1 and relative(value.args[0], cwd) == "Cargo.toml"):
                 return False
-    return True
+        else:
+            return False
+    return "--offline" in flags
+
+
+def inspection_flags(node):
+    # Compiler inspection may request metadata, never a custom output path.
+    if not isinstance(node.op, ast.Add) or not isinstance(node.value, ast.List) or len(node.value.elts) != 2:
+        return False
+    option, value = node.value.elts
+    if constant(option) == "--":
+        choices = (value.body, value.orelse) if isinstance(value, ast.IfExp) else (value,)
+        return all(constant(item) in {"--emit=llvm-ir", "--emit=llvm-ir,asm"} for item in choices)
+    return (constant(option), constant(value)) in {
+        ("-C", "llvm-args=-print-after=prolog-epilog"), ("-Z", "emit-stack-sizes"),
+    }
+
+
+def command_uses(runner, argument, definition):
+    if not isinstance(argument, ast.Name):
+        return False
+    writes = set()
+    for node in function_body(runner):
+        if (isinstance(node, ast.AugAssign) and dotted(node.target) == argument.id
+                and isinstance(definition, ast.Name) and definition.lineno < node.lineno < argument.lineno
+                and inspection_flags(node)):
+            writes.add(node.target)
+    # Reject other consumers as well as mutations. An alias could edit
+    # the list in place between the declaration and subprocess.run.
+    if rebound(runner, argument.id, original=definition, verified_writes=writes):
+        return False
+    return all(n is argument for n in ast.walk(runner)
+               if isinstance(n, ast.Name) and n.id == argument.id and isinstance(n.ctx, ast.Load))
 
 
 def builds(call, directory, functions):
@@ -117,16 +157,20 @@ def builds(call, directory, functions):
     params = {arg.arg: arg for arg in runner.args.args}
     actual = dict(zip(params, call.args))
     for invoke in function_body(runner):
-        if not isinstance(invoke, ast.Call) or dotted(invoke.func) != "subprocess.run" or not invoke.args:
+        if not isinstance(invoke, ast.Call) or dotted(invoke.func) != "subprocess.run" or len(invoke.args) != 1:
+            continue
+        if any(kw.arg not in {"cwd", "env", "stdout", "stderr", "timeout", "check"} for kw in invoke.keywords):
             continue
         cwd = next((dotted(kw.value) for kw in invoke.keywords if kw.arg == "cwd"), None)
         if cwd not in actual or dotted(actual[cwd]) != directory or rebound(runner, cwd, original=params[cwd]):
             continue
         command = dotted(invoke.args[0])
         if command in actual:
-            return not rebound(runner, command, original=params[command]) and cargo_command(actual[command])
+            return command_uses(runner, invoke.args[0], params[command]) and cargo_command(actual[command])
         definitions = [stmt for stmt in runner.body if assignment(stmt) and assignment(stmt).id == command]
-        return len(definitions) == 1 and definitions[0].lineno < invoke.lineno and cargo_command(definitions[0].value, cwd)
+        return (len(definitions) == 1 and definitions[0].lineno < invoke.lineno
+                and command_uses(runner, invoke.args[0], assignment(definitions[0]))
+                and cargo_command(definitions[0].value, cwd))
     return False
 
 
