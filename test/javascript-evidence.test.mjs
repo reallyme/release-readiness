@@ -546,3 +546,69 @@ test("a reverse Rust match must use the mapped label, variant and fallback", () 
     source.replace("_ => None", "payload"), source + "send(JSON.stringify(data));",
   ]) assert.match(scan(invalid).join(), codec);
 });
+
+test("verified generator labels must decorate or compare the same mapped Rust variant", () => {
+  const rename = [
+    'let source = "enum Selector {";',
+    'source += rows.map(({variant, properties}) => {',
+    '  const tag = visible ? `#[serde(rename = ${JSON.stringify(properties.key)})]\\n` : "";',
+    '  return `${tag} ${variant},`;',
+    '}).join("\\n") + "}";',
+  ].join("\n");
+  const guard = [
+    'let source = "";',
+    'source += `impl ${type} { match (self, key) {` + rows.map(({variant, properties}) => {',
+    '  const member = check ? "label" : "other";',
+    '  const value = check ? properties.key : properties.name;',
+    '  return `(Self::${variant}, crate::Key::${properties.kind}(key)) => key.${member} == ${JSON.stringify(value)},`;',
+    '}).join("\\n") + "_ => false, } }";',
+  ].join("\n");
+  const scan = (body, proof = true) => inspect(new Map([schema, [script, main + body]]), undefined, proof);
+  for (const body of [rename, guard]) {
+    assert.deepEqual(scan(body), []);
+    assert.match(scan(body, false).join(), codec);
+    assert.match(scan(body + "send(JSON.stringify(payload));").join(), codec);
+    assert.match(scan(body.replace("properties.key", "payload.key")).join(), codec);
+    assert.match(scan(body.replace("${variant}", "${other}")).join(), codec);
+  }
+  for (const invalid of [
+    rename.replace("return ", "send(tag); return "), rename.replace("rename =", "data ="),
+    rename.replace("properties.key", "properties.key, replacer"), rename.replace(' + "}"', ' + "payload"'),
+    guard.replace("false,", "true,"), guard.replace(" == ", " = "), guard.replace("properties.kind", "input.kind"),
+    guard.replace("const value", "let value"), guard.replace('"other"', "getField()"),
+  ]) assert.match(scan(invalid).join(), codec, invalid);
+});
+
+test("a Rust string method consumes all callback values in its own generated body", () => {
+  const emitter = [
+    'const rows = metadata.rows;',
+    'let source = "";',
+    'const emit = (name, type, expression) => {',
+    '  const values = rows.map(row => expression(row));',
+    '  source += `impl ${kind} { ${access} const fn ${name}(self) -> ${type} {\\n`;',
+    '  if (values.every(value => value === values[0])) source += `  ${values[0]}\\n`;',
+    '  else source += "match self {" + rows.map((item, i) => `Self::${item.variant} => ${values[i]},`).join("\\n") + "}";',
+    '  source += "}}";',
+    '};',
+  ].join("\n");
+  const direct = 'emit("text", "&\'static str", ({info}) => JSON.stringify(info.key));';
+  const optional = 'emit("name", "Option<&\'static str>", ({info}) => info.key === undefined ? "None" : `Some(${JSON.stringify(info.key)})`);';
+  const scan = (source, proof = true) => inspect(new Map([schema, [script, main + source]]), undefined, proof);
+  for (const call of [direct, optional]) {
+    const source = emitter + call;
+    assert.deepEqual(scan(source), []);
+    assert.match(scan(source, false).join(), codec);
+    for (const invalid of [
+      source.replace("const rows = metadata.rows;", ""), source.replace("const values", "let values"),
+      source.replace("expression(row)", "expression(payload)"), source.replace("emit(", "emit(...external, "),
+      source.replace("expression(row)", "expression(row, other)"), source.replace("expression(row)", "send(expression(row))"),
+      source.replace("source += `impl", "send(values); source += `impl"),
+      source.replace("source += `impl", "forward(expression); source += `impl"),
+      source.replace("else source", "else other"), source.replace("item.variant", "other.variant"),
+      source.replace("values[i]", "values[j]"), source.replace("rows.map((item", "payload.map((item"),
+      source.replace("stringify(info.key)", "stringify(payload)"), source.replace("&'static str", "Bytes"),
+      source.replace("JSON.stringify(info.key)", "send(JSON.stringify(info.key))"),
+      source + 'emit("header", "&\'static str", ({info}) => JSON.stringify({ name: info.key }));',
+    ]) assert.match(scan(invalid).join(), codec, invalid);
+  }
+});

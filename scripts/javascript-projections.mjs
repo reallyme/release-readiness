@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { projectedField, reverseArm, rustLiteral } from "./javascript-rust-literals.mjs";
 import {
   addition, collectedLabel, constant, joined, literalSlot, methodCall, projection, sameBinding, sourceLine, tableLabel, typeSlot,
 } from "./javascript-source-slots.mjs";
@@ -12,13 +13,6 @@ import {
  * @typedef {typeof import("typescript")} TS
  * @typedef {NonNullable<ReturnType<typeof import("./typescript-compiler.mjs").parseTool>>} Tool
  */
-
-/** @param {Tool} tool @param {Node | undefined} parameter @param {Node | undefined} value */
-function projectedField({ ts, references }, parameter, value) {
-  if (!parameter || !ts.isObjectBindingPattern(parameter) || !value || !ts.isIdentifier(value)) return false;
-  return parameter.elements.some(item => !item.dotDotDotToken && !item.initializer &&
-    ts.isIdentifier(item.name) && references(item.name)?.includes(value));
-}
 
 /** @param {TS} ts @param {Call} list */
 function setDeclaration(ts, list) {
@@ -396,7 +390,7 @@ export function sourceQuotes(tool, sites, generator, buffer) {
     if (comparison(ts, call.parent)) sites.add(id.getStart());
     if (!generator || !stringify(ts, call)) continue;
     if (sourceLiteral(tool, call, buffer)) sites.add(id.getStart());
-    const position = matchArm(tool, call) ?? sourceProjection(tool, call);
+    const position = matchArm(tool, call) ?? sourceProjection(tool, call) ?? rustLiteral(tool, call);
     if (position !== undefined) sites.add(position);
   }
 }
@@ -463,31 +457,4 @@ function literalCallers(tool, arrow) {
     const label = call.arguments[1];
     return !!label && /^[a-zA-Z_][\w-]*$/u.test(label.text) && invocationLine(tool, call);
   });
-}
-
-// The reverse lookup quotes the match pattern. The fallback arm and
-// result must belong to the same generated match as the quoted key.
-/** @param {Tool} tool @param {import("typescript").TemplateExpression} template @param {Call} call */
-function reverseArm(tool, template, call) {
-  const { ts } = tool;
-  const [key, result] = template.templateSpans;
-  if (template.templateSpans.length !== 2 || key?.expression !== call || !result ||
-      key.literal.text !== " => Some(Self::" || result.literal.text !== "),") return;
-  const row = projection(ts, template);
-  const arg = call.arguments[0];
-  if (!row || !arg || !ts.isPropertyAccessExpression(arg) || arg.questionDotToken ||
-      !projectedField(tool, row.parameter, arg.expression) || !projectedField(tool, row.parameter, result.expression)) return;
-  const list = joined(ts, row.map, "\n");
-  if (list && matchBlock(ts, list)) return template.getStart();
-}
-
-/** @param {TS} ts @param {Call} list */
-function matchBlock(ts, list) {
-  if (!addition(ts, list.parent) || list.parent.right !== list) return false;
-  const start = list.parent.left;
-  const end = list.parent.parent;
-  return ts.isTemplateExpression(start) && /match \w+ \{\s*$/u.test(start.templateSpans.at(-1)?.literal.text ?? "") &&
-      addition(ts, end) && ts.isStringLiteral(end.right) && /^\s*_ => None,\s*\}/u.test(end.right.text) &&
-      ts.isBinaryExpression(end.parent) && end.parent.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken &&
-      end.parent.right === end && ts.isIdentifier(end.parent.left);
 }
