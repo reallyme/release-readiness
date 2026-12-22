@@ -401,3 +401,66 @@ test("a shared enum label stays inside type and switch projections", () => {
     table + "\nrows[0].text = body;", table + "\nrows.length = 0;", table + "\nJSON.stringify(body);",
   ]) assert.match(scan(invalid).join(), codec, invalid);
 });
+
+test("generated method names must agree with the indexed type and the Pick return type", () => {
+  const source = [
+    "const methods = [];",
+    'const name = group === "special" ? "verify" : operation.name;',
+    "const signature = 'Operations[\"' + name + '\"]';",
+    "methods.push(JSON.stringify(name));",
+    'lines.push("export function bind():", "  Pick<Operations, " + methods.join(" | ") + "> {");',
+  ].join("\n");
+  const scan = (body, verified = true) => inspect(new Map([schema, [script, main + body]]), undefined, verified);
+  assert.deepEqual(scan(source), []);
+  assert.match(scan(source, false).join(), codec);
+  for (const invalid of [
+    source.replace("Pick<Operations", "Pick<Other"), source.replace("Operations[", "Other["),
+    source.replace("stringify(name)", "stringify(payload)"), source.replace("operation.name", "packet"),
+    source.replace("export function", "payload"), source.replace(" | ", ", "),
+    source.replace("const methods", "export const methods"), source.replace("[]", "stream"),
+    source + "send(methods);", source + "const data = {methods};", source + "methods.push(data);",
+  ]) assert.match(scan(invalid).join(), codec, invalid);
+});
+
+test("Swift case tables require a single string column with a closed reader", () => {
+  const source = [
+    "const rows = [], kind = entry.id;",
+    'const text = kind === "one" ? "One" : label(kind);',
+    "rows.push({member, title: JSON.stringify(text)});",
+    'for (const [field, type] of [["title", "String"], ["size", "Int"]]) {',
+    '  lines.push(...rows.map(row => "  case ." + row.member + ": " + row[field]));',
+    "}",
+  ].join("\n");
+  const scan = (body, verified = true) => inspect(new Map([schema, [script, main + body]]), undefined, verified);
+  assert.deepEqual(scan(source), []);
+  assert.match(scan(source, false).join(), codec);
+  for (const invalid of [
+    source.replace("label(kind)", "label(payload)"), source.replace("String", "Data"),
+    source.replace("title:", "wire:"), source.replace("size", "title"),
+    source.replace("row[field]", "payload[field]"), source.replace("row[field]", "row[other]"),
+    source.replace("row.member", "body.member"), source.replace("case .", "body ."),
+    source.replace("member,", "...data,"), source.replace("const rows", "let rows"),
+    source + "send({rows});", source + "rows[0].title = key;", source + "JSON.stringify(payload);",
+  ]) assert.match(scan(invalid).join(), codec, invalid);
+});
+
+test("a quoted call argument is a fixed source label only for closed literal callers", () => {
+  const source = [
+    "function emit() {",
+    '  const invoke = (arg, reason) => (alternate ? "other(" + arg : "execute(" + arg + ", " + JSON.stringify(reason)) + ", ...args)";',
+    '  lines.push("  return " + invoke("provider", "invalid-input") + ";");',
+    '  methods.push("  " + name + ": (...args) => " + invoke("resolve", "unsupported") + ",");',
+    "}",
+  ].join("\n");
+  const scan = (body, verified = true) => inspect(new Map([schema, [script, main + body]]), undefined, verified);
+  assert.deepEqual(scan(source), []);
+  assert.match(scan(source, false).join(), codec);
+  for (const invalid of [
+    source.replace('"unsupported"', "body"), source.replace('"unsupported"', '"{}"'),
+    source.replace("stringify(reason)", "stringify(payload)"), source.replace("arg, reason", "arg, ...reason"),
+    source.replace("execute(", "wire="), source.replace('"execute(" + arg', '"execute(" + payload'),
+    source.replace("return ", "wire "), source.replace("...args)", "data)"), source.replace("const invoke", "let invoke"),
+    source.replace("lines.push", "send"), source.replace("lines.push", "send(invoke); lines.push"),
+    source.replace("lines.push", 'send(invoke("a", "b")); lines.push'),
+  ]) assert.match(scan(invalid).join(), codec, invalid);
+});

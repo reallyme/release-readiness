@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import {
-  addition, constant, joined, literalSlot, methodCall, projection, sameBinding, sourceLine, tableLabel, typeSlot,
+  addition, collectedLabel, constant, joined, literalSlot, methodCall, projection, sameBinding, sourceLine, tableLabel, typeSlot,
 } from "./javascript-source-slots.mjs";
 
 /** @typedef {import("typescript").Node} Node
@@ -373,6 +373,13 @@ function comparison(ts, node) {
     stringify(ts, node.left) && stringify(ts, node.right);
 }
 
+/** @param {Tool} tool @param {Call} call @param {boolean} buffer */
+function sourceLiteral(tool, call, buffer) {
+  return fieldNames(tool, call) || caseLabel(tool, call) || buffer && byteCount(tool, call) ||
+    mappedLine(tool, call) || generatedBinding(tool, call) || tableLabel(tool, call) ||
+    collectedLabel(tool, call) || literalArgument(tool, call);
+}
+
 // A verified generator can still implement a wire codec. Grant quoting
 // only at the exact source expression so a second use remains visible.
 /** @param {Tool} tool @param {Set<number>} sites @param {boolean} generator @param {boolean} buffer */
@@ -387,9 +394,72 @@ export function sourceQuotes(tool, sites, generator, buffer) {
     if (call?.arguments.length !== 1) continue;
     if (comparison(ts, call.parent)) sites.add(id.getStart());
     if (!generator || !stringify(ts, call)) continue;
-    if (fieldNames(tool, call) || caseLabel(tool, call) || buffer && byteCount(tool, call)) sites.add(id.getStart());
-    if (mappedLine(tool, call) || generatedBinding(tool, call) || tableLabel(tool, call)) sites.add(id.getStart());
+    if (sourceLiteral(tool, call, buffer)) sites.add(id.getStart());
     const position = matchArm(tool, call) ?? sourceProjection(tool, call);
     if (position !== undefined) sites.add(position);
   }
+}
+
+/** @param {Tool} tool @param {Call} call */
+function invocationLine(tool, call) {
+  const { ts } = tool;
+  if (literalSlot(ts, call) === "return @;") return true;
+  const prefix = call.parent;
+  if (!addition(ts, prefix) || prefix.right !== call || !addition(ts, prefix.left)) return false;
+  const name = prefix.left.left;
+  const line = prefix.parent;
+  return addition(ts, name) && ts.isStringLiteral(name.left) && !name.left.text.trim() && ts.isIdentifier(name.right) &&
+    ts.isStringLiteral(prefix.left.right) && /^: \(\.\.\.\w+\) => $/u.test(prefix.left.right.text) &&
+    addition(ts, line) && ts.isStringLiteral(line.right) && line.right.text === "," && sourceLine(ts, line);
+}
+
+/** @param {Tool} tool @param {Node} expression @param {Node} parameter */
+function invocationStart(tool, expression, parameter) {
+  const { ts } = tool;
+  if (!addition(ts, expression) || !sameBinding(tool, parameter, expression.right)) return false;
+  const callee = expression.left;
+  if (ts.isStringLiteral(callee)) return /^[a-zA-Z_]\w*\($/u.test(callee.text);
+  return addition(ts, callee) && ts.isStringLiteral(callee.right) && callee.right.text === "(" &&
+    addition(ts, callee.left) && ts.isStringLiteral(callee.left.left) && /^[a-zA-Z_]\w*\.$/u.test(callee.left.left.text) &&
+    ts.isIdentifier(callee.left.right);
+}
+
+// A local emitter may quote a fixed error label in a generated call.
+// Every invocation must supply a literal at the same parameter position.
+/** @param {Tool} tool @param {Call} quote */
+function literalArgument(tool, quote) {
+  const { ts } = tool;
+  const expression = quote.parent;
+  if (!addition(ts, expression) || expression.right !== quote || !addition(ts, expression.left) ||
+      !ts.isStringLiteral(expression.left.right) || expression.left.right.text !== ", ") return false;
+  const branch = expression.parent;
+  if (!ts.isConditionalExpression(branch) || branch.whenFalse !== expression ||
+      !ts.isParenthesizedExpression(branch.parent)) return false;
+  const line = branch.parent.parent;
+  if (!addition(ts, line) || !ts.isStringLiteral(line.right) || !/^, \.\.\.\w+\)$/u.test(line.right.text)) return false;
+  const arrow = line.parent;
+  if (!ts.isArrowFunction(arrow) || !literalCallers(tool, arrow)) return false;
+  const arg = quote.arguments[0];
+  const param = arrow.parameters[1];
+  if (!arg || !param || !sameBinding(tool, param.name, arg)) return false;
+  const receiver = arrow.parameters[0];
+  return !!receiver && invocationStart(tool, expression.left.left, receiver.name);
+}
+
+/** @param {Tool} tool @param {import("typescript").ArrowFunction} arrow */
+function literalCallers(tool, arrow) {
+  const { ts } = tool;
+  if (arrow.modifiers || arrow.parameters.length !== 2 ||
+      arrow.parameters.some(p => p.initializer || p.dotDotDotToken || !ts.isIdentifier(p.name))) return false;
+  const declaration = constant(ts, arrow.parent);
+  if (!declaration || declaration.initializer !== arrow || !ts.isIdentifier(declaration.name) ||
+      !ts.isBlock(declaration.parent.parent.parent)) return false;
+  const uses = tool.references(declaration.name)?.filter(ref => ref !== declaration.name);
+  return !!uses?.length && uses.every(id => {
+    const call = id.parent;
+    if (!ts.isCallExpression(call) || call.expression !== id || call.questionDotToken ||
+        call.arguments.length !== 2 || !call.arguments.every(ts.isStringLiteral)) return false;
+    const label = call.arguments[1];
+    return !!label && /^[a-zA-Z_][\w-]*$/u.test(label.text) && invocationLine(tool, call);
+  });
 }

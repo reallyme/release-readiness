@@ -170,7 +170,8 @@ function tableConsumers(tool, name, field) {
 function plainRecord(ts, record) {
   const names = new Set();
   for (const prop of record.properties) {
-    if (!ts.isPropertyAssignment(prop) || !ts.isIdentifier(prop.name) || prop.name.text === "__proto__" ||
+    if (!(ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop) && !prop.objectAssignmentInitializer) ||
+        !ts.isIdentifier(prop.name) || prop.name.text === "__proto__" ||
         names.has(prop.name.text)) return false;
     names.add(prop.name.text);
   }
@@ -193,4 +194,126 @@ export function tableLabel(tool, call) {
   if (!decl || decl.initializer !== row.map || !ts.isIdentifier(decl.name)) return false;
   const statement = decl.parent.parent;
   return ts.isVariableStatement(statement) && !statement.modifiers && tableConsumers(tool, decl.name, field.name.text);
+}
+
+// A builder array can be filled inside a loop. It must start empty and
+// have exactly one writer and one reader, with no aliases or exports.
+/** @param {Tool} tool @param {Node} entry */
+function builderRead({ ts, checker, references }, entry) {
+  const push = entry.parent;
+  if (!ts.isCallExpression(push) || !ts.isExpressionStatement(push.parent) ||
+      push.arguments.length !== 1 || push.arguments[0] !== entry ||
+      !ts.isPropertyAccessExpression(push.expression) || methodCall(ts, push.expression, "push") !== push) return;
+  const array = push.expression.expression;
+  if (!ts.isIdentifier(array)) return;
+  const variable = checker.getSymbolAtLocation(array)?.valueDeclaration;
+  const init = variable && constant(ts, variable)?.initializer;
+  if (!variable || !ts.isVariableDeclaration(variable) || !init ||
+      !ts.isArrayLiteralExpression(init) || init.elements.length) return;
+  const statement = variable.parent.parent;
+  if (!ts.isVariableStatement(statement) || statement.modifiers) return;
+  const reads = references(array)?.filter(ref => ref !== array && ref !== variable.name);
+  if (reads?.length === 1) return reads[0];
+}
+
+/** @param {Tool} tool @param {Node} value */
+function declaredLabel(tool, value) {
+  const { ts, checker } = tool;
+  if (!ts.isIdentifier(value)) return false;
+  const variable = checker.getSymbolAtLocation(value)?.valueDeclaration;
+  const init = variable && constant(ts, variable)?.initializer;
+  if (!init || !ts.isConditionalExpression(init) || !ts.isStringLiteral(init.whenTrue) ||
+      !/^[a-zA-Z_]\w*$/u.test(init.whenTrue.text)) return false;
+  const other = init.whenFalse;
+  const test = init.condition;
+  if (!ts.isBinaryExpression(test) || test.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken ||
+      !ts.isStringLiteral(test.right)) return false;
+  if (ts.isPropertyAccessExpression(other)) return ts.isIdentifier(other.expression) && !other.questionDotToken;
+  return ts.isCallExpression(other) && ts.isIdentifier(other.expression) && other.arguments.length === 1 &&
+    !!other.arguments[0] && sameBinding(tool, test.left, other.arguments[0]) && !other.questionDotToken;
+}
+
+/** @param {Tool} tool @param {Identifier} value @param {string} owner */
+function indexedType({ ts, references }, value, owner) {
+  return references(value)?.some(id => {
+    const start = id.parent;
+    if (!addition(ts, start) || start.right !== id || !ts.isStringLiteral(start.left) ||
+        start.left.text !== owner + '["') return false;
+    const line = start.parent;
+    return addition(ts, line) && ts.isStringLiteral(line.right) && line.right.text === '"]' &&
+      constant(ts, line.parent)?.initializer === line;
+  });
+}
+
+/** @param {Tool} tool @param {Identifier} read @param {Identifier} value */
+function pickReturn(tool, read, value) {
+  const { ts } = tool;
+  const union = joined(ts, read, " | ");
+  if (!union) return false;
+  const owner = /^Pick<([A-Za-z_]\w*), @> \{$/u.exec(literalSlot(ts, union) ?? "")?.[1];
+  if (!owner || !indexedType(tool, value, owner)) return false;
+  const line = union.parent.parent;
+  const emit = line.parent;
+  if (!ts.isCallExpression(emit)) return false;
+  const signature = emit.arguments[emit.arguments.findIndex(arg => arg === line) - 1];
+  return !!signature && ts.isStringLiteral(signature) && /^export function [A-Za-z_]\w*\([^\n]*\):$/u.test(signature.text);
+}
+
+/** @param {Tool} tool @param {Node} selector @param {string} field */
+function stringColumn({ ts, checker }, selector, field) {
+  if (!ts.isIdentifier(selector)) return false;
+  const binding = checker.getSymbolAtLocation(selector)?.valueDeclaration;
+  if (!binding || !ts.isBindingElement(binding) || binding.dotDotDotToken || binding.initializer ||
+      !ts.isArrayBindingPattern(binding.parent) || binding.parent.elements[0] !== binding) return false;
+  const list = binding.parent.parent.parent;
+  if (!ts.isVariableDeclarationList(list) || !(list.flags & ts.NodeFlags.Const)) return false;
+  const loop = list.parent;
+  if (!ts.isForOfStatement(loop) || !ts.isArrayLiteralExpression(loop.expression)) return false;
+  return stringField(ts, loop.expression, field);
+}
+
+/** @param {TS} ts @param {import("typescript").ArrayLiteralExpression} columns @param {string} field */
+function stringField(ts, columns, field) {
+  const names = new Set();
+  let found = false;
+  for (const row of columns.elements) {
+    if (!ts.isArrayLiteralExpression(row) || !row.elements.every(ts.isStringLiteral)) return false;
+    const [key, type] = row.elements;
+    if (!key || !type || names.has(key.text)) return false;
+    names.add(key.text);
+    if (key.text === field && type.text === "String") found = true;
+  }
+  return found;
+}
+
+/** @param {Tool} tool @param {Identifier} read @param {string} field */
+function swiftCases(tool, read, field) {
+  const { ts } = tool;
+  const map = methodCall(ts, read.parent, "map");
+  if (!map || !ts.isSpreadElement(map.parent) || !sourceLine(ts, map.parent)) return false;
+  const callback = mapper(ts, map);
+  if (!callback) return false;
+  const { parameter, arrow: { body } } = callback;
+  if (!addition(ts, body) || !addition(ts, body.left) || !ts.isElementAccessExpression(body.right) ||
+      body.right.questionDotToken || !sameBinding(tool, parameter, body.right.expression)) return false;
+  const start = body.left.left;
+  return addition(ts, start) && ts.isStringLiteral(start.left) && start.left.text.trimStart() === "case ." &&
+    ts.isPropertyAccessExpression(start.right) && sameBinding(tool, parameter, start.right.expression) &&
+    ts.isStringLiteral(body.left.right) && body.left.right.text === ": " &&
+    stringColumn(tool, body.right.argumentExpression, field);
+}
+
+/** @param {Tool} tool @param {Call} call */
+export function collectedLabel(tool, call) {
+  const { ts } = tool;
+  const value = call.arguments[0];
+  if (!value || !ts.isIdentifier(value) || !declaredLabel(tool, value)) return false;
+  const field = call.parent;
+  if (!ts.isPropertyAssignment(field)) {
+    const read = builderRead(tool, call);
+    return !!read && pickReturn(tool, read, value);
+  }
+  if (field.initializer !== call || !ts.isIdentifier(field.name) || !ts.isObjectLiteralExpression(field.parent)) return false;
+  const read = builderRead(tool, field.parent);
+  return !!read && plainRecord(ts, field.parent) && swiftCases(tool, read, field.name.text);
 }
