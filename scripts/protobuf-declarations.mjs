@@ -52,7 +52,7 @@ import {
  *   cryptoHelpers?: ReadonlyMap<string, unknown>,
  *   primitiveSites: FileIndices, scriptHelpers?: Readonly<{
  *     roles: ReadonlyMap<string, "test" | "tool">,
- *     assertions: (path: string, tokens: Tokens) => Indices | undefined
+ *     assertions: (path: string, tokens: Tokens) => {sites: Indices, uncertain: Indices} | undefined
  *   }>, proofs?: ReadonlySet<string>,
  *   stringData: ReturnType<typeof import("./rust-string-data.mjs").rustStringData>,
  *   visibility: {internal: FileIndices, unknown: ReadonlyMap<string, import("./rust-visibility.mjs").UnknownVisibility>},
@@ -170,11 +170,14 @@ function inspectSerialization({ path, contract, language, tokens, rejectAt }, ev
   const { rust, unreboundTomllib } = evidence;
   if (authorized || rust?.primitives.verified?.has(i) || rust?.fixtures?.has(i)) return;
   if (evidence.kotlinTest?.fixtures.has(i) || rust?.stringData?.has(i) || evidence.base64?.has(i)) return;
-  if (evidence.diagnostics?.has(i) || evidence.assertions?.has(i)) return;
+  if (evidence.diagnostics?.has(i)) return;
+  const script = evidence.assertions;
+  if (token.offset !== undefined && script?.sites.has(token.offset)) return;
   if (language === "py" && token.offset !== undefined && contract.python.scopes.get(path)?.quotes.has(token.offset)) return;
   if (value === "serde_json" && rust?.fuzz?.(i)) return;
   if (contract.joseFixture && fixtureJson(path, tokens, i)) return;
-  const dependency = pendingGuard(evidence, i);
+  const dependency = token.offset !== undefined && script?.uncertain.has(token.offset)
+    ? "generator-quote" : pendingGuard(evidence, i);
   /** @type {Reject} */
   const report = dependency ? (line, reason) => rejectAt(line, reason, dependency) : rejectAt;
   checkJson(token, before, after, language, report, { tokens, index: i, unreboundTomllib, rustImport: site.rustImport });

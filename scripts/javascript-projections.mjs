@@ -4,7 +4,7 @@
 
 import { descriptorAlias, projectedField, reverseArm, rustLiteral } from "./javascript-rust-literals.mjs";
 import {
-  addition, collectedLabel, constant, joined, literalSlot, methodCall, projection, sameBinding, sourceLine, tableLabel, typeSlot,
+  addition, collectedLabel, constant, joined, literalSlot, methodCall, projection, projectionInput, sameBinding, sourceLine, tableLabel, typeSlot,
 } from "./javascript-source-slots.mjs";
 
 /** @typedef {import("typescript").Node} Node
@@ -387,10 +387,32 @@ function sourceLiteral(tool, call, buffer) {
     collectedLabel(tool, call) || literalArgument(tool, call);
 }
 
+// A mapped value can supply a source label or a serialized document.
+// Its binding identifies a candidate only. Keep the check blocking until
+// the generated syntax and all readers establish the narrower role.
+/** @param {Tool} tool @param {Call} call */
+function projectedValue(tool, call) {
+  const { ts, checker } = tool;
+  if (ts.isCallExpression(call.parent)) return false;
+  let arg = projectionInput(ts, call);
+  if (arg && ts.isPropertyAccessExpression(arg)) arg = arg.expression;
+  if (!arg || !ts.isIdentifier(arg)) return false;
+  if (loopValue(tool, arg)) return true;
+  const decl = checker.getSymbolAtLocation(arg)?.valueDeclaration;
+  if (!decl) return false;
+  if (ts.isParameter(decl) && ts.isArrowFunction(decl.parent)) return !!projection(ts, decl.parent.body);
+  const init = constant(ts, decl)?.initializer;
+  if (!init || !ts.isCallExpression(init) || !(methodCall(ts, init.expression, "get") ||
+      methodCall(ts, init.expression, "slice"))) return false;
+  const block = decl.parent.parent.parent;
+  return ts.isBlock(block) && ts.isForOfStatement(block.parent);
+}
+
 // A verified generator can still implement a wire codec. Grant quoting
 // only at the exact source expression so a second use remains visible.
-/** @param {Tool} tool @param {Set<number>} sites @param {boolean} generator @param {boolean} buffer */
-export function sourceQuotes(tool, sites, generator, buffer) {
+/** @param {Tool} tool @param {Set<number>} sites @param {boolean} generator @param {boolean} buffer
+ * @param {Set<number>} uncertain */
+export function sourceQuotes(tool, sites, generator, buffer, uncertain) {
   const { ts } = tool;
   for (const id of tool.names) {
     if (id.text !== "JSON") continue;
@@ -404,6 +426,7 @@ export function sourceQuotes(tool, sites, generator, buffer) {
     if (sourceLiteral(tool, call, buffer)) sites.add(id.getStart());
     const position = matchArm(tool, call) ?? sourceProjection(tool, call) ?? rustLiteral(tool, call);
     if (position !== undefined) sites.add(position);
+    else if (!sites.has(id.getStart()) && projectedValue(tool, call)) uncertain.add(id.getStart());
   }
 }
 

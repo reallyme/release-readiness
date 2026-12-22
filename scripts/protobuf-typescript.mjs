@@ -245,16 +245,7 @@ export function privateScriptHelpers(sources) {
   return {
     roles,
     assertions(path, tokens) {
-      const role = roles.get(path);
-      if (!role) return;
-      const sites = new Set();
-      const positions = evidence(path, tokens);
-      if (positions?.size) {
-        for (const [index, token] of tokens.entries()) {
-          if (token.offset !== undefined && positions.has(token.offset)) sites.add(index);
-        }
-      }
-      return sites;
+      if (roles.has(path)) return evidence(path, tokens);
     },
   };
 }

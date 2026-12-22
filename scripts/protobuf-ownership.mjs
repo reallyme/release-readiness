@@ -8,7 +8,7 @@ import { MAX_DEPTH, TYPE_KEYWORDS, nameKey } from "./protobuf-lex.mjs";
  * @typedef {Readonly<{path: string, line: number, kind: string, name: string, fields: Map<string,string>}>} Owner
  * @typedef {Readonly<{names: Map<string, Owner[]>, shapes: Map<string, Owner[]>}>} Ownership
  * @typedef {readonly Owner[] | "shape"} RecordEvidence
- * @typedef {readonly Owner[] | "service" | "options" | "operation" | "codec-import" | "codec-receiver" | "codec-fragment" | Readonly<{derive: string}>
+ * @typedef {readonly Owner[] | "service" | "options" | "operation" | "generator-quote" | "codec-import" | "codec-receiver" | "codec-fragment" | Readonly<{derive: string}>
  *   | Readonly<{dependency: string}> | Readonly<{guardedCodec: string}>} Conflict
  * @typedef {(line: number, reason: string, conflict?: Conflict) => void} Report
  */
@@ -48,6 +48,13 @@ export function ownershipEvidence(reason, conflict) {
         "Prove clean regeneration before deciding whether the binding is a " + reason + ".",
       authoritativeSource: conflict.dependency, rootCause: "unverified-typescript-binding",
       remediation: "verify-generated-typescript-binding",
+    };
+  }
+  if (conflict === "generator-quote") {
+    return {
+      message: "possible " + reason + ". The verified generator quotes a projected value. " +
+        "Trace every use to a generated source literal or a schema-owned serializer.",
+      authoritativeSource: null, rootCause: "unverified-generator-quote", remediation: "verify-codec-ownership",
     };
   }
   if (conflict === "codec-fragment") {

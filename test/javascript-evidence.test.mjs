@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
 import { analyzeProtobufBindings, assertProtobufSources } from "../scripts/protobuf-source.mjs";
 import { generateProvenanceManifest, verifyProvenanceManifest } from "../scripts/provenance.mjs";
 import { provisionGenerator } from "./generator-fixtures.mjs";
@@ -654,4 +655,45 @@ test("a descriptor quote alias requires closed Rust field names and values at ev
     program.replace("f.name.toUpperCase", "other.name.toUpperCase"),
     program.replace("quote(label)]", "quote(payload)]"),
   ]) assert.match(scan(invalid).join(), codec, invalid);
+});
+
+test("uncertain generator projections block release and leave direct codecs independently actionable", () => {
+  function findings(body, approved = true) {
+    const files = new Map([schema, [script, main + body]]);
+    const collector = createDiagnosticCollector();
+    const failures = [];
+    analyzeProtobufBindings({
+      trackedFiles: new Set(files.keys()), readText: key => files.get(key),
+      fail: message => failures.push(message), collector,
+    }, new Set(), { generatorInputs: new Set(approved ? [script] : []) });
+    const issues = collector.all().filter(issue => issue.rule === "CONTRACT-003");
+    assert.ok(failures.length >= issues.length);
+    assert.ok(issues.every(issue => issue.severity === "error"));
+    return issues;
+  }
+  const statements = [
+    "const names = rows.map(row => JSON.stringify(row.name));",
+    "const keys = members.map(key => JSON.stringify(table.get(key)));",
+    "for (const {label} of rows) lines.push('label: ' + JSON.stringify(label) + ',');",
+    "for (const node of nodes) { const name = node.slice(1); lines.push('kind: ' + JSON.stringify(name.toUpperCase())); }",
+  ].join("\n");
+  const candidates = findings(statements);
+  assert.equal(candidates.length, 4);
+  for (const issue of candidates) {
+    assert.equal(issue.classification, "insufficient-verification-evidence");
+    assert.equal(issue.rootCause, "unverified-generator-quote");
+  }
+  const unverified = findings(statements, false);
+  assert.equal(unverified.length, 4);
+  assert.ok(unverified.every(issue => issue.classification === "policy-violation"));
+  for (const codec of [
+    "JSON.parse(body);", "rows.map(x => JSON.stringify({key: x.name}));",
+    "rows.map(x => JSON.stringify(payload));", "rows.map(x => JSON.stringify(x.name, replacer));",
+    "for (const {label} of rows) send(JSON.stringify(label));",
+    "for (const item of rows) { const body = {item}; wire = JSON.stringify(body); }",
+  ]) {
+    const issues = findings(statements + "\n" + codec);
+    assert.equal(issues.length, 5, codec);
+    assert.equal(issues.at(-1).classification, "policy-violation", codec);
+  }
 });

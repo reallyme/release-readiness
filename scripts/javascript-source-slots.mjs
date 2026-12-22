@@ -26,6 +26,15 @@ export function methodCall(ts, expression, method) {
   if (ts.isCallExpression(call) && call.expression === expression && !call.questionDotToken) return call;
 }
 
+/** @param {TS} ts @param {Call} call */
+export function projectionInput(ts, call) {
+  const arg = call.arguments[0];
+  if (!arg || !ts.isCallExpression(arg)) return arg;
+  if (!ts.isPropertyAccessExpression(arg.expression)) return;
+  if (methodCall(ts, arg.expression, "get") === arg && arg.arguments.length === 1) return arg.arguments[0];
+  if (methodCall(ts, arg.expression, "toUpperCase") === arg && !arg.arguments.length) return arg.expression.expression;
+}
+
 /** @param {TS} ts @param {Call} map */
 function mapper(ts, map) {
   const arrow = map.arguments[0];

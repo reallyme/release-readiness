@@ -444,12 +444,12 @@ export function toolEvidence(sources, roles, edges) {
   }
 
   /** @param {Tool} tool @param {Set<number>} sites @param {boolean} generator
-   * @param {string} path @param {readonly Token[]} tokens */
-  function jsonSites(tool, sites, generator, path, tokens) {
+   * @param {string} path @param {readonly Token[]} tokens @param {Set<number>} uncertain */
+  function jsonSites(tool, sites, generator, path, tokens, uncertain) {
     if (!builtIn(tool, "JSON")) return;
     const role = roles.get(path);
     if (role === "test") testFixtures(tool, sites, path, tokens);
-    if (role === "tool" || generator) sourceQuotes(tool, sites, generator, builtIn(tool, "Buffer"));
+    if (role === "tool" || generator) sourceQuotes(tool, sites, generator, builtIn(tool, "Buffer"), uncertain);
     if (generator && edges) optionQuotes(tool, sites, path, sources, roles, edges);
   }
 
@@ -472,8 +472,10 @@ export function toolEvidence(sources, roles, edges) {
         rustArrays(tool, sites);
         indexedParameters(tool, sites);
       }
-      if (json) jsonSites(tool, sites, generator, path, tokens);
-      if (roles.get(path) !== "tool") return sites;
+      /** @type {Set<number>} */
+      const uncertain = new Set();
+      if (json) jsonSites(tool, sites, generator, path, tokens, uncertain);
+      if (roles.get(path) !== "tool") return { sites, uncertain };
       if (temporary) temporaryManifests(tool, sites);
       if (config) directPolicies(tool, sources, sites, path === runner);
       if (pattern && builtIn(tool, "RegExp")) for (const literal of tool.strings) {
@@ -481,7 +483,7 @@ export function toolEvidence(sources, roles, edges) {
       }
       const policies = config && approvedPolicy(path);
       if (policies) checkPolicies(tool, sources, policies, sites);
-      return sites;
+      return { sites, uncertain };
     } catch {
       // An unavailable compiler or unsupported syntax supplies no permission.
       return;
