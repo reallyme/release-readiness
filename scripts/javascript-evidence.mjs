@@ -4,7 +4,7 @@
 
 import { posix } from "node:path";
 import { constant, indexedParameters, optionQuotes, rustArrays } from "./javascript-source-slots.mjs";
-import { boundAssertions, contextBinding, destructured, exclusivePolicy, fixtureExportMap, importedFrom, verifiedAssertion } from "./javascript-module-scope.mjs";
+import { boundAssertions, cargoPathQuotes, contextBinding, destructured, exclusivePolicy, fixtureExportMap, importedFrom, verifiedAssertion } from "./javascript-module-scope.mjs";
 import { sourceQuotes } from "./javascript-projections.mjs";
 import { sourceOutputQuotes } from "./javascript-source-output.mjs";
 import { rustOutputQuotes } from "./javascript-rust-output.mjs";
@@ -443,6 +443,7 @@ export function toolEvidence(sources, roles, edges) {
   function jsonSites(tool, sites, generator, path, tokens, uncertain) {
     if (!builtIn(tool, "JSON")) return;
     const role = roles.get(path);
+    if (role === "tool") cargoPathQuotes(tool, sites);
     if (role === "test") testFixtures(tool, sites, path, tokens);
     if (role === "tool" || generator) sourceQuotes(tool, sites, generator, builtIn(tool, "Buffer"), uncertain);
     if (generator && uncertain.size) rustOutputQuotes(tool, sources, path, sites, uncertain);

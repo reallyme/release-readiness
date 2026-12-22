@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { aliasExposures, generatedPackageExports, privateLocalImports } from "../scripts/javascript-module-scope.mjs";
 import { javascriptRoles, localModuleNames, roleExport } from "../scripts/javascript-roles.mjs";
+import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 import { tokenize } from "../scripts/protobuf-lex.mjs";
 
 test("private package conditions require tracked and package-local branches", () => {
@@ -79,4 +80,43 @@ test("closed tooling recognizes only local default objects and read-only exports
   const mutation = parse("module.exports.some(callback); descriptor.exports.push(binding);");
   assert.equal(localModuleNames(metadata).size, 1);
   assert.equal(localModuleNames(mutation).size, 0);
+});
+
+test("Cargo config path quoting requires a bound string and an isolated TOML assignment", () => {
+  const file = "scripts/inspect.mjs";
+  const scan = text => {
+    const files = new Map([
+      ["schema.proto", "message Entry {}"],
+      [file, text],
+      [".github/workflows/verify.yml", "jobs:\n  verify:\n    steps:\n      - run: node " + file + "\n"],
+    ]);
+    const messages = [];
+    assertProtobufSources({
+      trackedFiles: new Set(files.keys()), readText: name => files.get(name), fail: message => messages.push(message),
+    });
+    return messages;
+  };
+  const body = [
+    'import path from "node:path"; import { spawnSync as run } from "node:child_process";',
+    'const args = []; const dir = path.join(root, folder);',
+    'args.push("--config", `patch.crates-io.\'${dep.name}\'.path=${JSON.stringify(dir)}`);',
+    'run("cargo", ["check", ...args]);',
+  ].join("\n");
+  const wrapped = body.replace("spawnSync as run", "spawnSync")
+    .replace('run("cargo", ["check", ...args]);', [
+      "function run(cmd, argv) { return spawnSync(cmd, argv); }",
+      'const fetchArgs = ["fetch", ...args];',
+      'if (args.length === 0) fetchArgs.push("--locked");',
+      'run("cargo", fetchArgs);',
+    ].join("\n"));
+  assert.deepEqual(scan(body), []);
+  assert.deepEqual(scan(wrapped), []);
+  for (const bad of [
+    wrapped + "send(fetchArgs);", wrapped + "run = send;", wrapped.replace("return spawnSync", "send(argv); return spawnSync"),
+    body.replace("node:path", "./path.mjs"), body.replace("dir)", "payload)"),
+    body.replace("dep.name", "JSON.stringify(dep)"), body.replace("--config", "--data"),
+    body.replace("const dir", "let dir"), body + "send(args);", body + "path.join = other;",
+    body + "send(JSON.stringify(dir));", body.replace("cargo", "other"), body.replace("run(", "send("),
+    body + 'import other from "node:path"; other.join = send;',
+  ]) assert.match(scan(bad).join(), /handwritten JSON/u, bad);
 });
