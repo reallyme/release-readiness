@@ -182,6 +182,64 @@ function closedQuoteAlias(tool, expression) {
   return !!uses?.length && uses.every(name => enumLiteral(tool, name));
 }
 
+/** @param {Tool} tool @param {Node} value */
+function loopValue(tool, value) {
+  const { ts } = tool;
+  if (!ts.isIdentifier(value)) return false;
+  const binding = boundLoopName(tool, value);
+  if (!binding) return false;
+  for (let node = value.parent; node !== tool.file; node = node.parent) {
+    if (node === binding) return true;
+    if (ts.isFunctionLike(node)) return false;
+  }
+  return false;
+}
+
+/** @param {Tool} tool @param {Identifier} name */
+function boundLoopName({ ts, checker }, name) {
+  const declaration = checker.getSymbolAtLocation(name)?.valueDeclaration;
+  const variable = declaration && constant(ts, declaration);
+  if (!variable || !ts.isVariableDeclarationList(variable.parent)) return;
+  const loop = variable.parent.parent;
+  if (ts.isForOfStatement(loop) && loop.initializer === variable.parent) return loop;
+}
+
+// Recognize the syntactic slot in a generated match arm or case label.
+// Every dynamic part must refer to the same loop item as the quoted text.
+/** @param {Tool} tool @param {Call} call */
+function caseLabel(tool, call) {
+  const { ts } = tool;
+  const arg = call.arguments[0];
+  if (!arg) return false;
+  const value = ts.isPropertyAccessExpression(arg) ? arg.expression :
+    ts.isCallExpression(arg) && ts.isIdentifier(arg.expression) && arg.arguments.length === 1 ? arg.arguments[0] : undefined;
+  if (!value || !ts.isIdentifier(value) || !loopValue(tool, value)) return false;
+  const refs = tool.references(value);
+  const inside = call.parent;
+  if (!addition(ts, inside) || inside.right !== call) return false;
+  const line = inside.parent;
+  if (!addition(ts, line) || line.left !== inside || !ts.isStringLiteral(line.right)) return false;
+  const emit = line.parent;
+  if (!ts.isCallExpression(emit) || methodCall(ts, emit.expression, "push") !== emit || !emit.arguments.includes(line)) return false;
+  return labelSyntax(ts, inside.left, line.right.text, refs ?? []);
+}
+
+/** @param {TS} ts @param {Node} prefix @param {string} suffix @param {readonly Identifier[]} refs */
+function labelSyntax(ts, prefix, suffix, refs) {
+  let syntax = "@" + suffix;
+  while (addition(ts, prefix)) {
+    const part = prefix.right;
+    if (ts.isStringLiteral(part) && !part.text.includes("@")) syntax = part.text + syntax;
+    else if (ts.isPropertyAccessExpression(part) && refs.some(id => id === part.expression)) syntax = "@" + syntax;
+    else if (ts.isCallExpression(part) && ts.isIdentifier(part.expression) && part.arguments.length === 1 &&
+             refs.some(id => id === part.arguments[0])) syntax = "@" + syntax;
+    else return false;
+    prefix = prefix.left;
+  }
+  return ts.isStringLiteral(prefix) && !prefix.text.includes("@") &&
+    ["Self::@ => @,", "case @:", "case @.@: return @;"].includes((prefix.text + syntax).trim());
+}
+
 // Strict equality consumes both strings immediately. A replacer, spread,
 // assignment or separate serialization would give the bytes another use.
 /** @param {TS} ts @param {Node} node */
@@ -214,7 +272,7 @@ export function sourceQuotes(tool, sites, generator) {
     if (call?.arguments.length !== 1) continue;
     if (comparison(ts, call.parent)) sites.add(id.getStart());
     if (!generator) continue;
-    if (fieldNames(tool, call)) sites.add(id.getStart());
+    if (fieldNames(tool, call) || caseLabel(tool, call)) sites.add(id.getStart());
     const position = matchArm(tool, call);
     if (position !== undefined) sites.add(position);
   }

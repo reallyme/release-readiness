@@ -263,3 +263,24 @@ test("Node package fixtures require bound file operations and an isolated suite"
   ]) assert.match(scan(invalid).join(), codec, invalid);
   assert.match(scan(source, [["src/app.mjs", 'import "../scripts/check.test.mjs";']]).join(), codec);
 });
+
+test("verified generator case labels require a consistent loop binding", () => {
+  const scan = (body, proof = true) => inspect(new Map([schema, [script, main + body]]), undefined, proof);
+  const cases = [
+    'for (const key of keys) lines.push("Self::" + name(key) + " => " + JSON.stringify(label(key)) + ",");',
+    'for (const row of entries) lines.push(" case " + JSON.stringify(row.name) + ":");',
+    'for (const row of entries) lines.push("case " + row.type + "." + row.variant + ": return " + JSON.stringify(row.name) + ";");',
+    'const zeros = "[0; " + width + "]";',
+  ];
+  for (const body of cases) {
+    assert.deepEqual(scan(body), []);
+    assert.match(scan(body, false).join(), codec);
+    assert.match(scan(body + " send(JSON.stringify(payload));").join(), codec);
+  }
+  for (const bad of [
+    cases[0].replace("label(key)", "label(payload)"), cases[0].replace("name(key)", "name(other)"),
+    cases[1].replace("case ", "field "), cases[1].replace("const row", "let row"),
+    cases[2].replace("row.variant", "payload.variant"), cases[2].replace("lines.push", "send"),
+    cases[3].replace("[0;", "[0,"), cases[3].replace("width", "JSON.stringify(payload)"),
+  ]) assert.match(scan(bad).join(), codec, bad);
+});
