@@ -453,10 +453,11 @@ def main():
     for filename, source in sources:
         path = PurePosixPath(filename)
         if any(re.fullmatch("adapters?|wrappers?|facades?", p, re.I) for p in path.parts):
-            evidence.append([[], [], [], [], [], [], []])
+            evidence.append([[], [], [], [], [], [], [], []])
             continue
         ignored, private, quotes = classify(path, modules, tests, plugins, drivers, users, shapes, closed, internal)
-        probes = probe_sources(path, modules, internal.get(path, ()), quotes) if path in eligible else []
+        copies = []
+        probes = probe_sources(path, modules, internal.get(path, ()), quotes, copies) if path in eligible else []
         if path in eligible:
             quotes.extend(stderr_paths(modules[path], modules))
             quotes.extend(verified_json_import(modules[path], quotes))
@@ -474,7 +475,7 @@ def main():
                        for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
                        if isinstance(arg.annotation, (ast.Name, ast.Attribute))]
         managed = list(resource_managers(modules[path], modules, internal.get(path, ())))
-        evidence.append([ignored, private, offsets, annotations, probes, managed, inputs.get(path, [])])
+        evidence.append([ignored, private, offsets, annotations, probes, managed, inputs.get(path, []), copies])
     json.dump(evidence, sys.stdout)
 
 

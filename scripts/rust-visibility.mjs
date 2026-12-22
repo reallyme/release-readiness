@@ -15,7 +15,8 @@ import { metadataDepth, testModuleBody } from "./rust-targets.mjs";
  * @typedef {Readonly<Record<string,unknown>>} RecordValue
  * @typedef {import("./rust-targets.mjs").Sources} Sources
  * @typedef {Map<string,Set<number>>} Sites
- * @typedef {Readonly<{crateRoot: string, crateName: string, reason: string, unresolved?: string, detached?: boolean}>} UnknownVisibility
+ * @typedef {Readonly<{crateRoot: string, crateName: string, reason: string, unresolved?: string, detached?: boolean, staging?: string}>} UnknownVisibility
+ * @typedef {import("./protobuf-package-surface.mjs").PythonAnalysis["scopes"]} PythonScopes
  */
 
 const MAX_FEATURES = 5;
@@ -381,9 +382,26 @@ function addMissingTargets(unknown, authored, roots, reachable, tests) {
   }
 }
 
+// A staging script locates a missing build edge. Its destination may be a
+// library even when the enclosing command runs tests. Never infer visibility.
+/** @param {Map<string, UnknownVisibility>} unknown @param {PythonScopes} scopes */
+function locateStaging(unknown, scopes) {
+  for (const [driver, scope] of [...scopes].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
+    for (const [line, files] of scope.copies) {
+      for (const path of files) {
+        const info = unknown.get(path);
+        if (!info?.detached || info.staging) continue;
+        const staging = "verify the destination Cargo target and all consumers of the copy at " +
+          JSON.stringify(driver) + ":" + line;
+        unknown.set(path, { ...info, staging });
+      }
+    }
+  }
+}
+
 /** @param {Sources} sources @param {ReadonlySet<string>} authored
- * @param {ReturnType<typeof import("./rust-targets.mjs").rustSourceGraph>} graph */
-export function rustVisibility(sources, authored, { shared, tests, reachable, unverified }) {
+ * @param {ReturnType<typeof import("./rust-targets.mjs").rustSourceGraph>} graph @param {PythonScopes} scopes */
+export function rustVisibility(sources, authored, { shared, tests, reachable, unverified }, scopes) {
   /** @type {Sites} */
   const internal = new Map();
   /** @type {Map<string, UnknownVisibility>} */
@@ -420,6 +438,7 @@ export function rustVisibility(sources, authored, { shared, tests, reachable, un
   }
   if (reachable?.size && !unverified && sources.cargo().size) {
     addMissingTargets(unknown, authored, roots, reachable, tests);
+    locateStaging(unknown, scopes);
   }
   return { internal, unknown, roots };
 }
@@ -442,6 +461,7 @@ export function createUnknownVisibilityTracker(unknown, pending) {
         groups.set(meta.crateRoot, group);
       }
       group.reasons.add(meta.reason);
+      if (meta.staging) group.reasons.add(meta.staging);
       if (meta.unresolved) group.reasons.add(meta.unresolved);
       group.files.add(path);
       group.sites.push({ file: path, line: token.line, column: token.column ?? 1 });

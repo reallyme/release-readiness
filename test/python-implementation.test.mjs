@@ -56,9 +56,10 @@ test("an unreadable Python consumer invalidates the graph and identifies the fai
 });
 
 test("a timeout or malformed Python response cannot grant partial implementation evidence", t => {
-  const valid = [[], [1], [], [], [], [], []];
-  const partial = JSON.stringify([valid, [[], [0], [], [], [], [], []]]);
-  const foreign = JSON.stringify([valid, [[], [], [], [], [], [], [[1, "field"]]]]);
+  const valid = [[], [1], [], [], [], [], [], []];
+  const partial = JSON.stringify([valid, [[], [0], [], [], [], [], [], []]]);
+  const foreign = JSON.stringify([valid, [[], [], [], [], [], [], [[1, "field"]], []]]);
+  const invalidCopy = JSON.stringify([valid, [[], [], [], [], [], [], [], [[0, "input.rs"]]]]);
   const spawn = childProcess.spawnSync;
   let response;
   const stub = t.mock.method(childProcess, "spawnSync", (tool, args, options) =>
@@ -71,6 +72,7 @@ test("a timeout or malformed Python response cannot grant partial implementation
       [{ status: 0, stdout: "{" }, /Invalid Python analyzer response/u],
       [{ status: 0, stdout: partial }, /Invalid Python analyzer response/u],
       [{ status: 0, stdout: foreign }, /Invalid Python analyzer response/u],
+      [{ status: 0, stdout: invalidCopy }, /Invalid Python analyzer response/u],
     ]) {
       response = result;
       const issues = pythonFindings("def first(): pass", [["other.py", "def last(): pass"]]);

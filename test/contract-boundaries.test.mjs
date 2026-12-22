@@ -638,3 +638,73 @@ test("Rust sources staged outside Cargo retain blocking target evidence and inde
   }
   assert.deepEqual(scan("pub fn check() {}", [], '\n[[test]]\nname = "inspect"\npath = "inputs/observer.rs"\n'), []);
 });
+
+test("staged Cargo evidence identifies the copy site without authorizing the copied declarations", () => {
+  const source = `import tempfile
+import subprocess
+from pathlib import Path
+HERE = Path(__file__).resolve().parent
+def stage(dest):
+    (dest / "module.rs").write_bytes((HERE / "observer.rs").read_bytes())
+def main():
+    with tempfile.TemporaryDirectory() as location:
+        output = Path(location)
+        stage(output)
+        source = HERE / "input.rs"
+        (output / "tests" / source.name).write_bytes(source.read_bytes())
+        subprocess.run(["cargo", "test"], cwd=output, check=True)
+if __name__ == "__main__":
+    main()
+`;
+  function scan(driver, observer = "pub fn verify() {}", lib = "") {
+    const files = new Map([
+      ["schema.proto", "message Request { string label = 1; } service Gate { rpc Verify(Request) returns (Request); }"],
+      ["Cargo.toml", '[package]\nname="app"\nversion="0.1.0"\nedition="2024"\n'],
+      ["src/lib.rs", lib], ["probes/observer.rs", observer],
+      ["probes/input.rs", "pub struct Capture;"], ["probes/build.py", driver],
+    ]);
+    const collector = createDiagnosticCollector();
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: p => files.get(p),
+      collector, fail: () => {} });
+    return collector.all().filter(d => d.file.endsWith(".rs"));
+  }
+  const staged = scan(source);
+  assert.equal(staged.length, 3);
+  for (const issue of staged) {
+    assert.equal(issue.classification, "insufficient-verification-evidence");
+    assert.equal(issue.severity, "error");
+    assert.ok(issue.message.includes('"probes/build.py":' + (issue.file === "probes/input.rs" ? 12 : 6)));
+  }
+  for (const invalid of [
+    source.replace("HERE =", "HERE = other\nHERE ="), source.replace("import tempfile", "import other as tempfile"),
+    source.replaceAll("write_bytes", "publish"), source.replaceAll("read_bytes", "payload"),
+  ]) {
+    const issues = scan(invalid);
+    assert.equal(issues.length, 3);
+    assert.ok(issues.every(d => d.severity === "error" && !d.message.includes("probes/build.py")));
+  }
+  const actual = scan(source, "pub fn verify(value: Request) { serde_json::to_vec(&value); }");
+  for (const rule of ["CONTRACT-001", "CONTRACT-003"]) {
+    assert.ok(actual.some(d => d.rule === rule && d.classification === "policy-violation"));
+  }
+  const live = scan(source, "pub fn exposed() {}", 'include!("../probes/observer.rs");');
+  assert.ok(live.some(d => d.file === "probes/observer.rs" && d.rule === "CONTRACT-002"));
+});
+
+test("unverified options identify the blocking crate without granting schema duplicates a visibility exception", () => {
+  const check = name => {
+    const files = new Map([
+      ["service.proto", "message NetworkOptions { string address = 1; }"],
+      ["tool/Cargo.toml", '[package]\nname="tool"\nversion="0.1.0"\nedition="2024"\n'],
+      ["tool/src/lib.rs", '#[cfg(not(target_arch = "wasm32"))] mod args;'],
+      ["tool/src/args.rs", "pub(super) struct " + name + " { path: std::path::PathBuf }"],
+    ]);
+    const collector = createDiagnosticCollector();
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: p => files.get(p), collector, fail: () => {} });
+    return collector.all().find(d => d.rule === "CONTRACT-001");
+  };
+  const pending = check("LocalOptions");
+  assert.equal(pending.rootCause, "unverified-options-role");
+  assert.match(pending.message, /tool\/src\/lib.rs.*cfg/u);
+  assert.equal(check("NetworkOptions").classification, "policy-violation");
+});

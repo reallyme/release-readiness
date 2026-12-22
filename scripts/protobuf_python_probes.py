@@ -287,7 +287,40 @@ def probe_configuration(tree, modules, block, directory, after, roots):
             yield from version_reads(block, roots)
 
 
-def probe_sources(path, modules, private, quotes):
+def copied_sources(path, tree, functions, roots):
+    # A byte copy can explain an untracked target. It cannot establish a
+    # private build, or rule out another consumer of the destination.
+    directories = {root: PurePosixPath() for root in roots}
+    for statement in tree.body:
+        name = assignment(statement)
+        if name and ast.unparse(statement.value) == "Path(__file__).resolve().parent" and not rebound(tree, name.id, original=name):
+            directories[name.id] = path.parent
+    for fn in functions.values():
+        if not any(isinstance(n, ast.Attribute) and n.attr == "write_bytes" for n in function_body(fn)):
+            continue
+        stable = {name: base for name, base in directories.items() if not rebound(fn, name)}
+        for call in function_body(fn):
+            if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                    and call.func.attr == "write_bytes" and len(call.args) == 1 and not call.keywords):
+                continue
+            read = call.args[0]
+            if not (isinstance(read, ast.Call) and isinstance(read.func, ast.Attribute)
+                    and read.func.attr == "read_bytes" and not read.args and not read.keywords):
+                continue
+            source = read.func.value
+            if isinstance(source, ast.Name):
+                node = next((n for n in function_body(fn) if assignment(n) and assignment(n).id == source.id
+                             and n.lineno < call.lineno), None)
+                if not node or rebound(fn, source.id, original=assignment(node)):
+                    continue
+                source = node.value
+            for root, directory in stable.items():
+                file = relative(source, root)
+                if file and file.endswith(".rs"):
+                    yield call.lineno, str(directory / file)
+
+
+def probe_sources(path, modules, private, quotes, copies):
     tree = modules[path]
     if any(p.stem in {"pathlib", "tempfile", "subprocess"} for p in modules):
         return []
@@ -298,13 +331,14 @@ def probe_sources(path, modules, private, quotes):
     if len(imports) != 1 or rebound(tree, "Path", original=imports[0]):
         return []
     roots = set(repository_root(path, tree, modules))
-    if not roots:
-        return []
     # Local variables in unrelated functions cannot replace a module
     # binding. Recheck the actual calling scope at each dispatch below.
     top = ast.Module(body=[n for n in tree.body if not isinstance(n, ast.FunctionDef)], type_ignores=[])
     functions = {f.name: f for f in tree.body if isinstance(f, ast.FunctionDef) and f.lineno in private
                  and not f.decorator_list and not rebound(top, f.name)}
+    copies.extend(copied_sources(path, tree, functions, roots))
+    if not roots:
+        return []
     found = set()
     for function in functions.values():
         for block in function.body:

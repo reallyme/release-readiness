@@ -436,10 +436,6 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
   });
   const commands = workflowCommands(trackedFiles, readText);
   contract.scriptHelpers = privateScriptHelpers({ trackedFiles, generated, generatorInputs, readText, commands });
-  contract.visibility = rustVisibility({ trackedFiles, readText, cargo }, authored, graph);
-  contract.stringData = rustStringData(graph, contract.visibility.roots, readText);
-  const visibilityTracker = createUnknownVisibilityTracker(contract.visibility.unknown, pending);
-  contract.recordUnknownVisibility = visibilityTracker.record;
   for (const path of schemas) {
     const source = readText(path);
     const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);
@@ -453,6 +449,10 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
   contract.kotlinTests = kotlinTestEvidence(trackedFiles, readText);
   const python = pythonScopes({ trackedFiles, readText }, new Set(contract.shapes.keys()), commands);
   contract.python = python;
+  contract.visibility = rustVisibility({ trackedFiles, readText, cargo }, authored, graph, python.scopes);
+  contract.stringData = rustStringData(graph, contract.visibility.roots, readText);
+  const visibilityTracker = createUnknownVisibilityTracker(contract.visibility.unknown, pending);
+  contract.recordUnknownVisibility = visibilityTracker.record;
   contract.rustProbes = isolatedRustProbes(trackedFiles, readText, graph, python.scopes);
   for (const path of authored) {
     const source = python.scopes.get(path)?.source ?? readText(path);
@@ -478,7 +478,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
         return reject(fail, path, line, message, null, rule);
       }
       const evidence = pending.has(path) ? outputEvidence(rule, reason, provenanceManifestPath) :
-        conflict && ownershipEvidence(reason, conflict);
+        conflict && ownershipEvidence(reason, conflict, contract.visibility.unknown.get(path));
       if (!evidence) return rejectAt(line, reason);
       collector?.add({
         rule, file: path, line, ...evidence, classification: "insufficient-verification-evidence",

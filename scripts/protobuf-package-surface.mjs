@@ -50,7 +50,7 @@ export function verificationTool(path) {
 
 /** @typedef {Readonly<{source:string, implementation:ReadonlySet<number>, quotes:ReadonlySet<number>,
  * probes:readonly string[], managed:ReadonlySet<number>, parameters:ReadonlyMap<number,ReadonlySet<string>>,
- * localInputs:ReadonlyMap<number,ReadonlySet<string>>}>} PythonScope */
+ * localInputs:ReadonlyMap<number,ReadonlySet<string>>, copies:ReadonlyMap<number,ReadonlySet<string>>}>} PythonScope */
 
 /** @param {unknown} values @param {number} limit @returns {values is number[]} */
 function positions(values, limit) {
@@ -74,19 +74,21 @@ function namesByLine(annotations, lineCount) {
 
 /** @param {string} source @param {unknown} data @returns {PythonScope | undefined} */
 function pythonScope(source, data) {
-  if (!Array.isArray(data) || data.length !== 7) return;
-  const [excluded, implementation, quotes, annotations, probes, managed, inputs] = data;
+  if (!Array.isArray(data) || data.length !== 8) return;
+  const [excluded, implementation, quotes, annotations, probes, managed, inputs, staged] = data;
   if (!Array.isArray(probes) || probes.some(p => typeof p !== "string" || !p.endsWith(".rs"))) return;
   const lines = source.split("\n");
   if (!positions(excluded, lines.length + 1) || !positions(implementation, lines.length + 1) ||
       !positions(quotes, source.length) || excluded.includes(0) || implementation.includes(0)) return;
   const parameters = namesByLine(annotations, lines.length);
   const localInputs = namesByLine(inputs, lines.length);
+  const copies = namesByLine(staged, lines.length);
   const helpers = new Set(implementation);
-  if (!parameters || !localInputs || !positions(managed, lines.length + 1)) return;
+  if (!parameters || !localInputs || !copies || !positions(managed, lines.length + 1)) return;
   for (const line of [...managed, ...localInputs.keys()]) if (!helpers.has(line)) return;
   for (const line of excluded) lines[line - 1] = "";
-  return { source: lines.join("\n"), implementation: helpers, quotes: new Set(quotes), parameters, localInputs, probes, managed: new Set(managed) };
+  return { source: lines.join("\n"), implementation: helpers, quotes: new Set(quotes),
+    parameters, localInputs, probes, managed: new Set(managed), copies };
 }
 
 /** @typedef {Readonly<{file: string, reason: string, sites: import("./diagnostics.mjs").FindingLocation[]}>} PythonFailure

@@ -33,8 +33,8 @@ export function outputEvidence(rule, reason, manifest) {
 
 // A Rust struct can implement a service or hold local runtime settings.
 // Neither a name nor an impl block proves ownership of a contract.
-/** @param {string} reason @param {Conflict} conflict */
-export function ownershipEvidence(reason, conflict) {
+/** @param {string} reason @param {Conflict} conflict @param {import("./rust-visibility.mjs").UnknownVisibility} [visibility] */
+export function ownershipEvidence(reason, conflict, visibility) {
   if (typeof conflict === "object" && "guardedCodec" in conflict) {
     return {
       message: "Guarded codec matches an unverified binding. Prove clean regeneration and verify the pinned Buffa runtime.",
@@ -87,7 +87,8 @@ export function ownershipEvidence(reason, conflict) {
   if (conflict === "operation") {
     return {
       message: "possible " + reason + ". The name matches an RPC, but the source has no verified Cargo target " +
-        "or matching request in its signature. Verify its consumers and operation binding.",
+        "or matching request in its signature. Verify its consumers and operation binding." +
+        (visibility?.staging ? " Also " + visibility.staging + "." : ""),
       authoritativeSource: null, rootCause: "unverified-operation-role", remediation: "verify-contract-ownership",
     };
   }
@@ -101,7 +102,8 @@ export function ownershipEvidence(reason, conflict) {
   if (conflict === "options") {
     return {
       message: "possible " + reason + ". An Options suffix alone cannot distinguish internal execution settings " +
-        "from a configuration contract. Verify the type's consumers and trace any contract to its schema.",
+        "from a configuration contract. Verify the type's consumers and trace any contract to its schema." +
+        (visibility ? " Resolve visibility in " + JSON.stringify(visibility.crateRoot) + " (" + visibility.reason + ")." : ""),
       authoritativeSource: null, rootCause: "unverified-options-role", remediation: "verify-contract-ownership",
     };
   }
