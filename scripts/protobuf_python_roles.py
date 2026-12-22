@@ -128,43 +128,6 @@ def test_cases(tree, path, isolated):
     return tests
 
 
-def exit_call(guard):
-    # An error handler may translate local failures to another exit status.
-    # The successful path must terminate the process with the result of main.
-    if len(guard.body) != 1:
-        return None
-    statement = guard.body[0]
-    if isinstance(statement, ast.Try):
-        if len(statement.body) != 1 or statement.orelse or statement.finalbody:
-            return None
-        statement = statement.body[0]
-    if isinstance(statement, ast.Raise) and not statement.cause:
-        call = statement.exc
-        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "SystemExit":
-            return None
-    elif isinstance(statement, ast.Expr):
-        call = statement.value
-        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "exit"
-                and isinstance(call.func.value, ast.Name) and call.func.value.id == "sys"):
-            return None
-    else:
-        return None
-    if call.keywords or len(call.args) != 1 or not isinstance(call.args[0], ast.Call):
-        return None
-    result = call.args[0]
-    if not result.args and not result.keywords and isinstance(result.func, ast.Name) and result.func.id == "main":
-        return call
-    return None
-
-
-def status_tail(node):
-    if isinstance(node, ast.Return):
-        return True
-    return (isinstance(node, ast.Try) and node.handlers and not node.orelse and not node.finalbody
-            and isinstance(node.body[-1], ast.Return)
-            and all(isinstance(handler.body[-1], ast.Return) for handler in node.handlers))
-
-
 def bound_pattern(node):
     # Structural pattern matching first appeared in Python 3.10.
     if isinstance(node, ast.ExceptHandler) or type(node).__name__ in {"MatchAs", "MatchStar"}:
@@ -172,42 +135,6 @@ def bound_pattern(node):
     if type(node).__name__ == "MatchMapping":
         return node.rest
     return None
-
-
-def command_entry(node, roots, tree, invoked=False):
-    # A fixed integer returned solely to the OS is not a data API. Never
-    # extend this evidence to other functions, models, or serialization.
-    if node.name != "main" or len(roots) != 1:
-        return False
-    if not (invoked and node.returns is None) and not (isinstance(node.returns, ast.Name) and node.returns.id == "int"):
-        return False
-    if list(ast.iter_child_nodes(node.args)) or getattr(node, "type_params", ()) or not status_tail(node.body[-1]):
-        return False
-    call = exit_call(next(iter(roots)))
-    if not call:
-        return False
-    protected = {"__name__", "SystemExit", "main", "int", "sys"}
-    imports = {alias for statement in tree.body if isinstance(statement, ast.Import)
-               for alias in statement.names if alias.name == "sys" and not alias.asname}
-    for item in ast.walk(tree):
-        if isinstance(item, ast.Name) and item.id in protected:
-            if not isinstance(item.ctx, ast.Load) or item.id == "main" and item is not call.args[0].func:
-                return False
-        if isinstance(item, ast.alias) and (item.asname or item.name.split(".")[0]) in protected:
-            if item not in imports:
-                return False
-        if isinstance(item, (ast.ClassDef, *functions)) and item is not node and item.name in protected:
-            return False
-        if bound_pattern(item) in protected:
-            return False
-        if isinstance(item, ast.Attribute) and isinstance(item.ctx, (ast.Store, ast.Del)) and item.attr == "exit":
-            return False
-    if isinstance(call.func, ast.Attribute) and len(imports) != 1:
-        return False
-    statuses = [n.value for n in ast.walk(node) if isinstance(n, ast.Return)]
-    return (bool(statuses) and all(isinstance(n, ast.Constant) and type(n.value) is int
-                                   and 0 <= n.value <= 255 for n in statuses)
-            and not any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(node)))
 
 
 def private_helper(tree, node):

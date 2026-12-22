@@ -14,7 +14,8 @@ import sys
 # Isolated mode excludes the checked project from the module search path.
 # Only the installed policy package supplies the role classifier.
 sys.path.append(str(Path(__file__).resolve().parent))
-from protobuf_python_roles import bound_pattern, command_entry, command_scope, functions, test_cases
+from protobuf_python_commands import command_entry, command_roots, dotted
+from protobuf_python_roles import bound_pattern, command_scope, functions, test_cases
 
 
 def names(node):
@@ -55,14 +56,6 @@ def reachable(roots, defs):
         reached.add(node)
         pending.extend(defs[key] for key in names(node) if defs.get(key))
     return reached
-
-
-def dotted(node):
-    parts = []
-    while isinstance(node, ast.Attribute):
-        parts.append(node.attr)
-        node = node.value
-    return ".".join([node.id, *reversed(parts)]) if isinstance(node, ast.Name) else ""
 
 
 def calls(nodes):
@@ -356,24 +349,6 @@ def local_calls_only(owner, function):
                                   if isinstance(n, ast.Name) and n.id == function.name)
 
 
-def command_helpers(tree, roots, program, defs):
-    # A workflow invocation alone does not close an importable library.
-    # Require a real process exit and retain declarations outside its graph.
-    if len(roots) != 1 or any(isinstance(n, ast.Name) and n.id in ("__name__", "SystemExit")
-                              and not isinstance(n.ctx, ast.Load) for n in ast.walk(tree)):
-        return set()
-    main = defs.get("main")
-    if main is not None:
-        if not (isinstance(main, ast.FunctionDef) and not main.decorator_list and command_entry(main, roots, tree, invoked=True)):
-            return set()
-    elif not any(isinstance(n, ast.Raise) and isinstance(n.exc, ast.Call)
-                 and dotted(n.exc.func) == "SystemExit" and len(n.exc.args) == 1
-                 and isinstance(n.exc.args[0], ast.Constant) and type(n.exc.args[0].value) is int
-                 for n in ast.walk(next(iter(roots)))):
-        return set()
-    return program
-
-
 def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes, closed, internal):
     tree = modules[path]
     cases = tests[path]
@@ -455,15 +430,7 @@ def main():
             plugins.add(path)
         elif buf_driver(tree, program):
             drivers.add(path)
-    eligible = {}
-    for path, tree in modules.items():
-        if not closed or str(path) not in commands or exposes_names(tree):
-            continue
-        roots = {n for n in tree.body if entry(n)}
-        defs = references(tree)
-        program = command_helpers(tree, roots, reachable(roots, defs), defs)
-        if program:
-            eligible[path] = program
+    eligible = command_roots(modules, commands, entry, references, exposes_names) if closed else {}
     internal = command_scope(modules, eligible, users, tests, references, exposes_names)
     evidence = []
     for filename, source in sources:

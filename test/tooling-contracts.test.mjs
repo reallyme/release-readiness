@@ -572,3 +572,63 @@ if __name__ == "__main__":
   ]) assert.ok(scan(invalid).length, invalid);
   assert.ok(scan(source, [["concurrent/futures.py", "def ThreadPoolExecutor(): pass"]]).length);
 });
+
+test("command discovery follows guarded process inputs without requiring a workflow step", () => {
+  const source = `import argparse
+def examine(data): return data.strip()
+def main():
+    parser = argparse.ArgumentParser()
+    args = parser.parse_args()
+    examine(args.input)
+if __name__ == "__main__":
+    main()
+`;
+  for (const path of ["verify.py", "packages/example/verify.py", "apps/example/verify.py"]) {
+    const scan = (body, others = []) => inspect(path, body, others);
+    assert.deepEqual(scan(source), []);
+    assert.deepEqual(scan(source.replace("    main()", "    try: main()\n    except OSError: raise SystemExit(1)")), []);
+    for (const bad of [
+      source.replace("parse_args()", "parse_args(data)"), source.replace("parser.parse_args()", "other.parse_args()"),
+      source.replace("def main()", "def main(request)"), source.replace("if __name__", "argparse = fake\nif __name__"),
+      source.replace("if __name__", "    return args\nif __name__"), source.replace("    main()", "    publish(main())"),
+      source.replace("def examine", "@api\ndef examine"), source + "registered = examine",
+      source.replaceAll("examine", "send"), source + "class Transfer: pass",
+      source.replace("data.strip()", "json.loads(data)"),
+    ]) assert.ok(scan(bad).length, bad);
+    for (const other of [["argparse.py", ""], ["api.py", "from verify import examine"],
+      ["setup.py", ""], ["api.py", "from verify import main"]]) assert.ok(scan(source, [other]).length);
+  }
+});
+
+test("subprocess results are exit statuses only when the selector belongs to that result", () => {
+  const source = `import subprocess
+import sys
+def main() -> int:
+    result = subprocess.run(["verify"], check=False)
+    return result.returncode
+if __name__ == "__main__":
+    sys.exit(main())
+`;
+  const scan = body => inspect("invoke.py", body);
+  assert.deepEqual(scan(source), []);
+  for (const bad of [
+    source.replace("result.returncode", "reply.returncode"), source.replace("result.returncode", "result.stdout"),
+    source.replace("return result", "result = reply\n    return result"), source.replace("subprocess.run", "transport.run"),
+    source.replace("import subprocess", "import transport as subprocess"), source.replace("sys.exit(main())", "send(main())"),
+  ]) assert.ok(scan(bad).length, bad);
+});
+
+test("a void command reading process arguments cannot certify a returned model", () => {
+  const source = `import sys
+from pathlib import Path
+def prepare(path: Path) -> None:
+    path.mkdir()
+if __name__ == "__main__":
+    prepare(Path(sys.argv[1]))
+`;
+  assert.deepEqual(inspect("run.py", source), []);
+  for (const invalid of [
+    source.replace("sys.argv", "request.argv"), source.replace("path.mkdir()", "return payload"),
+    source + "expose = prepare", source.replace("prepare(Path", "send(Path"),
+  ]) assert.ok(inspect("run.py", invalid).length);
+});
