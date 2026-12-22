@@ -141,3 +141,17 @@ export function parseTool(source, maxDepth) {
   }
   return { ts, file, checker, names, strings, references };
 }
+
+/** @param {NonNullable<ReturnType<typeof parseTool>>} tool @param {import("typescript").Node} node @param {string} module @param {string} name */
+export function importedFunction({ ts, checker }, node, module, name) {
+  if (!ts.isIdentifier(node)) return false;
+  const declarations = checker.getSymbolAtLocation(node)?.declarations;
+  const declaration = declarations?.[0];
+  if (!declaration || declarations?.length !== 1) return false;
+  const named = ts.isImportSpecifier(declaration);
+  const clause = named ? declaration.parent.parent : declaration;
+  if (!ts.isImportClause(clause) || !ts.isImportDeclaration(clause.parent)) return false;
+  const specifier = clause.parent.moduleSpecifier;
+  if (!ts.isStringLiteral(specifier) || specifier.text !== module) return false;
+  return named ? (declaration.propertyName ?? declaration.name).text === name : name === "default";
+}

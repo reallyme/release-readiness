@@ -140,6 +140,7 @@ if (
     "scripts/javascript-module-scope.mjs",
     "scripts/javascript-roles.mjs",
     "scripts/javascript-rust-literals.mjs",
+    "scripts/javascript-rust-output.mjs",
     "scripts/javascript-source-slots.mjs",
     "scripts/protobuf-kotlin-tests.mjs",
     "scripts/protobuf-lex.mjs",

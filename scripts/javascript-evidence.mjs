@@ -5,7 +5,8 @@
 import { posix } from "node:path";
 import { constant, indexedParameters, optionQuotes, rustArrays } from "./javascript-source-slots.mjs";
 import { sourceQuotes } from "./javascript-projections.mjs";
-import { parseTool } from "./typescript-compiler.mjs";
+import { rustOutputQuotes } from "./javascript-rust-output.mjs";
+import { importedFunction, parseTool } from "./typescript-compiler.mjs";
 import { MAX_DEPTH } from "./protobuf-lex.mjs";
 
 /** @typedef {import("typescript").Node} Node
@@ -329,20 +330,6 @@ function policyCall(ts, use) {
   return { options: call.arguments[0], key };
 }
 
-/** @param {Tool} tool @param {Node} node @param {string} module @param {string} name */
-function importedFunction({ ts, checker }, node, module, name) {
-  if (!ts.isIdentifier(node)) return false;
-  const declarations = checker.getSymbolAtLocation(node)?.declarations;
-  const declaration = declarations?.[0];
-  if (!declaration || declarations?.length !== 1) return false;
-  const named = ts.isImportSpecifier(declaration);
-  const clause = named ? declaration.parent.parent : declaration;
-  if (!ts.isImportClause(clause) || !ts.isImportDeclaration(clause.parent)) return false;
-  const specifier = clause.parent.moduleSpecifier;
-  if (!ts.isStringLiteral(specifier) || specifier.text !== module) return false;
-  return named ? (declaration.propertyName ?? declaration.name).text === name : name === "default";
-}
-
 /** @param {Tool} tool @param {Identifier} id */
 function localExports(tool, id) {
   const { ts } = tool;
@@ -450,6 +437,7 @@ export function toolEvidence(sources, roles, edges) {
     const role = roles.get(path);
     if (role === "test") testFixtures(tool, sites, path, tokens);
     if (role === "tool" || generator) sourceQuotes(tool, sites, generator, builtIn(tool, "Buffer"), uncertain);
+    if (generator && uncertain.size) rustOutputQuotes(tool, sources, path, sites, uncertain);
     if (generator && edges) optionQuotes(tool, sites, path, sources, roles, edges);
   }
 
