@@ -237,3 +237,27 @@ test("test imports do not invalidate independently verified generator projection
   files.set("src/consumer.mjs", 'import "../scripts/verify.mjs";');
   assert.match(inspect(files, undefined, true).join(), codec);
 });
+
+test("Node package fixtures require bound file operations and an isolated suite", () => {
+  const path = "scripts/check.test.mjs";
+  const source = [
+    'import test from "node:test"; import assert from "node:assert/strict";',
+    'import { readFileSync, writeFileSync } from "node:fs";',
+    'test("package", () => {',
+    '  const manifest = { exports: { root: "./entry.js" } };',
+    '  writeFileSync(path, JSON.stringify(manifest));',
+    '  const exports = new Map();',
+    '  assert.deepEqual(JSON.parse(readFileSync(path)), manifest);',
+    '  assert.equal(exports.get(path), manifest.exports);',
+    '});',
+  ].join("\n");
+  const scan = (body, extra = []) => inspect(new Map([schema, [path, body], ...extra]));
+  assert.deepEqual(scan(source), []);
+  for (const invalid of [
+    source.replace("node:fs", "./transport.mjs"), source.replace("node:test", "./runner.mjs"),
+    source.replace("readFileSync(path)", "payload"), source.replace("stringify(manifest)", "stringify(manifest, replacer)"),
+    source + "\nmodule.exports = value;", source + "\nexports.api = value;",
+    source + "\nexport const api = 1;", source + "\nJSON.parse(userInput);",
+  ]) assert.match(scan(invalid).join(), codec, invalid);
+  assert.match(scan(source, [["src/app.mjs", 'import "../scripts/check.test.mjs";']]).join(), codec);
+});

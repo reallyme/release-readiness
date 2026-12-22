@@ -266,6 +266,66 @@ function policyCall(ts, use) {
   return { options: call.arguments[0], key };
 }
 
+/** @param {Tool} tool @param {Node} node @param {string} module @param {string} name */
+function importedFunction({ ts, checker }, node, module, name) {
+  if (!ts.isIdentifier(node)) return false;
+  const declarations = checker.getSymbolAtLocation(node)?.declarations;
+  const declaration = declarations?.[0];
+  if (!declaration || declarations?.length !== 1) return false;
+  const named = ts.isImportSpecifier(declaration);
+  const clause = named ? declaration.parent.parent : declaration;
+  if (!ts.isImportClause(clause) || !ts.isImportDeclaration(clause.parent)) return false;
+  const specifier = clause.parent.moduleSpecifier;
+  if (!ts.isStringLiteral(specifier) || specifier.text !== module) return false;
+  return named ? (declaration.propertyName ?? declaration.name).text === name : name === "default";
+}
+
+/** @param {Tool} tool @param {Identifier} id */
+function localExports(tool, id) {
+  const { ts } = tool;
+  const owner = id.parent;
+  if (ts.isPropertyAssignment(owner) && owner.name === id) return true;
+  if (ts.isPropertyAccessExpression(owner) && owner.name === id) return owner.expression.getText() !== "module";
+  const declaration = boundConstant(tool, id);
+  return declaration && (declaration.name === id ||
+    (ts.isPropertyAccessExpression(owner) && owner.expression === id && owner.name.text === "get"));
+}
+
+/** @param {Tool} tool */
+function nodeSuite(tool) {
+  const { ts } = tool;
+  if (!tool.names.every(id => id.text !== "exports" || localExports(tool, id))) return false;
+  return tool.file.statements.some(statement => {
+    if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) return false;
+    const fn = statement.expression.expression;
+    return importedFunction(tool, fn, "node:test", "default") || importedFunction(tool, fn, "node:test", "test");
+  });
+}
+
+// A local map named exports and a package manifest's exports property are
+// not CommonJS exports. Verify the test runner and limit the evidence to
+// file and subprocess fixtures. Keep other codecs and contracts in scope.
+/** @param {Tool} tool @param {Set<number>} sites @param {string} path @param {readonly Token[]} tokens */
+function testFixtures(tool, sites, path, tokens) {
+  const { ts } = tool;
+  if (!/\.(?:spec|test)\.mjs$/u.test(path) || !nodeSuite(tool)) return;
+  if (tokens.some((t, i) => t.value === "export" || t.value === "module" && tokens[i + 1]?.value === "[")) return;
+  for (const id of tool.names) {
+    if (id.text !== "JSON") continue;
+    const member = id.parent;
+    if (!ts.isPropertyAccessExpression(member) || member.expression !== id) continue;
+    const call = member.parent;
+    if (!ts.isCallExpression(call) || call.arguments.length !== 1) continue;
+    const arg = call.arguments[0];
+    if (member.name.text === "parse" && arg && ts.isCallExpression(arg) &&
+        (importedFunction(tool, arg.expression, "node:fs", "readFileSync") ||
+         importedFunction(tool, arg.expression, "node:child_process", "execFileSync"))) sites.add(id.getStart());
+    const write = call.parent;
+    if (member.name.text === "stringify" && ts.isCallExpression(write) && write.arguments[1] === call &&
+        importedFunction(tool, write.expression, "node:fs", "writeFileSync")) sites.add(id.getStart());
+  }
+}
+
 /** @param {Sources} sources @param {ReadonlyMap<string,string>} roles
  * @param {ReadonlyMap<string,ReadonlySet<string>> | undefined} edges */
 export function toolEvidence(sources, roles, edges) {
@@ -302,7 +362,12 @@ export function toolEvidence(sources, roles, edges) {
       if (!tool) return;
       /** @type {Set<number>} */
       const sites = new Set();
-      if (json && builtIn(tool, "JSON")) sourceQuotes(tool, sites, !!sources.generatorInputs?.has(path));
+      if (json && builtIn(tool, "JSON")) {
+        const generator = !!sources.generatorInputs?.has(path);
+        if (roles.get(path) === "test") testFixtures(tool, sites, path, tokens);
+        if (roles.get(path) === "tool" || generator) sourceQuotes(tool, sites, generator);
+      }
+      if (roles.get(path) !== "tool") return sites;
       if (config && path === runner) directPolicies(tool, sources, sites);
       if (pattern && builtIn(tool, "RegExp")) for (const literal of tool.strings) {
         if (consumesPattern(tool, literal)) sites.add(literal.getStart());

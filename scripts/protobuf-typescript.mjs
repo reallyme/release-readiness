@@ -246,8 +246,7 @@ export function privateScriptHelpers(sources) {
     roles,
     assertions(path, tokens) {
       const role = roles.get(path);
-      // A generator imported by its own unit tests can have both roles.
-      if (role !== "tool" && !(role === "test" && sources.generatorInputs?.has(path))) return;
+      if (!role) return;
       const sites = role === "tool" ? sourceAssertions(tokens, sources) : new Set();
       const positions = evidence(path, tokens);
       if (positions?.size) {
