@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { posix } from "node:path";
-import { constant, optionQuotes, rustArrays } from "./javascript-source-slots.mjs";
+import { constant, indexedParameters, optionQuotes, rustArrays } from "./javascript-source-slots.mjs";
 import { sourceQuotes } from "./javascript-projections.mjs";
 import { parseTool } from "./typescript-compiler.mjs";
 import { MAX_DEPTH } from "./protobuf-lex.mjs";
@@ -461,14 +461,17 @@ export function toolEvidence(sources, roles, edges) {
     const json = tokens.some(t =>
       t.value === "JSON" || (t.quote === "`" && t.literal?.includes("JSON.stringify")));
     const generator = !!sources.generatorInputs?.has(path);
-    const repeat = generator && tokens.some(t => t.literal?.startsWith("[") && t.literal.includes(";"));
-    if (![pattern, config, json, repeat, temporary].some(Boolean)) return;
+    const arrays = generator && tokens.some(t => t.literal?.startsWith("["));
+    if (![pattern, config, json, arrays, temporary].some(Boolean)) return;
     try {
       const tool = parseTool(sources.readText(path), MAX_DEPTH);
       if (!tool) return;
       /** @type {Set<number>} */
       const sites = new Set();
-      if (repeat) rustArrays(tool, sites);
+      if (arrays) {
+        rustArrays(tool, sites);
+        indexedParameters(tool, sites);
+      }
       if (json) jsonSites(tool, sites, generator, path, tokens);
       if (roles.get(path) !== "tool") return sites;
       if (temporary) temporaryManifests(tool, sites);

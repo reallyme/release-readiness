@@ -51,6 +51,7 @@ function fieldNames(tool, call) {
 function matchArm(tool, call) {
   const { ts } = tool;
   const template = containingTemplate(ts, call);
+  if (template && !template.head.text.trim()) return reverseArm(tool, template, call);
   if (template?.head.text !== "Self::") return;
   const [key, label] = template.templateSpans;
   if (!key || !label || !ts.isPropertyAccessExpression(key.expression) || key.literal.text !== " => " ||
@@ -462,4 +463,31 @@ function literalCallers(tool, arrow) {
     const label = call.arguments[1];
     return !!label && /^[a-zA-Z_][\w-]*$/u.test(label.text) && invocationLine(tool, call);
   });
+}
+
+// The reverse lookup quotes the match pattern. The fallback arm and
+// result must belong to the same generated match as the quoted key.
+/** @param {Tool} tool @param {import("typescript").TemplateExpression} template @param {Call} call */
+function reverseArm(tool, template, call) {
+  const { ts } = tool;
+  const [key, result] = template.templateSpans;
+  if (template.templateSpans.length !== 2 || key?.expression !== call || !result ||
+      key.literal.text !== " => Some(Self::" || result.literal.text !== "),") return;
+  const row = projection(ts, template);
+  const arg = call.arguments[0];
+  if (!row || !arg || !ts.isPropertyAccessExpression(arg) || arg.questionDotToken ||
+      !projectedField(tool, row.parameter, arg.expression) || !projectedField(tool, row.parameter, result.expression)) return;
+  const list = joined(ts, row.map, "\n");
+  if (list && matchBlock(ts, list)) return template.getStart();
+}
+
+/** @param {TS} ts @param {Call} list */
+function matchBlock(ts, list) {
+  if (!addition(ts, list.parent) || list.parent.right !== list) return false;
+  const start = list.parent.left;
+  const end = list.parent.parent;
+  return ts.isTemplateExpression(start) && /match \w+ \{\s*$/u.test(start.templateSpans.at(-1)?.literal.text ?? "") &&
+      addition(ts, end) && ts.isStringLiteral(end.right) && /^\s*_ => None,\s*\}/u.test(end.right.text) &&
+      ts.isBinaryExpression(end.parent) && end.parent.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken &&
+      end.parent.right === end && ts.isIdentifier(end.parent.left);
 }

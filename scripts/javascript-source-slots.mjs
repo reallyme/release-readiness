@@ -438,3 +438,53 @@ export function rustArrays({ ts, strings }, sites) {
         array.left === width && ts.isStringLiteral(array.right) && array.right.text === "]") sites.add(literal.getStart());
   }
 }
+
+// The opening bracket of a TypeScript indexed access can resemble a
+// JSON array. Require the same row for the parameter and field names,
+// and the same type for the indexed access and function result.
+/** @param {Tool} tool @param {Set<number>} sites */
+export function indexedParameters(tool, sites) {
+  const { ts } = tool;
+  for (const literal of tool.strings) {
+    if (literal.text !== '["') continue;
+    const start = literal.parent;
+    if (!addition(ts, start) || start.right !== literal || !addition(ts, start.left)) continue;
+    const key = start.parent;
+    if (!addition(ts, key) || !ts.isPropertyAccessExpression(key.right)) continue;
+    const end = key.parent;
+    if (!addition(ts, end) || !ts.isStringLiteral(end.right) || end.right.text !== '"]') continue;
+    const row = projection(ts, end);
+    if (!row || !sameBinding(tool, row.parameter, key.right.expression)) continue;
+    const name = start.left.left;
+    if (!addition(ts, name) || !ts.isStringLiteral(name.right) || name.right.text !== ": " ||
+        !ts.isPropertyAccessExpression(name.left) || !sameBinding(tool, row.parameter, name.left.expression)) continue;
+    const list = joined(ts, row.map, ", ");
+    if (list && parameterList(tool, list, start.left.right)) sites.add(literal.getStart());
+  }
+}
+
+/** @param {Tool} tool @param {Call} list @param {Node} type */
+function parameterList(tool, list, type) {
+  const { ts } = tool;
+  const decl = constant(ts, list.parent);
+  if (!decl || !ts.isIdentifier(decl.name) || decl.initializer !== list || !ts.isBlock(decl.parent.parent.parent)) return false;
+  const refs = tool.references(decl.name)?.filter(id => id !== decl.name);
+  const id = refs?.[0];
+  if (!id || refs.length !== 1) return false;
+  const start = id.parent;
+  if (!addition(ts, start) || start.right !== id || !functionName(ts, start.left)) return false;
+  const result = start.parent;
+  if (!addition(ts, result) || !ts.isStringLiteral(result.right) || result.right.text !== "): " ||
+      !addition(ts, result.parent) || !sameBinding(tool, type, result.parent.right)) return false;
+  let line = result.parent;
+  while (addition(ts, line.parent) && line.parent.left === line) line = line.parent;
+  return sourceLine(ts, line);
+}
+
+/** @param {TS} ts @param {Node} prefix */
+function functionName(ts, prefix) {
+  if (!addition(ts, prefix) || !ts.isStringLiteral(prefix.right) || !/^[A-Za-z_0-9]*\($/u.test(prefix.right.text)) return false;
+  const name = prefix.left;
+  return addition(ts, name) && ts.isIdentifier(name.right) && ts.isStringLiteral(name.left) &&
+    /^export function (?:[A-Za-z_]\w*)?$/u.test(name.left.text);
+}

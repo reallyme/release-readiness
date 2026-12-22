@@ -510,3 +510,39 @@ test("a quoted option exported between generators must end in source constants a
     assert.match(scan(option, caller, [[file, main + 'export * from "../scripts/option.mjs";']]).join(), codec);
   }
 });
+
+test("an indexed access in a generated parameter list is distinct from a JSON array", () => {
+  const source = [
+    "function project(native) {",
+    '  const parameters = rows.map(r => r.property + ": " + native + \'["\' + r.field + \'"]\').join(", ");',
+    '  lines.push("export function " + name + "(" + parameters + "): " + native + " {}");',
+    "}",
+  ].join("\n");
+  const scan = (body, verified = true) => inspect(new Map([schema, [script, main + body]]), undefined, verified);
+  assert.deepEqual(scan(source), []);
+  assert.match(scan(source, false).join(), codec);
+  for (const invalid of [
+    source.replace("r.field", "payload.field"), source.replace("r.property", "external.property"),
+    source.replace("export function ", "record "),
+    source.replace(' + native + \'["\'', ' + \'["\''), source.replace(' + native + " {}"', ' + other + " {}"'),
+    source.replace("lines.push", "send"), source.replace("lines.push", "send(parameters); lines.push"),
+    source + 'send(\'["\' + input + \'"]\');',
+  ]) assert.match(scan(invalid).join(), codec, invalid);
+});
+
+test("a reverse Rust match must use the mapped label, variant and fallback", () => {
+  const source = [
+    'let code = "";',
+    'code += `impl ${kind} { match value {\\n` +',
+    '  cases.map(({variant, item}) => `  ${JSON.stringify(item.key)} => Some(Self::${variant}),`).join("\\n") +',
+    '  "\\n  _ => None, } }";',
+  ].join("\n");
+  const scan = (body, verified = true) => inspect(new Map([schema, [script, main + body]]), undefined, verified);
+  assert.deepEqual(scan(source), []);
+  assert.match(scan(source, false).join(), codec);
+  for (const invalid of [
+    source.replace("item.key", "payload.key"), source.replace("${variant}", "${other}"),
+    source.replace("match value", "body"), source.replace("Some(Self::", "encode("),
+    source.replace("_ => None", "payload"), source + "send(JSON.stringify(data));",
+  ]) assert.match(scan(invalid).join(), codec);
+});
