@@ -22,15 +22,21 @@ export function methodCall(ts, expression, method) {
   if (ts.isCallExpression(call) && call.expression === expression && !call.questionDotToken) return call;
 }
 
+/** @param {TS} ts @param {Call} map */
+function mapper(ts, map) {
+  const arrow = map.arguments[0];
+  if (map.arguments.length !== 1 || !arrow || !ts.isArrowFunction(arrow) || arrow.modifiers ||
+      arrow.parameters.length !== 1 || methodCall(ts, map.expression, "map") !== map) return;
+  const parameter = arrow.parameters[0];
+  if (parameter && !parameter.initializer && !parameter.dotDotDotToken) return { arrow, parameter: parameter.name };
+}
+
 /** @param {TS} ts @param {Node} body */
 export function projection(ts, body) {
-  const arrow = body.parent;
-  if (!ts.isArrowFunction(arrow) || arrow.modifiers || arrow.body !== body || arrow.parameters.length !== 1 ||
-      arrow.parameters[0]?.initializer || arrow.parameters[0]?.dotDotDotToken) return;
-  const map = arrow.parent;
-  if (!ts.isCallExpression(map) || map.arguments.length !== 1 || map.arguments[0] !== arrow ||
-      methodCall(ts, map.expression, "map") !== map) return;
-  return { parameter: arrow.parameters[0]?.name, map };
+  const map = body.parent.parent;
+  if (!ts.isCallExpression(map)) return;
+  const callback = mapper(ts, map);
+  if (callback?.arrow.body === body) return { parameter: callback.parameter, map };
 }
 
 /** @param {TS} ts @param {Node} expression @param {string} separator */
@@ -112,9 +118,14 @@ function switchArm(tool, map, arrow, parameter, field) {
     bindings.push(item.name);
   }
   if (!bindings.some(id => id.text === field)) return false;
-  let node = arrow.body;
+  return caseLine(tool, arrow.body, bindings);
+}
+
+/** @param {Tool} tool @param {Node} node @param {readonly Identifier[]} bindings */
+function caseLine(tool, node, bindings) {
+  const { ts } = tool;
   const parts = [];
-  while (addition(ts, node)) {
+  while (parts.length < 4 && addition(ts, node)) {
     parts.unshift(node.right);
     node = node.left;
   }
@@ -138,22 +149,32 @@ function tableConsumers(tool, name, field) {
     if (access.name.text === "length" && ts.isPrefixUnaryExpression(access.parent) &&
         access.parent.operator === ts.SyntaxKind.ExclamationToken) continue;
     const map = methodCall(ts, access, "map");
-    const arrow = map?.arguments[0];
-    if (!map || map.arguments.length !== 1 || !arrow || !ts.isArrowFunction(arrow) ||
-        arrow.modifiers || arrow.parameters.length !== 1) return false;
-    const arg = arrow.parameters[0];
-    if (!arg || arg.dotDotDotToken || arg.initializer) return false;
+    if (!map) return false;
+    const callback = mapper(ts, map);
+    if (!callback) return false;
+    const { arrow, parameter } = callback;
     const list = joined(ts, map, " | ");
     if (!list) {
-      if (!switchArm(tool, map, arrow, arg.name, field)) return false;
+      if (!switchArm(tool, map, arrow, parameter, field)) return false;
       continue;
     }
     const body = arrow.body;
     if (!ts.isPropertyAccessExpression(body) || body.questionDotToken || body.name.text !== field ||
-        !sameBinding(tool, arg.name, body.expression) || !typeSlot(tool, list)) return false;
+        !sameBinding(tool, parameter, body.expression) || !typeSlot(tool, list)) return false;
     union = true;
   }
   return union;
+}
+
+/** @param {TS} ts @param {import("typescript").ObjectLiteralExpression} record */
+function plainRecord(ts, record) {
+  const names = new Set();
+  for (const prop of record.properties) {
+    if (!ts.isPropertyAssignment(prop) || !ts.isIdentifier(prop.name) || prop.name.text === "__proto__" ||
+        names.has(prop.name.text)) return false;
+    names.add(prop.name.text);
+  }
+  return true;
 }
 
 /** @param {Tool} tool @param {Call} call */
@@ -163,12 +184,7 @@ export function tableLabel(tool, call) {
   if (!ts.isPropertyAssignment(field) || field.initializer !== call || !ts.isIdentifier(field.name)) return false;
   const record = field.parent;
   if (!ts.isObjectLiteralExpression(record) || !ts.isParenthesizedExpression(record.parent)) return false;
-  const names = new Set();
-  for (const prop of record.properties) {
-    if (!ts.isPropertyAssignment(prop) || !ts.isIdentifier(prop.name) || prop.name.text === "__proto__" ||
-        names.has(prop.name.text)) return false;
-    names.add(prop.name.text);
-  }
+  if (!plainRecord(ts, record)) return false;
   const row = projection(ts, record.parent);
   const value = call.arguments[0];
   if (!row?.parameter || !ts.isIdentifier(row.parameter) || !value || !normalizedKey(tool, row.parameter, value) ||
