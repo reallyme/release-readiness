@@ -6,7 +6,7 @@
 
 import ast
 
-from protobuf_python_calls import bound_pattern, function_body, functions
+from protobuf_python_calls import bound_pattern, function_body, functions, module_nodes
 
 
 def dotted(node):
@@ -58,7 +58,7 @@ def entry_bindings(node, tree, invocation, uses_sys):
     protected = {"__name__", "SystemExit", "main", "int", "sys"}
     imports = {alias for statement in tree.body if isinstance(statement, ast.Import)
                for alias in statement.names if alias.name == "sys" and not alias.asname}
-    for item in ast.walk(tree):
+    for item in module_nodes(tree):
         if isinstance(item, ast.Name) and item.id in protected:
             if not isinstance(item.ctx, ast.Load) or item.id == "main" and item is not invocation:
                 return False
@@ -85,7 +85,7 @@ def clean_module(tree, name):
         or isinstance(n, ast.arg) and n.arg == name or bound_pattern(n) == name
         or isinstance(n, (*functions, ast.ClassDef)) and n.name == name
         or isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load)
-        and isinstance(n.value, ast.Name) and n.value.id == name for n in ast.walk(tree))
+        and isinstance(n.value, ast.Name) and n.value.id == name for n in module_nodes(tree))
 
 
 def subprocess_status(node, value):
@@ -198,7 +198,7 @@ def command_roots(modules, commands, entry, references, exposes_names):
             if (invoked or process) and command_entry(main, guards, tree, invoked=True, process=process):
                 roots[path] = guards
         elif "main" not in defs and not any(isinstance(n, ast.Name) and n.id in ("__name__", "SystemExit")
-                                           and not isinstance(n.ctx, ast.Load) for n in ast.walk(tree)):
+                                           and not isinstance(n.ctx, ast.Load) for n in module_nodes(tree)):
             guard = next(iter(guards))
             if invoked and any(isinstance(n, ast.Raise) and isinstance(n.exc, ast.Call)
                                and dotted(n.exc.func) == "SystemExit" and len(n.exc.args) == 1
@@ -219,9 +219,9 @@ def stderr_paths(tree, modules):
     if not all(clean_module(tree, module) for module in names):
         return
     if any(isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load)
-           and dotted(n).startswith("sys.stderr") for n in ast.walk(tree)):
+           and dotted(n).startswith("sys.stderr") for n in module_nodes(tree)):
         return
-    for handler in ast.walk(tree):
+    for handler in module_nodes(tree):
         if not isinstance(handler, ast.ExceptHandler) or not handler.name or len(handler.body) != 3:
             continue
         assign, report, stop = handler.body
@@ -233,7 +233,7 @@ def stderr_paths(tree, modules):
             continue
         conditional = assign.value
         name = assign.targets[0].id
-        uses = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == name and n is not assign.targets[0]]
+        uses = [n for n in module_nodes(tree) if isinstance(n, ast.Name) and n.id == name and n is not assign.targets[0]]
         if len(uses) != 1 or not isinstance(conditional, ast.IfExp):
             continue
         suffix = report.value.args[0]
@@ -254,11 +254,11 @@ def verified_json_import(tree, quotes):
     # Keep the import in scope if even one read has another purpose.
     if not quotes or not clean_module(tree, "json"):
         return
-    uses = {n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "json"}
+    uses = {n for n in module_nodes(tree) if isinstance(n, ast.Name) and n.id == "json"}
     if not uses:
         return
     approved = set(quotes)
-    for node in ast.walk(tree):
+    for node in module_nodes(tree):
         if isinstance(node, ast.Attribute) and (node.end_lineno, node.end_col_offset - len(node.attr)) in approved:
             uses.discard(node.value)
     if not uses:
@@ -296,11 +296,11 @@ def resource_managers(tree, modules, private):
 def exclusively_managed(name, modules):
     used = False
     for tree in modules.values():
-        if any(isinstance(n, ast.alias) and n.name == name and n.asname for n in ast.walk(tree)):
+        if any(isinstance(n, ast.alias) and n.name == name and n.asname for n in module_nodes(tree)):
             return False
-        consumers = {n.context_expr.func for n in ast.walk(tree)
+        consumers = {n.context_expr.func for n in module_nodes(tree)
                      if isinstance(n, ast.withitem) and isinstance(n.context_expr, ast.Call)}
-        for ref in ast.walk(tree):
+        for ref in module_nodes(tree):
             if (isinstance(ref, ast.Name) and ref.id == name) or (isinstance(ref, ast.Attribute) and ref.attr == name):
                 if ref not in consumers:
                     return False

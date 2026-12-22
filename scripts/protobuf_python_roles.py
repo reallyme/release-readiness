@@ -9,7 +9,7 @@ import re
 import tarfile
 
 from protobuf_python_commands import clean_module, dotted
-from protobuf_python_calls import binding, called_members, command_uses, function_body, functions, module_reads, rebound
+from protobuf_python_calls import binding, called_members, command_uses, function_body, functions, module_nodes, module_reads, rebound
 
 fixtures = {"setUp", "tearDown", "setUpClass", "tearDownClass", "asyncSetUp", "asyncTearDown"}
 
@@ -100,7 +100,7 @@ def test_class(node, isolated):
 def test_cases(tree, path, isolated):
     if not re.fullmatch(r"test_.+\.py|.+_test\.py", path.name):
         return set()
-    bindings = [n for n in ast.walk(tree) if (
+    bindings = [n for n in module_nodes(tree) if (
         isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id == "unittest"
         or isinstance(n, (ast.ClassDef, *functions)) and n.name == "unittest"
         or isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store)
@@ -176,10 +176,10 @@ def archive_reader(tree, owner, modules):
         return
     if rebound(tree, owner.name, original=owner) or rebound(tree, "super") or rebound(tree, "classmethod"):
         return
-    consumers = {kw.value for call in ast.walk(tree) if isinstance(call, ast.Call) and dotted(call.func) == "tarfile.open"
+    consumers = {kw.value for call in module_nodes(tree) if isinstance(call, ast.Call) and dotted(call.func) == "tarfile.open"
                  for kw in call.keywords if kw.arg == "tarinfo"}
     annotations = {m.returns for m in owner.body if isinstance(m, ast.FunctionDef)}
-    refs = {n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == owner.name}
+    refs = {n for n in module_nodes(tree) if isinstance(n, ast.Name) and n.id == owner.name}
     if not refs & consumers or refs - consumers - annotations:
         return
     overrides = []
@@ -222,7 +222,7 @@ def private_helper(tree, node):
         if len(node.decorator_list) != 1 or len(imports) != 1 or any(
                 (isinstance(n, ast.alias) and n not in imports and (n.asname or n.name) == "dataclass")
                 or (isinstance(n, ast.Name) and n.id == "dataclass" and isinstance(n.ctx, ast.Store))
-                or (isinstance(n, (*functions, ast.ClassDef)) and n.name == "dataclass") for n in ast.walk(tree)):
+                or (isinstance(n, (*functions, ast.ClassDef)) and n.name == "dataclass") for n in module_nodes(tree)):
             return False
         decorator = node.decorator_list[0]
         if isinstance(decorator, ast.Name) and decorator.id == "dataclass":
@@ -267,7 +267,7 @@ def command_bindings(modules, definitions, exposes, isolated):
         if path in isolated and parent_imports(tree):
             directories.add(path.parent.parent)
         bound = {key: (path, node) for key, node in definitions(tree).items() if node}
-        for node in ast.walk(tree):
+        for node in module_nodes(tree):
             if not isinstance(node, ast.ImportFrom) or node.level or not node.module:
                 continue
             target = files.get(node.module)
@@ -348,7 +348,7 @@ def command_scope(modules, roots, users, tests, definitions, exposes):
                   for p, nodes in reached.items() if p not in external}
     decorated = set()
     for tree in modules.values():
-        for node in ast.walk(tree):
+        for node in module_nodes(tree):
             if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
                 decorated.add(node.id)
             elif isinstance(node, ast.alias):

@@ -6,6 +6,7 @@
 
 import ast
 from collections import defaultdict
+from functools import cache
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -15,7 +16,7 @@ import sys
 # Only the installed policy package supplies the role classifier.
 sys.path.append(str(Path(__file__).resolve().parent))
 from protobuf_python_commands import command_entry, command_roots, dotted, resource_managers, stderr_paths, verified_json_import
-from protobuf_python_calls import bound_pattern, function_body, functions, local_calls_only, rebound
+from protobuf_python_calls import bound_pattern, function_body, functions, local_calls_only, module_nodes, rebound
 from protobuf_python_probes import probe_sources
 from protobuf_python_roles import command_scope, test_cases
 
@@ -65,7 +66,7 @@ def calls(nodes):
 
 
 def unshadowed(tree, names):
-    bound = [n.asname or n.name for n in ast.walk(tree) if isinstance(n, ast.alias)]
+    bound = [n.asname or n.name for n in module_nodes(tree) if isinstance(n, ast.alias)]
     if any(bound.count(name) != 1 for name in names):
         return False
     return not any(
@@ -76,7 +77,7 @@ def unshadowed(tree, names):
         or isinstance(n, ast.alias) and n.asname in names and n.name != "plugin_pb2"
         or isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del))
         and dotted(n).split(".")[0] in names
-        for n in ast.walk(tree)
+        for n in module_nodes(tree)
     )
 
 
@@ -129,7 +130,7 @@ def dependents(modules):
     # consumers. File-based loading can also cross package boundaries.
     users = defaultdict(set)
     for path, tree in modules.items():
-        for node in ast.walk(tree):
+        for node in module_nodes(tree):
             if isinstance(node, ast.ImportFrom):
                 users[(node.module or "").split(".")[-1]].add(path)
                 for alias in node.names:
@@ -147,9 +148,10 @@ def dependents(modules):
     return users
 
 
+@cache
 def exposes_names(tree):
     return any(isinstance(n, ast.Name) and n.id == "__all__"
-               or isinstance(n, ast.alias) and n.name == "*" for n in ast.walk(tree))
+               or isinstance(n, ast.alias) and n.name == "*" for n in module_nodes(tree))
 
 
 def private_record(node, path, modules, peers, shapes):
@@ -176,10 +178,10 @@ def private_record(node, path, modules, peers, shapes):
     for peer in peers | {path}:
         tree = modules[peer]
         if peer != path:
-            imports = [n for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
+            imports = [n for n in module_nodes(tree) if isinstance(n, ast.ImportFrom)
                        and (n.module or "").split(".")[-1] == path.stem]
             if not imports or any(isinstance(n, ast.Import) and any(a.name.split(".")[-1] == path.stem
-                                  for a in n.names) for n in ast.walk(tree)):
+                                  for a in n.names) for n in module_nodes(tree)):
                 return False
             if not any(a.name in (node.name, "*") for n in imports for a in n.names):
                 continue
@@ -279,13 +281,13 @@ def quoted_scalar(call, parents, tree, validators):
     if not (isinstance(ret, ast.Return) and isinstance(fn, ast.FunctionDef)
             and len(fn.body) == 1 and checked_string(arg, validators)):
         return False
-    uses = [parents[n] for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == fn.name]
+    uses = [parents[n] for n in module_nodes(tree) if isinstance(n, ast.Name) and n.id == fn.name]
     return bool(uses) and all(isinstance(n, ast.Call) and dotted(n.func) == fn.name
                               and source_attribute(n, parents) for n in uses)
 
 
 def source_quotes(tree, program, validators):
-    parents = {child: n for n in ast.walk(tree) for child in ast.iter_child_nodes(n)}
+    parents = {child: n for n in module_nodes(tree) for child in ast.iter_child_nodes(n)}
     positions = []
     for n in calls(program):
         if not checked_string(n, validators):
@@ -296,7 +298,7 @@ def source_quotes(tree, program, validators):
             positions.append((pattern.lineno, pattern.col_offset + 1))
     imports = [n for n in tree.body if isinstance(n, ast.Import) and len(n.names) == 1
                and n.names[0].name == "json" and not n.names[0].asname]
-    uses = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "json"]
+    uses = [n for n in module_nodes(tree) if isinstance(n, ast.Name) and n.id == "json"]
     if len(imports) != 1 or not uses or not unshadowed(tree, {"json"}):
         return positions
     for use in uses:
@@ -334,7 +336,7 @@ def regex_positions(tree):
 def ir_comparisons(tree):
     # An LLVM array type followed by its initializer cannot be a JSON
     # array. Restrict this to literal operands of equality comparisons.
-    for node in ast.walk(tree):
+    for node in module_nodes(tree):
         if not isinstance(node, ast.Compare) or len(node.ops) != 1 or not isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
             continue
         other = node.comparators[0]
@@ -404,7 +406,7 @@ def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes,
         if node in scope and not any(node.name in names(other) for other in tree.body if other not in scope):
             private.append(node.lineno)
     patterns = regex_callbacks(tree, modules)
-    for node in ast.walk(tree):
+    for node in module_nodes(tree):
         if isinstance(node, ast.FunctionDef) and (node.lineno in private or (standalone and node in suite)):
             private.extend(n.lineno for n in function_body(node, declarations=True) if isinstance(n, ast.FunctionDef)
                            and not n.decorator_list and local_calls_only(node, n, patterns))
@@ -465,7 +467,7 @@ def main():
             prefix += lines[line - 1].encode()[:column].decode()
             offsets.append(len(prefix.encode("utf-16-le")) // 2)
         annotations = [[node.lineno, dotted(arg.annotation).split(".")[-1]]
-                       for node in ast.walk(modules[path]) if isinstance(node, functions)
+                       for node in module_nodes(modules[path]) if isinstance(node, functions)
                        for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
                        if isinstance(arg.annotation, (ast.Name, ast.Attribute))]
         managed = list(resource_managers(modules[path], modules, internal.get(path, ())))

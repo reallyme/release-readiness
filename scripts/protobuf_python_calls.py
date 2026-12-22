@@ -5,8 +5,16 @@
 """Resolve Python calls within closed verification commands."""
 
 import ast
+from functools import cache
 
 functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+# One isolated worker handles one immutable graph. Index only whole modules
+# and top-level bindings so nested expressions cannot multiply storage.
+@cache
+def module_nodes(tree: ast.Module):
+    return tuple(ast.walk(tree))
 
 
 def function_body(node, *, declarations=False):
@@ -164,7 +172,7 @@ def pool_callbacks(tree):
         return set()
     reserved = {"ThreadPoolExecutor", "list"}
     callbacks, references = set(), set()
-    for block in ast.walk(tree):
+    for block in module_nodes(tree):
         if not isinstance(block, ast.With) or len(block.items) != 1 or len(block.body) != 1:
             continue
         item = block.items[0]
@@ -191,7 +199,7 @@ def pool_callbacks(tree):
         callbacks.add(call.args[0])
     if not callbacks:
         return set()
-    for n in ast.walk(tree):
+    for n in module_nodes(tree):
         if isinstance(n, ast.alias) and n not in imports and (n.asname or n.name.split(".")[0]) in reserved:
             return set()
         if (isinstance(n, (*functions, ast.ClassDef)) and n.name in reserved) or bound_pattern(n) in reserved:
@@ -216,7 +224,12 @@ def local_bindings(node):
     return locals_ - outer
 
 
+@cache
 def module_reads(node):
+    return frozenset(free_names(node))
+
+
+def free_names(node):
     """Follow free names into nested functions but not shadowing locals."""
     pending = [(node, set())]
     while pending:
@@ -232,13 +245,13 @@ def module_reads(node):
             pending.extend((child, hidden) for child in ast.iter_child_nodes(item))
 
 
-def instance_calls(bindings, path, node, direct):
+def instance_calls(bindings, path, node, descendants, direct):
     # Resolve single-assignment instances and closures over them. A
     # reassignment or parameter with the same name invalidates the binding.
     if not isinstance(node, functions):
         return
     stores, ambiguous = {}, set()
-    for n in ast.walk(node):
+    for n in descendants:
         if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
             stores[n.id] = stores.get(n.id, 0) + 1
         if isinstance(n, ast.arg):
@@ -269,7 +282,7 @@ def instance_calls(bindings, path, node, direct):
             instances[name] = (owner[1], item.lineno)
     if not instances:
         return
-    for item in ast.walk(node):
+    for item in descendants:
         if isinstance(item, ast.Call) and isinstance(item.func, ast.Attribute) and isinstance(item.func.value, ast.Name):
             receiver = instances.get(item.func.value.id)
             if receiver and receiver[1] < item.lineno:
@@ -414,10 +427,11 @@ def command_uses(bindings, reached, exposed, modules):
     for path, nodes in reached.items():
         callbacks = set() if shadowed else pool_callbacks(modules[path])
         for node in nodes:
-            instance_calls(bindings, path, node, direct)
-            reads = set(module_reads(node))
-            callees = {n.func for n in ast.walk(node) if isinstance(n, ast.Call)} | callbacks
-            for call in ast.walk(node):
+            descendants = tuple(ast.walk(node))
+            instance_calls(bindings, path, node, descendants, direct)
+            reads = module_reads(node)
+            callees = {n.func for n in descendants if isinstance(n, ast.Call)} | callbacks
+            for call in descendants:
                 if not isinstance(call, ast.Call):
                     continue
                 for arg in (*call.args, *(k.value for k in call.keywords)):
@@ -431,7 +445,7 @@ def command_uses(bindings, reached, exposed, modules):
                     if (value and isinstance(value[1], ast.FunctionDef) and not receiver_shadowed(node, call.func.id)
                             and consumed_callback(bindings, path, call, arg, 8)):
                         callees.add(arg)
-            for use in ast.walk(node):
+            for use in descendants:
                 if isinstance(use, ast.Call) and isinstance(use.func, ast.Name) and use.func in reads:
                     target = binding(bindings, path, use.func.id)
                     if target and isinstance(target[1], ast.ClassDef):
