@@ -26,7 +26,7 @@ export { requiresGeneration, generatorPolicy };
 import { coseSdkBindings } from "./protobuf-cose-sdk.mjs";
 import { joseSdkBindings } from "./protobuf-jose-sdk.mjs";
 import {
-  checkedFunctions,
+  checkedFunctions, compiledTests,
   createUnknownVisibilityTracker,
   indexFunctionChecks,
   indexGeneratedRust,
@@ -320,7 +320,7 @@ function indexNativeProjections({ trackedFiles, readText, contract, generated, f
  * readBytes?: import("./provenance.mjs").ReadBytes,
  * readPackageModule?: import("./protobuf-package-surface.mjs").ReadModule,
  * fail: (message: string) => void, collector?: ReturnType<typeof import("./diagnostics.mjs").createDiagnosticCollector> | null,
- * root?: string, provenanceEvidence?: object | null, provenanceManifestPath?: string, architectureContractPath?: string
+ * rustBuilds?: readonly object[], root?: string, provenanceEvidence?: object | null, provenanceManifestPath?: string, architectureContractPath?: string
  * }>} input */
 export function assertProtobufSources({
   root,
@@ -330,7 +330,7 @@ export function assertProtobufSources({
   fail: report,
   readPackageModule,
   collector = null,
-  provenanceEvidence = null,
+  rustBuilds = [], provenanceEvidence = null,
   provenanceManifestPath = "gen/provenance.json",
   architectureContractPath = ARCHITECTURE_CONTRACT_PATH,
 }) {
@@ -366,6 +366,7 @@ export function assertProtobufSources({
   const generated = new Set();
   verifySourceEvidence({ root, trackedFiles, readText, readBytes, contract, generated,
     provenanceEvidence, provenanceManifestPath, architectureContractPath, fail, collector });
+  if (rustBuilds.length && readBytes) contract.tests = compiledTests({ trackedFiles, readBytes }, rustBuilds);
   analyzeProtobufBindings({ trackedFiles, readText, readPackageModule, fail, collector },
     generated, contract);
 }
@@ -380,7 +381,7 @@ function validSource(source, rejectAt) {
 // public source gate above always obtains its inventory from a fresh receipt.
 export function analyzeProtobufBindings({ trackedFiles, readText, readPackageModule, fail, collector },
   generated, { verifiedCapabilities = null, mappings, buffaVersion, generatorInputs, pending = new Set(),
-    provenanceManifestPath = "gen/provenance.json", generationFailure } = {}) {
+    provenanceManifestPath = "gen/provenance.json", generationFailure, tests = [] } = {}) {
   const schemas = [...trackedFiles].filter(path => path.endsWith(".proto"));
   const contract = {
     verifiedCapabilities, joseSdkCodes: new Set(), names: new Map(), operations: new Set(),
@@ -449,7 +450,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
   contract.kotlinTests = kotlinTestEvidence(trackedFiles, readText);
   const python = pythonScopes({ trackedFiles, readText }, new Set(contract.shapes.keys()), commands);
   contract.python = python;
-  contract.visibility = rustVisibility({ trackedFiles, readText, cargo }, authored, graph, python.scopes);
+  contract.visibility = rustVisibility({ trackedFiles, readText, cargo }, authored, graph, python.scopes, tests);
   contract.stringData = rustStringData(graph, contract.visibility.roots, readText);
   const visibilityTracker = createUnknownVisibilityTracker(contract.visibility.unknown, pending);
   contract.recordUnknownVisibility = visibilityTracker.record;

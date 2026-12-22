@@ -151,6 +151,7 @@ if (
     "scripts/release-evidence.mjs",
     "scripts/release-workflows.mjs",
     "scripts/rust-exports.mjs",
+    "scripts/rust-build-evidence.mjs",
     "scripts/rust-fixtures.mjs",
     "scripts/rust-signatures.mjs",
     "scripts/rust-string-data.mjs",

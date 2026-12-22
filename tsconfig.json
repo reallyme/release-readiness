@@ -37,6 +37,7 @@
     "scripts/provenance-inventory.mjs",
     "scripts/provenance.mjs",
     "scripts/resource-guarantees.mjs",
+    "scripts/rust-build-evidence.mjs",
     "scripts/rust-fixtures.mjs",
     "scripts/rust-string-data.mjs",
     "scripts/rust-targets.mjs",

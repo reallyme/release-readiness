@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 import { tokenize, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
+import { stagedInputs } from "./rust-fixtures.mjs";
 import { metadataDepth, testModuleBody } from "./rust-targets.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
@@ -400,8 +401,10 @@ function locateStaging(unknown, scopes) {
 }
 
 /** @param {Sources} sources @param {ReadonlySet<string>} authored
- * @param {ReturnType<typeof import("./rust-targets.mjs").rustSourceGraph>} graph @param {PythonScopes} scopes */
-export function rustVisibility(sources, authored, { shared, tests, reachable, unverified }, scopes) {
+ * @param {ReturnType<typeof import("./rust-targets.mjs").rustSourceGraph>} graph @param {PythonScopes} scopes
+ * @param {ReturnType<typeof import("./rust-build-evidence.mjs").compiledTests>} [builds] */
+export function rustVisibility(sources, authored, graph, scopes, builds = []) {
+  const { shared, tests, reachable, unverified } = graph;
   /** @type {Sites} */
   const internal = new Map();
   /** @type {Map<string, UnknownVisibility>} */
@@ -440,7 +443,8 @@ export function rustVisibility(sources, authored, { shared, tests, reachable, un
     addMissingTargets(unknown, authored, roots, reachable, tests);
     locateStaging(unknown, scopes);
   }
-  return { internal, unknown, roots };
+  const staged = stagedInputs(sources, graph, scopes, builds, unknown);
+  return { internal, unknown, roots, staged };
 }
 
 /** @param {ReadonlyMap<string, UnknownVisibility>} unknown @param {ReadonlySet<string>} pending */

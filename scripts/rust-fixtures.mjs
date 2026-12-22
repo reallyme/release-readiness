@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { createHash } from "node:crypto";
 import { chainedJsonMethod } from "./protobuf-lex.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
@@ -212,19 +213,74 @@ export function isolatedRustProbes(files, readText, graph, scopes) {
   if (!graph.proofs || graph.unverified) return found;
   for (const [driver, scope] of scopes) {
     for (const path of scope.probes) {
-      if (graph.inclusions.get(path)?.length !== 0) continue;
-      const name = path.slice(path.lastIndexOf("/") + 1);
-      if (readText(driver).split(name).length !== 2) continue;
-      let shared = false;
-      for (const file of files) {
-        if (file === driver || file === path || !/\.(?:rs|py|toml|[cm]?[jt]s|sh|bash|ya?ml|json|gradle|kts|rb|cmake|bzl|swift)$|(?:^|\/)(?:Makefile|BUILD)$/iu.test(file)) continue;
-        if (readText(file).includes(name)) {
-          shared = true;
-          break;
-        }
-      }
-      if (!shared) found.add(path);
+      if (exclusiveInput({ trackedFiles: files, readText }, graph, driver, path)) found.add(path);
     }
   }
   return found;
+}
+
+/** @typedef {Pick<import("./rust-targets.mjs").Sources, "trackedFiles" | "readText">} Inputs
+ * @typedef {ReturnType<typeof import("./rust-targets.mjs").rustSourceGraph>} Graph
+ * @typedef {ReturnType<typeof import("./rust-build-evidence.mjs").compiledTests>} Tests
+ */
+
+/** @param {Inputs} sources @param {Graph} graph @param {string} driver @param {string} path */
+function exclusiveInput({ trackedFiles, readText }, graph, driver, path) {
+  if (graph.inclusions.get(path)?.length !== 0) return false;
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  if (readText(driver).split(name).length !== 2) return false;
+  for (const file of trackedFiles) {
+    if (file === driver || file === path || !/\.(?:rs|py|toml|[cm]?[jt]s|sh|bash|ya?ml|json|gradle|kts|rb|cmake|bzl|swift)$|(?:^|\/)(?:Makefile|BUILD)$/iu.test(file)) continue;
+    if (readText(file).includes(name)) return false;
+  }
+  return true;
+}
+
+// Match both ends of the copy. A library is eligible only when the compiled
+// integration test actually invokes its module and no other build consumes it.
+/** @param {Inputs} sources @param {Graph} graph
+ * @param {import("./protobuf-package-surface.mjs").PythonAnalysis["scopes"]} scopes
+ * @param {Tests} builds @param {ReadonlyMap<string, import("./rust-visibility.mjs").UnknownVisibility>} unknown */
+export function stagedInputs(sources, graph, scopes, builds, unknown) {
+  /** @type {Map<string, Set<string>>} */
+  const result = new Map();
+  if (!graph.proofs || graph.unverified) return result;
+  for (const { driver, test, modules, calls } of builds) {
+    const inputs = new Map();
+    for (const files of scopes.get(driver)?.copies.values() ?? []) {
+      for (const path of files) {
+        if (!unknown.get(path)?.detached || !exclusiveInput(sources, graph, driver, path)) continue;
+        const digest = createHash("sha256").update(sources.readText(path)).digest("hex");
+        inputs.set(digest, inputs.has(digest) ? null : path);
+      }
+    }
+    const entry = inputs.get(test);
+    if (!entry || modules.has(test)) continue;
+    result.set(entry, new Set());
+    for (const [hash, name] of modules) {
+      const file = inputs.get(hash);
+      if (!file) continue;
+      const prefix = name + "::";
+      result.set(file, new Set([...calls].filter(c => c.startsWith(prefix)).map(c => c.slice(prefix.length))));
+    }
+  }
+  return result;
+}
+
+// A test observer returns the result of a zero-argument callback. The RPC
+// request check runs first, independently of this compiler-proven caller.
+/** @param {Tokens} tokens @param {number} fn @param {ReadonlySet<string> | undefined} calls */
+export function stagedCallback(tokens, fn, calls) {
+  const name = tokens[fn + 1]?.value;
+  if (!name || !calls?.has(name)) return false;
+  const generic = tokens[fn + 3]?.value;
+  /** @type {string[]} */
+  const signature = [];
+  for (const token of tokens.slice(fn + 2, fn + 40)) {
+    signature.push(token.value);
+    if (token.value === "{") break;
+  }
+  const suffix = [":", "impl", "FnOnce", "(", ")", "-", ">", generic, ")", "-", ">", generic, "{"];
+  return signature[0] === "<" && signature[2] === ">" && signature[3] === "(" &&
+    suffix.every((value, i) => signature.at(i - suffix.length) === value);
 }
