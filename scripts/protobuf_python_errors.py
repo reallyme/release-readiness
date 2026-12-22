@@ -86,6 +86,22 @@ def stderr_values(tree):
     return values
 
 
+def indirect_access(nodes):
+    # An unnamed handler can still recover the exception through sys.
+    # Reflective access to the namespace can likewise bypass the binding.
+    reflective = {"globals", "locals", "vars", "eval", "exec", "__import__", "getattr"}
+    observers = {"exc_info", "exception"}
+    system = {a.asname or "sys" for n in nodes if isinstance(n, ast.Import) for a in n.names if a.name == "sys"}
+    for node in nodes:
+        if (isinstance(node, ast.Name) and node.id in reflective
+                or isinstance(node, ast.Attribute) and node.attr in observers and dotted(node.value) in system
+                or isinstance(node, ast.ImportFrom) and node.module == "sys" and any(
+                    a.name in observers for a in node.names)
+                or isinstance(node, ast.alias) and node.name in reflective):
+            return True
+    return False
+
+
 def confined(tree, enum, error, param, owner):
     # Match every reference by identity. Even one bare member, returned
     # exception or access outside an error handler invalidates the proof.
@@ -97,6 +113,8 @@ def confined(tree, enum, error, param, owner):
         shadowed = rebound(tree, cls.name, original=cls) if owner else receiver_shadowed(tree, cls.name)
         if shadowed:
             return False, False
+    if indirect_access(nodes):
+        return False, False
     uses.discard(param.annotation)
     terminal = stderr_values(tree)
     members = {s.targets[0].id for s in enum.body}
@@ -115,10 +133,10 @@ def confined(tree, enum, error, param, owner):
         elif isinstance(n, ast.ExceptHandler):
             # A generic handler can observe the same exception without
             # spelling its type. Reject any escape of the caught value.
-            if n.name and (n.type is None or dotted(n.type) in {"Exception", "BaseException"}):
+            types = n.type.elts if isinstance(n.type, ast.Tuple) else [n.type]
+            if n.name and any(dotted(t).split(".")[-1] in {"", "Exception", "BaseException"} for t in types):
                 if any(isinstance(v, ast.Name) and v.id == n.name for v in ast.walk(n)):
                     return False, False
-            types = n.type.elts if isinstance(n.type, ast.Tuple) else [n.type]
             for item in types:
                 if item in uses and item.id == error.name:
                     uses.remove(item)

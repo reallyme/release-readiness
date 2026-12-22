@@ -478,7 +478,7 @@ class AuditError(Exception):
   const imported = "from support import AuditError, Failure\n" + run;
   assert.deepEqual(pythonFindings(imported, [["support.py", errors]]), []);
   const reported = (source, extra = []) => pythonFindings(source, extra)
-    .some(d => d.rule === "CONTRACT-002" && d.line === 2);
+    .some(d => ["check.py", "support.py"].includes(d.file) && d.rule === "CONTRACT-002" && d.line === 2);
   for (const invalid of [
     local + "\nexported = Failure.INVALID",
     local.replace("print(error.reason.value, file=sys.stderr)", "return error.reason.value"),
@@ -486,6 +486,15 @@ class AuditError(Exception):
     local.replace("error.reason.value,", "json.dumps(error.reason.value),"),
     local.replace("file=sys.stderr", "file=output"),
     local.replace("except AuditError", "except Exception").replace("print(error.reason.value, file=sys.stderr)", "return error"),
+    local.replace("except AuditError", "except (KeyError, BaseException)")
+      .replace("print(error.reason.value, file=sys.stderr)", "register(error)"),
+    local.replace("except AuditError", "except (KeyError, Exception)")
+      .replace("print(error.reason.value, file=sys.stderr)", "register(error)"),
+    local.replace("print(error.reason.value, file=sys.stderr)", "register(sys.exception())"),
+    local.replace("import sys", "from sys import exception as current")
+      .replace("print(error.reason.value, file=sys.stderr)", "register(current())"),
+    local.replace("print(error.reason.value, file=sys.stderr)", "register(sys.exc_info()[1])"),
+    local.replace("print(error.reason.value, file=sys.stderr)", "register(globals()['Failure'])"),
     local.replace("raise AuditError", "sys.stderr.write = publish; raise AuditError"),
     local.replace("raise AuditError", "return AuditError"),
     local.replace("raise AuditError", "register(Failure); raise AuditError"),
@@ -497,6 +506,8 @@ class AuditError(Exception):
   ]) assert.ok(reported(invalid), invalid);
   assert.ok(reported(local, [["enum.py", "pass"]]));
   assert.ok(reported(local, [["api.py", "from check import Failure"]]));
+  assert.ok(reported(local, [["api.py", "import importlib\npublic = importlib.import_module('check').Failure"]]));
+  assert.ok(reported(local, [["api.py", "from . import check\npublic = check.Failure"]]));
   assert.ok(reported(imported + "\nregister(Failure.INVALID)", [["support.py", errors]]));
   assert.ok(pythonTool(local.replaceAll("Failure", "StorePolicy")).includes("CONTRACT-001"));
 });
