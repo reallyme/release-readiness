@@ -15,7 +15,7 @@ import sys
 # Isolated mode excludes the checked project from the module search path.
 # Only the installed policy package supplies the role classifier.
 sys.path.append(str(Path(__file__).resolve().parent))
-from protobuf_python_commands import command_entry, command_roots, dotted, resource_managers, stderr_paths, verified_json_import
+from protobuf_python_commands import command_entry, command_roots, dotted, json_consumers, resource_managers, stderr_paths
 from protobuf_python_calls import bound_pattern, function_body, functions, local_calls_only, module_nodes, rebound
 from protobuf_python_probes import probe_sources
 from protobuf_python_roles import command_scope, test_cases
@@ -426,6 +426,23 @@ def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes,
     return sorted(ignored), sorted(private), quotes
 
 
+def utf16_sites(source, positions):
+    # CPython reports byte columns, while the source scanner uses UTF-16.
+    if not positions:
+        return []
+    raw = source.encode()
+    starts = [0, *(i + 1 for i, byte in enumerate(raw) if byte == 10)]
+    # Walk the bytes once, even with many expressions on the same line.
+    offsets = [0] * len(positions)
+    cursor = units = 0
+    for index, (line, column) in sorted(enumerate(positions), key=lambda pair: pair[1]):
+        end = starts[line - 1] + column
+        units += len(raw[cursor:end].decode().encode("utf-16-le")) // 2
+        offsets[index] = units
+        cursor = end
+    return offsets
+
+
 def main():
     sources, closed, shapes, commands = json.load(sys.stdin)
     modules = {}
@@ -452,30 +469,27 @@ def main():
     evidence = []
     for filename, source in sources:
         path = PurePosixPath(filename)
+        tree = modules[path]
         if any(re.fullmatch("adapters?|wrappers?|facades?", p, re.I) for p in path.parts):
-            evidence.append([[], [], [], [], [], [], [], []])
+            evidence.append([[], [], [], [], [], [], [], [], utf16_sites(source, json_consumers(tree, []))])
             continue
         ignored, private, quotes = classify(path, modules, tests, plugins, drivers, users, shapes, closed, internal)
         copies = []
         probes = probe_sources(path, modules, internal.get(path, ()), quotes, copies) if path in eligible else []
         if path in eligible:
             quotes.extend(stderr_paths(modules[path], modules))
-            quotes.extend(verified_json_import(modules[path], quotes))
+        consumers = json_consumers(tree, quotes)
         lines = source.split("\n")
         ignored = [i for i in ignored if lines[i - 1].strip() == "import json" or
                    any(n.lineno <= i <= n.end_lineno for n in tests[path])]
-        # CPython reports byte columns, while the source scanner uses UTF-16.
-        offsets = []
-        for line, column in quotes:
-            prefix = "\n".join(lines[:line - 1]) + ("\n" if line > 1 else "")
-            prefix += lines[line - 1].encode()[:column].decode()
-            offsets.append(len(prefix.encode("utf-16-le")) // 2)
+        offsets = utf16_sites(source, quotes)
         annotations = [[node.lineno, dotted(arg.annotation).split(".")[-1]]
                        for node in module_nodes(modules[path]) if isinstance(node, functions)
                        for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
                        if isinstance(arg.annotation, (ast.Name, ast.Attribute))]
         managed = list(resource_managers(modules[path], modules, internal.get(path, ())))
-        evidence.append([ignored, private, offsets, annotations, probes, managed, inputs.get(path, []), copies])
+        evidence.append([ignored, private, offsets, annotations, probes, managed, inputs.get(path, []), copies,
+                         utf16_sites(source, consumers)])
     json.dump(evidence, sys.stdout)
 
 

@@ -13,6 +13,22 @@ import { MAX_DEPTH, TYPE_KEYWORDS, nameKey } from "./protobuf-lex.mjs";
  * @typedef {(line: number, reason: string, conflict?: Conflict) => void} Report
  */
 
+// An AST call can be hidden inside a formatted string. Keep the import
+// blocking unless every unapproved call is visible to the token scanner.
+/** @param {import("./protobuf-package-surface.mjs").PythonScope | undefined} scope @param {Tokens} tokens */
+export function pythonCodecSites(scope, tokens) {
+  if (!scope?.consumers.length) return scope?.quotes;
+  const [binding, ...calls] = scope.consumers;
+  const pending = new Set(calls);
+  for (const [index, token] of tokens.entries()) {
+    if (token.offset === undefined || tokens[index - 1]?.value !== "." ||
+        !/^(?:loads?|dumps?)$/u.test(token.value)) continue;
+    pending.delete(token.offset);
+  }
+  if (pending.size || binding === undefined) return scope.quotes;
+  return new Set([...scope.quotes, binding]);
+}
+
 // Missing regeneration leaves native binding and duplicate ownership checks
 // unresolved. Preserve each blocking location without assuming authorship.
 /** @param {string} rule @param {string} reason @param {string} manifest */

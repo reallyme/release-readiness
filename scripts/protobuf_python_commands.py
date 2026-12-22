@@ -342,22 +342,29 @@ def stderr_paths(tree, modules):
         yield attribute.end_lineno, attribute.end_col_offset - len(attribute.attr)
 
 
-def verified_json_import(tree, quotes):
-    # The same command may quote terminal paths and inspect build settings.
-    # Keep the import in scope if even one read has another purpose.
-    if not quotes or not clean_module(tree, "json"):
-        return
+def json_consumers(tree, quotes):
+    # A resolved import is redundant only when *every* consumer is either
+    # approved independently or covered by an actual codec diagnostic.
+    if not clean_module(tree, "json"):
+        return []
     uses = {n for n in module_nodes(tree) if isinstance(n, ast.Name) and n.id == "json"}
-    if not uses:
-        return
+    if not uses or any(isinstance(n, ast.alias) and n.name == "*" for n in module_nodes(tree)):
+        return []
     approved = set(quotes)
+    calls = []
     for node in module_nodes(tree):
-        if isinstance(node, ast.Attribute) and (node.end_lineno, node.end_col_offset - len(node.attr)) in approved:
-            uses.discard(node.value)
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.value in uses and node.func.attr in {"load", "loads", "dump", "dumps"}):
+            continue
+        uses.remove(node.func.value)
+        site = node.func.end_lineno, node.func.end_col_offset - len(node.func.attr)
+        if site not in approved:
+            calls.append(site)
     if not uses:
         for n in tree.body:
             if isinstance(n, ast.Import) and len(n.names) == 1 and n.names[0].name == "json":
-                yield n.end_lineno, n.end_col_offset - len("json")
+                return [(n.end_lineno, n.end_col_offset - len("json")), *calls]
+    return []
 
 
 def resource_managers(tree, modules, private):

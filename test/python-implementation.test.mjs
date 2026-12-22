@@ -375,7 +375,7 @@ if __name__ == "__main__": raise SystemExit(main())
   const scan = body => pythonTool(body, [["input.rs", "fn run() {}"], ["build.mjs", "const TOOL_VERSION = [1, 2];"]])
     .filter(rule => rule === "CONTRACT-003").length;
   assert.equal(scan(program), 0);
-  assert.equal(scan(program + "print(json.dumps(payload))\n"), 2);
+  assert.equal(scan(program + "print(json.dumps(payload))\n"), 1);
   for (const invalid of [
     program.replace("publish=false", "publish=true"), program.replace("Path(temp)", "ROOT"),
     program.replace("pkg/package.json", "../package.json"), program.replace("pkg/package.json", "result.json"),

@@ -38,7 +38,11 @@ test("architectural roles receive the same enforcement across lanes and tooling 
   ]) {
     const expected = diagnostics("source." + extension, source);
     assert.ok(expected.length, extension);
-    if (extension === "py") assert.equal(expected.length, 3);
+    if (extension === "py") {
+      assert.equal(expected.length, 2);
+      assert.match(expected.join(), /handwritten JSON/u);
+      assert.match(expected.join(), /handwritten public API/u);
+    }
     for (const lane of layouts) {
       for (const directory of ["scripts", "tools", "fixtures", "internal", "gen", "adapters"]) {
         const path = lane + directory + "/source." + extension;

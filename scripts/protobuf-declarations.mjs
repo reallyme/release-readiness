@@ -12,7 +12,7 @@ import {
   CONTRACT_SUFFIX,
 } from "./protobuf-lex.mjs";
 import { localModuleNames, roleExport } from "./javascript-roles.mjs";
-import { checkRecordShapes, distinctRequestInputs } from "./protobuf-ownership.mjs";
+import { checkRecordShapes, distinctRequestInputs, pythonCodecSites } from "./protobuf-ownership.mjs";
 export { addSchema, ownershipEvidence, outputEvidence } from "./protobuf-ownership.mjs";
 import { nextApplicationFile, nextStaticRoute, nextFrameworkExport } from "./protobuf-framework.mjs";
 import {
@@ -145,6 +145,7 @@ function declarationEvidence(source) {
     locals: javascript && contract.scriptHelpers?.roles.has(path) ? localModuleNames(tokens) : undefined,
     assertions: javascript ? contract.scriptHelpers?.assertions(path, tokens) : undefined,
     diagnostics: javascript ? pathDiagnostics(path, tokens) : undefined,
+    python: language === "py" ? pythonCodecSites(contract.python.scopes.get(path), tokens) : undefined,
     javascript, nextFile, staticRoute: nextFile && nextStaticRoute(nextFile.file, tokens),
     swift: language === "swift" ? contract.references.swift(tokens) : undefined,
     kotlinTest: language === "kt" ? contract.kotlinTests.get(path) : undefined,
@@ -166,13 +167,12 @@ function pendingGuard({ rust }, index) {
 /** @param {Source} source @param {Evidence} evidence @param {Site} site */
 function inspectSerialization({ path, contract, language, tokens, rejectAt }, evidence, site) {
   const { i, token, value, before, after, authorized } = site;
-  const { rust, unreboundTomllib } = evidence;
+  const { rust, unreboundTomllib, assertions: script } = evidence;
   if (authorized || rust?.primitives.verified?.has(i) || rust?.fixtures?.has(i)) return;
   if (evidence.kotlinTest?.fixtures.has(i) || rust?.stringData?.has(i) || evidence.base64?.has(i)) return;
   if (evidence.diagnostics?.has(i)) return;
-  const script = evidence.assertions;
   if (token.offset !== undefined && script?.sites.has(token.offset)) return;
-  if (language === "py" && token.offset !== undefined && contract.python.scopes.get(path)?.quotes.has(token.offset)) return;
+  if (token.offset !== undefined && evidence.python?.has(token.offset)) return;
   if (value === "serde_json" && rust?.fuzz?.(i)) return;
   if (contract.joseFixture && fixtureJson(path, tokens, i)) return;
   const dependency = token.offset !== undefined && script?.uncertain.has(token.offset)

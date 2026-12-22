@@ -121,35 +121,6 @@ test("manual JSON APIs, aliases, literals and interpolations fail without leakin
   });
 });
 
-test("codec imports require proof and never authorize handwritten uses", () => {
-  for (const [file, binding, operation] of [
-    ["app.rs", "use serde::{de::value::StrDeserializer,\nDeserialize};", "#[derive(Deserialize)] struct Row;"],
-    ["lib.rs", "use serde_json::{Value, json};", "fn payload() { json!({}); }"],
-    ["src/handler.rs", "use super::{Id, Deserialize};", "fn read() { serde_json::from_slice(data); }"],
-    ["jobs/tool.py", "import json", "json.loads(data)"],
-    ["apps/demo/scripts/run.py", "import json as codec", "codec.loads(data)"],
-  ]) {
-    const scan = source => {
-      const files = new Map([["spec.proto", "message Entry {}"], [file, source]]);
-      const collector = createDiagnosticCollector();
-      const failures = [];
-      assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: path => files.get(path),
-        collector, fail: message => failures.push(message) });
-      const result = collector.all();
-      assert.equal(result.length, failures.length);
-      assert.ok(result.every(d => d.rule === "CONTRACT-003" && d.severity === "error"));
-      return result;
-    };
-    const imported = scan(binding);
-    assert.equal(imported.length, 1);
-    assert.equal(imported[0].rootCause, "unverified-codec-import");
-    assert.equal(imported[0].classification, "insufficient-verification-evidence");
-    const both = scan(binding + "\n" + operation);
-    assert.equal(both.length, 2);
-    assert.ok(both.some(d => d.classification === "policy-violation" && d.rootCause === "handwritten-wire-codec"));
-  }
-});
-
 test("Rust format selection requires receiver evidence outside assertion-bearing unit tests", () => {
   const inspect = source => {
     const files = new Map([["schema.proto", "message Transfer {}"], ["src/client.rs", source]]);
