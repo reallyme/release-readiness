@@ -1,0 +1,165 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
+import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
+
+function pythonTool(source, extra = []) {
+  const files = new Map([["service.proto", "message StorePolicy { string key = 1; }"], ["check.py", source],
+    [".github/workflows/verify.yml", "jobs:\n  checks:\n    steps:\n      - run: python3 check.py\n"], ...extra]);
+  const collector = createDiagnosticCollector();
+  assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: key => files.get(key), collector, fail: () => {} });
+  return collector.all().filter(d => d.file === "check.py").map(d => d.rule);
+}
+
+test("a path quoted only for terminal reporting cannot be a returned or registered payload", () => {
+  const program = `import json
+import os
+import sys
+def main() -> int: return 0
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except OSError as error:
+        detail = "" if error.path is None else ": " + json.dumps(os.fsdecode(error.path))
+        sys.stderr.write("failure" + detail + "\\n")
+        sys.exit(1)
+`;
+  const codec = source => pythonTool(source).includes("CONTRACT-003");
+  assert.equal(codec(program), false);
+  for (const invalid of [
+    program.replace("stderr", "stdout"), program.replace("os.fsdecode(error.path)", "error.payload"),
+    program.replace("sys.exit(1)", "send(detail)"), program + "\nsend(detail)",
+    program.replace("import os", "import client as os"), program + "\nsys.stderr.write = send",
+  ]) assert.ok(codec(invalid), invalid);
+});
+
+test("a temporary context manager still requires independent contract ownership checks", () => {
+  const program = `import tempfile
+class LocalPolicy:
+    def __enter__(self):
+        self.temp = tempfile.TemporaryDirectory()
+        return self
+    def __exit__(self, *_): self.temp.cleanup()
+def main() -> int:
+    with LocalPolicy() as local:
+        pass
+    return 0
+if __name__ == "__main__": raise SystemExit(main())
+`;
+  const contract = (source, extras) => pythonTool(source, extras).includes("CONTRACT-001");
+  assert.equal(contract(program), false);
+  assert.ok(contract(program.replaceAll("LocalPolicy", "StorePolicy")));
+  assert.ok(contract(program.replace("self.temp.cleanup", "self.other.cleanup")));
+  assert.ok(contract(program.replace("import tempfile", "import other as tempfile")));
+  assert.ok(contract(program + "\nexported = LocalPolicy()"));
+  assert.ok(contract(program, [["app.py", "from check import LocalPolicy"]]));
+});
+
+test("a later loop can overwrite a local function only after evaluating its input", () => {
+  const program = `def main() -> int:
+    for row in rows:
+        def field(): return row
+        field()
+    for item in data:
+        field = item
+        inspect(field)
+    return 0
+if __name__ == "__main__": raise SystemExit(main())
+`;
+  assert.deepEqual(pythonTool(program), []);
+  assert.ok(pythonTool(program.replace("field = item", "field = save(field)")).length);
+  assert.ok(pythonTool(program.replace("in data", "in register(field)")).length);
+});
+
+const command = body => `def main() -> int:
+    ${body}
+    return 0
+if __name__ == "__main__": raise SystemExit(main())
+`;
+
+test("a private member must resolve through an actual, stable receiver", () => {
+  const body = `from dataclasses import dataclass
+@dataclass
+class Totals:
+    rows: int = 0
+    def update(self, size): self.rows += size
+class Audit:
+    def __init__(self):
+        self.totals = Totals()
+    def run(self): self.totals.update(1)
+` + command("Audit().run()");
+  assert.deepEqual(pythonTool(body), []);
+  for (const invalid of [
+    body.replace("self.totals.update", "client.update"),
+    body.replace("self.totals.update", "self.totals = client; self.totals.update"),
+    body.replace("def run(self)", "def unused(self)").replace(".run()", ""),
+    body.replace("int = 0", "int = supplied"), body.replace("rows += size", "rows = size"),
+    body.replace("self.totals.update(1)", "register(self.totals.update); self.totals.update(1)"),
+    body.replace("self.rows += size", "self.rows += size; log(json.dumps(size))"),
+  ]) assert.ok(pythonTool(invalid).length, invalid);
+  assert.ok(pythonTool(body, [["client.py", "from check import Totals"]]).length);
+});
+
+test("computed dataclass properties and class calls require unshadowed, private bindings", () => {
+  const body = `from dataclasses import dataclass
+@dataclass(frozen=True)
+class Span:
+    width: int
+    @property
+    def last(self): return self.width - 1
+    @classmethod
+    def start(cls, n): return cls(n)
+` + command("print(Span.start(2).last)");
+  assert.deepEqual(pythonTool(body), []);
+  for (const invalid of [
+    body.replace("self.width - 1", "request.width - 1"),
+    body.replace("self.width - 1", "self.width - helper()"),
+    "property = expose\n" + body, "classmethod = expose\n" + body,
+    body.replace("Span.start(2)", "Span(2)"), body.replace("Span.start(2)", "register(Span.start)"),
+    body.replaceAll("Span", "StorePolicy"), body.replace("print(Span", "register(Span); print(Span"),
+  ]) assert.ok(pythonTool(invalid).length, invalid);
+});
+
+test("archive callbacks must be implementations of a real standard-library reader", () => {
+  const body = `import tarfile
+class Reader(tarfile.TarInfo):
+    @classmethod
+    def frombuf(cls, buf, encoding, errors):
+        return super().frombuf(buf, encoding, errors)
+` + command('tarfile.open("file.tar", tarinfo=Reader)');
+  assert.deepEqual(pythonTool(body), []);
+  for (const invalid of [
+    body.replace("tarinfo=", "custom="), body.replace("tarfile.open", "remote.open"),
+    body.replaceAll("frombuf", "get_event"), body.replace("super()", "custom()"),
+    body.replace("tarfile.TarInfo", "Custom"), body.replace("classmethod", "publish"),
+    body + "\nregister(Reader)", body.replace("import tarfile", "import proxy as tarfile"),
+    body.replace("return super()", "decode = json.loads(buf); return super()"),
+  ]) assert.ok(pythonTool(invalid).length, invalid);
+  assert.ok(pythonTool(body, [["tarfile.py", "pass"]]).length);
+  assert.ok(pythonTool(body, [["api.py", "from check import Reader"]]).length);
+});
+
+test("dispatch through self follows a stable, closed helper parameter", () => {
+  const body = `class Worker:
+    def run(self):
+        from driver import dispatch
+        return dispatch(self)
+    def finish(self): return 0
+` + command("Worker().run()");
+  const scan = (helper, source = body, extra = []) => pythonTool(source, [["driver.py", helper], ...extra]);
+  const direct = "def dispatch(value): return value.finish()";
+  assert.deepEqual(scan(direct), []);
+  assert.ok(scan("def dispatch(value): value = other; return value.finish()").length);
+  assert.ok(scan("def dispatch(value): return other.finish()").length);
+  assert.deepEqual(scan("def dispatch(value): value.ready = True; return value.finish()"), []);
+  assert.ok(scan("def dispatch(value): value.finish = stub; return value.finish()").length);
+  assert.ok(scan('def dispatch(value): setattr(value, "finish", stub); return value.finish()').length);
+  assert.ok(scan(direct, body.replace("return dispatch", "self = other; return dispatch")).length);
+  assert.ok(scan(direct, body.replace("return dispatch", "dispatch = user; return dispatch")).length);
+  assert.ok(scan(direct, body.replace("return 0", "return json.dumps(self)")).length);
+  assert.ok(scan(direct, body, [["other.py", "from driver import dispatch"]]).length);
+});

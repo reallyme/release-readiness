@@ -53,7 +53,10 @@ def method_calls(owner, direct, decorated):
         args = method.args.posonlyargs + method.args.args
         if method.decorator_list:
             if (len(method.decorator_list) != 1 or not isinstance(method.decorator_list[0], ast.Name)
-                    or method.decorator_list[0].id != "staticmethod" or "staticmethod" in decorated):
+                    or method.decorator_list[0].id not in {"staticmethod", "classmethod"}
+                    or method.decorator_list[0].id in decorated):
+                continue
+            if method.decorator_list[0].id == "classmethod" and (not args or args[0].arg != "cls"):
                 continue
         elif not args or args[0].arg != "self":
             continue
@@ -63,6 +66,91 @@ def method_calls(owner, direct, decorated):
             if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
                     and isinstance(call.func.value, ast.Name) and call.func.value.id == "self"):
                 pending.append(call.func.attr)
+
+
+def receiver_fields(bindings, path, owner):
+    # Resolve self.field only when its sole assignment is a direct
+    # construction in __init__. No inference from a method name alone.
+    init = next((m for m in owner.body if isinstance(m, ast.FunctionDef) and m.name == "__init__"), None)
+    if not init or init.decorator_list:
+        return {}
+    fields = {}
+    for stmt in init.body:
+        if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Name) and isinstance(stmt.targets[0], ast.Attribute)):
+            continue
+        field = stmt.targets[0]
+        if not isinstance(field.value, ast.Name) or field.value.id != "self":
+            continue
+        constructor = stmt.value.func.id
+        target = binding(bindings, path, constructor)
+        if not target or not isinstance(target[1], ast.ClassDef) or rebound(init, constructor):
+            continue
+        if any(isinstance(n, ast.Attribute) and n.attr == field.attr and not isinstance(n.ctx, ast.Load)
+               and n is not field for n in ast.walk(owner)):
+            continue
+        fields[field.attr] = target[1]
+    return fields
+
+
+def receiver_dispatch(bindings, candidates, path, method):
+    # A direct call may pass self to a private helper. Follow the
+    # corresponding formal parameter only while its binding is stable.
+    for call in function_body(method):
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+            continue
+        for arg in call.args:
+            if not isinstance(arg, ast.Name) or arg.id != "self" or receiver_shadowed(method, call.func.id):
+                continue
+            parameter = parameter_use(binding(bindings, path, call.func.id), call, arg)
+            if not parameter:
+                continue
+            module, fn, name = parameter
+            if fn not in candidates.get(module, ()):
+                continue
+            formal = next((n for n in (*fn.args.posonlyargs, *fn.args.args) if n.arg == name), None)
+            if not formal:
+                continue
+            members = {use.func.attr for use in function_body(fn)
+                       if isinstance(use, ast.Call) and isinstance(use.func, ast.Attribute)
+                       and isinstance(use.func.value, ast.Name) and use.func.value.id == name}
+            for member in members:
+                if not rebound(fn, name, original=formal, member=member):
+                    yield member
+
+
+def called_members(bindings, candidates, direct, escaped, decorated):
+    owners = {n: path for path, nodes in candidates.items() for n in nodes if isinstance(n, ast.ClassDef) and not n.bases}
+    pending = [owner for owner in owners if direct.get(owner)]
+    resolved = set()
+    while pending:
+        owner = pending.pop()
+        path = owners[owner]
+        fields = receiver_fields(bindings, path, owner)
+        for method in method_calls(owner, direct[owner], decorated):
+            if method in resolved or method.name in escaped:
+                continue
+            resolved.add(method)
+            candidates[path].add(method)
+            if method.decorator_list or not method.args.args or rebound(method, "self", original=method.args.args[0]):
+                continue
+            for name in receiver_dispatch(bindings, candidates, path, method):
+                if name not in direct[owner]:
+                    direct[owner].add(name)
+                    pending.append(owner)
+            if not fields:
+                continue
+            for call in function_body(method):
+                if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
+                    continue
+                receiver = call.func.value
+                if not (isinstance(receiver, ast.Attribute) and isinstance(receiver.value, ast.Name)
+                        and receiver.value.id == "self"):
+                    continue
+                target = fields.get(receiver.attr)
+                if target in owners and call.func.attr not in direct.setdefault(target, set()):
+                    direct[target].add(call.func.attr)
+                    pending.append(target)
 
 
 def pool_callbacks(tree):
@@ -211,7 +299,7 @@ def parameter_use(target, call, argument):
                 return owner, fn, keyword.arg
 
 
-def rebound(scope, name, *, original=None):
+def rebound(scope, name, *, original=None, member=None):
     for n in ast.walk(scope):
         if n is original:
             continue
@@ -223,7 +311,11 @@ def rebound(scope, name, *, original=None):
             return True
         if isinstance(n, ast.alias) and (n.asname or n.name.split(".")[0]) in {name, "*"}:
             return True
-        if isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load) and isinstance(n.value, ast.Name) and n.value.id == name:
+        if (isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load)
+                and isinstance(n.value, ast.Name) and n.value.id == name and (not member or n.attr == member)):
+            return True
+        if (member and isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                and n.func.id in {"setattr", "delattr", "vars", "exec", "eval"}):
             return True
     return False
 
@@ -326,12 +418,16 @@ def command_uses(bindings, reached, exposed, modules):
             reads = set(module_reads(node))
             callees = {n.func for n in ast.walk(node) if isinstance(n, ast.Call)} | callbacks
             for call in ast.walk(node):
-                if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func not in reads:
+                if not isinstance(call, ast.Call):
                     continue
                 for arg in (*call.args, *(k.value for k in call.keywords)):
                     if not isinstance(arg, ast.Name) or arg not in reads:
                         continue
                     value = binding(bindings, path, arg.id)
+                    if value and isinstance(value[1], ast.ClassDef) and value[1].decorator_list:
+                        exposed.setdefault(value[0], set()).add(value[1])
+                    if not isinstance(call.func, ast.Name) or call.func not in reads:
+                        continue
                     if (value and isinstance(value[1], ast.FunctionDef) and not receiver_shadowed(node, call.func.id)
                             and consumed_callback(bindings, path, call, arg, 8)):
                         callees.add(arg)
@@ -343,6 +439,13 @@ def command_uses(bindings, reached, exposed, modules):
                 if isinstance(use, ast.Attribute):
                     if use not in callees:
                         escaped.add(use.attr)
+                    elif isinstance(use.value, ast.Name) and use.value in reads:
+                        target = binding(bindings, path, use.value.id)
+                        if target and isinstance(target[1], ast.ClassDef) and not receiver_shadowed(node, use.value.id):
+                            # Only class-level descriptors can be called this way.
+                            if any(isinstance(m, ast.FunctionDef) and m.name == use.attr and m.decorator_list
+                                   for m in target[1].body):
+                                direct.setdefault(target[1], set()).add(use.attr)
                     elif isinstance(use.value, ast.Call) and isinstance(use.value.func, ast.Name):
                         target = binding(bindings, path, use.value.func.id)
                         if target and isinstance(target[1], ast.ClassDef):

@@ -6,8 +6,10 @@
 
 import ast
 import re
+import tarfile
 
-from protobuf_python_calls import binding, command_uses, function_body, functions, method_calls, module_reads
+from protobuf_python_commands import clean_module, dotted
+from protobuf_python_calls import binding, called_members, command_uses, function_body, functions, module_reads, rebound
 
 fixtures = {"setUp", "tearDown", "setUpClass", "tearDownClass", "asyncSetUp", "asyncTearDown"}
 
@@ -121,6 +123,84 @@ def test_cases(tree, path, isolated):
     return tests
 
 
+def counter_state(node):
+    # Only zero-initialized, incremented integer counters. A default
+    # dataclass with constructor-supplied fields may represent a contract.
+    fields = set()
+    for member in node.body:
+        if isinstance(member, ast.FunctionDef):
+            continue
+        if not (isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name)
+                and isinstance(member.annotation, ast.Name) and member.annotation.id == "int"
+                and isinstance(member.value, ast.Constant) and type(member.value.value) is int and member.value.value == 0):
+            return False
+        fields.add(member.target.id)
+    increments = {n.target.attr for n in ast.walk(node) if isinstance(n, ast.AugAssign) and isinstance(n.op, ast.Add)
+                  and isinstance(n.target, ast.Attribute) and isinstance(n.target.value, ast.Name) and n.target.value.id == "self"}
+    return bool(fields) and fields == increments
+
+
+def computed_property(method, fields):
+    if not (isinstance(method, ast.FunctionDef) and len(method.decorator_list) == 1
+            and isinstance(method.decorator_list[0], ast.Name) and method.decorator_list[0].id == "property"
+            and len(method.args.args) == 1 and method.args.args[0].arg == "self" and len(method.body) == 1
+            and isinstance(method.body[0], ast.Return)
+            and isinstance(method.body[0].value, (ast.BinOp, ast.Compare, ast.IfExp))):
+        return False
+    for node in ast.walk(method.body[0]):
+        if isinstance(node, ast.Attribute) and (not isinstance(node.value, ast.Name)
+                                                or node.value.id != "self" or node.attr not in fields):
+            return False
+        if isinstance(node, ast.Name) and node.id != "self" or isinstance(node, (ast.Call, ast.Lambda, ast.NamedExpr)):
+            return False
+    return True
+
+
+def derived_fields(owners):
+    for owner in owners:
+        if not isinstance(owner, ast.ClassDef) or not owner.decorator_list:
+            continue
+        fields = {n.target.id for n in owner.body if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name)}
+        for method in owner.body:
+            if computed_property(method, fields):
+                fields.add(method.name)
+                yield method
+
+
+def archive_reader(tree, owner, modules):
+    # Resolve the existing standard-library interface in this isolated
+    # interpreter. Never import a class or execute a hook from the project.
+    if len(owner.bases) != 1 or dotted(owner.bases[0]) != "tarfile.TarInfo" or owner.keywords or owner.decorator_list:
+        return
+    if any(p.stem == "tarfile" or "tarfile" in p.parts for p in modules) or not clean_module(tree, "tarfile"):
+        return
+    if rebound(tree, owner.name, original=owner) or rebound(tree, "super") or rebound(tree, "classmethod"):
+        return
+    consumers = {kw.value for call in ast.walk(tree) if isinstance(call, ast.Call) and dotted(call.func) == "tarfile.open"
+                 for kw in call.keywords if kw.arg == "tarinfo"}
+    annotations = {m.returns for m in owner.body if isinstance(m, ast.FunctionDef)}
+    refs = {n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == owner.name}
+    if not refs & consumers or refs - consumers - annotations:
+        return
+    overrides = []
+    for method in owner.body:
+        if not isinstance(method, ast.FunctionDef) or method.name not in vars(tarfile.TarInfo):
+            return
+        base = vars(tarfile.TarInfo)[method.name]
+        if isinstance(base, classmethod):
+            if [dotted(d) for d in method.decorator_list] != ["classmethod"]:
+                return
+        elif method.decorator_list or not callable(base):
+            return
+        if not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                   and n.func.attr == method.name and isinstance(n.func.value, ast.Call)
+                   and dotted(n.func.value.func) == "super" and not n.func.value.args
+                   for n in function_body(method)):
+            return
+        overrides.append(method)
+    return [owner, *overrides]
+
+
 def private_helper(tree, node):
     if isinstance(node, ast.FunctionDef):
         return not node.decorator_list and not getattr(node, "type_params", ())
@@ -145,6 +225,8 @@ def private_helper(tree, node):
                 or (isinstance(n, (*functions, ast.ClassDef)) and n.name == "dataclass") for n in ast.walk(tree)):
             return False
         decorator = node.decorator_list[0]
+        if isinstance(decorator, ast.Name) and decorator.id == "dataclass":
+            return counter_state(node)
         if not (isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Name)
                 and decorator.func.id == "dataclass" and not decorator.args
                 and len(decorator.keywords) == 1 and decorator.keywords[0].arg == "frozen"
@@ -260,7 +342,7 @@ def command_scope(modules, roots, users, tests, definitions, exposes):
                     if target:
                         exposed.setdefault(target[0], set()).add(target[1])
     direct, escaped = command_uses(bindings, reached, exposed, modules)
-    shadowed = any(path.name == "dataclasses.py" for path in modules)
+    shadowed = any(path.name == "dataclasses.py" or "dataclasses" in path.parts for path in modules)
     candidates = {p: {n for n in nodes - exposed.get(p, set())
                       if private_helper(modules[p], n) and not (shadowed and n.decorator_list)}
                   for p, nodes in reached.items() if p not in external}
@@ -271,10 +353,18 @@ def command_scope(modules, roots, users, tests, definitions, exposes):
                 decorated.add(node.id)
             elif isinstance(node, ast.alias):
                 decorated.add(node.asname or node.name)
+            elif isinstance(node, ast.arg):
+                decorated.add(node.arg)
             elif isinstance(node, (*functions, ast.ClassDef)):
                 decorated.add(node.name)
-    for nodes in candidates.values():
-        members = {m for n in nodes if isinstance(n, ast.ClassDef) and not n.bases
-                   for m in method_calls(n, direct.get(n, ()), decorated) if m.name not in escaped}
-        nodes.update(members)
+    for path, nodes in candidates.items():
+        for cls in reached[path] - exposed.get(path, set()):
+            if isinstance(cls, ast.ClassDef) and cls.bases:
+                methods = archive_reader(modules[path], cls, modules)
+                if methods and all(m.name not in escaped for m in methods):
+                    nodes.update(methods)
+    called_members(bindings, candidates, direct, escaped, decorated)
+    if "property" not in decorated:
+        for nodes in candidates.values():
+            nodes.update(list(derived_fields(nodes)))
     return {p: [n.lineno for n in nodes] for p, nodes in candidates.items()}
