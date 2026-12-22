@@ -425,3 +425,75 @@ test("an unchanged Buf output after a no-op freshness command cannot bypass the 
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /PROVENANCE-005.*verified regeneration/u);
 });
+
+function checkHarness(files) {
+  const root = createTrackedFixture();
+  for (const [path, source] of Object.entries(files)) {
+    mkdirSync(join(root, path, ".."), { recursive: true });
+    writeFileSync(join(root, path), source);
+  }
+  const added = spawnSync("git", ["add", "--", ...Object.keys(files)], { cwd: root, encoding: "utf8" });
+  assert.equal(added.status, 0, added.stderr);
+  return runFixtureScript(root, "context.assertRustSourcePolicy({});");
+}
+
+test("Kani verification requires a proof-only module on every route and keeps the test hard limit", () => {
+  const owner = '#[cfg(kani)] #[path = "checks.rs"] mod proof;';
+  const proof = "#[kani::proof] fn verify() { assert_eq!(Some(1).unwrap(), 1); }\n";
+  const check = (source, body = proof, more = {}) => checkHarness({
+    "src/lib.rs": source, "src/checks.rs": body, ...more,
+  });
+  const valid = check(owner, proof + "\n".repeat(799));
+  assert.equal(valid.status, 0, valid.stderr);
+  assert.match(check(owner, proof + "\n".repeat(800)).stderr, /hard limit 800/u);
+  const helper = "fn check() { let n: u8 = kani::any(); assert!(n <= 255); }";
+  assert.equal(check(owner, helper).status, 0);
+  assert.match(check(owner, 'wrap!{' + proof + '}').stderr, /forbidden production unwrap/u);
+  assert.match(check(owner, proof + "type Error = String;").stderr, /string error alias/u);
+  assert.match(check(owner, proof + "fn pending() { todo!() }").stderr, /forbidden harness todo/u);
+  for (const source of [
+    "mod checks;", owner + " mod checks;", owner.replace("kani", "any(kani, unix)"),
+    "wrap!{" + owner + "}", owner + ' include!(env!("RUNTIME"));',
+  ]) assert.match(check(source).stderr, /forbidden production unwrap/u, source);
+  assert.match(check(owner, proof, { "Cargo.toml": "[invalid" }).stderr, /EVIDENCE-004.*Cargo targets/u);
+  assert.match(check(owner, proof, { "other/src/lib.rs": 'include!("../../src/checks.rs");' }).stderr,
+    /forbidden production unwrap/u);
+  assert.match(check(owner, "fn runtime() { panic!(); } // #[kani::proof]").stderr, /forbidden production panic/u);
+});
+
+test("a libFuzzer assertion needs a dedicated Cargo harness with no production loads", () => {
+  const manifest = `[package]
+name = "parser"
+version = "0.0.0"
+publish = false
+[package.metadata]
+cargo-fuzz = true
+[dependencies]
+libfuzzer-sys = "0.4"
+[[bin]]
+name = "decode"
+test = false
+bench = false
+path = "checks/input.rs"`;
+  const harness = "#![no_main]\nuse libfuzzer_sys::fuzz_target;\nfuzz_target!(|bytes: &[u8]| { assert!(!bytes.is_empty()); });\n";
+  const check = (cargo, source = harness, extra = {}) => checkHarness({
+    "Cargo.toml": cargo, "checks/input.rs": source, ...extra,
+  });
+  const valid = check(manifest);
+  assert.equal(valid.status, 0, valid.stderr);
+  for (const field of ["publish", "cargo-fuzz", "libfuzzer-sys", "path"]) {
+    assert.match(check(manifest.replace(field, "other")).stderr, /forbidden production assert/u);
+  }
+  assert.match(check(manifest.replace('"0.4"', '{ path = "local" }')).stderr, /forbidden production assert/u);
+  for (const edit of ["no_main", "libfuzzer_sys", "fuzz_target!"]) {
+    assert.match(check(manifest, harness.replace(edit, "other")).stderr, /forbidden production assert/u);
+  }
+  assert.match(check(manifest, harness, { "src/lib.rs": '#[path = "../checks/input.rs"] mod other;' }).stderr,
+    /forbidden production assert/u);
+  const build = checkHarness({
+    "Cargo.toml": manifest.replace("checks/input.rs", "build.rs"), "build.rs": harness,
+  });
+  assert.match(build.stderr, /forbidden production assert/u);
+  assert.match(check(manifest, harness + "fn pending() { unimplemented!() }").stderr, /forbidden harness unimplemented/u);
+  assert.match(check(manifest, harness + "fn main() { panic!() }").stderr, /forbidden production panic/u);
+});

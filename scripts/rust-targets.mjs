@@ -19,6 +19,8 @@ function connect(graph, path, parent, test, module, proof) {
   graph.get(path)?.push({ parent, test, module, proof });
 }
 
+const DEFAULT_TARGET = /(?:^|\/)(?:src\/(?:lib|main|bin\/[^/]+(?:\/main)?)|build|(?:examples|benches)\/[^/]+(?:\/main)?)\.rs$/u;
+
 // Track attributes and macro input as token trees. A macro may forward
 // metadata into an attribute, even when the invocation uses braces.
 const OPEN = new Set(["[", "(", "{"]);
@@ -132,14 +134,14 @@ function connectInclude(graph, file, test, target) {
  * @param {ReturnType<typeof attributes>} attr @param {boolean} guarded @param {boolean} direct */
 function connectModule(graph, file, scope, name, attr, guarded, direct) {
   for (const path of attr.conditional) connect(graph, posix.join(scope.dir, path), file, guarded);
-  if (attr.path) connect(graph, posix.join(scope.dir, attr.path), file, guarded);
+  const proof = direct && attr.proof && !attr.conditional.length && !attr.unresolved;
+  if (attr.path) connect(graph, posix.join(scope.dir, attr.path), file, guarded, undefined, proof);
   else {
     const flat = posix.join(scope.base, name + ".rs");
     const nested = posix.join(scope.base, name, "mod.rs");
     // Only direct, unconditional modules can prove the owner of a crate
     // import. Keep every conditional edge for reachability checks.
     const unique = direct && !attr.attributed && !(graph.has(flat) && graph.has(nested));
-    const proof = direct && attr.proof && !attr.conditional.length;
     connect(graph, flat, file, guarded, unique ? name : undefined, proof);
     connect(graph, nested, file, guarded, unique ? name : undefined, proof);
   }
@@ -245,6 +247,90 @@ export function rustTestTargets(sources, reject) {
 }
 
 /** @param {Sources} sources @param {(path: string, reason: string) => void} reject */
+export function rustSourceRoles(sources, reject) {
+  const { tests, inclusions, proofs, unverified } = rustSourceGraph(sources, reject);
+  /** @type {Set<string>} */
+  const harnesses = new Set();
+  if (unverified || !proofs) return { tests, harnesses };
+  // Require proof operations in addition to a guarded module edge.
+  for (const file of proofs) {
+    if (tests.has(file)) continue;
+    const tokens = tokenize(sources.readText(file), "rs", (line, reason) => reject(file, reason));
+    if (proofOperations(tokens)) harnesses.add(file);
+  }
+  addFuzzHarnesses(sources, inclusions, harnesses, reject);
+  return { tests, harnesses };
+}
+
+// A helper without its own proof entry must both draw symbolic input
+// and check an invariant. Text embedded in another macro is not evidence.
+/** @param {Tokens} tokens */
+function proofOperations(tokens) {
+  let meta = 0;
+  let symbolic = false;
+  let assertion = false;
+  const values = tokens.map(token => token.value);
+  for (const [i, value] of values.entries()) {
+    meta = metadataDepth(tokens, i, meta);
+    if (meta) continue;
+    if (value === "#" && values.slice(i, i + 5).join("") === "#[kani::" &&
+        ["proof", "proof_for_contract"].includes(values[i + 5] ?? "")) return true;
+    if (value === "kani" && values.slice(i, i + 5).join("") === "kani::any(") symbolic = true;
+    if (["assert", "assert_eq", "assert_ne"].includes(value) && values[i + 1] === "!") assertion = true;
+  }
+  return symbolic && assertion;
+}
+
+/** @param {unknown} runtime */
+function libFuzzerRuntime(runtime) {
+  if (typeof runtime === "string") return runtime.length > 0;
+  return record(runtime) && typeof runtime.version === "string" && runtime.version.length > 0 &&
+    !["package", "path", "git", "optional", "registry"].some(key => key in runtime);
+}
+
+/** @param {Sources} sources @param {Graph} inclusions @param {Set<string>} harnesses
+ * @param {(path: string, reason: string) => void} reject */
+function addFuzzHarnesses(sources, inclusions, harnesses, reject) {
+  for (const [dir, manifest] of sources.cargo()) {
+    const pkg = manifest.package;
+    if (!record(pkg) || pkg.publish !== false || !record(pkg.metadata) || pkg.metadata["cargo-fuzz"] !== true ||
+        !record(manifest.dependencies) || !Array.isArray(manifest.bin)) continue;
+    if (!libFuzzerRuntime(manifest.dependencies["libfuzzer-sys"])) continue;
+    for (const bin of manifest.bin) {
+      if (!record(bin) || typeof bin.path !== "string" || bin.test !== false || bin.bench !== false) continue;
+      const file = posix.join(dir, bin.path);
+      const edges = inclusions.get(file);
+      // A second crate root, include or path load can also use this code in
+      // production. The exception is local to the harness, never its imports.
+      if (DEFAULT_TARGET.test(file)) continue;
+      if (edges?.length !== 1 || edges[0]?.parent !== "" || edges[0]?.test) continue;
+      const text = sources.readText(file);
+      if (Buffer.byteLength(text) > MAX_SOURCE_BYTES) continue;
+      const tokens = tokenize(text, "rs", (line, reason) => reject(file, reason));
+      if (fuzzEntry(tokens)) harnesses.add(file);
+    }
+  }
+}
+
+/** @param {Tokens} tokens */
+function fuzzEntry(tokens) {
+  const values = tokens.map(token => token.value);
+  if (values.slice(0, 5).join(" ") !== "# ! [ no_main ]" ||
+      values.some(value => ["pub", "main", "macro_rules", "no_mangle", "export_name", "cfg", "cfg_attr"].includes(value))) return false;
+  let depth = 0;
+  let imported = false;
+  for (const [i, value] of values.entries()) {
+    if (!depth && value === "use" && values.slice(i, i + 6).join(" ") === "use libfuzzer_sys : : fuzz_target ;") imported = true;
+    if (!depth && imported && value === "fuzz_target" && values.slice(i + 1, i + 4).join(" ") === "! ( |" &&
+        /^[A-Za-z_]\w*$/u.test(values[i + 4] ?? "") && values.slice(i + 5, i + 12).join(" ") === ": & [ u8 ] | {" &&
+        values[i + 12] !== "}") return true;
+    if (OPEN.has(value)) depth++;
+    if (CLOSE.has(value)) depth--;
+  }
+  return false;
+}
+
+/** @param {Sources} sources @param {(path: string, reason: string) => void} reject */
 export function rustSourceGraph(sources, reject) {
   /** @type {Graph} */
   const graph = new Map();
@@ -254,7 +340,7 @@ export function rustSourceGraph(sources, reject) {
   /** @type {Map<string, number>} */
   const dynamic = new Map();
   for (const path of graph.keys()) {
-    if (/(?:^|\/)(?:src\/(?:lib|main|bin\/[^/]+(?:\/main)?)|build|(?:examples|benches)\/[^/]+(?:\/main)?)\.rs$/u.test(path)) {
+    if (DEFAULT_TARGET.test(path)) {
       // An explicit [[test]] may reuse the default library or binary root.
       // It cannot remove the production target or protect its descendants.
       if (!graph.get(path)?.some(edge => !edge.parent && !edge.test)) connect(graph, path, "", false);
@@ -281,8 +367,7 @@ export function rustSourceGraph(sources, reject) {
     const unverified = { candidates: tests, file, line: dynamic.get(file) };
     return { tests: new Set(), shared, unverified, inclusions: graph };
   }
-  // Proof-only reachability is narrower evidence than a test exemption.
-  // Keep these files subject to ordinary API, codec and size policies.
+  // Proof-only reachability never grants an API or codec exemption.
   return { tests, shared, proofs: resolveTests(graph, true), inclusions: graph };
 }
 

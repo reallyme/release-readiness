@@ -12,7 +12,7 @@ import {
   lineCount, MAX_FACADE_LINES, MAX_PRODUCTION_SOURCE_LINES, MAX_SEPARATE_TEST_SOURCE_LINES, verifySourceExclusions,
 } from "./core-source-limits.mjs";
 import { cargoManifestReader } from "./cargo-manifests.mjs";
-import { rustTestTargets } from "./rust-targets.mjs";
+import { rustSourceRoles } from "./rust-targets.mjs";
 import { relative } from "node:path";
 import { scrubRustCommentsAndStrings } from "./core-scrub.mjs";
 
@@ -27,6 +27,17 @@ export function createRustSource({
   readText,
   reportPolicy,
 }) {
+  const verifiedSourceRoles = () => {
+    const trackedFiles = loadTrackedFiles();
+    const cargo = cargoManifestReader(trackedFiles, readText);
+    // An unreadable Cargo manifest can hide a second production entry point.
+    if (!cargo().size && [...trackedFiles].some(path => /(?:^|\/)Cargo\.toml$/u.test(path))) {
+      fail("[EVIDENCE-004] cannot establish Rust source roles without verified Cargo targets");
+    }
+    return rustSourceRoles({ trackedFiles, readText, cargo },
+      (path, reason) => fail(`[EVIDENCE-004] ${path}: ${reason}`));
+  };
+
   const loadBaseline = (baselinePath, sourceFiles, normalizePolicyPath) => {
     const baseline = new Map();
     if (baselinePath !== null) {
@@ -226,13 +237,16 @@ export function createRustSource({
     const testConfiguration = /#\s*\[\s*cfg\s*\([^\]]*\btest\b[^\]]*\)\s*\]/u;
     const testAttribute = /#\s*\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*test(?:\s*\([^\]]*\))?\s*\]/u;
     const substantiveFacade = /(?:^|\n)[ \t]*(?:(?:pub(?:\([^)]*\))?|async|unsafe|const|extern(?:[ \t]+"[^"]*")?)[ \t]+)*(?:fn|struct|enum|union|trait|impl|static|const)[ \t]+|(?:^|\n)[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?mod[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*\{|(?:^|\n)[ \t]*macro_rules[ \t]*!/mu;
-    const panickingProductionPatterns = [
-      ["unwrap", /\.unwrap[ \t\n]*\(/u],
-      ["expect", /\.expect[ \t\n]*\(/u],
-      ["panic macro", /\bpanic[ \t\n]*!/u],
+    const incompletePatterns = [
       ["todo macro", /\btodo[ \t\n]*!/u],
       ["unimplemented macro", /\bunimplemented[ \t\n]*!/u],
       ["unreachable macro", /\bunreachable[ \t\n]*!/u],
+    ];
+    const panickingProductionPatterns = [
+      ...incompletePatterns,
+      ["unwrap", /\.unwrap[ \t\n]*\(/u],
+      ["expect", /\.expect[ \t\n]*\(/u],
+      ["panic macro", /\bpanic[ \t\n]*!/u],
       ["assert macro", /\b(?:debug_)?assert(?:_eq|_ne)?[ \t\n]*!/u],
     ];
     const dynamicErrorPatterns = [
@@ -282,7 +296,7 @@ export function createRustSource({
         }
       }
     };
-    const checkProduction = (path, executableSource, isFacade) => {
+    const checkProduction = (path, executableSource, isFacade, isHarness) => {
       const withoutExternalTestModules = executableSource.replace(externalTestModule, "");
       if (testConfiguration.test(withoutExternalTestModules) || testAttribute.test(withoutExternalTestModules)) {
         fail(`${path} must keep test implementations in a separate test file`);
@@ -290,8 +304,13 @@ export function createRustSource({
       if (isFacade && substantiveFacade.test(executableSource)) {
         fail(`${path} must remain a declaration-and-re-export-only facade`);
       }
-      for (const [description, pattern] of panickingProductionPatterns) {
-        if (pattern.test(executableSource)) fail(`${path} contains forbidden production ${description}`);
+      // Harness assertions are verification obligations. Keep the typed
+      // error, facade, import and independent contract policies in force.
+      const forbidden = isHarness ? incompletePatterns : panickingProductionPatterns;
+      for (const [description, pattern] of forbidden) {
+        if (pattern.test(executableSource)) {
+          fail(`${path} contains forbidden ${isHarness ? "harness" : "production"} ${description}`);
+        }
       }
       assertTypedErrorDefinitions(path, executableSource);
       for (const [description, pattern] of dynamicErrorPatterns) {
@@ -321,9 +340,7 @@ export function createRustSource({
         fail(`${path} baseline is stale because the file is now within target ${target}`);
       }
     };
-    const trackedFiles = loadTrackedFiles();
-    const tests = rustTestTargets({ trackedFiles, readText, cargo: cargoManifestReader(trackedFiles, readText) },
-      (path, reason) => fail(`[EVIDENCE-004] ${path}: ${reason}`));
+    const { tests, harnesses } = verifiedSourceRoles();
     for (const path of [...sourceFiles].sort()) {
       const text = readText(path);
       const executableSource = scrubRustCommentsAndStrings(text);
@@ -342,8 +359,9 @@ export function createRustSource({
         const { diagnostics: complexityIssues } = checkSourceComplexityLimits(path, executableSource, "rust", validatedComplexity);
         if (complexityIssues.length > 0) fail(`[${complexityIssues[0].rule}] ${complexityIssues[0].message}`);
       }
-      if (!isTest) checkProduction(path, executableSource, isFacade);
-      checkSize(path, lines, isTest, isFacade);
+      const isHarness = !isFacade && harnesses.has(path);
+      if (!isTest) checkProduction(path, executableSource, isFacade, isHarness);
+      checkSize(path, lines, isTest || isHarness, isFacade);
     }
     reportPolicy("rust");
   };
