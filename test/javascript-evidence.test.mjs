@@ -683,6 +683,10 @@ test("uncertain generator projections block release and leave direct codecs inde
     assert.equal(issue.classification, "insufficient-verification-evidence");
     assert.equal(issue.rootCause, "unverified-generator-quote");
   }
+  const paired = findings("for (const {key, value} of rows) { const entry = " +
+    "JSON.stringify(mode ? key : value) + JSON.stringify(key); }");
+  assert.equal(paired.length, 1);
+  assert.equal(paired[0].rootCause, "unverified-generator-quote");
   const unverified = findings(statements, false);
   assert.equal(unverified.length, 4);
   assert.ok(unverified.every(issue => issue.classification === "policy-violation"));
@@ -690,6 +694,8 @@ test("uncertain generator projections block release and leave direct codecs inde
     "JSON.parse(body);", "rows.map(x => JSON.stringify({key: x.name}));",
     "rows.map(x => JSON.stringify(payload));", "rows.map(x => JSON.stringify(x.name, replacer));",
     "for (const {label} of rows) send(JSON.stringify(label));",
+    "for (const {label} of rows) body = JSON.stringify(mode ? payload : label);",
+    "for (const {label} of rows) body = JSON.stringify(mode ? label : { key: label });",
     "for (const item of rows) { const body = {item}; wire = JSON.stringify(body); }",
   ]) {
     const issues = findings(statements + "\n" + codec);

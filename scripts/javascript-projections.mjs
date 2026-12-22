@@ -395,6 +395,10 @@ function projectedValue(tool, call) {
   const { ts, checker } = tool;
   if (ts.isCallExpression(call.parent)) return false;
   let arg = projectionInput(ts, call);
+  if (arg && ts.isConditionalExpression(arg)) {
+    const values = [arg.whenTrue, arg.whenFalse];
+    return values.some(v => loopValue(tool, v)) && values.every(v => ts.isStringLiteral(v) || loopValue(tool, v));
+  }
   if (arg && ts.isPropertyAccessExpression(arg)) arg = arg.expression;
   if (!arg || !ts.isIdentifier(arg)) return false;
   if (loopValue(tool, arg)) return true;
