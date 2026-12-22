@@ -46,7 +46,8 @@ import {
 import { addSchema, checkSource, ownershipEvidence, outputEvidence } from "./protobuf-declarations.mjs";
 import { isolatedRustProbes, rustSourceGraph, swiftTestExecutables } from "./rust-targets.mjs";
 import { cargoManifestReader } from "./cargo-manifests.mjs";
-import { kotlinTestEvidence, dedicatedTest, vendoredPolicyCore, pythonScopes, verificationTool, packagePrivateExports, standaloneVerificationExamples } from "./protobuf-package-surface.mjs";
+import { kotlinTestEvidence, dedicatedTest, vendoredPolicyCore, pythonScopes, pythonRoleFinding,
+  verificationTool, packagePrivateExports, standaloneVerificationExamples } from "./protobuf-package-surface.mjs";
 
 const SOURCE = /\.(?:rs|[cm]?[jt]sx?|swift|kt|java|cs|go|py)$/iu;
 
@@ -450,10 +451,11 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
     }
   }
   contract.kotlinTests = kotlinTestEvidence(trackedFiles, readText);
-  contract.python = pythonScopes({ trackedFiles, readText }, new Set(contract.shapes.keys()), commands);
-  contract.rustProbes = isolatedRustProbes(trackedFiles, readText, graph, contract.python);
+  const python = pythonScopes({ trackedFiles, readText }, new Set(contract.shapes.keys()), commands);
+  contract.python = python;
+  contract.rustProbes = isolatedRustProbes(trackedFiles, readText, graph, python.scopes);
   for (const path of authored) {
-    const source = contract.python.get(path)?.source ?? readText(path);
+    const source = python.scopes.get(path)?.source ?? readText(path);
     const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);
     if (!validSource(source, rejectAt)) continue;
     const language = posix.extname(path).slice(1).toLowerCase();
@@ -484,6 +486,11 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
       reject(fail, path, line, evidence.message, null, rule);
     };
     checkSource(path, tokens, language, contract, report);
+  }
+  if (python.failure) {
+    const finding = pythonRoleFinding(python.failure);
+    collector?.add(finding);
+    reject(fail, finding.file, finding.line, finding.message);
   }
   visibilityTracker.flush(collector, (file, line, message) => reject(fail, file, line, message));
   if (pending.size && !reported) reportPrerequisite(pending, provenanceManifestPath, collector, fail, generationFailure);

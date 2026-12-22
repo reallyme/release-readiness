@@ -3,17 +3,85 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
 import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 
-function pythonTool(source, extra = []) {
+function pythonFindings(source, extra = []) {
   const files = new Map([["service.proto", "message StorePolicy { string key = 1; }"], ["check.py", source],
     [".github/workflows/verify.yml", "jobs:\n  checks:\n    steps:\n      - run: python3 check.py\n"], ...extra]);
   const collector = createDiagnosticCollector();
   assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: key => files.get(key), collector, fail: () => {} });
-  return collector.all().filter(d => d.file === "check.py").map(d => d.rule);
+  return collector.all();
 }
+
+function pythonTool(source, extra = []) {
+  return pythonFindings(source, extra).filter(d => d.file === "check.py").map(d => d.rule);
+}
+
+test("missing Python analysis groups API candidates without concealing independent contract checks", () => {
+  const previous = process.env.PATH;
+  try {
+    process.env.PATH = "";
+    const issues = pythonFindings("def main(): pass\nclass StorePolicy: pass\nwire = json.dumps(data)",
+      [["helper.py", "def helper(): pass"], ["client.ts", "export function send() {}"]]);
+    const evidence = issues.filter(d => d.rule === "EVIDENCE-004");
+    assert.equal(evidence.length, 1);
+    assert.equal(evidence[0].severity, "error");
+    assert.equal(evidence[0].classification, "insufficient-verification-evidence");
+    assert.match(evidence[0].message, /Python 3.*PATH/u);
+    assert.deepEqual(evidence[0].relatedLocations.map(({ file, line }) => [file, line]),
+      [["check.py", 1], ["check.py", 2], ["helper.py", 1]]);
+    assert.deepEqual(issues.filter(d => d.rule === "CONTRACT-002").map(d => d.file), ["client.ts"]);
+    for (const rule of ["CONTRACT-001", "CONTRACT-003"]) {
+      assert.ok(issues.some(d => d.rule === rule && d.classification === "policy-violation"));
+    }
+    assert.deepEqual(pythonTool("pass"), ["EVIDENCE-004"]);
+  } finally {
+    process.env.PATH = previous;
+  }
+});
+
+test("an unreadable Python consumer invalidates the graph and identifies the failing input", () => {
+  const main = 'def main() -> int: return 0\nif __name__ == "__main__": raise SystemExit(main())';
+  assert.deepEqual(pythonFindings(main, [["other.py", "pass"]]), []);
+  const issues = pythonFindings(main, [["other.py", "x = "]]);
+  assert.equal(issues.length, 1);
+  assert.equal(issues[0].file, "other.py");
+  assert.equal(issues[0].rule, "EVIDENCE-004");
+  assert.match(issues[0].message, /could not parse/u);
+  assert.equal(issues[0].relatedLocations[0].file, "check.py");
+});
+
+test("a timeout or malformed Python response cannot grant partial implementation evidence", t => {
+  const partial = JSON.stringify([[[], [1], [], [], [], []], [[], [0], [], [], [], []]]);
+  const spawn = childProcess.spawnSync;
+  let response;
+  const stub = t.mock.method(childProcess, "spawnSync", (tool, args, options) =>
+    tool === "python3" ? response : spawn(tool, args, options));
+  try {
+    syncBuiltinESMExports();
+    for (const [result, message] of [
+      [{ status: null, error: { code: "ETIMEDOUT" } }, /timed out/u],
+      [{ status: 1, stderr: "private context" }, /analyzer failed/u],
+      [{ status: 0, stdout: "{" }, /Invalid Python analyzer response/u],
+      [{ status: 0, stdout: partial }, /Invalid Python analyzer response/u],
+    ]) {
+      response = result;
+      const issues = pythonFindings("def first(): pass", [["other.py", "def last(): pass"]]);
+      assert.equal(issues.length, 1);
+      assert.equal(issues[0].rule, "EVIDENCE-004");
+      assert.equal(issues[0].relatedLocations.length, 2);
+      assert.match(issues[0].message, message);
+      assert.doesNotMatch(issues[0].message, /private context/u);
+    }
+  } finally {
+    stub.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
 
 test("a path quoted only for terminal reporting cannot be a returned or registered payload", () => {
   const program = `import json

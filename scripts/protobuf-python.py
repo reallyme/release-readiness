@@ -429,11 +429,14 @@ def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes,
 def main():
     sources, closed, shapes, commands = json.load(sys.stdin)
     modules = {}
-    for filename, source in sources:
+    for index, (filename, source) in enumerate(sources):
         try:
             modules[PurePosixPath(filename)] = ast.parse(source)
         except (SyntaxError, ValueError, RecursionError):
-            closed = False
+            # An unreadable consumer can re-export any other module. Report
+            # the failing input without returning partial exemptions.
+            json.dump({"invalid": index}, sys.stdout)
+            return
     tests, plugins, drivers = {}, set(), set()
     users = dependents(modules)
     for path, tree in modules.items():
@@ -449,7 +452,7 @@ def main():
     evidence = []
     for filename, source in sources:
         path = PurePosixPath(filename)
-        if path not in modules or any(re.fullmatch("adapters?|wrappers?|facades?", p, re.I) for p in path.parts):
+        if any(re.fullmatch("adapters?|wrappers?|facades?", p, re.I) for p in path.parts):
             evidence.append([[], [], [], [], [], []])
             continue
         ignored, private, quotes = classify(path, modules, tests, plugins, drivers, users, shapes, closed, internal)

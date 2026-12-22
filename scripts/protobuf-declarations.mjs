@@ -57,7 +57,7 @@ import {
  *   stringData: ReturnType<typeof import("./rust-string-data.mjs").rustStringData>,
  *   visibility: {internal: FileIndices, unknown: ReadonlyMap<string, import("./rust-visibility.mjs").UnknownVisibility>},
  *   recordUnknownVisibility: (path: string, token: Token) => void,
- *   python: ReturnType<typeof import("./protobuf-package-surface.mjs").pythonScopes>,
+ *   python: import("./protobuf-package-surface.mjs").PythonAnalysis,
  *   rustProbes: ReadonlySet<string>,
  *   kotlinTests: ReturnType<typeof import("./protobuf-kotlin-tests.mjs").kotlinTestEvidence>,
  *   launcher: boolean, joseFixture: boolean
@@ -89,7 +89,7 @@ function contractMatch({ contract, tokens, language, path }, state, i, name) {
     }
     if (name.endsWith("Service")) return "service";
   }
-  if (language === "py" && name.endsWith("Policy") && contract.python.get(path)?.managed.has(tokens[i]?.line ?? 0)) return;
+  if (language === "py" && name.endsWith("Policy") && contract.python.scopes.get(path)?.managed.has(tokens[i]?.line ?? 0)) return;
   if (language === "kt" && state.scopes.length === 0 && internalPolicyObject(tokens, i)) return;
   return "suffix";
 }
@@ -171,7 +171,7 @@ function inspectSerialization({ path, contract, language, tokens, rejectAt }, ev
   if (authorized || rust?.primitives.verified?.has(i) || rust?.fixtures?.has(i)) return;
   if (evidence.kotlinTest?.fixtures.has(i) || rust?.stringData?.has(i) || evidence.base64?.has(i)) return;
   if (evidence.diagnostics?.has(i) || evidence.assertions?.has(i)) return;
-  if (language === "py" && token.offset !== undefined && contract.python.get(path)?.quotes.has(token.offset)) return;
+  if (language === "py" && token.offset !== undefined && contract.python.scopes.get(path)?.quotes.has(token.offset)) return;
   if (value === "serde_json" && rust?.fuzz?.(i)) return;
   if (contract.joseFixture && fixtureJson(path, tokens, i)) return;
   const dependency = pendingGuard(evidence, i);
@@ -375,7 +375,7 @@ function pythonApi({ path, contract }, { value, after, token }) {
   if ((value !== "def" && value !== "class") || !after || after.startsWith("_")) return false;
   // Message ownership is checked on types. A compiler helper that consumes
   // a message can share its name without defining a second message.
-  return !contract.python.get(path)?.implementation.has(token.line);
+  return !contract.python.scopes.get(path)?.implementation.has(token.line);
 }
 
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
@@ -396,12 +396,22 @@ function publicApi(source, evidence, state, site) {
   }
 }
 
+/** @param {Source} source @param {Token} token */
+function reportPublicApi({ contract, language, path, rejectAt }, token) {
+  if (contract.visibility.unknown.has(path)) return contract.recordUnknownVisibility(path, token);
+  if (language === "py" && contract.python.failure) {
+    contract.python.failure.sites.push({ file: path, line: token.line, column: token.column ?? 1 });
+    return;
+  }
+  rejectAt(token.line, PUBLIC_API);
+}
+
 // A common verb alone cannot identify a Python RPC. Keep unresolved
 // ownership blocking even for private or unannotated declarations.
 /** @param {Source} source @param {string} operation @param {number} line */
 function operationFinding({ path, language, contract }, operation, line) {
   if (language === "py") {
-    const parameters = contract.python.get(path)?.parameters.get(line);
+    const parameters = contract.python.scopes.get(path)?.parameters.get(line);
     if (!parameters || ![...parameters].some(type => contract.requests.has(operation + ":" + type))) {
       return "insufficient evidence to exclude a parallel protobuf operation";
     }
@@ -470,10 +480,7 @@ export function checkSource(path, tokens, language, contract, rejectAt) {
     if (language === "rs" && !rustScope(source, state, site)) continue;
     if (classLiteral(source, site)) continue;
     inspectType(source, evidence, state, site);
-    if (publicApi(source, evidence, state, site)) {
-      if (contract.visibility.unknown.has(path)) contract.recordUnknownVisibility(path, token);
-      else rejectAt(token.line, PUBLIC_API);
-    }
+    if (publicApi(source, evidence, state, site)) reportPublicApi(source, token);
     inspectOperation(source, evidence, state, site);
     if (language === "kt" && KOTLIN_DECLARATIONS.has(value)) {
       state.restricted = false;

@@ -85,10 +85,31 @@ function pythonScope(source, data) {
   return { source: lines.join("\n"), implementation: new Set(implementation), quotes: new Set(quotes), parameters, probes, managed: new Set(managed) };
 }
 
+/** @typedef {Readonly<{file: string, reason: string, sites: import("./diagnostics.mjs").FindingLocation[]}>} PythonFailure
+ * @typedef {Readonly<{scopes: ReadonlyMap<string, PythonScope>, failure?: PythonFailure}>} PythonAnalysis */
+
+/** @param {string} file @param {string} reason @returns {PythonAnalysis} */
+function incompletePython(file, reason) {
+  return { scopes: new Map(), failure: { file, reason, sites: [] } };
+}
+
+/** @param {PythonFailure} failure */
+export function pythonRoleFinding({ file, reason, sites }) {
+  const preview = sites.slice(0, 5).map(site => JSON.stringify(site.file) + ":" + site.line);
+  const detail = sites.length ? " Check " + sites.length + " possible handwritten public API declarations including " +
+    preview.join(", ") + "." : "";
+  return {
+    rule: "EVIDENCE-004", file, line: 1, authoritativeSource: file,
+    classification: "insufficient-verification-evidence", rootCause: "unverified-python-roles",
+    remediation: "restore-python-analysis", message: "Cannot verify Python roles. " + reason + detail,
+    ...(sites.length ? { relatedFindings: sites.length, relatedLocations: sites } : {}),
+  };
+}
+
 // Analyze the tracked Python graph in one isolated process. No imported user
 // modules, and no concessions if the evidence is incomplete or malformed.
 /** @param {Sources} sources @param {ReadonlySet<string>} shapes @param {ReadonlySet<string>} commands
- * @returns {ReadonlyMap<string, PythonScope>} */
+ * @returns {PythonAnalysis} */
 export function pythonScopes({ trackedFiles, readText }, shapes, commands) {
   /** @type {Array<[string,string]>} */
   const files = [];
@@ -100,28 +121,46 @@ export function pythonScopes({ trackedFiles, readText }, shapes, commands) {
     const text = readText(path);
     const size = Buffer.byteLength(text);
     bytes += size;
-    if (size > MAX_SOURCE_BYTES || bytes > 4 * MAX_SOURCE_BYTES || /[\0\uFFFD]/u.test(text)) return new Map();
+    if (size > MAX_SOURCE_BYTES || bytes > 4 * MAX_SOURCE_BYTES) return incompletePython(path, "Python input exceeds the analysis limit.");
+    if (/[\0\uFFFD]/u.test(text)) return incompletePython(path, "Invalid Python source encoding.");
     files.push([path, text.replace(/\r\n?/gu, "\n")]);
   }
-  if (!files.length) return new Map();
+  const first = files[0]?.[0];
+  if (first === undefined) return { scopes: new Map() };
   const worker = fileURLToPath(new URL("./protobuf-python.py", import.meta.url));
   const result = spawnSync("python3", ["-I", "-S", "-B", worker], {
     input: JSON.stringify([files, closed, [...shapes], [...commands]]), encoding: "utf8", timeout: 10_000, maxBuffer: MAX_SOURCE_BYTES,
   });
-  if (result.status !== 0 || result.error) return new Map();
+  if (result.status !== 0 || result.error) {
+    const code = result.error && "code" in result.error && result.error.code;
+    if (code === "ENOENT") return incompletePython(first, "Install Python 3 and check PATH.");
+    if (code === "ETIMEDOUT") return incompletePython(first, "Python analysis timed out. Retry with sufficient resources.");
+    return incompletePython(first, "The isolated Python analyzer failed. Check the Python installation and analyzer files.");
+  }
+  return decodePython(result.stdout, files, first);
+}
+
+/** @param {string} stdout @param {Array<[string, string]>} files @param {string} first
+ * @returns {PythonAnalysis} */
+function decodePython(stdout, files, first) {
+  const malformed = incompletePython(first, "Invalid Python analyzer response.");
   try {
     /** @type {unknown} */
-    const data = JSON.parse(result.stdout);
-    if (!Array.isArray(data) || data.length !== files.length) return new Map();
+    const data = JSON.parse(stdout);
+    if (record(data) && typeof data.invalid === "number" && Number.isSafeInteger(data.invalid)) {
+      const invalid = files[data.invalid];
+      return invalid ? incompletePython(invalid[0], "Python could not parse this file.") : malformed;
+    }
+    if (!Array.isArray(data) || data.length !== files.length) return malformed;
     const scopes = new Map();
     for (const [i, [path, source]] of files.entries()) {
       const scope = pythonScope(source, data[i]);
-      if (!scope) return new Map();
+      if (!scope) return malformed;
       scopes.set(path, scope);
     }
-    return scopes;
+    return { scopes };
   } catch {
-    return new Map();
+    return malformed;
   }
 }
 
