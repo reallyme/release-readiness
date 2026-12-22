@@ -4,7 +4,6 @@
 
 export { isolatedRustProbes } from "./rust-fixtures.mjs";
 import { posix } from "node:path";
-
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
@@ -335,7 +334,7 @@ function fuzzEntry(tokens) {
 export function rustSourceGraph(sources, reject) {
   /** @type {Graph} */
   const graph = new Map([...sources.trackedFiles].filter(path => path.endsWith(".rs")).map(path => [path, []]));
-  if (!graph.size) return { tests: new Set(), shared: new Set(), inclusions: graph };
+  if (!graph.size) return { tests: new Set(), shared: new Set(), reachable: new Set(), inclusions: graph };
   const roots = targets(graph, sources);
   /** @type {Map<string, number>} */
   const dynamic = new Map();
@@ -360,24 +359,23 @@ export function rustSourceGraph(sources, reject) {
     index(tokenize(text, "rs", (_line, reason) => reject(path, reason), sources.generated?.has(path) ? index : undefined));
   }
   const tests = resolveTests(graph);
-  const shared = sharedSources(graph, tests);
+  const { shared, reachable } = productionRoutes(graph, tests);
   // Only production inclusions can turn a test helper into a runtime
   // dependency. A test harness may itself load files from its build output.
   for (const file of [...dynamic.keys()].sort()) {
     if (tests.has(file)) continue;
     // Unresolved paths give diagnostic context but cannot prove test-only reachability.
     const unverified = { candidates: tests, file, line: dynamic.get(file) };
-    return { tests: new Set(), shared, unverified, inclusions: graph };
+    return { tests: new Set(), shared, reachable, unverified, inclusions: graph };
   }
-  // Proof-only reachability never grants an API or codec exemption.
-  return { tests, shared, proofs: resolveTests(graph, true), inclusions: graph };
+  return { tests, shared, reachable, proofs: resolveTests(graph, true), inclusions: graph };
 }
 
 // A byte offset identifies one source location, not one instantiated item.
 // Every use, even a second invocation on the same line, can change visibility.
 // Children inherit every route to their parent, including cross-crate paths.
 /** @param {Graph} graph @param {ReadonlySet<string>} tests */
-function sharedSources(graph, tests) {
+function productionRoutes(graph, tests) {
   /** @type {Map<string,string[]>} */
   const children = new Map();
   const shared = new Set();
@@ -389,10 +387,11 @@ function sharedSources(graph, tests) {
       children.get(parent)?.push(file);
     }
   }
-  for (const parent of shared) {
-    for (const child of children.get(parent) ?? []) shared.add(child);
+  const reachable = new Set(children.get("") ?? []);
+  for (const paths of [shared, reachable]) {
+    for (const parent of paths) for (const child of children.get(parent) ?? []) paths.add(child);
   }
-  return shared;
+  return { shared, reachable };
 }
 
 /** @param {Graph} graph */

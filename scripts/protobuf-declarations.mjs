@@ -409,6 +409,20 @@ function operationFinding({ path, language, contract }, operation, line) {
   return "parallel protobuf operation";
 }
 
+// A matching request is independent evidence even in a staged module.
+// A name alone cannot identify a target or prove a parallel operation.
+/** @param {Source} source @param {string} operation @param {number} start */
+function uncertainOperation({ language, contract, path, tokens }, operation, start) {
+  if (language !== "rs" || !contract.visibility.unknown.get(path)?.detached) return false;
+  for (let i = start; i < tokens.length; i++) {
+    const value = tokens[i]?.value;
+    if (!value || value === "{" || value === ";") break;
+    if (value === "fn") return false;
+    if (contract.requests.has(operation + ":" + value)) return false;
+  }
+  return true;
+}
+
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
 function inspectOperation(source, evidence, state, site) {
   const { tokens, rejectAt, language, contract } = source;
@@ -421,7 +435,9 @@ function inspectOperation(source, evidence, state, site) {
   if (!evidence.rust?.bindings.has(i) && contract.operations.has(nameKey(after)) &&
       !state.override && !state.scopes.length && !state.restricted &&
       !(language === "rs" && hasRestrictedRustVisibility(tokens, i))) {
-    rejectAt(token.line, operationFinding(source, nameKey(after), token.line));
+    const operation = nameKey(after);
+    const conflict = uncertainOperation(source, operation, i + 2) ? "operation" : undefined;
+    rejectAt(token.line, operationFinding(source, operation, token.line), conflict);
   }
 }
 

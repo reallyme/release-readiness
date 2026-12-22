@@ -15,6 +15,7 @@ import {
 } from "../scripts/architecture-graph.mjs";
 import { extractProtoPrimitiveAnnotations, verifyNativePrimitiveMappings } from "../scripts/contract-primitives.mjs";
 import { resolveNpmReexports } from "../scripts/npm-declarations.mjs";
+import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 import {
   compileProtoDescriptorSet, extractKotlinApiInventory, extractProtoDescriptorContract,
@@ -600,4 +601,40 @@ test("rustdoc follows signature types, generic arguments, aliases, fields and as
     ["Alias", "Owner", "Type11", "Type12", "Type13", "Type14", "Type16", "execute"]);
   delete input.index[12];
   assert.throws(() => extractRustdocPublicApi(input), { code: "INVALID_COMPILER_INVENTORY" });
+});
+
+test("Rust sources staged outside Cargo retain blocking target evidence and independent contract errors", () => {
+  const file = "inputs/observer.rs";
+  const manifest = '[package]\nname = "consumer"\nversion = "0.1.0"\nedition = "2024"\n';
+  const scan = (body, extra = [], target = "") => {
+    const files = new Map([
+      ["schema.proto", "message Request { string label = 1; } service Gate { rpc Verify(Request) returns (Request); }"],
+      ["Cargo.toml", manifest + target], ["src/lib.rs", ""], [file, body], ...extra,
+    ]);
+    const collector = createDiagnosticCollector();
+    const failures = [];
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: p => files.get(p),
+      collector, fail: message => failures.push(message) });
+    const findings = collector.all();
+    assert.equal(failures.length, findings.length);
+    assert.ok(findings.every(d => d.severity === "error"));
+    return findings;
+  };
+  const source = "pub struct Snapshot {\n pub count: u32,\n}\npub fn verify<T>(value: T) -> T { value }";
+  const detached = scan(source);
+  const missing = detached.find(d => d.rule === "EVIDENCE-004");
+  assert.equal(missing.classification, "insufficient-verification-evidence");
+  assert.match(missing.message, /no tracked Cargo target/u);
+  assert.deepEqual(missing.relatedLocations.map(l => l.line), [1, 2, 4]);
+  assert.equal(detached.find(d => d.rule === "CONTRACT-001").rootCause, "unverified-operation-role");
+  const contract = scan("struct Request { label: String }\npub fn verify(r: Request) { serde_json::to_string(&r); }");
+  assert.equal(contract.filter(d => d.rule === "CONTRACT-001" && d.classification === "policy-violation").length, 2);
+  assert.ok(contract.some(d => d.rootCause === "handwritten-wire-codec"));
+  const bin = '\n[[bin]]\nname = "engine"\npath = "inputs/root.rs"\n';
+  for (const load of ['mod observer;', 'include!("observer.rs");', '#[path="observer.rs"] mod nested;']) {
+    const attached = scan(source, [["inputs/root.rs", load]], bin);
+    assert.ok(attached.some(d => d.rule === "CONTRACT-002" && d.classification === "policy-violation"));
+    assert.ok(attached.every(d => d.classification === "policy-violation"));
+  }
+  assert.deepEqual(scan("pub fn check() {}", [], '\n[[test]]\nname = "inspect"\npath = "inputs/observer.rs"\n'), []);
 });

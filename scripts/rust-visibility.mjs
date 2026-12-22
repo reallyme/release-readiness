@@ -15,7 +15,7 @@ import { metadataDepth, testModuleBody } from "./rust-targets.mjs";
  * @typedef {Readonly<Record<string,unknown>>} RecordValue
  * @typedef {import("./rust-targets.mjs").Sources} Sources
  * @typedef {Map<string,Set<number>>} Sites
- * @typedef {Readonly<{crateRoot: string, crateName: string, reason: string, unresolved?: string}>} UnknownVisibility
+ * @typedef {Readonly<{crateRoot: string, crateName: string, reason: string, unresolved?: string, detached?: boolean}>} UnknownVisibility
  */
 
 const MAX_FEATURES = 5;
@@ -367,9 +367,23 @@ function crateSourceFiles(root, prefixes, { trackedFiles, readText }, tests) {
   return files;
 }
 
+// A build script may stage a file in a different crate. Keep every public
+// declaration blocking until its target is known. A missing route never
+// grants test privileges or replaces an existing compiler diagnostic.
+/** @param {Map<string, UnknownVisibility>} unknown @param {ReadonlySet<string>} authored
+ * @param {ReadonlyMap<string, unknown>} roots @param {ReadonlySet<string>} reachable
+ * @param {ReadonlySet<string>} tests */
+function addMissingTargets(unknown, authored, roots, reachable, tests) {
+  for (const path of authored) {
+    if (!path.endsWith(".rs") || reachable.has(path) || tests.has(path) || roots.has(path) || unknown.has(path)) continue;
+    unknown.set(path, { crateRoot: path, crateName: JSON.stringify(path), detached: true,
+      reason: "no tracked Cargo target or module route reaches this file" });
+  }
+}
+
 /** @param {Sources} sources @param {ReadonlySet<string>} authored
  * @param {ReturnType<typeof import("./rust-targets.mjs").rustSourceGraph>} graph */
-export function rustVisibility(sources, authored, { shared, tests, unverified }) {
+export function rustVisibility(sources, authored, { shared, tests, reachable, unverified }) {
   /** @type {Sites} */
   const internal = new Map();
   /** @type {Map<string, UnknownVisibility>} */
@@ -403,6 +417,9 @@ export function rustVisibility(sources, authored, { shared, tests, unverified })
       if (!existing) internal.set(path, next);
       else for (const index of existing) if (!next.has(index)) existing.delete(index);
     }
+  }
+  if (reachable?.size && !unverified && sources.cargo().size) {
+    addMissingTargets(unknown, authored, roots, reachable, tests);
   }
   return { internal, unknown, roots };
 }

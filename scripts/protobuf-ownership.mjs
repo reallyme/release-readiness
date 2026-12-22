@@ -8,7 +8,7 @@ import { MAX_DEPTH, TYPE_KEYWORDS, nameKey } from "./protobuf-lex.mjs";
  * @typedef {Readonly<{path: string, line: number, kind: string, name: string, fields: Map<string,string>}>} Owner
  * @typedef {Readonly<{names: Map<string, Owner[]>, shapes: Map<string, Owner[]>}>} Ownership
  * @typedef {readonly Owner[] | "shape"} RecordEvidence
- * @typedef {readonly Owner[] | "service" | "options" | "codec-import" | "codec-receiver" | "codec-fragment" | Readonly<{derive: string}>
+ * @typedef {readonly Owner[] | "service" | "options" | "operation" | "codec-import" | "codec-receiver" | "codec-fragment" | Readonly<{derive: string}>
  *   | Readonly<{dependency: string}> | Readonly<{guardedCodec: string}>} Conflict
  * @typedef {(line: number, reason: string, conflict?: Conflict) => void} Report
  */
@@ -75,6 +75,13 @@ export function ownershipEvidence(reason, conflict) {
     return {
       message: "Serde import matches a derive in " + conflict.derive + ". Prove clean regeneration of the included model.",
       authoritativeSource: conflict.derive, rootCause: "unverified-derive-origin", remediation: "verify-generated-model",
+    };
+  }
+  if (conflict === "operation") {
+    return {
+      message: "possible " + reason + ". The name matches an RPC, but the source has no verified Cargo target " +
+        "or matching request in its signature. Verify its consumers and operation binding.",
+      authoritativeSource: null, rootCause: "unverified-operation-role", remediation: "verify-contract-ownership",
     };
   }
   if (conflict === "service") {
