@@ -4,7 +4,7 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { strict as assert } from "node:assert";
+import { POLICY_ERROR_CODES, PolicyError } from "../../../scripts/diagnostics.mjs";
 
 // The runner provides an empty workspace containing only approved inputs.
 // Keep compiler state out of the exact file comparison.

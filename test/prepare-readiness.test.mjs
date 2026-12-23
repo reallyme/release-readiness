@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { approvals } from "../.github/actions/prepare-readiness/approvals.mjs";
 import { environmentText, review, verifyInputs } from "../.github/actions/prepare-readiness/prepare.mjs";
@@ -64,5 +66,22 @@ test("generator settings are single assignments within the Linux environment lim
   assert.equal(environmentText({ PLAN: "a=b" }), "PLAN=a=b\n");
   for (const value of ["a\nOTHER=b", "a\rOTHER=b", "é".repeat(65536)]) {
     assert.throws(() => environmentText({ PLAN: value }), PolicyError);
+  }
+});
+
+test("the regeneration process rejects unknown projects and remote plugins before invoking tools", t => {
+  const root = fixture(t);
+  const tools = fixture(t);
+  const script = fileURLToPath(new URL("../.github/actions/prepare-readiness/regenerate.mjs", import.meta.url));
+  writeFileSync(join(root, "buf.gen.yaml"), "plugins:\n  - remote: buf.build/unknown/plugin:v1\n");
+  for (const [project, reason] of [
+    ["unknown", "unsupported generator project"],
+    ["jose", "unapproved remote plugin"],
+  ]) {
+    const result = spawnSync(process.execPath, [script, project, tools], { cwd: root, encoding: "utf8" });
+    assert.equal(result.status, 1);
+    assert(result.stderr.includes("PolicyError: " + reason), result.stderr);
+    assert.match(result.stderr, /INVALID_POLICY_CONFIG/u);
+    assert.deepEqual(readdirSync(tools), []);
   }
 });
