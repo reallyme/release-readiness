@@ -31,6 +31,7 @@ export function createSourcePolicies({
 }) {
 
   const { assertRustSourcePolicy } = createRustSource({
+    assertRegularFile,
     generatedPaths,
     fail,
     resolveRepositoryPath,

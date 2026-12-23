@@ -363,6 +363,7 @@ export function createV10Policies({
     // Read the current proof at the point of use. The source gate must see
     // regeneration performed after the policy context was created.
     checkProtobufSources: () => assertProtobufSources({
+      root,
       trackedFiles: loadTrackedFiles(), readText, readBytes, readPackageModule, fail,
       provenanceEvidence: sourceEvidence(), collector: diagnosticCollector,
     }),

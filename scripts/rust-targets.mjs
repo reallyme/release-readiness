@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-export { isolatedRustProbes } from "./rust-fixtures.mjs";
+import { OPEN, CLOSE, metadataDepth, proofOperations, detachedHarnesses } from "./rust-fixtures.mjs";
+export { metadataDepth, isolatedRustProbes } from "./rust-fixtures.mjs";
 import { posix } from "node:path";
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 
@@ -10,6 +11,7 @@ import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
  * @typedef {Readonly<{parent: string, test: boolean, module?: string, proof?: boolean}>} Edge
  * @typedef {Map<string, Edge[]>} Graph
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readText: (path:string) => string,
+ * staged?: import("./rust-fixtures.mjs").Tests, scopes?: import("./protobuf-package-surface.mjs").PythonAnalysis["scopes"],
  * generated?: ReadonlySet<string>, cargo: ReturnType<typeof import("./cargo-manifests.mjs").cargoManifestReader>}>} Sources
  */
 
@@ -21,21 +23,6 @@ function connect(graph, path, parent, test, module, proof) {
 
 const DEFAULT_TARGET = /(?:^|\/)(?:src\/(?:lib|main|bin\/[^/]+(?:\/main)?)|build|(?:examples|benches)\/[^/]+(?:\/main)?)\.rs$/u;
 
-// Track attributes and macro input as token trees. A macro may forward
-// metadata into an attribute, even when the invocation uses braces.
-const OPEN = new Set(["[", "(", "{"]);
-const CLOSE = new Set(["]", ")", "}"]);
-
-/** @param {Tokens} tokens @param {number} i @param {number} depth */
-export function metadataDepth(tokens, i, depth) {
-  const value = tokens[i]?.value ?? "";
-  if (CLOSE.has(value)) return Math.max(0, depth - 1);
-  if (!OPEN.has(value)) return depth;
-  const previous = tokens[i - 1]?.value;
-  const definition = tokens[i - 3]?.value === "macro_rules" && tokens[i - 2]?.value === "!";
-  return depth || definition || previous === "!" || previous === "#" ? depth + 1 : 0;
-}
-
 /** @param {Tokens} attr @param {string[]} conditional */
 function conditionalPaths(attr, conditional) {
   for (const [i, part] of attr.entries()) {
@@ -45,6 +32,26 @@ function conditionalPaths(attr, conditional) {
     conditional.push(target);
   }
   return true;
+}
+
+// A bare flag in a conjunction is necessary in every build satisfying
+// that condition. Do not infer a requirement from any(), not() or values.
+/** @param {Tokens} tokens */
+function requiredFlags(tokens) {
+  const flags = new Set();
+  if (tokens.length === 1) flags.add(tokens[0]?.value);
+  if (tokens[0]?.value !== "all" || tokens[1]?.value !== "(" || tokens.at(-1)?.value !== ")") return flags;
+  let depth = 0;
+  let start = 2;
+  for (let i = start; i < tokens.length; i++) {
+    const value = tokens[i]?.value ?? "";
+    if (depth === 0 && (value === "," || i === tokens.length - 1)) {
+      if (i === start + 1) flags.add(tokens[start]?.value);
+      start = i + 1;
+    } else if (OPEN.has(value)) depth++;
+    else if (CLOSE.has(value)) depth--;
+  }
+  return flags;
 }
 
 // Only an unconditional test guard proves that this edge is absent in
@@ -70,9 +77,11 @@ function attributes(tokens, index) {
     while (cursor >= 0 && tokens[cursor]?.value !== "[") cursor--;
     if (tokens[cursor - 1]?.value !== "#") break;
     const attr = tokens.slice(cursor + 1, end);
-    const guard = attr.map(t => t.value).join(" ");
-    if (guard === "cfg ( test )") test = true;
-    if (guard === "cfg ( kani )") proof = true;
+    if (attr[0]?.value === "cfg" && attr[1]?.value === "(" && attr.at(-1)?.value === ")") {
+      const flags = requiredFlags(attr.slice(2, -1));
+      test ||= flags.has("test");
+      proof ||= flags.has("kani");
+    }
     if (attr[0]?.value === "path" && attr[1]?.value === "=") {
       if (path !== undefined || !attr[2]?.literal) unresolved = true;
       path = attr[2]?.literal;
@@ -248,37 +257,23 @@ export function rustTestTargets(sources, reject) {
 
 /** @param {Sources} sources @param {(path: string, reason: string) => void} reject */
 export function rustSourceRoles(sources, reject) {
-  const { tests, inclusions, proofs, unverified } = rustSourceGraph(sources, reject);
+  const graph = rustSourceGraph(sources, reject);
+  const { tests, inclusions, proofs, unverified } = graph;
+  const testHarnesses = new Set();
   /** @type {Set<string>} */
   const harnesses = new Set();
-  if (unverified || !proofs) return { tests, harnesses };
+  if (unverified || !proofs) return { tests, harnesses, testHarnesses };
+  detachedHarnesses(sources, graph, harnesses, testHarnesses, reject);
   // Require proof operations in addition to a guarded module edge.
   for (const file of proofs) {
     if (tests.has(file)) continue;
     const tokens = tokenize(sources.readText(file), "rs", (line, reason) => reject(file, reason));
-    if (proofOperations(tokens)) harnesses.add(file);
+    if (!proofOperations(tokens)) continue;
+    harnesses.add(file);
+    if (inclusions.get(file)?.some(edge => edge.test)) testHarnesses.add(file);
   }
   addFuzzHarnesses(sources, inclusions, harnesses, reject);
-  return { tests, harnesses };
-}
-
-// A helper without its own proof entry must both draw symbolic input
-// and check an invariant. Text embedded in another macro is not evidence.
-/** @param {Tokens} tokens */
-function proofOperations(tokens) {
-  let meta = 0;
-  let symbolic = false;
-  let assertion = false;
-  const values = tokens.map(token => token.value);
-  for (const [i, value] of values.entries()) {
-    meta = metadataDepth(tokens, i, meta);
-    if (meta) continue;
-    if (value === "#" && values.slice(i, i + 5).join("") === "#[kani::" &&
-        ["proof", "proof_for_contract"].includes(values[i + 5] ?? "")) return true;
-    if (value === "kani" && values.slice(i, i + 5).join("") === "kani::any(") symbolic = true;
-    if (["assert", "assert_eq", "assert_ne"].includes(value) && values[i + 1] === "!") assertion = true;
-  }
-  return symbolic && assertion;
+  return { tests, harnesses, testHarnesses };
 }
 
 /** @param {unknown} runtime */

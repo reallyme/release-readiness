@@ -86,7 +86,7 @@ scripts/rust-signatures.mjs	functionType	57	4
 scripts/rust-signatures.mjs	parseFeatureGuard	34	4
 scripts/rust-signatures.mjs	<callback>	27	3
 scripts/rust-signatures.mjs	<callback>	31	3
-scripts/rust-signatures.mjs	bindFunctions	66	4
+scripts/rust-signatures.mjs	bindFunctions	60	4
 scripts/secondary-dependencies.mjs	auditNpmLocks	29	3
 scripts/secondary-dependencies.mjs	inventorySwift	24	3
 scripts/secondary-dependencies.mjs	checkScannerInventory	29	5

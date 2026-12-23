@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import test from "node:test";
+import { createTrackedFixture, runTrackedFixtureScript, verificationPolicy } from "./core-fixtures.mjs";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -719,6 +720,21 @@ class Suite : Instrumentation() {
     finish(Activity.RESULT_OK, Bundle())
   }
 }`;
+  const root = createTrackedFixture();
+  mkdirSync(join(root, path, ".."), { recursive: true });
+  mkdirSync(join(root, "app/src/main"), { recursive: true });
+  writeFileSync(join(root, path), source.replace("finish(", "check(true)\n    finish("));
+  writeFileSync(join(root, "app/build.gradle.kts"), build);
+  const policy = { roots: ["app"], configuration: { files: [{ path: "app/build.gradle.kts", required: ["namespace"] }] },
+    verification: verificationPolicy(["format", "static-analysis", "compile", "test"]) };
+  const run = xml => {
+    writeFileSync(join(root, "app/src/main/AndroidManifest.xml"), xml);
+    execFileSync("git", ["add", "app"], { cwd: root });
+    return runTrackedFixtureScript(root, `context.assertKotlinSourcePolicy(${JSON.stringify(policy)});`);
+  };
+  const valid = run(manifest);
+  assert.equal(valid.status, 0, valid.stderr);
+  assert.match(run(manifest.replace(".Suite", ".Other")).stderr, /terminating Kotlin operation/u);
   const scan = (file = source, gradle = build, xml = manifest) => kotlinFindings(path, file,
     [["app/build.gradle.kts", gradle], ["app/src/main/AndroidManifest.xml", xml]]);
   assert.deepEqual(scan(), []);

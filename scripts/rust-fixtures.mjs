@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { tokenize } from "./protobuf-lex.mjs";
 import { createHash } from "node:crypto";
 import { chainedJsonMethod } from "./protobuf-lex.mjs";
 
@@ -240,7 +241,7 @@ function exclusiveInput({ trackedFiles, readText }, graph, driver, path) {
 // integration test actually invokes its module and no other build consumes it.
 /** @param {Inputs} sources @param {Graph} graph
  * @param {import("./protobuf-package-surface.mjs").PythonAnalysis["scopes"]} scopes
- * @param {Tests} builds @param {ReadonlyMap<string, import("./rust-visibility.mjs").UnknownVisibility>} unknown */
+ * @param {Tests} builds @param {ReadonlyMap<string, import("./rust-visibility.mjs").UnknownVisibility>} [unknown] */
 export function stagedInputs(sources, graph, scopes, builds, unknown) {
   /** @type {Map<string, Set<string>>} */
   const result = new Map();
@@ -251,7 +252,7 @@ export function stagedInputs(sources, graph, scopes, builds, unknown) {
     const inputs = new Map();
     for (const files of scopes.get(driver)?.copies.values() ?? []) {
       for (const path of files) {
-        if (!unknown.get(path)?.detached || !exclusiveInput(sources, graph, driver, path)) continue;
+        if ((unknown && !unknown.get(path)?.detached) || !exclusiveInput(sources, graph, driver, path)) continue;
         const digest = createHash("sha256").update(sources.readText(path)).digest("hex");
         inputs.set(digest, inputs.has(digest) ? null : path);
       }
@@ -267,6 +268,45 @@ export function stagedInputs(sources, graph, scopes, builds, unknown) {
     }
   }
   return result;
+}
+
+// Detached sources have no module edge to guard them. For a copied harness
+// require either a compiler-enforced whole-file guard and an entry point,
+// or the same exclusive copy and Cargo evidence as the contract checker.
+/** @param {import("./rust-targets.mjs").Sources} sources @param {Graph} graph
+ * @param {Set<string>} harnesses @param {Set<string>} testHarnesses
+ * @param {(path: string, reason: string) => void} reject */
+export function detachedHarnesses(sources, graph, harnesses, testHarnesses, reject) {
+  if (sources.staged && sources.scopes) {
+    const staged = stagedInputs(sources, graph, sources.scopes, sources.staged);
+    for (const [file, calls] of staged) {
+      if (calls.size) harnesses.add(file);
+      else if (sources.staged.some(build => build.test?.test ===
+        createHash("sha256").update(sources.readText(file)).digest("hex"))) {
+        harnesses.add(file);
+        testHarnesses.add(file);
+      }
+    }
+  }
+  for (const [file, edges] of graph.inclusions) {
+    if (edges.length || sources.generated?.has(file)) continue;
+    const text = sources.readText(file);
+    if (!text.includes("cfg")) continue;
+    const tokens = tokenize(text, "rs", (_line, reason) => reject(file, reason));
+    const guard = tokens.slice(0, 8).map(t => t.value).join(" ");
+    if (guard === "# ! [ cfg ( kani ) ]" && proofOperations(tokens)) harnesses.add(file);
+    if (guard !== "# ! [ cfg ( test ) ]") continue;
+    let depth = 0;
+    for (const [i, token] of tokens.entries()) {
+      if (!depth && token.value === "#" &&
+          tokens.slice(i, i + 5).map(t => t.value).join(" ") === "# [ test ] fn") {
+        harnesses.add(file);
+        testHarnesses.add(file);
+        break;
+      }
+      depth = metadataDepth(tokens, i, depth);
+    }
+  }
 }
 
 // A test observer returns the result of a zero-argument callback. The RPC
@@ -300,4 +340,38 @@ export function commandOptions(graph, builds) {
         !graph.shared.has(file) && graph.reachable.has(file)) found.set(file, name);
   }
   return found;
+}
+
+// Track attributes and macro input as token trees. A macro may forward
+// metadata into an attribute, even when the invocation uses braces.
+export const OPEN = new Set(["[", "(", "{"]);
+export const CLOSE = new Set(["]", ")", "}"]);
+
+/** @param {Tokens} tokens @param {number} i @param {number} depth */
+export function metadataDepth(tokens, i, depth) {
+  const value = tokens[i]?.value ?? "";
+  if (CLOSE.has(value)) return Math.max(0, depth - 1);
+  if (!OPEN.has(value)) return depth;
+  const previous = tokens[i - 1]?.value;
+  const definition = tokens[i - 3]?.value === "macro_rules" && tokens[i - 2]?.value === "!";
+  return depth || definition || previous === "!" || previous === "#" ? depth + 1 : 0;
+}
+
+// A helper without its own proof entry must both draw symbolic input
+// and check an invariant. Text embedded in another macro is not evidence.
+/** @param {Tokens} tokens */
+export function proofOperations(tokens) {
+  let meta = 0;
+  let symbolic = false;
+  let assertion = false;
+  const values = tokens.map(token => token.value);
+  for (const [i, value] of values.entries()) {
+    meta = metadataDepth(tokens, i, meta);
+    if (meta) continue;
+    if (value === "#" && values.slice(i, i + 5).join("") === "#[kani::" &&
+        ["proof", "proof_for_contract"].includes(values[i + 5] ?? "")) return true;
+    if (value === "kani" && values.slice(i, i + 5).join("") === "kani::any(") symbolic = true;
+    if (["assert", "assert_eq", "assert_ne"].includes(value) && values[i + 1] === "!") assertion = true;
+  }
+  return symbolic && assertion;
 }

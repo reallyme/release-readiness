@@ -259,7 +259,18 @@ export function indexFunctionChecks(tokens) {
   return valid ? checks : [];
 }
 
+// A leading whole-module cfg guards a local self:: binding and its
+// unconditional include together. It cannot certify any other module.
+function localGuardEnd(tokens) {
+  if (tokens[0]?.value !== "#" || tokens[1]?.value !== "!" || tokens[2]?.value !== "[" ||
+      tokens[3]?.value !== "cfg" || tokens[4]?.value !== "(") return 0;
+  const end = tokens.findIndex(t => t.value === "]");
+  return end > 5 && tokens[end - 1].value === ")" ? end + 1 : 0;
+}
+
 export function checkedFunctions(path, tokens, checks, resolve) {
+  const start = localGuardEnd(tokens);
+  if (start) tokens = tokens.slice(start);
   const children = new Set();
   const includes = [];
   const valid = topLevel(tokens, (i) => {
@@ -274,6 +285,7 @@ export function checkedFunctions(path, tokens, checks, resolve) {
     if (!/^(?:\.\.\/)*(?:gen|generated)(?:\/[a-z_][a-z_0-9]*)*\/[a-z_0-9]+\.rs$/u.test(relative)) continue;
     for (const entry of checks.generated.get(resolve(relative)) ?? []) {
       const { module, owner, name, type, guard } = entry;
+      if (start && (owner || module !== "self")) continue;
       if (owner) {
         if (!checks.methods) checks.methods = new Map();
         if (!checks.methods.has(path)) checks.methods.set(path, new Map());
@@ -287,9 +299,20 @@ export function checkedFunctions(path, tokens, checks, resolve) {
       const target = local ? path : resolve(module + ".rs");
       if (!checks.sources.has(target)) checks.sources.set(target, new Map());
       const entries = checks.sources.get(target);
-      entries.set(name, entries.has(name) ? undefined : { type, guard });
+      entries.set(name, entries.has(name) ? undefined : { type, guard, localGuard: start > 0 });
     }
   }
+}
+
+function attributeEnd(tokens, cursor) {
+  let bracketDepth = 1;
+  while (cursor < tokens.length && bracketDepth > 0) {
+    if (tokens[cursor].value === "[") bracketDepth++;
+    if (tokens[cursor].value === "]") bracketDepth--;
+    cursor++;
+  }
+  if (bracketDepth !== 0) return;
+  return cursor;
 }
 
 export function bindFunctions(tokens, types, bindings, methods) {
@@ -298,17 +321,12 @@ export function bindFunctions(tokens, types, bindings, methods) {
   let depth = 0;
   let attrStart;
   let implOwner = null;
-  for (let i = 0; i < tokens.length; i++) {
+  const start = localGuardEnd(tokens);
+  for (let i = start; i < tokens.length; i++) {
     const value = tokens[i].value;
     if (depth === 0 && value === "#" && tokens[i + 1]?.value === "!" && tokens[i + 2]?.value === "[") {
-      let cursor = i + 3;
-      let bracketDepth = 1;
-      while (cursor < tokens.length && bracketDepth > 0) {
-        if (tokens[cursor].value === "[") bracketDepth++;
-        if (tokens[cursor].value === "]") bracketDepth--;
-        cursor++;
-      }
-      if (bracketDepth !== 0) return;
+      const cursor = attributeEnd(tokens, i + 3);
+      if (!cursor) return;
       const inner = tokens.slice(i + 3, cursor - 1);
       if (inner.some((token) => token.value === "cfg" || token.value === "cfg_attr")) return;
       attrStart = undefined;
@@ -317,14 +335,8 @@ export function bindFunctions(tokens, types, bindings, methods) {
     }
     if ((depth === 0 || (depth === 1 && implOwner !== null)) && value === "#" && tokens[i + 1]?.value === "[") {
       if (attrStart === undefined) attrStart = i;
-      let cursor = i + 2;
-      let bracketDepth = 1;
-      while (cursor < tokens.length && bracketDepth > 0) {
-        if (tokens[cursor].value === "[") bracketDepth++;
-        if (tokens[cursor].value === "]") bracketDepth--;
-        cursor++;
-      }
-      if (bracketDepth !== 0) return;
+      const cursor = attributeEnd(tokens, i + 2);
+      if (!cursor) return;
       i = cursor - 1;
       continue;
     }
@@ -347,7 +359,7 @@ export function bindFunctions(tokens, types, bindings, methods) {
       const name = tokens[fnPos + 1]?.value;
       const key = atImplMethod ? `${implOwner}::${name}` : name;
       const expected = atImplMethod ? methods.get(key) : types.get(name);
-      if (!expected) continue;
+      if (!expected || (start && !expected.localGuard)) continue;
       if (candidates.has(key)) {
         candidates.set(key, undefined);
         continue;

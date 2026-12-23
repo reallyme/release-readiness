@@ -497,3 +497,47 @@ path = "checks/input.rs"`;
   assert.match(check(manifest, harness + "fn pending() { unimplemented!() }").stderr, /forbidden harness unimplemented/u);
   assert.match(check(manifest, harness + "fn main() { panic!() }").stderr, /forbidden production panic/u);
 });
+
+test("conjunctive proof guards and separate test loads must cover every inclusion", () => {
+  const proof = "#[kani::proof] fn check() { assert!(true); }\n";
+  const owner = '#[cfg(all(feature = "on", kani))] mod checks;';
+  const mixed = owner + '\n#[cfg(test)] #[path = "checks.rs"] mod unit;';
+  const check = (source, body = proof) => checkHarness({ "src/lib.rs": source, "src/checks.rs": body });
+  assert.equal(check(owner).status, 0);
+  assert.equal(check(mixed, proof + "#[test] fn unit() {}").status, 0);
+  assert.match(check(owner, proof + "#[test] fn unit() {}").stderr, /separate test file/u);
+  for (const flag of ['any(kani, unix)', 'not(kani)', 'feature = "kani"']) {
+    assert.match(check(owner.replace("kani", flag)).stderr, /forbidden production assert/u);
+  }
+  assert.match(check(mixed + '\ninclude!("checks.rs");').stderr, /forbidden production assert/u);
+});
+
+test("detached verification requires a whole-file guard and real entry point", () => {
+  const check = (body, root = "") => checkHarness({ "src/lib.rs": root, "inputs/check.rs": body });
+  const proof = "#![cfg(kani)]\n#[kani::proof] fn check() { assert!(true); }";
+  const unit = "#![cfg(test)]\n#[test] fn check() { assert!(true); }";
+  for (const body of [proof, unit]) {
+    assert.equal(check(body).status, 0);
+    assert.match(check(body, 'include!("../inputs/check.rs");').stderr, /separate test file|production assert/u);
+    assert.match(check(body + "\n".repeat(800)).stderr, /hard limit 800/u);
+    assert.match(check(body + " fn pending() { todo!() }").stderr, /forbidden harness todo/u);
+    assert.match(check(body.replace("#!", "#")).stderr, /separate test file|production assert/u);
+  }
+  assert.match(check("#![cfg(kani)] fn check() { assert!(true); }").stderr, /production assert/u);
+  assert.match(check("#![cfg(test)] wrap!{#[test] fn check() { assert!(true); }}").stderr,
+    /separate test file|production assert/u);
+});
+
+test("streaming verified Rust retains production edges beyond the ordinary token budget", async () => {
+  const { rustSourceRoles } = await import("../scripts/rust-targets.mjs");
+  const files = new Map([
+    ["src/lib.rs", "#[cfg(test)] mod checks; mod generated;"],
+    ["src/generated.rs", "const _: u8 = 1;\n".repeat(80000) + 'include!("checks.rs");'],
+    ["src/checks.rs", "fn check() { assert!(true); }"],
+  ]);
+  const sources = { trackedFiles: new Set(files.keys()), readText: path => files.get(path), cargo: () => new Map() };
+  const reject = (_path, reason) => assert.fail(reason);
+  const roles = rustSourceRoles({ ...sources, generated: new Set(["src/generated.rs"]) }, reject);
+  assert.equal(roles.tests.has("src/checks.rs"), false);
+  assert.throws(() => rustSourceRoles(sources, reject), /token/iu);
+});

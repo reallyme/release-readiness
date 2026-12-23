@@ -198,6 +198,30 @@ export function compileStagedTest(spec) {
   });
 }
 
+// As with regeneration, only a protected launcher may set this variable.
+// Carry build inputs across the consumer process boundary, never a verdict.
+// The compiler must run against the external scratch package in this process.
+/** @param {Snapshot} source */
+export function stagedTestBuilds(source) {
+  const value = process.env.RELEASE_READINESS_CI_STAGED_TEST;
+  if (value === undefined) return [];
+  try {
+    /** @type {unknown} */
+    const input = JSON.parse(value);
+    if (!record(input) || Object.keys(input).some(key =>
+      !["driver", "cargo", "packageRoot", "test", "features", "noDefaultFeatures"].includes(key))) invalid();
+    const { driver, cargo, packageRoot, test, features = [], noDefaultFeatures = false } = input;
+    if (typeof driver !== "string" || typeof test !== "string" ||
+        typeof cargo !== "string" || !isAbsolute(cargo) ||
+        typeof packageRoot !== "string" || !isAbsolute(packageRoot) ||
+        typeof noDefaultFeatures !== "boolean" || !Array.isArray(features) ||
+        !features.every(feature => typeof feature === "string")) invalid();
+    return [compileStagedTest({ ...source, driver, cargo, packageRoot, test, features, noDefaultFeatures })];
+  } catch {
+    return invalid();
+  }
+}
+
 /** @param {Inputs} inputs @param {readonly object[]} evidence */
 export function compiledRoles(inputs, evidence) {
   if (!evidence.length) return [];

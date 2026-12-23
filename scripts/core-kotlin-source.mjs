@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { kotlinTestEvidence, packagedJarTest } from "./protobuf-kotlin-tests.mjs";
 import { caretIncludes } from "./core-versions.mjs";
 import { posix, relative, resolve } from "node:path";
 import {
@@ -222,6 +223,8 @@ export function createKotlinSource({
       forbidLateinit,
     });
     assertLanguageConfigurationPolicy("Kotlin", configuration);
+    const files = loadTrackedFiles();
+    const testEvidence = kotlinTestEvidence(files, readText);
     const isKotlinTest = (path) =>
       /(?:^|\/)src\/(?:test|androidTest|commonTest|[A-Za-z0-9_]+Test)\//u.test(path);
     const state = createSourcePolicyState({
@@ -231,6 +234,7 @@ export function createKotlinSource({
       // configuration policy. Authored Kotlin implementation uses .kt files.
       extensions: [".kt"],
       isTestPath: isKotlinTest,
+      verifiedTest: path => testEvidence.has(path) || packagedJarTest({ files, read: readText }, path),
     });
     if (houseStyle !== undefined) {
       assertKotlinHouseStyle(houseStyle, state.sourceFiles);

@@ -26,7 +26,7 @@ export { requiresGeneration, generatorPolicy };
 import { coseSdkBindings } from "./protobuf-cose-sdk.mjs";
 import { joseSdkBindings } from "./protobuf-jose-sdk.mjs";
 import {
-  checkedFunctions, compiledRoles,
+  checkedFunctions, compiledRoles, stagedTestBuilds,
   createUnknownVisibilityTracker,
   indexFunctionChecks,
   indexGeneratedRust,
@@ -330,7 +330,7 @@ export function assertProtobufSources({
   fail: report,
   readPackageModule,
   collector = null,
-  rustBuilds = [], provenanceEvidence = null,
+  rustBuilds = root ? stagedTestBuilds({ root, trackedFiles }) : [], provenanceEvidence = null,
   provenanceManifestPath = "gen/provenance.json",
   architectureContractPath = ARCHITECTURE_CONTRACT_PATH,
 }) {

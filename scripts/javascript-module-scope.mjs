@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { posix } from "node:path";
 import { constant, methodCall } from "./javascript-source-slots.mjs";
 import { importedFunction } from "./typescript-compiler.mjs";
@@ -114,8 +115,8 @@ export function aliasExposures(config, source, candidates) {
  * @typedef {{trackedFiles: ReadonlySet<string>, readText: (name: string) => string}} Sources
  */
 
-// This legacy loader verifies the entire published v0.9.24 module closure
-// before importing it. Pin both the loader and its only non-builtin import.
+// Pin the loader and its only non-builtin import. For the current loader,
+// reconstruct its table from this distribution to avoid a circular hash.
 // Its own table, a version string or the loader's filename cannot attest it.
 /** @param {Sources} sources @param {string} specifier */
 function pinnedLoader({ trackedFiles, readText }, specifier) {
@@ -123,8 +124,27 @@ function pinnedLoader({ trackedFiles, readText }, specifier) {
   const loader = posix.join("scripts", specifier);
   const reader = "scripts/read_bounded_file.mjs";
   if (!trackedFiles.has(loader) || !trackedFiles.has(reader)) return false;
-  return createHash("sha256").update(readText(loader)).update("\0").update(readText(reader)).digest("hex") ===
-    "6fe613c5fa3a65ccda10a3f657d70500038189143f0304d379f0bba1fdd7ada3";
+  const source = readText(loader);
+  /** @param {string} code */
+  const digest = code => createHash("sha256").update(code).update("\0").update(readText(reader)).digest("hex");
+  if (digest(source) === "6fe613c5fa3a65ccda10a3f657d70500038189143f0304d379f0bba1fdd7ada3") return true;
+  try {
+    const base = new URL("../", import.meta.url);
+    const manifest = readFileSync(new URL("package.json", base));
+    /** @type {unknown} */
+    const pkg = JSON.parse(manifest.toString("utf8"));
+    if (!record(pkg) || !Array.isArray(pkg.files) || !pkg.files.every(f => typeof f === "string")) return false;
+    const files = ["templates/cla.yaml", "core.mjs", "package.json", ...pkg.files.filter(f => f.startsWith("scripts/")).sort()];
+    const rows = files.map(file => {
+      const hash = createHash("sha256").update(readFileSync(new URL(file, base))).digest("hex");
+      return '  ["' + file + '", "' + hash + '"],';
+    });
+    const table = "const packageFiles = [\n" + rows.join("\n") + "\n];";
+    return source.includes(table) && digest(source.replace(table, "const packageFiles = [];")) ===
+      "eee29db69b4504b8e0f2cddccc738a57265a02e881ebe25841fc63dab62008b7";
+  } catch {
+    return false;
+  }
 }
 
 /** @param {Tool} tool @param {Node | undefined} value */

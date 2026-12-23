@@ -226,3 +226,61 @@ export function kotlinTestEvidence(files, read) {
   }
   return evidence;
 }
+
+// A JVM consumer can test the packaged artifact without a JUnit runner.
+// Require an internal entry point, private helpers, real test assertions,
+// and a dedicated Gradle execution wired into the verification lifecycle.
+/** @param {Tokens} tokens */
+function assertionProgram(tokens) {
+  if (!tokens.some((_, i) => matches(tokens, i, "import kotlin . test . assertTrue")) ||
+      !tokens.some((_, i) => matches(tokens, i, "assertTrue ("))) return false;
+  let depth = 0;
+  let entries = 0;
+  for (const [i, token] of tokens.entries()) {
+    if (!depth && token.value === "fun") {
+      if (matches(tokens, i - 1, "internal fun main ( args : Array < String > ) {")) entries++;
+      else if (tokens[i - 1]?.value !== "private") return false;
+    }
+    if (!depth && ["object", "class", "val", "var", "interface", "typealias"].includes(token.value)) return false;
+    if (token.value === "{") depth++;
+    if (token.value === "}") depth--;
+  }
+  return entries === 1 && depth === 0;
+}
+
+/** @param {Tokens} build @param {string} entry @param {string} set */
+function verifiedExecution(build, entry, set) {
+  const main = build.findIndex((t, i) => t.literal === entry && matches(build, i - 4, "mainClass . set ("));
+  const task = build.findLastIndex((_, i) => i < main && matches(build, i, "tasks . register < JavaExec > ("));
+  const id = build[task - 2]?.value;
+  if (!id || !matches(build, task - 3, "val " + id + " =") || build[task + 7]?.literal !== id ||
+      !matches(build, task + 8, ") {")) return false;
+  let end = task + 10;
+  let depth = 1;
+  while (depth && end < build.length) {
+    const value = build[end++]?.value;
+    if (value === "{") depth++;
+    if (value === "}") depth--;
+  }
+  const uses = build.flatMap((t, i) => t.value === set && matches(build, i + 1, ". output") ? [i] : []);
+  const output = uses[0];
+  return uses.length === 1 && output !== undefined && main < output && output < end && !depth &&
+    matches(build, output - 13, "classpath ( tasks . jar . flatMap { it . archiveFile } ,") &&
+    build.some((_, i) => i >= end && matches(build, i, "tasks . check { dependsOn ( " + id + " ) }"));
+}
+
+/** @param {Sources} sources @param {string} path */
+export function packagedJarTest({ files, read }, path) {
+  const parts = /^(.*?)src\/(\w+Test)\/kotlin\/(?:\w+\/)*(\w+)\.kt$/u.exec(path);
+  if (!parts?.[2] || !parts[3]) return false;
+  const [, root, set, name] = parts;
+  const build = root + "build.gradle.kts";
+  if (!files.has(build)) return false;
+  const tokens = parsed(read(path));
+  const gradle = parsed(read(build));
+  const pkg = tokens && namespace(tokens);
+  if (!gradle || !tokens || !pkg || !assertionProgram(tokens)) return false;
+  if (gradle.some(t => t.literal?.includes("src/" + set))) return false;
+  return gradle.some((t, i) => t.literal === set && matches(gradle, i - 7, "val " + set + " = sourceSets . create (")) &&
+    verifiedExecution(gradle, pkg + "." + name + "Kt", set);
+}

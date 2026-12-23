@@ -9,7 +9,7 @@ import { bindFailureEnums, bindJoseRuntime, bindJoseClaims } from "./protobuf-jo
 export { indexGeneratedRust, nativeDeclarations } from "./rust-exports.mjs";
 export { indexFunctionChecks, checkedFunctions, bindFunctions } from "./rust-signatures.mjs";
 export { createUnknownVisibilityTracker, rustVisibility } from "./rust-visibility.mjs";
-export { compiledRoles } from "./rust-build-evidence.mjs";
+export { compiledRoles, stagedTestBuilds } from "./rust-build-evidence.mjs";
 export { rustStringData } from "./rust-string-data.mjs";
 
 // A native proof binds the schema declaration, Rust function pointer and

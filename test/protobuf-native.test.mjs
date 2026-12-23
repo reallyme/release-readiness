@@ -17,6 +17,13 @@ for (const directory of ["gen", "generated"]) {
         ["buf.gen.yaml", "plugins:\n  - local: protoc-gen-bindings\n    out: src/" + directory]]);
     }
     verify(implementation);
+    const include = 'include!("' + directory + '/api.rs");';
+    const local = signature.replace("parse::", "self::");
+    const guarded = '#![cfg(all(feature = "native", feature = "api"))]\n' + implementation;
+    verify(guarded + include, local, "mod parse;");
+    assert.throws(() => verify(guarded, signature), /public API/u);
+    assert.throws(() => verify(guarded + "#[cfg(test)] " + include, local, "mod parse;"), /public API/u);
+    assert.throws(() => verify(guarded + include, local.replace("Fault", "Other"), "mod parse;"), /public API/u);
     const sibling = directory === "gen" ? "generated" : "gen";
     assert.throws(() => verify(implementation, signature,
       root.replace(directory + "/", sibling + "/")), /public API/u);
@@ -606,5 +613,33 @@ export const ReallyMeP521Ecdsa: PrimeSignature = {
     const files = baseFiles();
     files.set("packages/ts/src/p256Normalization.ts", files.get("packages/ts/src/p256Normalization.ts").replace("return signature;", "return JSON.parse('[]') as Uint8Array;"));
     assert.throws(() => check(files), /handwritten JSON/u);
+  }
+});
+
+test("a packaged JVM consumer needs its own assertion program, JAR classpath and check dependency", async () => {
+  const { packagedJarTest } = await import("../scripts/protobuf-kotlin-tests.mjs");
+  const file = "lib/src/consumerTest/kotlin/demo/Verify.kt";
+  const config = "lib/build.gradle.kts";
+  const program = `package demo
+import kotlin.test.assertTrue
+internal fun main(args: Array<String>) { assertTrue(args.isNotEmpty()) }`;
+  const build = `val consumerTest = sourceSets.create("consumerTest")
+val runConsumer = tasks.register<JavaExec>("runConsumer") {
+    mainClass.set("demo.VerifyKt")
+    classpath(tasks.jar.flatMap { it.archiveFile }, consumerTest.output)
+}
+tasks.check { dependsOn(runConsumer) }`;
+  const checkRole = (source, script) => packagedJarTest({
+    files: new Set([file, config]), read: path => path === config ? script : source,
+  }, file);
+  assert.ok(checkRole(program, build));
+  for (const changed of [build.replace("demo.VerifyKt", "demo.OtherKt"), build.replace("tasks.check", "tasks.run"),
+    build.replace("tasks.jar", "tasks.test"), build + "\ntasks.jar { from(consumerTest.output) }",
+    build + '\nsourceSets.main { kotlin.srcDir("src/consumerTest/kotlin") }']) {
+    assert.equal(checkRole(program, changed), false);
+  }
+  for (const changed of [program + "\nfun publish() {}", program.replace("internal", "public"),
+    program.replace("assertTrue(args.isNotEmpty())", "TODO()"), program.replace("import kotlin.test.assertTrue", "")]) {
+    assert.equal(checkRole(changed, build), false);
   }
 });

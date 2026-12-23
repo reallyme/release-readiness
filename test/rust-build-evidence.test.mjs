@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import test from "node:test";
 import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
-import { compileCommandLibrary, compileStagedTest } from "../scripts/rust-build-evidence.mjs";
+import { compileCommandLibrary, compileStagedTest, stagedTestBuilds } from "../scripts/rust-build-evidence.mjs";
 
 const driver = "probes/build.py";
 const observer = "probes/observer.rs";
@@ -149,4 +149,26 @@ test("a private options record needs an exclusive compiled command pipeline", t 
     ["src/arguments.rs", cli.get("src/arguments.rs").replace('"--output"', '"ordinary"')],
     ["contract.proto", "message Options { string remote = 1; }"],
   ]) assert.ok(command(t, change).length, change[0]);
+});
+
+test("protected staging passes only build inputs and requires a fresh external compile", t => {
+  const { files, spec } = prepare(t);
+  const { root, trackedFiles, ...request } = spec;
+  const source = { root, trackedFiles };
+  const previous = process.env.RELEASE_READINESS_CI_STAGED_TEST;
+  t.after(() => {
+    if (previous === undefined) delete process.env.RELEASE_READINESS_CI_STAGED_TEST;
+    else process.env.RELEASE_READINESS_CI_STAGED_TEST = previous;
+  });
+  delete process.env.RELEASE_READINESS_CI_STAGED_TEST;
+  assert.deepEqual(stagedTestBuilds(source), []);
+  for (const invalid of ["{", null, { ...request, roles: {} }, { ...request, features: [1] },
+    { ...request, packageRoot: root }, { ...request, cargo: "cargo" }, { ...request, test: "../input" }]) {
+    process.env.RELEASE_READINESS_CI_STAGED_TEST = invalid === "{" ? invalid : JSON.stringify(invalid);
+    assert.throws(() => stagedTestBuilds(source), { code: "INVALID_COMPILER_INVENTORY" });
+  }
+  process.env.RELEASE_READINESS_CI_STAGED_TEST = JSON.stringify(request);
+  assert.deepEqual(scan(files, ...stagedTestBuilds(source)), []);
+  writeFileSync(join(request.packageRoot, "src/observe.rs"), "invalid Rust");
+  assert.throws(() => stagedTestBuilds(source), { code: "INVALID_COMPILER_INVENTORY" });
 });

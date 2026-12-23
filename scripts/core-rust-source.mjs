@@ -13,10 +13,14 @@ import {
 } from "./core-source-limits.mjs";
 import { cargoManifestReader } from "./cargo-manifests.mjs";
 import { rustSourceRoles } from "./rust-targets.mjs";
+import { pythonScopes } from "./protobuf-package-surface.mjs";
+import { stagedTestBuilds, compiledRoles } from "./rust-build-evidence.mjs";
+import { readFileSync } from "node:fs";
 import { relative } from "node:path";
 import { scrubRustCommentsAndStrings } from "./core-scrub.mjs";
 
 export function createRustSource({
+  assertRegularFile,
   fail,
   resolveRepositoryPath,
   root,
@@ -27,14 +31,17 @@ export function createRustSource({
   readText,
   reportPolicy,
 }) {
-  const verifiedSourceRoles = () => {
+  const verifiedSourceRoles = (generated) => {
     const trackedFiles = loadTrackedFiles();
     const cargo = cargoManifestReader(trackedFiles, readText);
     // An unreadable Cargo manifest can hide a second production entry point.
     if (!cargo().size && [...trackedFiles].some(path => /(?:^|\/)Cargo\.toml$/u.test(path))) {
       fail("[EVIDENCE-004] cannot establish Rust source roles without verified Cargo targets");
     }
-    return rustSourceRoles({ trackedFiles, readText, cargo },
+    const builds = stagedTestBuilds({ root, trackedFiles });
+    const staged = compiledRoles({ trackedFiles, readBytes: path => readFileSync(assertRegularFile(path)) }, builds);
+    const scopes = staged.length ? pythonScopes({ trackedFiles, readText }, new Set(), new Set()).scopes : undefined;
+    return rustSourceRoles({ trackedFiles, readText, cargo, generated, staged, scopes },
       (path, reason) => fail(`[EVIDENCE-004] ${path}: ${reason}`));
   };
 
@@ -136,7 +143,7 @@ export function createRustSource({
     }
     return normalized;
   };
-  const governedSources = (roots, generatedPrefixes) => {
+  const governedSources = (roots, generatedPrefixes, generated) => {
     const normalizedRoots = roots.map((path) =>
       normalizePolicyPath(path, "Rust source root", true),
     );
@@ -149,7 +156,7 @@ export function createRustSource({
     const trackedRustFiles = [...loadTrackedFiles()]
       .map((path) => path.replaceAll("\\", "/"))
       .filter((path) => path.endsWith(".rs"));
-    verifySourceExclusions(normalizedGeneratedPrefixes, trackedRustFiles, generatedPaths, pathIsInside, fail);
+    verifySourceExclusions(normalizedGeneratedPrefixes, trackedRustFiles, () => generated, pathIsInside, fail);
     const uncoveredRustFiles = trackedRustFiles.filter(
       (path) =>
         !normalizedRoots.some(
@@ -229,7 +236,10 @@ export function createRustSource({
     })();
     checkLineLimits(limits);
 
-    const sourceFiles = governedSources(roots, generatedPrefixes);
+    // The same verified inventory authorizes exclusions and bounded token
+    // streaming. Generated code can still introduce production module edges.
+    const generated = generatedPrefixes.length ? generatedPaths() : new Set();
+    const sourceFiles = governedSources(roots, generatedPrefixes, generated);
     const baseline = loadBaseline(baselinePath, sourceFiles, normalizePolicyPath);
 
     const wildcardImport = /^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?use\b[^;]*\*[^;]*;/mu;
@@ -298,7 +308,7 @@ export function createRustSource({
     };
     const checkProduction = (path, executableSource, isFacade, isHarness) => {
       const withoutExternalTestModules = executableSource.replace(externalTestModule, "");
-      if (testConfiguration.test(withoutExternalTestModules) || testAttribute.test(withoutExternalTestModules)) {
+      if (!testHarnesses.has(path) && (testConfiguration.test(withoutExternalTestModules) || testAttribute.test(withoutExternalTestModules))) {
         fail(`${path} must keep test implementations in a separate test file`);
       }
       if (isFacade && substantiveFacade.test(executableSource)) {
@@ -340,7 +350,7 @@ export function createRustSource({
         fail(`${path} baseline is stale because the file is now within target ${target}`);
       }
     };
-    const { tests, harnesses } = verifiedSourceRoles();
+    const { tests, harnesses, testHarnesses } = verifiedSourceRoles(generated);
     for (const path of [...sourceFiles].sort()) {
       const text = readText(path);
       const executableSource = scrubRustCommentsAndStrings(text);

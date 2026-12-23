@@ -127,6 +127,7 @@ export function createSourceState({
     policy,
     extensions,
     isTestPath,
+    verifiedTest,
     inferredFacadePath = () => false,
     isSourcePath = () => true,
   }) => {
@@ -258,7 +259,8 @@ export function createSourceState({
       const isFacade = normalizedFacadeFiles.has(path) || inferredFacadePath(path);
       // A mixed module still ships its public surface, even when it also
       // invokes a test runner. Apply the same boundary as the contract gate.
-      const isTest = !isFacade && isTestPath(path) && testImplementation && dedicatedTest(path, text);
+      const isTest = !isFacade && isTestPath(path) &&
+        (verifiedTest?.(path) || (testImplementation && dedicatedTest(path, text)));
       if (isFacade && lines > facadeHardLines) {
         fail(`${path} has ${lines} lines, exceeding the facade hard limit ${facadeHardLines}`);
       }
