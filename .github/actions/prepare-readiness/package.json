@@ -4,6 +4,6 @@
   "dependencies": {
     "@bufbuild/protobuf": "2.17.0",
     "@bufbuild/protoc-gen-es": "2.17.0",
-    "@reallyme/codec": "0.5.1"
+    "@reallyme/codec": "^0.5.1"
   }
 }
