@@ -77,6 +77,8 @@ export function createSourcePolicies({
   });
 
   const { assertTypeScriptSourcePolicy, assertSwiftSourcePolicy } = createSdkSource({
+    root,
+    assertRegularFile,
     fail,
     assertBooleanPolicyOptions,
     readText,

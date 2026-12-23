@@ -7,9 +7,61 @@ import {
   scrubJavaScriptCommentsAndStrings,
   scrubSlashCommentsAndStrings,
 } from "./core-scrub.mjs";
+import { spawnSync } from "node:child_process";
+import { dirname, relative, resolve, sep } from "node:path";
+import { realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 
+// A helper need not declare tests itself. SwiftPM must assign it only to
+// test targets, including in enclosing packages that share a source tree.
+// Missing or ambiguous evidence leaves the ordinary source checks in force.
+function swiftTargetSources(directory) {
+  const result = spawnSync("swift", ["package", "--package-path", directory, "describe", "--type", "json"], {
+    encoding: "utf8", timeout: 60_000, maxBuffer: 8 * 1024 * 1024,
+  });
+  if (result.status !== 0 || result.error) return;
+  const description = JSON.parse(result.stdout);
+  if (description?.path !== directory || !Array.isArray(description.targets)) return;
+  const roles = new Map();
+  for (const target of description.targets) {
+    if (typeof target.type !== "string" || typeof target.path !== "string" || !Array.isArray(target.sources)) return;
+    for (const source of target.sources) {
+      if (typeof source !== "string") return;
+      const file = realpathSync(resolve(directory, target.path, source));
+      roles.set(file, target.type === "test" && roles.get(file) !== false);
+    }
+  }
+  return roles;
+}
+
+function swiftTestHelpers(root, tracked, assertRegularFile, configuration) {
+  let helpers;
+  return path => {
+    if (helpers) return helpers.has(path);
+    const files = new Map();
+    helpers = new Set();
+    try {
+      for (const manifest of tracked) {
+        if (!/(?:^|\/)Package\.swift$/u.test(manifest)) continue;
+        if (!configuration.files.some(entry => entry.path === manifest)) return false;
+        const targets = swiftTargetSources(dirname(assertRegularFile(manifest)));
+        if (!targets) return false;
+        for (const [file, test] of targets) {
+          const name = relative(root, file).split(sep).join("/");
+          files.set(name, test && files.get(name) !== false);
+        }
+      }
+      for (const [file, test] of files) if (test && tracked.has(file)) helpers.add(file);
+    } catch {
+      return false;
+    }
+    return helpers.has(path);
+  };
+}
+
 export function createSdkSource({
+  root,
+  assertRegularFile,
   fail,
   assertBooleanPolicyOptions,
   readText,
@@ -262,6 +314,7 @@ export function createSdkSource({
       }
       auditedBridges.set(path, tokens);
     }
+    const testHelper = swiftTestHelpers(root, loadTrackedFiles(), assertRegularFile, configuration);
     const isSwiftTest = (path) =>
       /(?:^|\/)(?:Tests|[A-Za-z0-9_-]+Tests)\//u.test(path);
     const state = createSourcePolicyState({
@@ -290,6 +343,17 @@ export function createSdkSource({
     // leaving decoded buffers unwiped in place.
     const swiftInoutPropertyWipe =
       /\b(?:clearOwned|clearSensitiveFields|clearBytes|wipeBytes|zeroize)[ \t]*\([ \t]*(?:[A-Za-z_][A-Za-z0-9_]*[ \t]*:[ \t]*)?&[ \t]*(?!self\.)[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*/u;
+    const checkSwiftErrors = (path, source) => {
+      if (forbidGenericErrors && genericError.test(source)) {
+        fail(`${path} contains a forbidden generic Swift error surface`);
+      }
+      // Only the test runner consumes an internal helper's thrown error.
+      // Retain the safety, concurrency and exported API checks independently.
+      if (requireTypedThrows && untypedThrows.test(source) &&
+          !(isSwiftTest(path) && !/\b(?:public|open|package|_cdecl|_silgen_name)\b/u.test(source) && testHelper(path))) {
+        fail(`${path} must use typed throws or a typed Result`);
+      }
+    };
     const substantiveFacade = /(?:^|\n)[ \t]*(?:(?:public|package|internal|private|fileprivate|open|final|indirect|nonisolated|isolated|distributed|static|class|mutating|nonmutating|override|required|convenience)[ \t]+)*(?:func|class|struct|enum|actor|protocol|extension|let|var)\b/mu;
     for (const path of state.sourceFiles) {
       const text = readText(path);
@@ -311,12 +375,7 @@ export function createSdkSource({
       if (!isTest && forbidUnsafeOperations && (unsafeOperation.test(source) || crashOperation.test(source))) {
         fail(`${path} contains a forbidden unsafe or terminating Swift operation`);
       }
-      if (!isTest && forbidGenericErrors && genericError.test(source)) {
-        fail(`${path} contains a forbidden generic Swift error surface`);
-      }
-      if (!isTest && requireTypedThrows && untypedThrows.test(source)) {
-        fail(`${path} must use typed throws or a typed Result`);
-      }
+      if (!isTest) checkSwiftErrors(path, source);
       if (!isTest && swiftInoutPropertyWipe.test(source)) {
         fail(`${path} passes a property as inout to a Swift memory-wiping helper, which can trigger Foundation Data COW copies instead of wiping buffers in place`);
       }

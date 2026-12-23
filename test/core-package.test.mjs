@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { RELEASE_READINESS_VERSION } from "../core.mjs";
-import { createTrackedFixture, runFixtureScript, runTrackedFixtureScript, createFixture } from "./core-fixtures.mjs";
+import { createTrackedFixture, runFixtureScript, runTrackedFixtureScript, createFixture, verificationPolicy } from "./core-fixtures.mjs";
 import { delimiter, join } from "node:path";
 import { caretIncludes } from "../scripts/core-versions.mjs";
 
@@ -189,4 +189,35 @@ test("caret requirements preserve the first nonzero version component", () => {
   ]) {
     assert.equal(caretIncludes(requirement, version), expected, requirement + " with " + version);
   }
+});
+
+test("SwiftPM must confirm helper membership before test-only throwing semantics apply", () => {
+  const root = createTrackedFixture();
+  const source = "Tests/PackageTests/Support.swift";
+  mkdirSync(join(root, "Tests", "PackageTests"), { recursive: true });
+  const policy = {
+    roots: ["Tests"],
+    configuration: { files: [{ path: "Package.swift", required: ["import PackageDescription"] }] },
+    verification: verificationPolicy(["format", "lint", "build", "test"]),
+  };
+  const check = (kind, code, setup = "") => {
+    writeFileSync(join(root, source), code);
+    writeFileSync(join(root, "Package.swift"), `// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(name: "Example", targets: [
+  .${kind}(name: "PackageTests", path: "Tests/PackageTests")
+])
+`);
+    const add = spawnSync("git", ["add", "Package.swift", source], { cwd: root, encoding: "utf8" });
+    assert.equal(add.status, 0, add.stderr);
+    return runTrackedFixtureScript(root, setup + `context.assertSwiftSourcePolicy(${JSON.stringify(policy)});`);
+  };
+  const helper = "func loadFixture() throws {}";
+  assert.match(check("target", helper).stderr, /typed throws/u);
+  assert.match(check("testTarget", helper, 'process.env.PATH = "";').stderr, /typed throws/u);
+  assert.match(check("testTarget", "public " + helper).stderr, /typed throws/u);
+  assert.match(check("testTarget", helper + "\nfunc crash() { fatalError() }").stderr, /unsafe or terminating/u);
+  const result = check("testTarget", helper);
+  if (spawnSync("swift", ["--version"]).status === 0) assert.equal(result.status, 0, result.stderr);
+  else assert.match(result.stderr, /typed throws/u);
 });
