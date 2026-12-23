@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name: Prepare release verification
+description: Supply approved generator inputs and stage compiler checks for the pinned runner
+runs:
+  using: composite
+  steps:
+    - name: Prepare isolated verification tools
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/prepare.sh"

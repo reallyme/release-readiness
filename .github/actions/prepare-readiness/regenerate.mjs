@@ -1,0 +1,73 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { strict as assert } from "node:assert";
+
+// The runner provides an empty workspace containing only approved inputs.
+// Keep compiler state out of the exact file comparison.
+const [project, tools] = process.argv.slice(2);
+const state = mkdtempSync(join(tools, "state-"));
+const modules = join(tools, "node_modules");
+const env = { PATH: join(tools, "bin"), HOME: state, TMPDIR: state, CARGO_NET_OFFLINE: "true" };
+const run = (command, ...args) => execFileSync(command, args, { env, stdio: "inherit" });
+const generate = script => run("node", script);
+
+function withModules(operation) {
+  const link = "packages/ts/node_modules";
+  symlinkSync(modules, link, "dir");
+  try {
+    operation();
+  } finally {
+    unlinkSync(link);
+  }
+}
+
+function generateJose() {
+  // Resolve the exact remote plugin versions locally. The generation sandbox
+  // has no credentials and must never need a registry.
+  const config = readFileSync("buf.gen.yaml", "utf8")
+    .replace("remote: buf.build/bufbuild/es:v2.17.0", "local: " + join(modules, ".bin/protoc-gen-es"))
+    .replace("remote: buf.build/apple/swift:v1.44.0", "local: protoc-gen-swift")
+    .replace(/remote: buf\.build\/protocolbuffers\/(java|kotlin):v37\.0/gu, "protoc_builtin: $1\n    protoc_path: protoc");
+  if (config.includes("remote:")) {
+    throw new PolicyError(POLICY_ERROR_CODES.INVALID_POLICY_CONFIG, "unapproved remote plugin");
+  }
+  run("buf", "lint");
+  run("buf", "generate", "--template", config);
+  withModules(() => generate("scripts/generate-descriptor-reader.mjs"));
+  generate("scripts/generate-contract-values.mjs");
+  generate("scripts/harden-generated-jose-jvm.mjs");
+  generate("scripts/harden-generated-jose-swift.mjs");
+  run("cargo", "fmt", "--package", "reallyme-jose-proto");
+}
+
+try {
+  switch (project) {
+    case "crypto":
+      for (const crate of ["proto", "hpke"]) mkdirSync("crates/" + crate + "/src/generated", { recursive: true });
+      withModules(() => {
+        generate("scripts/generate_descriptor_reader.mjs");
+        generate("scripts/generate_error_contract.mjs");
+        generate("scripts/generate_protobuf.mjs");
+      });
+      break;
+    case "cose":
+      withModules(() => generate("scripts/generate_descriptor_reader.mjs"));
+      generate("scripts/generate_cose_contract.mjs");
+      withModules(() => {
+        generate("packages/ts/scripts/generate-proto.mjs");
+        generate("packages/ts/scripts/generate-mobile-proto.mjs");
+      });
+      break;
+    case "jose":
+      generateJose();
+      break;
+    default:
+      throw new PolicyError(POLICY_ERROR_CODES.INVALID_POLICY_CONFIG, "unsupported generator project");
+  }
+} finally {
+  rmSync(state, { recursive: true, force: true });
+}

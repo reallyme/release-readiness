@@ -1,0 +1,68 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { approvals } from "../.github/actions/prepare-readiness/approvals.mjs";
+import { environmentText, review, verifyInputs } from "../.github/actions/prepare-readiness/prepare.mjs";
+import { isSafeRepoPath } from "../scripts/isolated-regeneration.mjs";
+import { PolicyError } from "../scripts/diagnostics.mjs";
+
+function fixture(t) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "readiness-inputs-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+test("the action accepts only supported repositories and disjoint generator and output paths", () => {
+  for (const name of ["crypto", "other/crypto", "reallyme/crypto/extra", "reallyme/unknown"]) {
+    assert.throws(() => review(name, "."), PolicyError);
+  }
+  assert.deepEqual(Object.keys(approvals).sort(), ["cose", "crypto", "jose"]);
+  for (const { outputs, generators, data, driver, digest } of Object.values(approvals)) {
+    assert.match(digest, /^[a-f0-9]{64}$/u);
+    assert(generators.includes("buf.gen.yaml") && generators.includes("buf.yaml"));
+    assert(outputs.length > 0);
+    const paths = [...outputs, ...generators, ...data, ...driver];
+    assert(paths.every(isSafeRepoPath));
+    assert.equal(paths.length, new Set(paths).size);
+    for (const path of [...data, ...generators]) {
+      assert(!outputs.some(output => path === output || path.startsWith(output + "/")));
+    }
+  }
+});
+
+test("review binds tracked paths, configuration, code and staged driver bytes", t => {
+  const root = fixture(t);
+  const staging = fixture(t);
+  const files = new Set(["buf.gen.yaml", "driver.py", "generate.mjs"]);
+  const hash = createHash("sha256");
+  for (const path of files) {
+    writeFileSync(join(root, path), path);
+    hash.update(path + "\0").update(createHash("sha256").update(path).digest());
+  }
+  const approval = { generators: ["buf.gen.yaml", "generate.mjs"], driver: ["driver.py"], digest: hash.digest("hex") };
+  verifyInputs(root, files, approval);
+  writeFileSync(join(staging, "driver.py"), "changed");
+  assert.throws(() => verifyInputs(root, files, approval, staging), PolicyError);
+  assert.throws(() => verifyInputs(root, new Set(approval.generators), approval), PolicyError);
+  for (const path of files) {
+    writeFileSync(join(root, path), "changed");
+    assert.throws(() => verifyInputs(root, files, approval), PolicyError);
+    writeFileSync(join(root, path), path);
+  }
+  symlinkSync(join(root, "driver.py"), join(staging, "linked.py"));
+  assert.throws(() => verifyInputs(root, new Set([...files, "linked.py"]),
+    { ...approval, driver: ["linked.py"] }, staging), /regular in-tree input/u);
+});
+
+test("generator settings are single assignments within the Linux environment limit", () => {
+  assert.equal(environmentText({ PLAN: "a=b" }), "PLAN=a=b\n");
+  for (const value of ["a\nOTHER=b", "a\rOTHER=b", "é".repeat(65536)]) {
+    assert.throws(() => environmentText({ PLAN: value }), PolicyError);
+  }
+});

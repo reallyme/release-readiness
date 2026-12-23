@@ -26,6 +26,7 @@ updates:
   - package-ecosystem: "npm"
     directories:
       - "/"
+      - "/.github/actions/prepare-readiness"
     schedule:
       interval: weekly
     open-pull-requests-limit: 3
