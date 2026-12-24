@@ -95,6 +95,57 @@ test("schema-owned generic async methods retain private state and handwritten be
   assert.match(run({ generated: false }).join("\n"), /handwritten public API/u);
 });
 
+test("a compiler-bound handle may share a name with an independent file-option selector", () => {
+  const catalog = `syntax = "proto3";
+    import "google/protobuf/descriptor.proto";
+    enum Holder { HOLDER_UNSPECIFIED = 0; HOLDER_LOCATION = 1; HOLDER_CHANNEL = 2; }
+    extend google.protobuf.FileOptions { repeated Holder selected = 52200; }
+    option (selected) = HOLDER_LOCATION;`;
+  const state = "account: Account, subject: Subject,";
+  function inspect({ proto = catalog, fields = state, verified = true, extra = "", sameRoot = false } = {}) {
+    const files = new Map([
+      ["catalog.proto", proto], [schema, 'syntax = "proto3"; message Grant {}'],
+      [root, "struct Account; struct Subject; struct Channel; pub struct Holder { " + fields + " } " + extra],
+    ]);
+    const generated = new Set();
+    function inventory(file, source, schema, name) {
+      const declaration = "pub struct " + name + " {}";
+      const probe = "fn verify(value: " + name + ") -> " + name + " { value }";
+      files.set(file, JSON.stringify({ version: 1, root: source, schema, items: [{ source, guard: "", declaration, probe }] }));
+      generated.add(file);
+    }
+    const other = sameRoot ? root : "catalog/src/lib.rs";
+    files.set(other, (files.get(other) ?? "") + " pub struct Location { id: u32 }");
+    inventory(path, root, schema, "Holder");
+    inventory("gen/catalog.native-api.json", other, "catalog.proto", "Location");
+    if (!verified) generated.delete("gen/catalog.native-api.json");
+    const messages = [];
+    analyzeProtobufBindings({
+      trackedFiles: new Set(files.keys()), readText: file => files.get(file), fail: message => messages.push(message),
+    }, generated);
+    return messages.join("\n");
+  }
+  assert.equal(inspect(), "");
+  for (const change of [
+    { verified: false }, { sameRoot: true },
+    { proto: catalog.replace("FileOptions", "MessageOptions") },
+    { proto: catalog.replace("= HOLDER_LOCATION;", "= HOLDER_CHANNEL;") },
+    { proto: catalog + " option (selected) = HOLDER_LOCATION;" },
+    { proto: catalog.replace("enum Holder", "message Outer { enum Holder").replace("2; }","2; } }")
+      .replace("repeated Holder", "repeated Outer.Holder") },
+    { proto: catalog.replace("option (selected) = HOLDER_LOCATION;", "") },
+    { proto: 'syntax="proto3"; message Holder {}' },
+    { fields: "channel: Account, subject: Subject" },
+    { fields: "account: Account, subject: Channel" },
+    { fields: "account: Account, subject: u32" },
+    { fields: "account: Account" },
+    { fields: "pub account: Account, subject: Subject" },
+  ]) assert.match(inspect(change), /duplicate or handwritten contract type/u, JSON.stringify(change));
+  assert.match(inspect({ proto: catalog + " message Other { string account = 1; string subject = 2; }" }),
+    /duplicate contract field set/u);
+  assert.match(inspect({ extra: "pub fn encode_json() {}" }), /handwritten JSON codec/u);
+});
+
 test("grouped Rust imports preserve the consumer boundary and require a real call", () => {
   const imports = "use crate::runtime::{Store}; use ::std::{fmt::{Debug, Display}};";
   const probe = read.probe.replace("use crate::runtime::Store;", imports);

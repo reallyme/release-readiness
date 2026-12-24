@@ -10,12 +10,9 @@ import { checkRecordShapes, distinctRequestInputs, runtimeEnum, rustStructRole, 
 export { addSchema, ownershipEvidence, outputEvidence } from "./protobuf-ownership.mjs";
 import { nextApplicationFile, nextStaticRoute, nextFrameworkExport, workerRequestContext } from "./protobuf-framework.mjs";
 import {
-  kotlinJoseExceptions, kotlinBase64Calls,
-  fuzzJsonUse, fixtureJson,
-  hasRestrictedRustVisibility,
-  internalPolicyObject,
+  kotlinJoseExceptions, kotlinBase64Calls, fuzzJsonUse, fixtureJson,
+  hasRestrictedRustVisibility, internalPolicyObject, isPrivateRustStructField,
   privateRuntimeState, tracingFormat,
-  isPrivateRustStructField,
   smokePath, launcher, joseActivity,
 } from "./protobuf-runtime.mjs";
 import { rustTestFixtureIndices, stagedCallback } from "./rust-fixtures.mjs";
@@ -44,7 +41,8 @@ import { privateCryptoHelperExport } from "./protobuf-typescript.mjs";
  *     assertions: (path: string, tokens: Tokens) => {sites: Indices, uncertain: Indices, assertions?: Indices, compilerUnavailable?: boolean} | undefined
  *   }>, proofs?: ReadonlySet<string>,
  *   stringData: ReturnType<typeof import("./rust-string-data.mjs").rustStringData>,
- *   visibility: {internal: FileIndices, native: {bindings: FileIndices}, options: ReadonlyMap<string,string>, staged: ReadonlyMap<string, ReadonlySet<string>>,
+ *   visibility: {internal: FileIndices, native: import("./rust-native-evidence.mjs").NativeBindings,
+ *     options: ReadonlyMap<string,string>, staged: ReadonlyMap<string, ReadonlySet<string>>,
  *     unknown: ReadonlyMap<string, import("./rust-visibility.mjs").UnknownVisibility>},
  *   recordUnknownVisibility: (path: string, token: Token) => void,
  *   python: import("./protobuf-package-surface.mjs").PythonAnalysis,
@@ -67,7 +65,9 @@ const PUBLIC_API = "handwritten public API";
 function contractMatch({ contract, tokens, language, path }, state, i, name) {
   const { names } = contract;
   const key = nameKey(name);
-  if (names.has(key) || names.has(key.replace(/(?:dto|model|wire|record|data)$/u, ""))) return "schema";
+  const base = key.replace(/(?:dto|model|wire|record|data)$/u, "");
+  if (base !== key && names.has(base)) return "schema";
+  if (names.has(key)) return language === "rs" && contract.visibility.native.separateHandle(path, i, tokens, names.get(key)) ? undefined : "schema";
   if (!CONTRACT_SUFFIX.test(name)) return;
   if (contract.typescript.disposition(path, tokens, i, name)) return;
   if (runtimeEnum(language, tokens, i, names, () => contract.references.parentTokens(path))) return;

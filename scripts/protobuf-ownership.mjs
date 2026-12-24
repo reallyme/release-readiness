@@ -2,11 +2,12 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { fileSelectors } from "./rust-native-evidence.mjs";
 import { hasRestrictedRustVisibility } from "./protobuf-runtime.mjs";
 import { MAX_DEPTH, TYPE_KEYWORDS, nameKey } from "./protobuf-lex.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
- * @typedef {Readonly<{path: string, line: number, kind: string, name: string, fields: Map<string,string>}> & {partial?: boolean}} Owner
+ * @typedef {Readonly<{path: string, line: number, kind: string, name: string, fields: Map<string,string>}> & {partial?: boolean, selections?: readonly string[]}} Owner
  * @typedef {Readonly<{names: Map<string, Owner[]>, shapes: Map<string, Owner[]>}>} Ownership
  * @typedef {readonly Owner[] | "shape"} RecordEvidence
  * @typedef {readonly Owner[] | "service" | "options" | "operation" | "rpc-binding" | "generator-quote" | "codec-import" | "codec-receiver" | "codec-fragment" | Readonly<{derive: string}>
@@ -248,13 +249,14 @@ export function distinctRequestInputs({ names, requests }, operation, inputs) {
 export function addSchema(path, tokens, { names, operations, requests, rpcPairs, shapes, fieldsByName }) {
   /** @type {Array<Owner | null>} */
   const bodies = [];
+  const selectors = fileSelectors(tokens);
   for (const [i, { value: kind }] of tokens.entries()) {
     const name = nameKey(tokens[i + 1]?.value ?? "");
     if (kind === "{") {
       const header = tokens[i - 2];
       if (header && ["message", "enum", "service"].includes(header.value)) {
         const owner = { path, line: header.line, kind: header.value,
-          name: nameKey(tokens[i - 1]?.value ?? ""), fields: new Map() };
+          name: nameKey(tokens[i - 1]?.value ?? ""), fields: new Map(), selections: selectors.get(i - 2) };
         remember(names, owner.name, owner);
         bodies.push(owner);
       } else bodies.push(null);

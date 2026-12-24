@@ -5,14 +5,15 @@
 import { randomBytes } from "node:crypto";
 import { posix } from "node:path";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
-import { MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
+import { CONTRACT_SUFFIX, MAX_SOURCE_BYTES, nameKey } from "./protobuf-lex.mjs";
 import { consumerProbe, declarationIndex, matchingSite, projectionImport } from "./rust-native-declarations.mjs";
 
 /** @typedef {import("./rust-targets.mjs").Sources & {pinProject?:(file:string)=>boolean}} Sources
  * @typedef {Readonly<Record<string,unknown>>} RecordValue
  * @typedef {Map<string,Set<number>>} Sites
+ * @typedef {ReturnType<ReturnType<typeof nativeEvidence>["finish"]>} NativeBindings
  * @typedef {import("./rust-native-declarations.mjs").Site} Site
- * @typedef {{source:string, root:string, path:string, site:Site, guard:string, probe:string, scope:string,
+ * @typedef {{source:string, root:string, path:string, schema:string, site:Site, guard:string, probe:string, scope:string,
  * id:string, start:number, end:number, actual:string, expected:string, active:boolean, mismatch:boolean}} Check
  * @typedef {{offset:number, text:string, mark:(key:string, offset:number)=>void}} Edit
  */
@@ -73,7 +74,7 @@ function collect(sources, authored, roots, failures) {
       }
       const key = check.source + ":" + check.site.index;
       if (checks.has(key)) failures.set(path, "duplicate native API evidence");
-      checks.set(key, check);
+      checks.set(key, { ...check, schema: data.schema });
     }
   }
   return [...checks.values()];
@@ -81,7 +82,7 @@ function collect(sources, authored, roots, failures) {
 
 /** @param {unknown} item @param {string} root @param {string} path @param {Sources} sources
  * @param {ReadonlySet<string>} authored @param {Map<string,ReturnType<typeof declarationIndex>>} indices
- * @returns {Check | undefined} */
+ * @returns {Omit<Check, "schema"> | undefined} */
 function resolve(item, root, path, sources, authored, indices) {
   if (!record(item) || Object.keys(item).length !== (item.scope === "module" ? 5 : 4)) return;
   const { source, guard, declaration, probe } = item;
@@ -230,6 +231,10 @@ export function nativeEvidence(sources, authored, roots) {
     finish(internal, unknown) {
       /** @type {Sites} */
       const bindings = new Map();
+      /** @type {Map<string,Check>} */
+      const handles = new Map();
+      /** @type {Map<string,{roots:Set<string>,types:Set<string>}>} */
+      const schemas = new Map();
       for (const check of checks) {
         const { source, site, root, path } = check;
         if (check.mismatch || !check.active || !internal.has(source) || unknown.has(source) || unknown.has(root)) {
@@ -240,8 +245,96 @@ export function nativeEvidence(sources, authored, roots) {
         sites.add(site.index);
         if (site.fn !== undefined) sites.add(site.fn);
         bindings.set(source, sites);
+        const schema = schemas.get(check.schema) ?? { roots: new Set(), types: new Set() };
+        schema.roots.add(root);
+        schemas.set(check.schema, schema);
+        if (site.kind !== "struct" || site.unit || site.projected) continue;
+        handles.set(source + ":" + site.index, check);
+        schema.types.add(nameKey(site.name));
       }
-      return { bindings, failures };
+      // A name alone cannot link a handle to a selector in another API.
+      // Both inventories must have passed the compiler checks.
+      /** @param {string} source @param {number} index @param {import("./protobuf-lex.mjs").Tokens} tokens
+       * @param {readonly import("./protobuf-ownership.mjs").Owner[] | undefined} names */
+      function separateHandle(source, index, tokens, names) {
+        if (failures.size || names?.length !== 1 || !names[0]) return false;
+        const handle = handles.get(source + ":" + (index - 1));
+        const catalog = schemas.get(names[0].path);
+        return !!handle && catalog?.roots.size === 1 && !catalog.roots.has(handle.root) &&
+          schemas.get(handle.schema)?.roots.size === 1 && distinctEnumState(tokens, index, names[0], catalog.types);
+      }
+      return { bindings, failures, separateHandle };
     },
   };
+}
+
+// Index direct, repeated enum selections on FileOptions. A message option,
+// nested enum or aggregate literal cannot establish a file-level selector.
+/** @param {import("./protobuf-lex.mjs").Tokens} tokens
+ * @returns {ReadonlyMap<number,readonly string[] | undefined>} */
+export function fileSelectors(tokens) {
+  if (!tokens.some(t => t.value === "FileOptions")) return new Map();
+  /** @type {Map<string,string[]>} */
+  const options = new Map();
+  /** @type {Map<string,string>} */
+  const extensions = new Map();
+  /** @type {Map<number,string>} */
+  const enums = new Map();
+  const words = tokens.map(token => token.value);
+  let depth = 0, extension = false;
+  for (const [i, word] of words.entries()) {
+    if (!depth && word === "enum") enums.set(i, words[i + 1] ?? "");
+    if (!depth && word === "option" && words[i + 1] === "(" && words[i + 3] === ")" &&
+        words[i + 4] === "=" && words[i + 6] === ";") {
+      const key = words[i + 2] ?? "";
+      const entry = options.get(key) ?? [];
+      entry.push(words[i + 5] ?? "");
+      options.set(key, entry);
+    }
+    if (word === "{") {
+      if (!depth) extension = words.slice(i - 6, i).join(" ") === "extend google . protobuf . FileOptions";
+      depth++;
+    }
+    if (word === "}") depth--;
+    if (extension && depth === 1 && word === "repeated" && words[i + 3] === "=" && words[i + 5] === ";") {
+      const type = words[i + 1] ?? "";
+      extensions.set(type, extensions.has(type) ? "" : words[i + 2] ?? "");
+    }
+  }
+  return new Map([...enums].map(([index, type]) => [index, options.get(extensions.get(type) ?? "")]));
+}
+
+// A repeated enum file option is evidence of a selector only when each
+// selected variant names an opaque handle bound to that very schema.
+/** @param {import("./protobuf-lex.mjs").Tokens} tokens @param {number} i
+ * @param {import("./protobuf-ownership.mjs").Owner} owner @param {ReadonlySet<string>} types */
+function distinctEnumState(tokens, i, owner, types) {
+  const name = tokens[i + 1]?.value;
+  if (!name || CONTRACT_SUFFIX.test(name) || tokens[i + 2]?.value !== "{" ||
+      owner.kind !== "enum" || !owner.selections?.length) return false;
+  const outstanding = new Set(types);
+  for (const selection of owner.selections) {
+    const key = nameKey(selection);
+    if (!owner.fields.has(key) || !key.startsWith(owner.name) || !outstanding.delete(key.slice(owner.name.length))) return false;
+  }
+  return !outstanding.size && disjointFields(tokens, i, owner);
+}
+
+// Opaque storage must be composite and independent of the selector's variants.
+/** @param {import("./protobuf-lex.mjs").Tokens} tokens @param {number} i
+ * @param {import("./protobuf-ownership.mjs").Owner} owner */
+function disjointFields(tokens, i, owner) {
+  const fields = new Set();
+  for (let j = i + 3; j < tokens.length; j += 4) {
+    const field = tokens[j]?.value, type = tokens[j + 2]?.value;
+    if (!field || !type || tokens[j + 1]?.value !== ":" || !/^[A-Z]\w*$/u.test(type) || type === "String") return false;
+    for (const key of [nameKey(field), nameKey(type)]) {
+      if (key === owner.name || owner.fields.has(key) || owner.fields.has(owner.name + key)) return false;
+    }
+    fields.add(nameKey(field));
+    if (tokens[j + 3]?.value === "}") return fields.size > 1;
+    if (tokens[j + 3]?.value !== ",") return false;
+    if (tokens[j + 4]?.value === "}") return fields.size > 1;
+  }
+  return false;
 }
