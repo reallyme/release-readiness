@@ -386,7 +386,7 @@ function importBinding(parts, root, item, module, qualified) {
 // Only a direct, unconditional import can identify a runtime binding.
 // A nested binding, wildcard or alternative definition makes it ambiguous.
 /** @param {Tokens} tokens @param {string} root @param {string} item @param {string} [module] */
-function runtimeImport(tokens, root, item, module, qualified = false) {
+export function runtimeImport(tokens, root, item, module, qualified = false) {
   let found = false;
   let depth = 0;
   for (const [i, { value }] of tokens.entries()) {

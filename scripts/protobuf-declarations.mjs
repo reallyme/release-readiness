@@ -8,7 +8,7 @@ import {
 import { localModuleNames, roleExport } from "./javascript-roles.mjs";
 import { checkRecordShapes, distinctRequestInputs, runtimeEnum, rustStructRole, pythonCodecSites, rpcBindingCandidate } from "./protobuf-ownership.mjs";
 export { addSchema, ownershipEvidence, outputEvidence } from "./protobuf-ownership.mjs";
-import { nextApplicationFile, nextStaticRoute, nextFrameworkExport } from "./protobuf-framework.mjs";
+import { nextApplicationFile, nextStaticRoute, nextFrameworkExport, workerRequestContext } from "./protobuf-framework.mjs";
 import {
   kotlinJoseExceptions, kotlinBase64Calls,
   fuzzJsonUse, fixtureJson,
@@ -16,8 +16,7 @@ import {
   internalPolicyObject,
   privateRuntimeState, tracingFormat,
   isPrivateRustStructField,
-  smokePath, launcher,
-  joseActivity,
+  smokePath, launcher, joseActivity,
 } from "./protobuf-runtime.mjs";
 import { rustTestFixtureIndices, stagedCallback } from "./rust-fixtures.mjs";
 import { authorizeCapabilityTokens } from "./architecture-capabilities.mjs";
@@ -73,6 +72,7 @@ function contractMatch({ contract, tokens, language, path }, state, i, name) {
   if (contract.typescript.disposition(path, tokens, i, name)) return;
   if (runtimeEnum(language, tokens, i, names, () => contract.references.parentTokens(path))) return;
   if (language === "rs" && tokens[i]?.value === "struct") {
+    if (state.pending === "privateStruct" && name.endsWith("Request") && workerRequestContext(tokens, i)) return;
     return rustStructRole(name, {
       internal: state.pending === "privateStruct",
       options: contract.visibility.options.get(path) === name,

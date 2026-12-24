@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { posix } from "node:path";
+import { runtimeImport } from "./protobuf-runtime.mjs";
+import { rustItems, rustTokenGroups } from "./rust-native-declarations.mjs";
 
 const nextPageFile = /^(?:src\/)?app\/(?:[^/]+\/)*(page|layout|template|loading|error|global-error|not-found|global-not-found|default)\.[jt]sx?$/u;
 const nextRouteFile = /^(?:src\/)?app\/(?:[^/]+\/)*route\.[jt]s$/u;
@@ -108,3 +110,84 @@ function nextFrameworkExport({ file, fumadocs }, staticRoute, tokens, index) {
 }
 
 export { nextApplicationFile, nextStaticRoute, nextFrameworkExport, nextApplications };
+
+// A fetch handler may need request metadata after handing the request to
+// another service. Follow the value from the framework to the private
+// response helper. Schema identity, matching field sets, codecs and Cargo
+// verification are checked independently of this local role.
+export function workerRequestContext(tokens, index) {
+  if (tokens[index + 2]?.value !== "{" || tokens[index + 5]?.value !== "Option") return false;
+  if (!["Request", "event", "Response", "Env", "Result"].every(item => runtimeImport(tokens, "worker", item))) return false;
+  const pairs = rustTokenGroups(tokens);
+  if (!pairs) return false;
+  const words = tokens.map(token => token.value);
+  const items = [...rustItems(tokens, pairs, 0, tokens.length)];
+  const type = words[index + 1];
+  const uses = words.flatMap((word, i) => word === type && i !== index + 1 ? [i] : []);
+  const record = items.find(item => item.start === index);
+  if (!record || record.body !== index + 2 || words[record.body] !== "{" || uses.length !== 2) return false;
+  const init = uses.find(i => words[i - 1] === "=");
+  const borrow = uses.find(i => words[i - 1] === "&");
+  if (init === undefined || borrow === undefined || words[init - 3] !== "let") return false;
+  const entry = items.find(item => item.body < init && item.end > init);
+  const helper = items.find(item => item.start < borrow && item.body > borrow);
+  if (!entry || !helper || helper.start !== helper.item || words[helper.item] !== "fn" ||
+      words.some((word, i) => word === "mod" || (word === "#" && i !== entry.start))) return false;
+  const signature = words.slice(entry.start, entry.body).join(" ");
+  const request = /^# \[ event \( fetch \) \] async fn \w+ \( (\w+) : Request , \w+ : Env , \w+ : worker : : Context (?:, )?\) - > Result < Response >$/u.exec(signature)?.[1];
+  if (!request || words.slice(entry.body, init).some((word, i) =>
+    word === request && words[entry.body + i + 1] !== ".")) return false;
+  const fields = requestMetadata(words, record, init, request, pairs);
+  return fields !== undefined && borrowedMetadata(words, pairs, entry, init, helper, borrow, fields);
+}
+
+function requestMetadata(words, record, init, request, pairs) {
+  const close = pairs.get(init + 1);
+  if (words[init + 1] !== "{" || close === undefined || words[close + 1] !== ";") return;
+  const fields = new Set();
+  for (let i = record.body + 1; i < record.end - 1; i += 7) {
+    if (words.slice(i + 1, i + 6).join(" ") !== ": Option < String >" ||
+        ![",", "}"].includes(words[i + 6]) || fields.has(words[i])) return;
+    fields.add(words[i]);
+  }
+  const pending = new Set(fields);
+  for (let i = init + 2; i < close;) {
+    if (!pending.delete(words[i]) || words[i + 1] !== ":" || words[i + 2] !== request) return;
+    const start = i + 3;
+    for (i = start; i < close && words[i] !== ","; i++) i = pairs.get(i) ?? i;
+    const access = words.slice(start, i).join(" ");
+    if (access !== ". headers ( ) . get ( <literal> ) . ok ( ) . flatten ( )" &&
+        !/^\. url \( \) \. ok \( \) \. and_then \( \| (\w+) \| \1 \. host_str \( \) \. map \( str : : to_ascii_lowercase \) \)$/u.test(access)) return;
+    i++;
+  }
+  if (fields.size && !pending.size) return fields;
+}
+
+function borrowedMetadata(words, pairs, entry, init, helper, borrow, fields) {
+  const local = words[init - 2];
+  const parameter = words[borrow - 3];
+  const call = words[helper.item + 1];
+  const tail = words.slice(borrow + 1, helper.body).join(" ");
+  if (words[borrow - 2] !== ":" || !/^(?:, )?\) - > Result < Response >$/u.test(tail)) return false;
+  // Only a shared borrow in the matching argument position may leave
+  // the handler. Reject moves, aliases and forwarding the whole record.
+  const closes = new Set();
+  let borrowed = false;
+  for (let i = entry.body; i < entry.end; i++) {
+    if (words[i] === call) {
+      if (words[i + 1] !== "(" || [".", ":", "fn"].includes(words[i - 1])) return false;
+      closes.add(pairs.get(i + 1));
+    }
+    if (words[i] !== local || i === init - 2) continue;
+    if (i < init || !["(", ","].includes(words[i - 2]) || words[i - 1] !== "&" || !closes.delete(i + 1)) return false;
+    borrowed = true;
+  }
+  const unread = new Set(fields);
+  for (let i = helper.body; i < helper.end; i++) {
+    if (words[i] !== parameter) continue;
+    if (words[i + 1] !== "." || !fields.has(words[i + 2]) ||
+        words.slice(i + 3, i + 7).join(" ") !== ". as_deref ( )") return false;
+    unread.delete(words[i + 2]);
+  }
+  return borrowed && !unread.size && !closes.size;
+}

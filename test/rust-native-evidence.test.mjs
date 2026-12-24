@@ -7,6 +7,56 @@ import test from "node:test";
 import { analyzeProtobufBindings } from "../scripts/protobuf-source.mjs";
 import { declarationIndex, matchingSite, projectionImport } from "../scripts/rust-native-declarations.mjs";
 
+test("borrowed fetch metadata remains local without exempting private request contracts", () => {
+  const handler = `use worker::{event, Env, Request, Response, Result};
+    struct LocalRequest { site: Option<String>, host: Option<String> }
+    #[event(fetch)]
+    async fn receive(input: Request, env: Env, _: worker::Context) -> Result<Response> {
+        let facts = LocalRequest {
+            site: input.headers().get("Origin").ok().flatten(),
+            host: input.url().ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)),
+        };
+        let result = forward(input, env).await?;
+        finish(result, &facts)
+    }
+    fn finish(response: Response, ctx: &LocalRequest) -> Result<Response> {
+        apply_policy(response, ctx.site.as_deref(), ctx.host.as_deref())
+    }`;
+  function inspect(body, declaration = "message Other {}") {
+    const files = new Map([["schema.proto", 'syntax = "proto3"; ' + declaration], ["adapter.rs", body]]);
+    const errors = [];
+    analyzeProtobufBindings({
+      trackedFiles: new Set(files.keys()), readText: p => files.get(p), fail: error => errors.push(error),
+    }, new Set());
+    return errors.join("\n");
+  }
+  assert.equal(inspect(handler), "");
+  assert.equal(inspect(handler.replaceAll("LocalRequest", "SavedRequest").replaceAll("facts", "snapshot")), "");
+  assert.match(inspect(handler, "message LocalRequest {}"), /contract type/u);
+  assert.match(inspect(handler, "message Stored { string site = 1; string host = 2; }"), /contract field set/u);
+  for (const changed of [
+    handler.replace("struct Local", "pub struct Local"),
+    handler.replace("struct Local", "#[derive(Serialize)] struct Local"),
+    handler.replace("site: Option", "pub site: Option"),
+    handler.replace("use worker", "use imitation"),
+    handler.replace("event(fetch)", "event(scheduled)"),
+    handler.replace("let facts", "#[cfg(feature = \"preview\")] let facts"),
+    handler.replace("let facts", "let finish = other; let facts"),
+    handler + " mod worker {}",
+    handler.replace("let facts", "let input = other(); let facts"),
+    handler.replace("input.headers()", "body.headers()"),
+    handler.replace("input.headers().get", "input.body().get"),
+    handler.replace("let result", "store(&facts); let result"),
+    handler.replace("finish(result, &facts)", "other(result, &facts)"),
+    handler.replace("finish(result, &facts)", "Ok(result)"),
+    handler.replace("apply_policy", "forward_to_store(ctx); apply_policy"),
+    handler.replace("fn finish", "pub fn finish"),
+    handler + " type Record = LocalRequest;",
+    handler + " impl Serialize for LocalRequest {}",
+  ]) assert.match(inspect(changed), /contract type/u, changed);
+  assert.match(inspect(handler + " fn persist() { serde_json::to_string(&value); }"), /codec/u);
+});
+
 const path = "gen/store.native-api.json";
 const schema = "schema/service.proto";
 const root = "src/lib.rs";
