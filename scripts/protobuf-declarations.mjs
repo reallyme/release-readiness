@@ -77,7 +77,7 @@ function contractMatch({ contract, tokens, language, path }, state, i, name) {
       if (name.endsWith("Policy") || contract.visibility.options.get(path) === name) return;
       if (name.endsWith("Options")) return "options";
     }
-    if (name.endsWith("Service")) return "service";
+    if (name.endsWith("Service")) return contract.visibility.native.bindings.get(path)?.has(i - 1) ? undefined : "service";
   }
   if (language === "py" && name.endsWith("Policy") && contract.python.scopes.get(path)?.managed.has(tokens[i]?.line ?? 0)) return;
   if (language === "kt" && state.scopes.length === 0 && internalPolicyObject(tokens, i)) return;

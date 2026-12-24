@@ -45,6 +45,28 @@ test("schema-owned generic async methods retain private state and handwritten be
   assert.match(run({ generated: false }).join("\n"), /handwritten public API/u);
 });
 
+test("a compiler-bound opaque service handle resolves only the suffix ambiguity", () => {
+  const item = {
+    ...handle, declaration: "pub struct StoreService<T> {}",
+    probe: "use crate::runtime::StoreService; fn verify<T>(_: &StoreService<T>) {}",
+  };
+  const body = "pub struct StoreService<T> { inner: T }";
+  const options = { items: [item], body };
+  assert.deepEqual(run(options), []);
+  assert.match(run({ ...options, generated: false }).join(), /Service suffix/u);
+  assert.match(run({ ...options, body: body.replace("inner", "pub inner") }).join(), /Service suffix/u);
+  assert.match(run({ ...options, items: [{ ...item, probe: "fn verify() {}" }] }).join(), /Service suffix/u);
+  const broken = { ...item, probe: item.probe.replace("verify<T>", "verify") };
+  assert.match(run({ ...options, items: [broken] }).join(), /Service suffix/u);
+  assert.match(run({ ...options, proto: "service StoreService {}" }).join(), /duplicate or handwritten contract/u);
+  assert.match(run({ ...options, body: body + " pub fn other() {}" }).join(), /handwritten public API/u);
+  assert.match(run({ ...options, body: body + " pub struct OtherService { key: u8 }" }).join(), /Service suffix/u);
+  assert.match(run({
+    ...options, body: body.replace("inner: T", "inner: T, count: u32"),
+    proto: "message Record { string inner = 1; uint32 count = 2; }",
+  }).join(), /duplicate contract field set/u);
+});
+
 test("compiler profiles must agree on availability through modules, impls and local guards", () => {
   const guard = '#[cfg(feature = "fast")]';
   const guarded = { ...read, guard, declaration: guard + read.declaration };
