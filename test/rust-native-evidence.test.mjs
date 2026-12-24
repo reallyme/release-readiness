@@ -248,3 +248,51 @@ test("an opaque future requires the direct projection import and verified depend
   assert.equal(projectionImport("mod hidden { " + importLine + " }"), false);
   assert.match(run({ items: [item], body }).join("\n"), /native declaration/u);
 });
+
+test("compiler evidence resolves opaque policy names without authorizing duplicate models", () => {
+  const item = {
+    ...handle, declaration: "pub struct AccessPolicy<T> {}",
+    probe: "use crate::runtime::AccessPolicy; fn verify<T>(_: &AccessPolicy<T>) {}",
+  };
+  const body = "pub struct AccessPolicy<T> { document: T, limit: usize }";
+  const options = { items: [item], body };
+  const duplicate = /duplicate or handwritten contract/u;
+  assert.deepEqual(run(options), []);
+  assert.match(run({ ...options, generated: false }).join(), duplicate);
+  assert.match(run({ ...options, body: body.replace("document", "pub document") }).join(), duplicate);
+  assert.match(run({ ...options, items: [{ ...item, probe: "fn verify() {}" }] }).join(), duplicate);
+  assert.match(run({ ...options, proto: "message AccessPolicy {}" }).join(), duplicate);
+  assert.match(run({ ...options, proto: "message Record { string document = 1; uint32 limit = 2; }" }).join(),
+    /duplicate contract field set/u);
+  assert.match(run({ ...options, body: body + " pub fn other() {}" }).join(), /handwritten public API/u);
+  assert.match(run({ ...options, body: body + " pub struct OtherPolicy { value: u32 }" }).join(), duplicate);
+  assert.match(run({ ...options, body: body + " fn parse(s: &str) { serde_json::from_str(s); }" }).join(), /codec/u);
+});
+
+test("a unit declaration requires the exact generated constructor and a compiled use", () => {
+  const body = "#[derive(Clone, Copy)] pub struct Clock;";
+  const probe = "use crate::runtime::Clock; fn verify() -> Clock { Clock }";
+  const item = { source, guard: "", declaration: body, probe };
+  assert.deepEqual(run({ body, items: [item] }), []);
+  assert.ok(run({ body, items: [item], generated: false }).length);
+  for (const replacement of ["Clock(u8);", "Clock { state: u8 }", "Clock();", "Clock {}"]) {
+    assert.ok(run({ body: body.replace("Clock;", replacement), items: [item] }).length);
+  }
+  for (const altered of [
+    probe.replace("{ Clock }", "{ loop {} }"), probe.replace("() -> Clock", "(value: Clock) -> Clock"),
+    probe.replace("{ Clock }", "{ Clock() }"), probe.replace("{ Clock }", "{ Default::default() }"),
+  ]) assert.ok(run({ body, items: [{ ...item, probe: altered }] }).length);
+  const wire = "#[derive(serde::Serialize)] pub struct Clock;";
+  assert.equal(matchingSite(declarationIndex(wire), wire), undefined);
+});
+
+test("a consumer checks the width behind a private array length constant", () => {
+  const body = "const WIDTH: usize = 32; pub fn take(input: [u8; WIDTH]) { let _ = input; }";
+  const item = {
+    source, guard: "", declaration: "pub fn take(input: [u8; WIDTH]) {}",
+    probe: "use crate::runtime::take; fn verify(input: [u8; 32]) { take(input) }",
+  };
+  assert.deepEqual(run({ body, items: [item] }), []);
+  assert.ok(run({ body: body.replace("32", "31"), items: [item] }).length);
+  assert.ok(run({ body, items: [{ ...item, probe: item.probe.replace("32", "33") }] }).length);
+});

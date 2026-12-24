@@ -420,6 +420,16 @@ export function checkRecordShapes(tokens, contract, language, rejectAt, proof = 
   return records;
 }
 
+// A verified opaque declaration accounts for the public handle only.
+// Schema names, field sets and serialization are checked independently.
+/** @param {string} name @param {{internal: boolean, options: boolean, bound: boolean}} evidence */
+export function rustStructRole(name, { internal, options, bound }) {
+  if (internal && (name.endsWith("Policy") || options)) return;
+  if (internal && name.endsWith("Options")) return "options";
+  if (bound && /(?:Policy|Service)$/u.test(name)) return;
+  return name.endsWith("Service") ? "service" : "suffix";
+}
+
 // A suffix is ambiguous for process-local decisions and channel signals.
 // Require data-carrying alternatives and their actual consumption. The
 // independent schema-name, record-shape and codec checks still take priority.

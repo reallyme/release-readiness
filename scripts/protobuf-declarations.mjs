@@ -6,7 +6,7 @@ import {
   tokenize, MAX_DEPTH, hasUnreboundTomllib, checkJson, TYPE_KEYWORDS, nameKey, CONTRACT_SUFFIX,
 } from "./protobuf-lex.mjs";
 import { localModuleNames, roleExport } from "./javascript-roles.mjs";
-import { checkRecordShapes, distinctRequestInputs, runtimeEnum, pythonCodecSites, rpcBindingCandidate } from "./protobuf-ownership.mjs";
+import { checkRecordShapes, distinctRequestInputs, runtimeEnum, rustStructRole, pythonCodecSites, rpcBindingCandidate } from "./protobuf-ownership.mjs";
 export { addSchema, ownershipEvidence, outputEvidence } from "./protobuf-ownership.mjs";
 import { nextApplicationFile, nextStaticRoute, nextFrameworkExport } from "./protobuf-framework.mjs";
 import {
@@ -73,11 +73,11 @@ function contractMatch({ contract, tokens, language, path }, state, i, name) {
   if (contract.typescript.disposition(path, tokens, i, name)) return;
   if (runtimeEnum(language, tokens, i, names, () => contract.references.parentTokens(path))) return;
   if (language === "rs" && tokens[i]?.value === "struct") {
-    if (state.pending === "privateStruct") {
-      if (name.endsWith("Policy") || contract.visibility.options.get(path) === name) return;
-      if (name.endsWith("Options")) return "options";
-    }
-    if (name.endsWith("Service")) return contract.visibility.native.bindings.get(path)?.has(i - 1) ? undefined : "service";
+    return rustStructRole(name, {
+      internal: state.pending === "privateStruct",
+      options: contract.visibility.options.get(path) === name,
+      bound: contract.visibility.native.bindings.get(path)?.has(i - 1) ?? false,
+    });
   }
   if (language === "py" && name.endsWith("Policy") && contract.python.scopes.get(path)?.managed.has(tokens[i]?.line ?? 0)) return;
   if (language === "kt" && state.scopes.length === 0 && internalPolicyObject(tokens, i)) return;

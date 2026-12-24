@@ -6,7 +6,7 @@ import { tokenize } from "./protobuf-lex.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
  * @typedef {{start: number, end: number, item: number, body: number}} Item
- * @typedef {{index:number, offset:number, name:string, kind:string, fn?:number, unsafe?:boolean, projected?:boolean, methods?:string[]}} Site
+ * @typedef {{index:number, offset:number, name:string, kind:string, fn?:number, unsafe?:boolean, projected?:boolean, unit?:boolean, methods?:string[]}} Site
  */
 
 const closing = new Map([["(", ")"], ["[", "]"], ["{", "}"]]);
@@ -103,7 +103,10 @@ function declaration(tokens, item, skeleton) {
   const kind = tokens[at]?.value;
   const name = tokens[at + 1]?.value;
   if (!kind || !name || !/^[a-zA-Z_]\w*$/u.test(name)) return;
-  if (kind === "struct") return { index, offset, kind, name };
+  if (kind === "struct") {
+    const unit = item.body === index + 3 && tokens[item.body]?.value === ";";
+    return { index, offset, kind, name, unit };
+  }
   if (tokens[item.body]?.value !== "{") return;
   if (kind === "fn" && (!skeleton || item.body + 2 === item.end)) {
     const unsafe = tokens.slice(index, at).some(token => token.value === "unsafe");
@@ -118,6 +121,12 @@ function structShape(tokens, item, skeleton) {
   if (tokens[item.body]?.value === "{") {
     const fields = tokens.slice(item.body + 1, item.end - 1);
     return opaque(fields, signature, skeleton) ? signature : undefined;
+  }
+  // Preserve the semicolon so a unit constructor cannot bind an opaque
+  // declaration with private fields or an empty tuple constructor.
+  if (item.body === item.item + 3) {
+    if (signature.some(t => /^(?:Serialize|Deserialize|Message|Error)$/u.test(t.value))) return;
+    return tokens.slice(item.start, item.end);
   }
   // A tuple handle may have bounds following its private storage. Retain
   // every predicate and the distinction between tuple and named handles.
@@ -262,6 +271,10 @@ export function consumerProbe(probe, site) {
   if (tokens[start]?.value !== "fn" || tokens[start + 1]?.value !== "verify") return false;
   const body = tokens.slice(verify.body + 1, verify.end - 1);
   if (site.kind === "fn") return directCall(body, site);
+  if (site.unit) {
+    return key(header(tokens, verify)) === key(rustTokens(`fn verify() -> ${site.name}`)) &&
+      body.length === 1 && body[0]?.value === site.name;
+  }
   if (!header(tokens, verify).some(t => t.value === site.name)) return false;
   return site.kind === "struct" || traitCalls(body, site.methods);
 }
