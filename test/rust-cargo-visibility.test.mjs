@@ -486,6 +486,16 @@ test("only reviewed generator source owns quote tokens, never adjacent exports",
     return findings;
   }
   assert.deepEqual(scan(generator), []);
+  const nested = "#[cfg(test)] mod tests { use super::*; }";
+  assert.deepEqual(scan(generator + nested), []);
+  assert.deepEqual(scan(nested + generator), []);
+  assert(scan(generator + nested.replace("#[cfg(test)]", "")).length);
+  assert(scan(generator + nested.replace("test", "unix")).length);
+  assert(scan("use super::*; " + generator + nested).length);
+  assert(scan(generator + nested, false).length);
+  assert(scan(generator + nested.replace("use super::*;", "#[macro_export] macro_rules! quote {}")).length);
+  assert(scan(generator + nested.replace(";", "; fn extra() { serde_json::to_string(&data); }")).length);
+  assert(scan(generator + nested.replace(";", "; fn extra() { quote!(pub fn f() {}) }")).length);
   for (const invocation of ["quote!(pub)", "quote![pub]", "quote! { pub }",
     "quote!(pub fn view(x: [u8; 2]) { wrap([x]); })"]) {
     const visibility = generator.replace("quote! { pub struct #model {} }", invocation);

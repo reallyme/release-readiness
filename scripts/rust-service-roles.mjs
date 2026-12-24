@@ -4,6 +4,7 @@
 
 import { posix } from "node:path";
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
+import { testIndices } from "./rust-visibility.mjs";
 import { nativeInventory } from "./rust-native-evidence.mjs";
 import { rustTokenGroups, rustTokens } from "./rust-native-declarations.mjs";
 
@@ -402,15 +403,18 @@ export function bindGeneratorOutput(tokens, bindings, serializers, registry, fil
  * @param {Set<number>} records @param {Set<number>} codecs
  * @param {ReadonlySet<string>} files @param {(path:string)=>string} readText */
 function bindQuotedOutput(tokens, bindings, serializers, records, codecs, files, readText) {
-  const source = tokens.map(t => t.value).join(" ");
-  if (!directImport(source, "quote", "quote") || /\bmacro_(?:rules|use|export)\b/u.test(source) ||
+  // Imports in a test module cannot shadow a parent emitter. Its own
+  // invocations must never inherit the verified production macro binding.
+  const tests = testIndices(tokens);
+  const source = tokens.map((t, i) => tests.has(i) ? "" : t.value).join(" ");
+  if (!directImport(source, "quote", "quote") || tokens.some(t => /^macro_(?:rules|use|export)$/u.test(t.value)) ||
       !/(?:^| )use quote : : (?:quote|\{ format_ident , quote \}) ;/u.test(source)) return;
   // Rust permits all three delimiter pairs for a macro invocation. Require
   // a complete token tree so a malformed quote cannot absorb a real export.
   const groups = rustTokenGroups(tokens);
   if (!groups) return;
   for (let i = 0; i < tokens.length; i++) {
-    if (tokens[i]?.value !== "quote" || tokens[i - 1]?.value === ":" ||
+    if (tests.has(i) || tokens[i]?.value !== "quote" || tokens[i - 1]?.value === ":" ||
         tokens[i + 1]?.value !== "!") continue;
     const end = groups.get(i + 2);
     if (end === undefined) continue;

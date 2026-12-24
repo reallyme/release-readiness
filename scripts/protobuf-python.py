@@ -19,7 +19,7 @@ from protobuf_python_commands import command_entry, command_roots, dotted, json_
 from protobuf_python_calls import bound_pattern, function_body, functions, local_calls_only, module_nodes, rebound
 from protobuf_python_errors import local_error
 from protobuf_python_probes import probe_sources
-from protobuf_python_generators import generator_roles, descriptor_sites, inventory_sites
+from protobuf_python_generators import generator_roles, descriptor_sites, inventory_sites, static_text_sites
 from protobuf_python_roles import command_scope, test_cases
 
 
@@ -479,6 +479,7 @@ def main():
         probes = probe_sources(path, modules, internal.get(path, ()), quotes, copies) if path in eligible else []
         if path in eligible:
             quotes.extend(stderr_paths(modules[path], modules))
+        quotes.extend(static_text_sites(tree))
         consumers = json_consumers(tree, quotes)
         lines = source.split("\n")
         ignored = [i for i in ignored if lines[i - 1].strip() == "import json" or

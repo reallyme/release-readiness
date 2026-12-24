@@ -6,6 +6,7 @@
 
 import ast
 from pathlib import PurePosixPath
+import re
 
 from protobuf_python_calls import rebound
 from protobuf_python_commands import clean_module, dotted
@@ -153,10 +154,12 @@ def sibling_calls(tree, path, reached, defs):
         if key.isupper() and assignment(defs.get(key)):
             continue
         fn, call = defs.get(key), parents[lookup]
-        if (not isinstance(fn, ast.FunctionDef) or fn.decorator_list or fn in calls
+        if (not isinstance(fn, ast.FunctionDef) or fn.decorator_list
                 or not isinstance(call, ast.Call) or call.func is not lookup):
             return {}
-        calls[fn] = (call, parents)
+        # A compiler helper can emit several sources. Repeated calls prove
+        # reachability but cannot attest a unique inventory destination.
+        calls[fn] = (None if fn in calls else call, parents)
     return calls
 
 
@@ -216,8 +219,8 @@ def generator_roles(modules, reviewed, tests, users, entry, definitions, reachab
         result[path] = local | {child for fn in local for child in fn.body
                                 if isinstance(child, ast.FunctionDef) and not child.decorator_list}
     active_functions = set().union(*result.values())
-    known = {call: literal_outputs(fn) for fn, (call, _) in outputs.items() if fn in active_functions}
-    return result, {fn: plugin_output(call, parents, fn, known)
+    known = {call: literal_outputs(fn) for fn, (call, _) in outputs.items() if call and fn in active_functions}
+    return result, {fn: plugin_output(call, parents, fn, known) if call else None
                     for fn, (call, parents) in outputs.items() if fn in active_functions}
 
 
@@ -461,3 +464,32 @@ def inventory_sites(path, modules, approved, inventories, entry, outputs):
         return []
     return [(n.end_lineno, n.end_col_offset - len("dumps")) for n in ast.walk(loop.body[-1])
             if isinstance(n, ast.Attribute) and dotted(n) == "json.dumps"]
+
+
+def static_text_sites(tree):
+    # A label list is inert data. Prove its binding and each use without
+    # evaluating the expression or trusting a variable's spelling.
+    bindings = {target.id: node for node in tree.body if (target := assignment(node))}
+    definition = bindings.get("JSON")
+    if not definition or rebound(tree, "JSON", original=assignment(definition)):
+        return []
+    value = definition.value
+    parts = (value.left, value.right) if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add) else (value,)
+    for part in parts:
+        if isinstance(part, ast.Name):
+            prior = bindings.get(part.id)
+            if not prior or prior.end_lineno >= definition.lineno or rebound(tree, part.id, original=assignment(prior)):
+                return []
+            part = prior.value
+        if not re.fullmatch(r"[A-Za-z_, ]+", constant(part)):
+            return []
+    target = assignment(definition)
+    sites = [(target.lineno, target.col_offset)]
+    for node in tree.body:
+        if not assignment(node) or node.lineno <= definition.end_lineno:
+            continue
+        parts = list(ast.walk(node.value))
+        if all(isinstance(n, (ast.Name, ast.Load, ast.Constant, ast.Dict, ast.Tuple, ast.List, ast.BinOp, ast.Add))
+               for n in parts):
+            sites.extend((n.lineno, n.col_offset) for n in parts if isinstance(n, ast.Name) and n.id == "JSON")
+    return sites

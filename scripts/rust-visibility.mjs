@@ -36,7 +36,7 @@ function record(value) {
 // for the independent contract and codec checks. A macro can consume a
 // module as data and re-emit its contents without the guard.
 /** @param {Tokens} tokens @param {string} [file] @param {ReadonlySet<string>} [tests] */
-function testIndices(tokens, file, tests) {
+export function testIndices(tokens, file, tests) {
   const indices = new Set();
   let depth = 0;
   let braces = 0;

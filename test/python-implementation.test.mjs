@@ -637,6 +637,18 @@ def unrelated():
   const scope = scan();
   assert.deepEqual([...scope.implementation].sort(), [3, 5]);
   assert.deepEqual([...scope.quotes], [helper.indexOf("dumps")]);
+  const repeat = command.replace('native["SOURCE"])}',
+    'native["SOURCE"]), "second.rs": native["build"](request, "another.proto")}');
+  const records = helper.replace('return json.dumps({"version": 1, "schema": source, "root": "src/lib.rs", "items": items}, indent=2)',
+    'return source');
+  const dual = repeat.replace("core.native-api.json", "first.rs");
+  assert.deepEqual([...scan({ plugin: dual, sibling: records }).implementation].sort(), [3, 5]);
+  assert.equal(scan({ plugin: dual, sibling: records, approved: inputs.slice(0, 1) }).implementation.size, 0);
+  assert.equal(scan({ plugin: repeat }).quotes.size, 0);
+  assert.equal(scan({ plugin: repeat.replace('"second.rs"', '"another.native-api.json"'),
+    outputs: [...verified, "generated/another.native-api.json"] }).quotes.size, 0);
+  assert.equal(scan({ plugin: dual.replace('native["build"](request, "another.proto")', 'native["build"]'),
+    sibling: records }).implementation.size, 0);
   const plugin = command.replace('"core.native-api.json": native', '**others(), **native');
   const sibling = helper.replace("return json.dumps", "proof = json.dumps")
     .replace("def unrelated", '    return {**sources(), "core.native-api.json": proof}\ndef unrelated');
@@ -767,4 +779,20 @@ if __name__ == "__main__":
       ["from pathlib", "from elsewhere"], ["import sys", "import sys\ndict = override"],
     ].map(([a, b]) => ({ source: writer.replace(a, b) })),
   ]) assert.deepEqual(sites(changed), [], JSON.stringify(changed));
+});
+
+test("Python static labels cannot authorize calls, dynamic values or shadowed codecs", () => {
+  const source = 'BASE = "Clone, Eq"\nJSON = BASE + ", Serialize, Deserialize"\n';
+  const data = 'LABELS = {"é": ("Drop, " + JSON, JSON)}\n';
+  assert.deepEqual(pythonTool(source + data), []);
+  for (const bad of [
+    source + data + "wire = JSON.dumps(record)",
+    source + data + "JSON = other",
+    source + data + "from another import *",
+    source + data + "payload = json.loads(raw)",
+    source + data + "def encode(JSON): return JSON(record)",
+    source.replace('"Clone, Eq"', "dynamic()") + data,
+    source.replace('"Clone, Eq"', "'{\"key\":1}'") + data,
+    "import json as JSON\n" + source + data,
+  ]) assert.ok(pythonTool(bad).includes("CONTRACT-003"), bad);
 });
