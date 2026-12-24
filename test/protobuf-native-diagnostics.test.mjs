@@ -130,3 +130,52 @@ test("a recursive unit visitor cannot authorize a second decode or retain scalar
     assert(validationFindings(source).length > 0);
   }
 });
+
+test("a bounded object visitor can reject duplicate names while discarding every value", () => {
+  const source = `use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+    use zeroize::Zeroizing;
+    fn validate(bytes: &[u8]) -> Result<(), InputError> {
+      if bytes.is_empty() || bytes.len() > MAX_BYTES {
+        return Err(ErrorReason::Invalid(Field::Envelope).into());
+      }
+      let mut decoder = serde_json::Deserializer::from_slice(bytes);
+      decoder.deserialize_map(Check).and_then(|()| decoder.end())
+        .map_err(|_| ErrorReason::Invalid(Field::Envelope).into())
+    }
+    struct Check;
+    impl<'de> Visitor<'de> for Check {
+      type Value = ();
+      fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str("object") }
+      fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut names: Vec<Zeroizing<String>> = Vec::new();
+        while let Some(key) = map.next_key::<String>()? {
+          let key = Zeroizing::new(key);
+          if names.iter().any(|name| name.as_str() == key.as_str()) {
+            return Err(serde::de::Error::custom(InputError::from(ErrorReason::Invalid(Field::Envelope),)));
+          }
+          names.push(key);
+          map.next_value::<IgnoredAny>()?;
+        }
+        Ok(())
+      }
+    }`;
+  assert.deepEqual(validationFindings(source), []);
+  for (const altered of [
+    source.replace("type Value = ();", "type Value = Transfer;"),
+    source.replace("next_value::<IgnoredAny>", "next_value::<Transfer>"),
+    source.replace("names.push(key)", "save(&key); names.push(key)"),
+    source.replace("Zeroizing::new(key)", "key"),
+    source.replace("name.as_str() == key.as_str()", "false"),
+    source.replace("InputError::from(ErrorReason::Invalid(Field::Envelope),)", "key"),
+    source.replace("decoder.end()", "Ok(())"),
+    source.replace("bytes.len() > MAX_BYTES", "false"),
+    source.replace("deserialize_map(Check)", "deserialize_map(Other)"),
+    source.replace("use serde", "pub use serde"),
+    source.replace("impl<'de>", "#[cfg(test)] impl<'de>"),
+    source.replace("fn visit_map", "#[cfg_attr(test, override_map)] fn visit_map"),
+    source + " use other::*;", source + " use other::IgnoredAny;",
+    source + " type MapAccess = Adapter;", source + " struct Zeroizing;",
+    source + " fn extra() { serde_json::from_slice::<Transfer>(bytes); }",
+  ]) assert.ok(validationFindings(altered).length, altered);
+  assert.ok(validationFindings(source, 'serde="1"\nserde_json={path="local"}').length);
+});
