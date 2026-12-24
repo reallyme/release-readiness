@@ -101,10 +101,10 @@ export function packageHost(ts, readText, packageDir, tracked, runtime) {
 // or tsconfig plugins. Tool reachability has already been established by the
 // module graph. A parse failure must leave the ordinary wire checks in force.
 /** @param {string} source @param {number} maxDepth */
-export function parseTool(source, maxDepth) {
+export function parseTool(source, maxDepth, typed = false) {
   const ts = compiler();
-  const path = "/pkg/tool.mjs";
-  const host = packageHost(ts, () => source, "", new Set(["tool.mjs"]), true);
+  const path = typed ? "/pkg/tool.ts" : "/pkg/tool.mjs";
+  const host = packageHost(ts, () => source, "", new Set([path.slice(5)]), !typed);
   const program = ts.createProgram([path], {
     allowJs: true, noLib: true, noResolve: true, types: [], target: ts.ScriptTarget.Latest,
   }, host);
@@ -113,6 +113,8 @@ export function parseTool(source, maxDepth) {
   const checker = program.getTypeChecker();
   /** @type {Map<import("typescript").Symbol, Identifier[]>} */
   const uses = new Map();
+  /** @type {import("typescript").CallExpression[]} */
+  const dynamicImports = [];
   /** @type {Identifier[]} */
   const names = [];
   /** @type {import("typescript").StringLiteral[]} */
@@ -120,6 +122,7 @@ export function parseTool(source, maxDepth) {
   /** @param {Node} node @param {number} depth */
   function visit(node, depth) {
     if (depth > maxDepth) invalidInventory("tool nesting limit exceeded");
+    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) dynamicImports.push(node);
     if (ts.isStringLiteral(node)) strings.push(node);
     if (ts.isIdentifier(node)) {
       names.push(node);
@@ -139,7 +142,7 @@ export function parseTool(source, maxDepth) {
     const symbol = checker.getSymbolAtLocation(name);
     return symbol && uses.get(symbol);
   }
-  return { ts, file, checker, names, strings, references };
+  return { ts, file, checker, names, strings, references, dynamicImports };
 }
 
 /** @param {NonNullable<ReturnType<typeof parseTool>>} tool @param {import("typescript").Node} node @param {string} module @param {string} name */

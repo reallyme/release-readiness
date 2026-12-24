@@ -4,6 +4,10 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { analyzeProtobufBindings } from "../scripts/protobuf-source.mjs";
 import { featureBuilds } from "../scripts/rust-cargo-visibility.mjs";
 import { check } from "./source-fixtures.mjs";
@@ -273,4 +277,113 @@ test("a Connect trait requires an independently verified output from the importe
     [adapter.replace("contract::", "unknown::"), target, "PaymentService"],
     ["trait PaymentService {} " + adapter, target, "PaymentService"],
   ]) assert.match(scan(...args).join(), /contract type/u);
+});
+
+test("trait bounds with associated type equality do not end the implementation header", () => {
+  const bound = "impl<S> Service<Request> for Gate<S> where S: Service<Request, Response = Reply, Error = Never> ";
+  const adapter = bound + "{ type Response = Reply; type Error = Never; }";
+  middleware(adapter);
+  for (const source of [
+    adapter + "type Response = Reply;",
+    bound + "{ fn call() { type Response = Reply; } }",
+    "fn call() -> impl Adapter { type Response = Reply; build() }",
+    "trait Handler { type Response = Reply; }",
+  ]) assert.throws(() => middleware(source), /contract type/u);
+});
+
+test("a registry MIME subtype comparison grants no authority to a codec or substitute dependency", () => {
+  const checkMedia = (body, dependency = 'mime = { version = "0.3", optional = true }') =>
+    middleware("fn check() { " + body + " }", dependency);
+  const comparison = "if media.subtype() != mime::JSON { return; }";
+  checkMedia(comparison);
+  for (const other of ["", 'mime = {path="other"}', 'mime = {package="codec", version="1"}']) {
+    assert.throws(() => checkMedia(comparison, other), /JSON/u);
+  }
+  for (const body of [
+    "use codec as mime; " + comparison, "mod mime {} " + comparison,
+    "if media.subtype() != mime::JSON() {}", "emit!(" + comparison + ");",
+    comparison + " serde_json::to_string(&payload);",
+  ]) assert.throws(() => checkMedia(body), /JSON/u);
+});
+
+test("Cargo stages tracked SQL and exact binary protobuf bytes only as embedded data", () => {
+  const scan = (file, literal, macro) => {
+    const files = new Map([
+      ["api.proto", "message Entry {}"], ["Cargo.toml", pkg("resources")],
+      ["src/lib.rs", "mod internal;"],
+      ["src/internal.rs", 'pub fn run() { let _ = ' + macro + '!("' + literal + '"); }'],
+      [file, Buffer.from([255, 0, 128])],
+    ]);
+    if (file.endsWith(".sql")) files.set(file, "SELECT 1;");
+    const errors = [];
+    analyzeProtobufBindings({
+      trackedFiles: new Set(files.keys()), readText: path => files.get(path).toString(),
+      readBytes: path => Buffer.from(files.get(path)), fail: message => errors.push(message),
+    }, new Set());
+    return errors.join("\n");
+  };
+  assert.equal(scan("config/test.binpb", "../config/test.binpb", "include_bytes"), "");
+  assert.equal(scan("migrations/create.sql", "../migrations/create.sql", "include_str"), "");
+  for (const [file, literal, macro] of [
+    ["data.pb", "../data.pb", "include_str"], ["data.pb", "../other.pb", "include_bytes"],
+    ["data.pb", "../../outside.pb", "include_bytes"], ["data.sql", "../data.sql", "include"],
+  ]) assert.match(scan(file, literal, macro), /insufficient compiler evidence/u);
+});
+
+test("the sibling snapshot uses only pinned Git objects and rejects build scripts, stale pins and escapes", t => {
+  const root = mkdtempSync(join(tmpdir(), "sibling-"));
+  const key = "RELEASE_READINESS_CI_CARGO_SIBLINGS";
+  const original = process.env[key];
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true });
+    if (original === undefined) delete process.env[key];
+    else process.env[key] = original;
+  });
+  const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
+  git("init", "-q");
+  mkdirSync(join(root, "core/src"), { recursive: true });
+  writeFileSync(join(root, "Cargo.toml"), '[workspace]\nmembers=["core"]\nresolver="2"\n');
+  writeFileSync(join(root, "core/Cargo.toml"), pkg("helper"));
+  writeFileSync(join(root, "core/src/lib.rs"), "pub const VALUE:u8 = 1;");
+  git("add", "-f", ".");
+  const tree = git("write-tree");
+  writeFileSync(join(root, "core/src/lib.rs"), "compile_error!(\"unstaged\");");
+  writeFileSync(join(root, "core/build.rs"), "fn main() {}");
+  const select = (commit, paths = ["Cargo.toml", "core"]) => {
+    process.env[key] = JSON.stringify({ consumer: "host", repositories: { sibling: { root, commit, paths } } });
+  };
+  const scan = (extra = "") => check([
+    ["Cargo.toml", pkg("host") + '[dependencies]\nhelper={path="../sibling/core"}'],
+    ["src/lib.rs", "mod inner; " + extra], ["src/inner.rs", "pub fn value() -> u8 { helper::VALUE }"],
+  ]);
+  delete process.env[key];
+  assert.throws(() => scan(), /insufficient compiler evidence/u);
+  select(tree);
+  scan();
+  assert.throws(() => scan("pub use inner::value;"), /public API/u);
+  for (const input of [["0".repeat(40)], [tree, ["../elsewhere"]], [tree, ["Cargo.toml"]]]) {
+    select(...input);
+    assert.throws(() => scan(), /insufficient compiler evidence/u);
+  }
+  git("add", "-f", "core/build.rs");
+  select(git("write-tree"));
+  assert.throws(() => scan(), /trusted build evidence/u);
+});
+
+test("a cross-crate literal include requires an independently verified generated artifact", () => {
+  const output = "contract/generated/bindings.rs";
+  const scan = (generated, tail) => {
+    const files = new Map([
+      ["Cargo.toml", pkg("app")], ["api.proto", "message Entry {}"],
+      ["src/lib.rs", "mod inner;" + tail], ["src/inner.rs", 'include!(\n "../contract/generated/bindings.rs"\n); pub fn helper() {}'],
+      [output, "fn binding() {}"],
+    ]);
+    const messages = [];
+    analyzeProtobufBindings({ trackedFiles: new Set(files.keys()), readText: p => files.get(p),
+      fail: message => messages.push(message) }, new Set(generated ? [output] : []));
+    return messages.join();
+  };
+  assert.match(scan(false, ""), /insufficient compiler evidence/u);
+  assert.equal(scan(true, ""), "");
+  assert.match(scan(true, "pub use inner::helper;"), /public API/u);
 });

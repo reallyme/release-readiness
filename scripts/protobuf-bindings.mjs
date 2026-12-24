@@ -424,6 +424,10 @@ export function generatedBindings(files, readText, cargo, lex) {
   const swiftConsts = new Map();
   const kotlinConsts = new Map();
   return {
+    hasMime(path) {
+      const directory = sourceDirectory(path);
+      return !!directory && registryDependency(files, cargo(), directory, "mime");
+    },
     tracingSubscriber(path) {
       const directory = sourceDirectory(path);
       if (!directory || !registryDependency(files, cargo(), directory, "tracing-subscriber")) return false;

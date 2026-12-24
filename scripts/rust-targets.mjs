@@ -11,7 +11,7 @@ import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
  * @typedef {Readonly<{parent: string, test: boolean, module?: string, proof?: boolean}>} Edge
  * @typedef {Map<string, Edge[]>} Graph
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readText: (path:string) => string,
- * staged?: import("./rust-fixtures.mjs").Tests, scopes?: import("./protobuf-package-surface.mjs").PythonAnalysis["scopes"],
+ * readBytes?: import("./provenance.mjs").ReadBytes, staged?: import("./rust-fixtures.mjs").Tests, scopes?: import("./protobuf-package-surface.mjs").PythonAnalysis["scopes"],
  * generated?: ReadonlySet<string>, cargo: ReturnType<typeof import("./cargo-manifests.mjs").cargoManifestReader>}>} Sources
  */
 

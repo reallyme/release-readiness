@@ -151,8 +151,8 @@ function stringUses(tokens, owner) {
 // meaning of an explicit crate import. Shared files, redirects, conditional
 // providers and missing sources cannot prove ownership.
 /** @param {Modules} modules @param {ReadonlyMap<string, unknown>} roots
- * @param {(path: string) => string} readText */
-export function rustStringData({ inclusions, shared }, roots, readText) {
+ * @param {(path: string) => string} readText @param {(path:string) => boolean} [hasMime] */
+export function rustStringData({ inclusions, shared }, roots, readText, hasMime) {
   /** @type {Map<string, string>} */
   const providers = new Map();
   for (const [path, edges] of inclusions) {
@@ -180,7 +180,31 @@ export function rustStringData({ inclusions, shared }, roots, readText) {
   /** @param {string} path @param {Tokens} tokens */
   return (path, tokens) => {
     if (!tokens.some(t => t.value === "JSON")) return;
+    if (tokens.some((t, i) => t.value === "JSON" && matches(tokens, i - 3, ["mime", ":", ":"])) &&
+        hasMime?.(path)) return mimeComparisons(tokens);
     const owner = binding(tokens, resolve, path);
     return owner && stringUses(tokens, owner);
   };
+}
+
+// An external MIME subtype constant is data only in a direct comparison.
+// An import, local module or macro could change the meaning of that path.
+/** @param {Tokens} tokens */
+function mimeComparisons(tokens) {
+  const sites = new Set();
+  let depth = 0;
+  let importing = false;
+  for (const [i, { value }] of tokens.entries()) {
+    depth = metadataDepth(tokens, i, depth);
+    if (value === "use") importing = true;
+    if (value === ";") importing = false;
+    if (["macro_rules", "include", "macro"].includes(value) || importing && value === "*") return;
+    if (value === "mime" && (importing || !matches(tokens, i + 1, [":", ":"]) ||
+        [":", "as", "mod", "crate"].includes(tokens[i - 1]?.value ?? ""))) return;
+    if (value !== "JSON" || depth || !matches(tokens, i - 3, ["mime", ":", ":"])) continue;
+    if (matches(tokens, i - 9, [".", "subtype", "(", ")"]) &&
+        ["!", "="].includes(tokens[i - 5]?.value ?? "") && tokens[i - 4]?.value === "=" &&
+        ["{", ";", ")", ",", "&", "|"].includes(tokens[i + 1]?.value ?? "")) sites.add(i);
+  }
+  return sites;
 }

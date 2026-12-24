@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 export { kotlinTestEvidence } from "./protobuf-kotlin-tests.mjs";
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 import { posix } from "node:path";
-import { extractTypeScriptPublishedApi } from "./typescript-api.mjs";
+import { extractTypeScriptPublishedApi, packageLayout, privateLiteralUnion } from "./typescript-api.mjs";
 import { privateLocalImports } from "./javascript-module-scope.mjs";
 
 /** @typedef {Readonly<Record<string, unknown>>} Metadata
@@ -294,29 +294,24 @@ export function dedicatedTest(path, source, compiledTest = false) {
 }
 
 const sourceExtension = /\.(?:d\.)?[cm]?[jt]sx?$/u;
-const artifactPath = /^\.\/dist\/[\w-]+(?:\/[\w-]+)*\.(?:d\.ts|js)$/u;
 const maximumEntrypoints = 64;
 
-/** @param {Metadata} pkg */
-function distributionFiles(pkg) {
-  const outsideExports = ["main", "module", "browser", "bin", "imports", "types", "typings", "typesVersions", "react-native", "directories"];
-  if (pkg.type !== "module" || !Array.isArray(pkg.files) || pkg.files.length !== 1 ||
-      outsideExports.some(key => Object.hasOwn(pkg, key))) return undefined;
-  const [directory] = pkg.files;
-  return directory === "dist" || directory === "dist/" ? [directory] : undefined;
-}
-
-/** @param {Metadata} pkg */
-function closedEntrypoints(pkg) {
-  if (!record(pkg.exports) || !Object.hasOwn(pkg.exports, ".")) return undefined;
+/** @param {Metadata} pkg @param {string} output */
+function closedEntrypoints(pkg, output) {
+  if (!record(pkg.exports)) return;
+  const keys = Object.keys(pkg.exports);
+  if (!keys.length) return;
+  const routes = keys.some(key => key.startsWith(".")) ? pkg.exports : { ".": pkg.exports };
+  if (!Object.hasOwn(routes, ".")) return;
   /** @type {Set<string>} */
   const targets = new Set();
-  for (const [route, conditions] of Object.entries(pkg.exports)) {
+  for (const [route, conditions] of Object.entries(routes)) {
     if ((route !== "." && !/^\.\/[\w/-]+$/u.test(route)) ||
         !record(conditions) ||
-        !Object.keys(conditions).length) return undefined;
+        !Object.keys(conditions).length || Object.keys(conditions).some(k => !/^[a-z][a-z0-9_-]*$/iu.test(k))) return undefined;
     for (const target of Object.values(conditions)) {
-      if (typeof target !== "string" || !artifactPath.test(target)) return undefined;
+      if (typeof target !== "string" || !target.startsWith("./" + output + "/") ||
+          !/^\.\/[\w-]+(?:\/[\w-]+)*\.(?:d\.ts|js)$/u.test(target) || target.split("/").includes("node_modules")) return undefined;
       targets.add(target);
       if (targets.size > maximumEntrypoints) return undefined;
     }
@@ -329,13 +324,17 @@ function compilePackageSurfaces({ manifest, trackedFiles, readText, readPackageM
   /** @type {unknown} */
   const pkg = JSON.parse(readText(manifest));
   if (!record(pkg)) return undefined;
-  const files = distributionFiles(pkg);
-  if (!files) return undefined;
-  const targets = closedEntrypoints(pkg);
-  if (!targets) return undefined;
   const directory = posix.dirname(manifest);
-  const dist = posix.join(directory, "dist") + "/";
-  const src = posix.join(directory, "src") + "/";
+  const layout = packageLayout(pkg, directory, trackedFiles, readText);
+  if (!layout) return;
+  const { output, source, files } = layout;
+  const targets = closedEntrypoints(pkg, output);
+  if (!targets) return;
+  const dist = posix.join(directory, output) + "/";
+  const base = posix.join(directory, source);
+  const src = base === "." ? "" : base + "/";
+  const nested = [...trackedFiles].filter(p => p !== manifest && p.startsWith(src) && p.endsWith("/package.json"));
+  if (nested.some(path => path.startsWith(dist))) return;
   /** @param {string} path */
   const artifact = path => readPackageModule(path, directory, files);
   /** @param {string} path */
@@ -352,7 +351,7 @@ function compilePackageSurfaces({ manifest, trackedFiles, readText, readPackageM
   });
   const tracked = extractTypeScriptPublishedApi({
     packageDir: directory,
-    packageJson: { exports: sourceRoots },
+    packageJson: { exports: sourceRoots, dependencies: pkg.dependencies },
     readText: path => {
       if (!path.startsWith(dist)) return undefined;
       if (path.endsWith(".ts") && trackedFiles.has(sourceFor(path))) return readText(sourceFor(path));
@@ -371,6 +370,7 @@ function compilePackageSurfaces({ manifest, trackedFiles, readText, readPackageM
   /** @type {PublicNames} */
   const index = new Map();
   for (const path of trackedFiles) {
+    if (path.startsWith(dist) || nested.some(p => path.startsWith(posix.dirname(p) + "/"))) continue;
     if (!path.startsWith(src) || !/\.ts$/u.test(path) || /\.d\.ts$/u.test(path)) continue;
     const module = dist + path.slice(src.length, -3);
     if (artifact(module + ".js") === undefined || artifact(module + ".d.ts") === undefined) continue;
@@ -398,16 +398,16 @@ export function packagePrivateExports({ trackedFiles, readText, readPackageModul
 }
 
 /** @param {ReadonlyArray<{readonly value: string}>} tokens @param {number} index
- * @param {ReadonlySet<string> | undefined} publicNames
- */
+ * @param {ReadonlySet<string> | undefined} publicNames */
 export function privatePackageDeclaration(tokens, index, publicNames) {
   if (!publicNames) return false;
   let decl = index + 1;
   if (tokens[decl]?.value === "async") decl++;
   const kind = tokens[decl]?.value;
-  if (kind !== "const" && kind !== "function") return false;
+  if (kind !== "const" && kind !== "function" && kind !== "type") return false;
   const name = tokens[decl + 1]?.value;
   if (!name || !/^[A-Za-z_$][\w$]*$/u.test(name) || publicNames.has(name)) return false;
+  if (kind === "type") return privateLiteralUnion(tokens, decl);
   if (kind === "const") {
     // A comma can introduce a second declaration under the same export.
     const scopes = [];

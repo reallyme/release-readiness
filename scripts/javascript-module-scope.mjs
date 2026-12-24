@@ -148,7 +148,7 @@ function pinnedLoader({ trackedFiles, readText }, specifier) {
 }
 
 /** @param {Tool} tool @param {Node | undefined} value */
-function managedUrl({ ts, checker }, value) {
+export function managedUrl({ ts, checker }, value) {
   if (!value) return false;
   if (!ts.isIdentifier(value)) return value.getText() === "process.env.RELEASE_READINESS_CORE_URL";
   const binding = checker.getSymbolAtLocation(value)?.valueDeclaration;
@@ -425,14 +425,28 @@ function patchArguments(tool, template) {
     patchUses(tool, args, declaration.name);
 }
 
-/** @param {Tool} tool @param {Identifier} args @param {Node} name */
-function patchUses(tool, args, name) {
+// A private function may return its argv to a single, direct caller.
+/** @param {Tool} tool @param {import("typescript").ReturnStatement} use @returns {boolean} */
+function returnedPatch(tool, use) {
+  const { ts } = tool;
+  const fn = use.parent.parent;
+  if (!ts.isFunctionDeclaration(fn) || !fn.name || fn.modifiers?.length || fn.asteriskToken) return false;
+  const refs = tool.references(fn.name)?.filter(id => id !== fn.name);
+  const call = refs?.[0]?.parent;
+  if (refs?.length !== 1 || !call || !ts.isCallExpression(call) || boundHelper(tool, call) !== fn) return false;
+  const result = constant(ts, call.parent);
+  return !!result && ts.isIdentifier(result.name) && patchUses(tool, result.name, result.name, false);
+}
+
+/** @param {Tool} tool @param {Identifier} args @param {Node} name @returns {boolean} */
+function patchUses(tool, args, name, forward = true) {
   const { ts } = tool;
   let used = false;
   for (const ref of tool.references(args) ?? []) {
     if (ref === name || ref === args) continue;
     const use = ref.parent;
     if (ts.isPropertyAccessExpression(use) && use.name.text === "length") continue;
+    if (forward && ts.isReturnStatement(use) && returnedPatch(tool, use)) { used = true; continue; }
     if (!ts.isSpreadElement(use) || !ts.isArrayLiteralExpression(use.parent)) return false;
     const command = use.parent.elements[0];
     if (!command || !ts.isStringLiteral(command) || !["fetch", "check"].includes(command.text)) return false;

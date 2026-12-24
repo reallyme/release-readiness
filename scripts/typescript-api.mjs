@@ -417,3 +417,59 @@ export function hasTypedBufferWipe(path, text, type) {
   }
   return false;
 }
+
+// Resolve the source/output correspondence only from an explicit compiler
+// mapping. Guessing by suffix can assign an export to a different module.
+/** @param {Record<string, unknown>} pkg @param {string} directory
+ * @param {ReadonlySet<string>} files @param {(file:string) => string} read */
+export function packageLayout(pkg, directory, files, read) {
+  const other = ["main", "module", "browser", "bin", "imports", "types", "typings", "typesVersions", "react-native", "directories"];
+  if (pkg.type !== "module" || !Array.isArray(pkg.files) || other.some(key => Object.hasOwn(pkg, key))) return;
+  const roots = pkg.files.filter(file => typeof file !== "string" || !/^LICENSE(?:-[A-Z0-9-]+)?(?:\.md|\.txt)?$/u.test(file));
+  if (roots.length !== 1 || typeof roots[0] !== "string") return;
+  const output = roots[0].replace(/\/$/u, "");
+  if (!safeDirectory(output)) return;
+  const source = sourceDirectory(directory, output, files, read);
+  if (source === undefined || source === output || source.startsWith(output + "/")) return;
+  return { output, source, files: [output] };
+}
+
+/** @param {string} directory @param {string} output
+ * @param {ReadonlySet<string>} files @param {(file:string) => string} read */
+function sourceDirectory(directory, output, files, read) {
+  /** @type {Set<string>} */
+  const mappings = new Set();
+  for (const file of files) {
+    if (posix.dirname(file) !== directory || !/^tsconfig(?:\.[\w-]+)?\.json$/u.test(posix.basename(file))) continue;
+    const config = compiler().parseConfigFileTextToJson(file, read(file));
+    if (config.error || !record(config.config)) return;
+    const options = config.config.compilerOptions;
+    if (!record(options) || typeof options.outDir !== "string") continue;
+    if (options.outDir.replace(/^\.\//u, "").replace(/\/$/u, "") !== output) continue;
+    if (options.noEmit === true || options.declarationDir || options.outFile || options.rootDirs ||
+        typeof options.rootDir !== "string") return;
+    const root = options.rootDir.replace(/^\.\//u, "").replace(/\/$/u, "");
+    if (root !== "." && !safeDirectory(root)) return;
+    mappings.add(root);
+  }
+  if (!mappings.size && output === "dist") mappings.add("src");
+  return mappings.size === 1 ? [...mappings][0] : undefined;
+}
+
+/** @param {string} path */
+function safeDirectory(path) {
+  return /^[\w-]+(?:\/[\w-]+)*$/u.test(path) && !path.split("/").includes("node_modules");
+}
+
+// A closed module can share a local discriminator without exporting a DTO.
+// The separate schema-name and duplicate-shape checks still see the type.
+/** @param {ReadonlyArray<{readonly value:string}>} tokens @param {number} start */
+export function privateLiteralUnion(tokens, start) {
+  if (tokens[start + 2]?.value !== "=") return false;
+  for (let i = start + 3; i < tokens.length; i += 2) {
+    if (tokens[i]?.value !== "<literal>") return false;
+    if (tokens[i + 1]?.value === ";") return i > start + 3;
+    if (tokens[i + 1]?.value !== "|") return false;
+  }
+  return false;
+}

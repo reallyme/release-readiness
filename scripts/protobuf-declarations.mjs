@@ -142,6 +142,7 @@ function declarationEvidence(source) {
     assertions: javascript ? contract.scriptHelpers?.assertions(path, tokens) : undefined,
     diagnostics: javascript ? pathDiagnostics(path, tokens) : undefined,
     python: language === "py" ? pythonCodecSites(contract.python.scopes.get(path), tokens) : undefined,
+    validators: javascript ? contract.typescript.validators(path, tokens) : undefined,
     javascript, nextFile, staticRoute: nextFile && nextStaticRoute(nextFile.file, tokens),
     swift: language === "swift" ? contract.references.swift(tokens) : undefined,
     kotlinTest: language === "kt" ? contract.kotlinTests.get(path) : undefined,
@@ -166,7 +167,7 @@ function inspectSerialization({ path, contract, language, tokens, rejectAt }, ev
   if (authorized || rust?.primitives.verified?.has(i) || rust?.fixtures?.has(i)) return;
   if (evidence.kotlinTest?.fixtures.has(i) || rust?.stringData?.has(i) || evidence.base64?.has(i)) return;
   if (evidence.diagnostics?.has(i) || rust?.tracing(i)) return;
-  if (token.offset !== undefined && script?.sites.has(token.offset)) return;
+  if (token.offset !== undefined && (script?.sites.has(token.offset) || evidence.validators?.has(token.offset))) return;
   if (token.offset !== undefined && evidence.python?.has(token.offset)) return;
   if (value === "serde_json" && rust?.fuzz?.(i)) return;
   if (contract.joseFixture && fixtureJson(path, tokens, i)) return;
@@ -189,7 +190,7 @@ function advanceScope({ language, rejectAt }, state, { value, token, before }) {
     state.scopes.push(state.pending ?? "block");
   } else if (value === "}") state.scopes.pop();
   if (["{", "}", ";", "="].includes(value)) {
-    state.pending = undefined;
+    if (value !== "=" || state.pending !== "implementation") state.pending = undefined;
     state.restricted = false;
     state.override = false;
     return false;
@@ -202,10 +203,9 @@ function advanceScope({ language, rejectAt }, state, { value, token, before }) {
 /** @param {Source} source @param {Scope} state @param {Site} site */
 function rustScope({ tokens, contract, path }, state, { value, i, after }) {
   if (value === "type" && state.scopes.at(-1) === "implementation" && tokens[i + 2]?.value === "=") return false;
-  // An abstract associated type names a slot, not another request model.
-  // The enclosing trait, concrete aliases, and exposed types remain governed.
+  // An abstract associated type names a slot. Concrete aliases remain governed.
   if (value === "type" && state.scopes.at(-1) === "trait" && tokens[i + 2]?.value === ";") return false;
-  if (value === "impl") state.pending = "implementation";
+  if (value === "impl" && tokens[i - 1]?.value !== ">" && !state.parens) state.pending = "implementation";
   if (!after || !IDENTIFIER.test(after) || !state.scopes.every(scope => scope === "mod")) return true;
   if (value === "mod") state.pending = "mod";
   if (value === "trait") state.pending = "trait";

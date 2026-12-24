@@ -6,10 +6,12 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { posix } from "node:path";
 import vm from "node:vm";
-import { CONTRACT_SUFFIX, MAX_SOURCE_BYTES, nameKey, tokenize } from "./protobuf-lex.mjs";
+import { parseTool } from "./typescript-compiler.mjs";
+import { stableRunner } from "./javascript-evidence.mjs";
+import { MAX_DEPTH, CONTRACT_SUFFIX, MAX_SOURCE_BYTES, nameKey, tokenize } from "./protobuf-lex.mjs";
 import { scrubJavaScriptCommentsAndStrings } from "./core-scrub.mjs";
 import { dedicatedTest, verificationTool } from "./protobuf-package-surface.mjs";
-import { aliasExposures, generatedPackageExports, privateLocalImports } from "./javascript-module-scope.mjs";
+import { managedUrl, aliasExposures, generatedPackageExports, privateLocalImports } from "./javascript-module-scope.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Token} Token
  * @typedef {Readonly<Record<string, unknown>>} Manifest
@@ -246,6 +248,42 @@ function classifyModules(tests, tools, edges, closed) {
   return { roles, testOnly, edges };
 }
 
+// A tracked local base with no aliases cannot redirect an import. Keep
+// external presets, inheritance chains and ambiguous options conservative.
+/** @param {string} file @param {string} source @param {ReadonlySet<string>} files
+ * @param {(path:string) => string} read */
+function localOptions(file, source, files, read) {
+  try {
+    const config = JSON.parse(source);
+    if (!record(config) || config.extends !== "./tsconfig.json") return source;
+    const parent = posix.join(posix.dirname(file), "tsconfig.json");
+    if (parent === file || !files.has(parent)) return source;
+    const base = JSON.parse(read(parent));
+    if (!record(base) || base.extends !== undefined || !record(base.compilerOptions)) return source;
+    const options = base.compilerOptions;
+    if (["paths", "baseUrl", "rootDirs", "plugins"].some(key => Object.hasOwn(options, key))) return source;
+    return JSON.stringify({ compilerOptions: config.compilerOptions });
+  } catch {
+    return source;
+  }
+}
+
+// A trusted runner passes its own module URL. Account for every actual
+// loader in the syntax tree before excluding that one import from exposure.
+/** @param {string} path @param {string} source */
+function runnerImport(path, source) {
+  if (!verificationTool(path) || !source.includes("RELEASE_READINESS_CORE_URL")) return false;
+  const tool = parseTool(source, MAX_DEPTH);
+  if (!tool || !stableRunner(tool) || tool.names.some(id => ["require", "globalThis", "eval"].includes(id.text))) return false;
+  const [call] = tool.dynamicImports;
+  if (!call || tool.dynamicImports.length !== 1 || call.arguments.length !== 1 ||
+      !managedUrl(tool, call.arguments[0]) || !tool.ts.isAwaitExpression(call.parent)) return false;
+  const declaration = call.parent.parent;
+  return tool.ts.isVariableDeclaration(declaration) && declaration.parent.parent.parent === tool.file &&
+    tool.ts.isObjectBindingPattern(declaration.name) && declaration.name.elements.length === 1 &&
+    declaration.name.elements[0]?.getText() === "createReleaseReadinessContext";
+}
+
 // Positive edges require parser or literal call evidence. For exclusion,
 // consider even ambiguous references from outside the closed graph. A
 // production caller of a wrapper also disqualifies every transitive helper.
@@ -265,7 +303,7 @@ function exposedModules({ trackedFiles, readText, decode }, roles, edges) {
     if (/(?:^|\/)[tj]sconfig(?:\.[^/]+)?\.json$/iu.test(path)) {
       const source = readText(path);
       if (/"(?:paths|baseUrl|plugins|extends)"\s*:/u.test(source)) {
-        for (const target of aliasExposures(path, source, roles)) exposed.add(target);
+        for (const target of aliasExposures(path, localOptions(path, source, trackedFiles, readText), roles)) exposed.add(target);
       }
     }
     if (!/\.(?:[cm]?[jt]sx?|vue|svelte|astro)$/iu.test(path)) continue;
@@ -273,7 +311,7 @@ function exposedModules({ trackedFiles, readText, decode }, roles, edges) {
     if (source.length > MAX_SOURCE_BYTES) return roles;
     const decoded = decode(scrubJavaScriptCommentsAndStrings(source, { preserveStrings: true }))
       .replace(/%([0-9a-f]{2})/giu, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)));
-    if (/\b(?:import|require)\s*\(\s*(?!\s*['"][^'"\r\n]+['"]\s*(?:[,)]))/u.test(decoded)) return roles;
+    if (/\b(?:import|require)\s*\(\s*(?!\s*['"][^'"\r\n]+['"]\s*(?:[,)]))/u.test(decoded) && !runnerImport(path, source)) return roles;
     for (const [, key] of decoded.matchAll(/(?:["'`/])([\w.-]+?)(?:\.[cm]?[jt]s)?(?=["'`?#])/gu)) {
       for (const file of byName.get(key?.toLowerCase()) ?? []) exposed.add(file);
     }

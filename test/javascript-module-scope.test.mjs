@@ -111,6 +111,11 @@ test("Cargo config path quoting requires a bound string and an isolated TOML ass
     ].join("\n"));
   assert.deepEqual(scan(body), []);
   assert.deepEqual(scan(wrapped), []);
+  const returned = body.replace("const args", "function patch() { const args")
+    .replace('run("cargo"', 'return args; } const args = patch(); run("cargo"');
+  assert.deepEqual(scan(returned), []);
+  assert.match(scan(returned + "send(patch());").join(), /handwritten JSON/u);
+  assert.match(scan(returned + "send(args);").join(), /handwritten JSON/u);
   for (const bad of [
     wrapped + "send(fetchArgs);", wrapped + "run = send;", wrapped.replace("return spawnSync", "send(argv); return spawnSync"),
     body.replace("node:path", "./path.mjs"), body.replace("dir)", "payload)"),
@@ -119,4 +124,82 @@ test("Cargo config path quoting requires a bound string and an isolated TOML ass
     body + "send(JSON.stringify(dir));", body.replace("cargo", "other"), body.replace("run(", "send("),
     body + 'import other from "node:path"; other.join = send;',
   ]) assert.match(scan(bad).join(), /handwritten JSON/u, bad);
+});
+
+test("a declared nested output root preserves source and emitted exports with root conditions and licenses", () => {
+  const output = "src/generated/package";
+  const entry = "./" + output + "/src/generated/index";
+  const pkg = { type: "module", files: [output, "LICENSE-MIT", "LICENSE-APACHE"],
+    exports: { import: entry + ".js", types: entry + ".d.ts" } };
+  const compile = { compilerOptions: { rootDir: ".", outDir: output, declaration: true } };
+  const index = 'export { api } from "../../helper.js";';
+  const files = new Map([
+    ["api.proto", "message Transfer {}"], ["client/package.json", JSON.stringify(pkg)],
+    ["client/tsconfig.package.json", JSON.stringify(compile)],
+    ["client/src/generated/index.ts", index],
+    ["client/helper.ts", "export function helper() {}\nexport function api() {}\nexport type Mode = 'x' | 'y';"],
+  ]);
+  const artifacts = new Map([
+    ["client/" + output + "/src/generated/index.js", index],
+    ["client/" + output + "/src/generated/index.d.ts", index],
+    ["client/" + output + "/helper.js", "export function api() {} export function helper() {}"],
+    ["client/" + output + "/helper.d.ts", "export declare function api(): void; export declare function helper(): void;"],
+  ]);
+  const scan = () => {
+    const found = [];
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: p => files.get(p),
+      readPackageModule: p => artifacts.get(p), fail: m => found.push(m) });
+    return found.filter(m => m.includes("helper.ts")).map(m => Number(m.match(/helper.ts":(\d+)/u)[1]));
+  };
+  assert.deepEqual(scan(), [2]);
+  for (const change of [
+    { exports: { ...pkg.exports, ".": pkg.exports } }, { files: [output, "source"] },
+    { exports: { import: "./outside.js" } }, { main: "./helper.ts" },
+  ]) {
+    files.set("client/package.json", JSON.stringify({ ...pkg, ...change }));
+    assert.ok(scan().includes(1));
+  }
+  files.set("client/package.json", JSON.stringify(pkg));
+  files.set("client/src/generated/index.ts", 'export { helper as api, type Mode } from "../../helper.js";');
+  assert.deepEqual(scan(), [1, 2, 3]);
+  files.set("client/src/generated/index.ts", index);
+  files.delete("client/tsconfig.package.json");
+  assert.ok(scan().includes(1));
+});
+
+test("a local configuration base and a managed core import cannot conceal additional loaders", () => {
+  const file = "scripts/release/inspect.mjs";
+  const runner = "scripts/check.mjs";
+  const source = "const url = process.env.RELEASE_READINESS_CORE_URL; const {createReleaseReadinessContext} = await import(url);";
+  const files = new Map([
+    [file, "export function inspect() {}"], [runner, source],
+    ["app/tsconfig.json", '{"compilerOptions":{"strict":true}}'],
+    ["app/tsconfig.package.json", '{"extends":"./tsconfig.json","compilerOptions":{"declaration":true}}'],
+  ]);
+  const roles = () => javascriptRoles({ trackedFiles: new Set(files.keys()), generated: new Set(),
+    commands: new Set([file]), readText: p => files.get(p), decode: text => text })?.roles;
+  assert.equal(roles().get(file), "tool");
+  for (const loader of [source + "await import(other);", source + "require(other);",
+    "process.env.RELEASE_READINESS_CORE_URL = url; " + source, source.replace("CORE_URL", "CUSTOM")]) {
+    files.set(runner, loader);
+    assert.equal(roles().has(file), false);
+  }
+  files.set(runner, source);
+  files.set("app/tsconfig.json", '{"compilerOptions":{"paths":{"*":["../scripts/release/*"]}}}');
+  assert.equal(roles().has(file), false);
+});
+
+test("a Zod JSON validator accepts existing data and confers no codec authority", () => {
+  const validator = 'import {z} from "zod"; const result = z.json().safeParse(value);';
+  const run = body => {
+    const files = new Map([["schema.proto", "message Entry {}"], ["package.json", '{"dependencies":{"zod":"4.1.0"}}'], ["src/code.ts", body]]);
+    const found = [];
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: p => files.get(p), fail: m => found.push(m) });
+    return found.join();
+  };
+  assert.equal(run(validator), "");
+  for (const bad of [validator.replace('"zod"', '"other"'), validator.replace("safeParse", "stringify"),
+    validator + " z.json = decode;", validator + " response.json();", validator + " JSON.parse(input);"]) {
+    assert.match(run(bad), /JSON/u);
+  }
 });

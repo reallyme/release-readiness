@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve } from "node:path";
+import { tokenize } from "./protobuf-lex.mjs";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 
 /** @typedef {import("./rust-targets.mjs").Sources} Sources
@@ -39,19 +40,52 @@ function cargo(dir, args) {
   return result.error || result.status === null ? null : { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
+// Stage only literal embedded resources referenced from tracked Rust. A
+// binary protobuf must reach rustc byte-for-byte, without UTF-8 conversion.
+/** @param {string} file @param {string} source @param {Set<string>} resources */
+function embeddedFiles(file, source, resources) {
+  if (!/include_(?:bytes|str)/u.test(source)) return;
+  const tokens = tokenize(source, "rs", () => {});
+  for (const [i, { value }] of tokens.entries()) {
+    if (value !== "include_bytes" && value !== "include_str") continue;
+    const literal = tokens[i + 3]?.literal;
+    if (!literal || tokens[i + 1]?.value !== "!" || tokens[i + 2]?.value !== "(" ||
+        tokens[i + 4]?.value !== ")" || posix.isAbsolute(literal)) continue;
+    const target = posix.join(posix.dirname(file), literal);
+    if (isSafeRepoPath(target) && cargoResource(target)) resources.add(target);
+  }
+}
+
+/** @param {string} path */
+export function cargoResource(path) {
+  return /\.(?:jsonc?|sql|binpb|pb|css|js)$/u.test(path);
+}
+
 /** @param {string} dir @param {Sources} sources */
-function stage(dir, { trackedFiles, readText }) {
+function stage(dir, { trackedFiles, readText, readBytes }) {
   let size = 0;
-  for (const file of trackedFiles) {
-    if (/(?:^|\/)\.cargo\/config(?:\.toml)?$/u.test(file)) return false;
-    if (!/(?:^|\/)Cargo\.(?:toml|lock)$|\.(?:rs|jsonc)$/u.test(file)) continue;
-    if (!isSafeRepoPath(file)) return false;
-    const source = readText(file);
+  /** @param {string} file @param {string | Uint8Array} source */
+  function copy(file, source) {
     size += Buffer.byteLength(source);
     if (size > 64 * 1024 * 1024) return false;
     const target = join(dir, file);
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, source, { flag: "wx" });
+    return true;
+  }
+  const resources = new Set();
+  for (const file of trackedFiles) {
+    if (/(?:^|\/)\.cargo\/config(?:\.toml)?$/u.test(file)) return false;
+    if (!/(?:^|\/)Cargo\.(?:toml|lock)$|\.rs$/u.test(file)) continue;
+    if (!isSafeRepoPath(file)) return false;
+    const source = readText(file);
+    if (!copy(file, source)) return false;
+    if (file.endsWith(".rs")) embeddedFiles(file, source, resources);
+  }
+  for (const target of resources) {
+    if (!trackedFiles.has(target)) continue;
+    if (!readBytes && /\.(?:binpb|pb)$/u.test(target)) return false;
+    if (!copy(target, readBytes ? readBytes(target) : readText(target))) return false;
   }
   return true;
 }
@@ -148,6 +182,80 @@ export function featureBuilds(names, definitions = {}) {
   return [...builds.values()];
 }
 
+// Never let a path dependency pick a checkout from the host. A protected
+// launcher selects the repository, immutable commit and subtrees. Read
+// objects directly so local edits, filters and untracked build scripts
+// cannot contribute to the staged compiler inputs.
+/** @param {string} dir @param {unknown} input */
+function stageSibling(dir, input) {
+  if (!record(input) || typeof input.root !== "string" || !posix.isAbsolute(input.root) ||
+      typeof input.commit !== "string" || !/^[0-9a-f]{40}$/u.test(input.commit) ||
+      !Array.isArray(input.paths) || !input.paths.length || !input.paths.every(isSafeRepoPath)) return false;
+  const options = {
+    cwd: input.root, env: { PATH: process.env.PATH, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
+    timeout: 30_000, maxBuffer: 64 * 1024 * 1024,
+  };
+  const git = ["--literal-pathspecs"];
+  const listing = spawnSync("git", [...git, "ls-tree", "-rz", "--full-tree", input.commit, "--", ...input.paths],
+    { ...options, encoding: "utf8" });
+  if (listing.status !== 0 || listing.error) return false;
+  const files = siblingFiles(listing.stdout);
+  if (!files?.size || !input.paths.every(path => [...files.keys()].some(f => f === path || f.startsWith(path + "/")))) return false;
+  const batch = spawnSync("git", ["cat-file", "--batch"], { ...options, input: [...files.values()].join("\n") + "\n" });
+  return batch.status === 0 && !batch.error && writeBlobs(dir, files, batch.stdout);
+}
+
+/** @param {string} listing */
+function siblingFiles(listing) {
+  /** @type {Map<string,string>} */
+  const files = new Map();
+  for (const line of listing.split("\0")) {
+    if (!line) continue;
+    const match = /^100(?:644|755) blob ([a-f0-9]{40})\t(.+)$/u.exec(line);
+    const file = match?.[2];
+    if (!match?.[1] || !file || file.includes("\uFFFD") || !isSafeRepoPath(file) || file.split("/").includes(".cargo")) return;
+    if (/(?:^|\/)Cargo\.(?:toml|lock)$|\.rs$/u.test(file) || cargoResource(file)) files.set(file, match[1]);
+  }
+  return files;
+}
+
+/** @param {string} dir @param {ReadonlyMap<string,string>} files @param {Buffer} data */
+function writeBlobs(dir, files, data) {
+  let start = 0;
+  for (const [file, id] of files) {
+    const split = data.indexOf(10, start);
+    if (split < start) return false;
+    const [hash, kind, size] = data.toString("ascii", start, split).split(" ");
+    if (hash !== id || kind !== "blob" || !size || !/^\d+$/u.test(size)) return false;
+    const end = split + 1 + Number(size);
+    if (end >= data.length || data[end] !== 10) return false;
+    const bytes = data.subarray(split + 1, end);
+    if (createHash("sha1").update("blob " + size + "\0").update(bytes).digest("hex") !== id) return false;
+    const target = join(dir, file);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, bytes, { flag: "wx" });
+    start = end + 1;
+  }
+  return start === data.length;
+}
+
+/** @param {string} base */
+function consumerDirectory(base) {
+  const raw = process.env.RELEASE_READINESS_CI_CARGO_SIBLINGS;
+  if (raw === undefined) return base;
+  /** @type {unknown} */
+  const input = JSON.parse(raw);
+  const name = /^[a-zA-Z0-9][\w.-]*$/u;
+  if (!record(input) || typeof input.consumer !== "string" || !name.test(input.consumer) ||
+      !record(input.repositories) || !Object.keys(input.repositories).length) return;
+  const dir = join(base, input.consumer);
+  mkdirSync(dir);
+  for (const [key, spec] of Object.entries(input.repositories)) {
+    if (!name.test(key) || key === input.consumer || !stageSibling(join(base, key), spec)) return;
+  }
+  return dir;
+}
+
 // A single disposable target directory lets Cargo reuse dependencies only
 // within this verification. No artifact from a previous checkout is read.
 /** @param {Sources} sources
@@ -155,18 +263,22 @@ export function featureBuilds(names, definitions = {}) {
 export function cargoVisibility(sources, verify) {
   /** @type {string | undefined} */
   let dir;
+  /** @type {string | undefined} */
+  let base;
   let ready = false;
   return {
     /** @param {string} root @param {Files} files @param {string} manifest
      * @param {Set<string>} referenced @returns {Result} */
     inspect(root, files, manifest, referenced) {
       try {
-        if (!dir) {
-          dir = realpathSync(mkdtempSync(join(tmpdir(), "cargo-visibility-")));
-          ready = stage(dir, sources);
+        if (!base) {
+          base = realpathSync(mkdtempSync(join(tmpdir(), "cargo-visibility-")));
+          dir = consumerDirectory(base);
+          ready = !!dir && stage(dir, sources);
         }
+        if (!dir) return unavailable("invalid or unavailable approved Cargo sibling snapshot");
         if (!ready) return unavailable("unsupported Cargo configuration or staging limit");
-        const inputs = resolvePackage(dir, sources, manifest);
+        const inputs = resolvePackage(dir, sources, manifest, base);
         if ("reason" in inputs) return inputs;
         const { features, id, args, workspace } = inputs;
         if ([...referenced].some(name => !features.includes(name))) {
@@ -195,7 +307,7 @@ export function cargoVisibility(sources, verify) {
       }
     },
     close() {
-      if (dir) rmSync(dir, { recursive: true, force: true });
+      if (base) rmSync(base, { recursive: true, force: true });
     },
   };
 }
@@ -220,8 +332,8 @@ function workspaceLock(sources, manifest) {
   return { owner, lock, locked };
 }
 
-/** @param {string} dir @param {Sources} sources @param {string} manifest */
-function resolvePackage(dir, sources, manifest) {
+/** @param {string} dir @param {Sources} sources @param {string} manifest @param {string} base */
+function resolvePackage(dir, sources, manifest, base) {
   const args = ["--offline", "--manifest-path", manifest];
   const { owner, lock, locked } = workspaceLock(sources, manifest);
   const data = cargo(dir, ["metadata", "--format-version=1", "--all-features", ...args, ...(locked ? ["--locked"] : [])]);
@@ -233,7 +345,7 @@ function resolvePackage(dir, sources, manifest) {
   const pkg = graph.packages.find((/** @type {unknown} */ entry) =>
     record(entry) && entry.manifest_path === join(dir, manifest));
   if (!record(pkg) || typeof pkg.id !== "string" || !record(pkg.features)) return unavailable("missing Cargo package");
-  const rejection = verifyDependencies(graph, graph.packages, pkg.id, dir, locked, lock);
+  const rejection = verifyDependencies(graph, graph.packages, pkg.id, base, locked, join(dir, lock));
   if (rejection) return rejection;
   if (typeof pkg.name !== "string") return unavailable("missing Cargo package name");
   args.push("--package", pkg.name);
@@ -247,7 +359,7 @@ function verifyDependencies(graph, packages, id, dir, locked, lock) {
   if (!needed) return unavailable("missing Cargo dependency graph");
   // Only an operator's reviewed lock digest can authorize executable
   // registry dependencies. It never authorizes local build code or results.
-  const approved = locked && createHash("sha256").update(readFileSync(join(dir, lock))).digest("hex") ===
+  const approved = locked && createHash("sha256").update(readFileSync(lock)).digest("hex") ===
     process.env.RELEASE_READINESS_CI_CARGO_LOCK_SHA256;
   for (const entry of packages) {
     if (!record(entry) || typeof entry.id !== "string") return unavailable("invalid Cargo package");

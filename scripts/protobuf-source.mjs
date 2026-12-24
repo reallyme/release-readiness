@@ -367,7 +367,7 @@ export function assertProtobufSources({
   verifySourceEvidence({ root, trackedFiles, readText, readBytes, contract, generated,
     provenanceEvidence, provenanceManifestPath, architectureContractPath, fail, collector });
   if (rustBuilds.length && readBytes) contract.rustRoles = compiledRoles({ trackedFiles, readBytes }, rustBuilds);
-  analyzeProtobufBindings({ trackedFiles, readText, readPackageModule, fail, collector },
+  analyzeProtobufBindings({ trackedFiles, readText, readBytes, readPackageModule, fail, collector },
     generated, contract);
 }
 
@@ -379,7 +379,7 @@ function validSource(source, rejectAt) {
 
 // Analyze the bound declarations separately from the proof of origin. The
 // public source gate above always obtains its inventory from a fresh receipt.
-export function analyzeProtobufBindings({ trackedFiles, readText, readPackageModule, fail, collector },
+export function analyzeProtobufBindings({ trackedFiles, readText, readBytes, readPackageModule, fail, collector },
   generated, { verifiedCapabilities = null, mappings, buffaVersion, generatorInputs, pending = new Set(),
     provenanceManifestPath = "gen/provenance.json", generationFailure, rustRoles = [] } = {}) {
   const schemas = [...trackedFiles].filter(path => path.endsWith(".proto"));
@@ -450,8 +450,8 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
   contract.kotlinTests = kotlinTestEvidence(trackedFiles, readText);
   const python = pythonScopes({ trackedFiles, readText }, new Set(contract.shapes.keys()), commands);
   contract.python = python;
-  contract.visibility = rustVisibility({ trackedFiles, readText, cargo }, authored, graph, python.scopes, rustRoles);
-  contract.stringData = rustStringData(graph, contract.visibility.roots, readText);
+  contract.visibility = rustVisibility({ trackedFiles, readText, readBytes, cargo, generated }, authored, graph, python.scopes, rustRoles);
+  contract.stringData = rustStringData(graph, contract.visibility.roots, readText, contract.references.hasMime);
   const visibilityTracker = createUnknownVisibilityTracker(contract.visibility.unknown, pending);
   contract.recordUnknownVisibility = visibilityTracker.record;
   contract.rustProbes = isolatedRustProbes(trackedFiles, readText, graph, python.scopes);

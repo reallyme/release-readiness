@@ -162,7 +162,7 @@ function environmentSetting(ts, node) {
 }
 
 /** @param {Tool} tool */
-function stableRunner({ ts, names, checker }) {
+export function stableRunner({ ts, names, checker }) {
   for (const name of names) {
     if (name.text !== "process") continue;
     const member = name.parent;

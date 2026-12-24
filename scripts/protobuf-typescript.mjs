@@ -18,6 +18,8 @@ import {
 } from "./typescript-entrypoints.mjs";
 import { toolEvidence } from "./javascript-evidence.mjs";
 import { javascriptRoles } from "./javascript-roles.mjs";
+import { importedFunction, parseTool } from "./typescript-compiler.mjs";
+import { MAX_DEPTH } from "./protobuf-lex.mjs";
 import { posix } from "node:path";
 export { workflowCommands } from "./core-workflow-steps.mjs";
 export { writerPath } from "./typescript-entrypoints.mjs";
@@ -210,6 +212,39 @@ export function privateHelperExport(tokens, i, names, operations) {
   return false;
 }
 
+// z.json().safeParse validates a value already in memory. Only the actual
+// imported factory is a validator. A response.json() call remains governed.
+function validationSites({ trackedFiles, readText }, path, tokens) {
+  if (!tokens.some((t, i) => t.value === "json" && tokens[i + 4]?.value === "safeParse")) return;
+  let dir = posix.dirname(path);
+  while (dir !== "." && !trackedFiles.has(posix.join(dir, "package.json"))) dir = posix.dirname(dir);
+  const manifestPath = posix.join(dir, "package.json");
+  if (!trackedFiles.has(manifestPath)) return;
+  try {
+    const dependency = JSON.parse(readText(manifestPath)).dependencies?.zod;
+    if (typeof dependency !== "string" || !/^[~^]?4\.\d+\.\d+$/u.test(dependency)) return;
+    const tool = parseTool(readText(path), MAX_DEPTH, true);
+    if (!tool) return;
+    const { ts } = tool;
+    const sites = new Set();
+    for (const id of tool.names) {
+      if (id.text !== "json" || !ts.isPropertyAccessExpression(id.parent)) continue;
+      const factory = id.parent.expression;
+      const call = id.parent.parent;
+      if (!ts.isCallExpression(call) || call.expression !== id.parent || call.arguments.length ||
+          !ts.isPropertyAccessExpression(call.parent) || call.parent.name.text !== "safeParse" ||
+          !ts.isCallExpression(call.parent.parent) || !importedFunction(tool, factory, "zod", "z")) continue;
+      if (!tool.references(factory)?.every(ref => ts.isImportSpecifier(ref.parent) ||
+          ts.isPropertyAccessExpression(ref.parent) && ref.parent.expression === ref &&
+          ts.isCallExpression(ref.parent.parent) && ref.parent.parent.expression === ref.parent)) return;
+      sites.add(id.getStart());
+    }
+    return sites;
+  } catch {
+    return;
+  }
+}
+
 // Keep verified grants distinct from candidate matches. Only the former
 // can authorize a declaration. The latter identify the missing prerequisite.
 export function typescriptBindings(sources) {
@@ -218,6 +253,7 @@ export function typescriptBindings(sources) {
   const inventory = waiting ? { ...sources, generated: new Set([...generated, ...pending]) } : sources;
   const helpers = privateHelpers(inventory);
   return {
+    validators: (path, tokens) => validationSites(sources, path, tokens),
     writer(path, tokens, lex) {
       if (path !== writerPath) return;
       return privateWriterExport({ ...inventory, tokens, lex });

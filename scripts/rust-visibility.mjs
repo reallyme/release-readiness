@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { cargoVisibility, featureBuilds, libraryRoots } from "./rust-cargo-visibility.mjs";
+import { cargoResource, cargoVisibility, featureBuilds, libraryRoots } from "./rust-cargo-visibility.mjs";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -31,17 +31,17 @@ function record(value) {
 
 // Only resolve parent segments when the literal is relative to a known
 // invocation site and the normalized target is part of the staged crate.
-/** @param {string | undefined} literal @param {string} path @param {Files} files @param {boolean} direct */
+/** @param {string | undefined} literal @param {string} path @param {ReadonlySet<string>} files @param {boolean} direct */
 function stagedPath(literal, path, files, direct, data = false) {
   if (!literal) return false;
-  if (!data && literal.endsWith(".jsonc")) return false;
+  if (!data && cargoResource(literal)) return false;
   if (isSafeRepoPath(literal)) return true;
   if (!direct || posix.isAbsolute(literal) || /[\\:\x00-\x1f\x7f]/u.test(literal)) return false;
   const target = posix.join(posix.dirname(path), literal);
-  return isSafeRepoPath(target) && (files.has(target) || data && target.endsWith(".jsonc"));
+  return isSafeRepoPath(target) && (files.has(target) || data && cargoResource(target));
 }
 
-/** @param {Tokens} tokens @param {number} i @param {string} path @param {Files} files
+/** @param {Tokens} tokens @param {number} i @param {string} path @param {ReadonlySet<string>} files
  * @param {number} depth @param {number} braces */
 function supportedPath(tokens, i, path, files, depth, braces) {
   if (tokens[i]?.value === "path") {
@@ -52,7 +52,7 @@ function supportedPath(tokens, i, path, files, depth, braces) {
     return stagedPath(tokens[i + 2]?.literal, path, files, direct);
   }
   return tokens[i + 2]?.value === "(" && tokens[i + 4]?.value === ")" &&
-    stagedPath(tokens[i + 3]?.literal, path, files, depth === 0, tokens[i]?.value === "include_str");
+    stagedPath(tokens[i + 3]?.literal, path, files, depth === 0, tokens[i]?.value !== "include");
 }
 
 // A cfg(test) module is absent from every production build. Keep its tokens
@@ -84,7 +84,7 @@ function testIndices(tokens, file, tests) {
 
 // A successful host build cannot certify privacy under an unexamined
 // conditional compilation branch or through an unresolved inclusion.
-/** @param {Tokens} tokens @param {Set<string>} features @param {string} path @param {Files} files
+/** @param {Tokens} tokens @param {Set<string>} features @param {string} path @param {ReadonlySet<string>} files
  * @param {ReadonlySet<number>} tests */
 function unsupportedInput(tokens, features, path, files, tests) {
   let depth = 0;
@@ -296,11 +296,16 @@ function verifyConfigurations(dir, files, features, compile, failure) {
 
 /** @param {string} root @param {Files} files @param {string} edition
  * @param {ReturnType<typeof cargoVisibility>} cargo @param {string | undefined} manifest
- * @param {ReadonlySet<string>} tests */
-function inspectCrate(root, files, edition, cargo, manifest, tests) {
+ * @param {ReadonlySet<string>} tests
+ * @param {ReadonlySet<string> | undefined} generated */
+function inspectCrate(root, files, edition, cargo, manifest, tests, generated) {
   const dir = mkdtempSync(join(tmpdir(), "rust-visibility-"));
   try {
     const features = new Set();
+    // Verified outputs can supply items across package boundaries. No
+    // handwritten file outside the inspected crate inherits this role.
+    const staged = new Set(files.keys());
+    if (manifest) for (const file of generated ?? []) if (file.endsWith(".rs")) staged.add(file);
     let total = 0;
     for (const [path, source] of files) {
       const size = Buffer.byteLength(source);
@@ -310,7 +315,7 @@ function inspectCrate(root, files, edition, cargo, manifest, tests) {
       }
       let valid = true;
       const tokens = tokenize(source, "rs", () => { valid = false; });
-      const reason = valid ? unsupportedInput(tokens, features, path, files, testIndices(tokens, path, tests)) : "invalid Rust source";
+      const reason = valid ? unsupportedInput(tokens, features, path, staged, testIndices(tokens, path, tests)) : "invalid Rust source";
       if (reason) return { sites: null, reason: reason + " in " + JSON.stringify(path) };
       if (manifest) continue;
       mkdirSync(join(dir, posix.dirname(path)), { recursive: true });
@@ -411,7 +416,7 @@ export function rustVisibility(sources, authored, graph, scopes, builds = []) {
       const files = crateSourceFiles(root, prefixes, sources, tests);
       if (!/\bmod\b/u.test(sources.readText(root)) ||
           ![...files].some(([path, text]) => authored.has(path) && /\bpub\b/u.test(text))) continue;
-      const { sites, reason } = edition ? inspectCrate(root, files, edition, cargoProof, manifest, tests)
+      const { sites, reason } = edition ? inspectCrate(root, files, edition, cargoProof, manifest, tests, sources.generated)
         : { sites: null, reason: "missing or invalid edition in Cargo.toml" };
       for (const [path, source] of files) {
         if (!authored.has(path)) continue;
