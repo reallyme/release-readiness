@@ -42,6 +42,21 @@ def unrelated():
     assert.equal(result.failure, undefined);
     return result.scopes.get(inputs[1]);
   }
+  const joined = '", ".join(native[key] for key in ("SOURCE", "OTHER"))';
+  function linked(expression, extra = 'OTHER = "second.proto"') {
+    const plugin = command.replace("    return {", "    label = " + expression + "\n    return {");
+    return scan({ plugin, sibling: helper + extra + "\n" }).quotes.has(helper.indexOf("dumps"));
+  }
+  assert.ok(linked(joined));
+  for (const changed of [
+    joined.replace("OTHER", "MISSING"), joined.replace("OTHER", "handle"),
+    joined.replace("native[key]", "native[other]"), joined.replace("native[key]", "native[key]()"),
+    joined.replace('("SOURCE", "OTHER")', "user_input"), joined.replace('"OTHER"', "key_name"),
+    joined.replace("for key", "for other"), joined.replace("))", ") if condition)"),
+    joined.replace('", ".join', "forward"),
+  ]) assert.equal(linked(changed), false, changed);
+  assert.equal(linked(joined, "OTHER = handle"), false);
+  assert.equal(linked(joined, 'OTHER = "x"\nOTHER = "y"'), false);
   const expected = `b'{"alg":"HS256","typ":"JWT"}'`;
   const checks = helper.replace("import json", "import json\nfrom google.protobuf import message_factory")
     .replace("def handle(item):", `def require(valid):

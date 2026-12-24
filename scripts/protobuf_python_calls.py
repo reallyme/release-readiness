@@ -10,6 +10,29 @@ from functools import cache
 functions = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
+def joined_constants(lookup, parents, definitions):
+    """Resolve a fixed tuple of namespace reads without permitting dynamic dispatch."""
+    expr = parents[lookup]
+    if not isinstance(expr, ast.GeneratorExp) or expr.elt is not lookup or len(expr.generators) != 1:
+        return False
+    loop, call = expr.generators[0], parents[expr]
+    if not (isinstance(call, ast.Call) and call.args == [expr] and not call.keywords
+            and isinstance(call.func, ast.Attribute) and call.func.attr == "join"
+            and isinstance(call.func.value, ast.Constant) and isinstance(call.func.value.value, str)
+            and isinstance(lookup.slice, ast.Name) and isinstance(loop.target, ast.Name)
+            and loop.target.id == lookup.slice.id and not loop.ifs and not loop.is_async
+            and isinstance(loop.iter, ast.Tuple) and loop.iter.elts):
+        return False
+    for key in loop.iter.elts:
+        if not isinstance(key, ast.Constant) or not isinstance(key.value, str) or not key.value.isupper():
+            return False
+        field = definitions.get(key.value)
+        if not (isinstance(field, ast.Assign) and len(field.targets) == 1
+                and isinstance(field.value, ast.Constant) and isinstance(field.value.value, str)):
+            return False
+    return True
+
+
 # One isolated worker handles one immutable graph. Index only whole modules
 # and top-level bindings so nested expressions cannot multiply storage.
 @cache

@@ -7,7 +7,7 @@
 import ast
 from pathlib import PurePosixPath
 
-from protobuf_python_calls import consumed_callback, rebound
+from protobuf_python_calls import consumed_callback, joined_constants, rebound
 from protobuf_python_commands import clean_module, dotted
 from protobuf_python_probes import assignment, constant, option_assertions, repository_root
 
@@ -151,7 +151,7 @@ def sibling_calls(tree, path, reached, defs, callbacks):
                 and isinstance(lookup.ctx, ast.Load) and lookup in active):
             return {}
         key = constant(lookup.slice)
-        if key.isupper() and assignment(defs.get(key)):
+        if (key.isupper() and assignment(defs.get(key))) or joined_constants(lookup, parents, defs):
             continue
         fn, call = defs.get(key), parents[lookup]
         if (not isinstance(fn, ast.FunctionDef) or fn.decorator_list
