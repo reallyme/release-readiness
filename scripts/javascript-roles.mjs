@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import { posix } from "node:path";
 import vm from "node:vm";
 import { parseTool } from "./typescript-compiler.mjs";
-import { stableRunner } from "./javascript-evidence.mjs";
+import { fixedUrlImports, stableRunner } from "./javascript-evidence.mjs";
 import { MAX_DEPTH, CONTRACT_SUFFIX, MAX_SOURCE_BYTES, nameKey, tokenize } from "./protobuf-lex.mjs";
 import { scrubJavaScriptCommentsAndStrings } from "./core-scrub.mjs";
 import { dedicatedTest, verificationTool } from "./protobuf-package-surface.mjs";
@@ -318,7 +318,11 @@ export function exposedModules({ trackedFiles, readText, decode }, roles, edges)
     if (source.length > MAX_SOURCE_BYTES) return roles;
     const decoded = decode(scrubJavaScriptCommentsAndStrings(source, { preserveStrings: true }))
       .replace(/%([0-9a-f]{2})/giu, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)));
-    if (/\b(?:import|require)\s*\(\s*(?!\s*['"][^'"\r\n]+['"]\s*(?:[,)]))/u.test(decoded) && !runnerImport(path, source)) return roles;
+    if (/\b(?:import|require)\s*\(\s*(?!\s*['"][^'"\r\n]+['"]\s*(?:[,)]))/u.test(decoded) && !runnerImport(path, source)) {
+      const targets = fixedUrlImports(path, source);
+      if (!targets) return roles;
+      for (const key of targets) for (const file of byName.get(key) ?? []) exposed.add(file);
+    }
     for (const [, key] of decoded.matchAll(/(?:["'`/])([\w.-]+?)(?:\.[cm]?[jt]s)?(?=["'`?#])/gu)) {
       for (const file of byName.get(key?.toLowerCase()) ?? []) exposed.add(file);
     }

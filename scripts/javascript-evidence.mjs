@@ -23,6 +23,69 @@ import { MAX_DEPTH } from "./protobuf-lex.mjs";
  * @typedef {NonNullable<ReturnType<typeof parseTool>>} Tool
  */
 
+/** @param {TS} ts @param {Node | undefined} node */
+function urlArguments(ts, node) {
+  if (node && ts.isNewExpression(node) && ts.isIdentifier(node.expression) &&
+      node.expression.text === "URL" && node.arguments?.length === 2) return node.arguments;
+}
+
+/** @param {Tool} tool @param {Node | undefined} base @param {Set<Node>} verified */
+function moduleBase(tool, base, verified) {
+  const { ts, checker } = tool;
+  if (!base) return false;
+  if (verified.has(base) || base.getText() === "import.meta.url") return true;
+  if (!ts.isIdentifier(base)) return false;
+  const declarations = checker.getSymbolAtLocation(base)?.declarations;
+  const binding = declarations?.[0];
+  if (declarations?.length !== 1 || !binding || !ts.isVariableDeclaration(binding) ||
+      !ts.isVariableDeclarationList(binding.parent) || !(binding.parent.flags & ts.NodeFlags.Const) ||
+      !ts.isVariableStatement(binding.parent.parent) || binding.parent.parent.parent !== tool.file ||
+      binding.parent.parent.modifiers?.length || !ts.isIdentifier(binding.name)) return false;
+  const args = urlArguments(ts, binding.initializer);
+  if (!args?.[0] || !ts.isStringLiteral(args[0]) || !/^(?:[.\w-]+\/)+$/u.test(args[0].text) ||
+      args[1]?.getText() !== "import.meta.url") return false;
+  // A const URL object is still mutable. It can only be used as a base.
+  const uses = tool.references(base);
+  if (!uses?.every(ref => ref === binding.name || urlArguments(ts, ref.parent)?.[1] === ref)) return false;
+  for (const ref of uses) verified.add(ref);
+  return verified.has(base);
+}
+
+/** @param {Tool} tool */
+function stableUrlConstructor({ ts, checker, names }) {
+  for (const id of names) {
+    if (["require", "globalThis", "global", "window", "self", "eval", "Function"].includes(id.text)) return false;
+    if (id.text !== "URL" || ts.isTypeReferenceNode(id.parent)) continue;
+    if (checker.getSymbolAtLocation(id)) return false;
+    if (ts.isNewExpression(id.parent) && id.parent.expression === id) continue;
+    if (!ts.isPropertyAccessExpression(id.parent) || id.parent.name.text !== "canParse" ||
+        !ts.isCallExpression(id.parent.parent) || id.parent.parent.expression !== id.parent) return false;
+  }
+  return true;
+}
+
+// Resolve the final module name, never execute the caller or assume that a
+// fixed URL is private. The graph exposes all matching files and descendants.
+/** @param {string} path @param {string} source */
+export function fixedUrlImports(path, source) {
+  if (!/\.[cm]?[jt]s$/u.test(path) || !source.includes("new URL")) return;
+  const tool = parseTool(source, MAX_DEPTH, path.endsWith("ts"));
+  if (!tool?.dynamicImports.length || !stableUrlConstructor(tool)) return;
+  const { ts } = tool;
+  const verified = new Set();
+  const targets = new Set();
+  for (const call of tool.dynamicImports) {
+    const href = call.arguments[0];
+    if (call.arguments.length !== 1 || !href || !ts.isPropertyAccessExpression(href) || href.name.text !== "href") return;
+    const args = urlArguments(ts, href.expression);
+    if (!args?.[0] || !ts.isStringLiteral(args[0]) || !moduleBase(tool, args[1], verified)) return;
+    const match = /^(?:[.\w-]+\/)*([\w.-]+)\.[cm]?[jt]s$/u.exec(args[0].text);
+    if (!match?.[1]) return;
+    targets.add(match[1].toLowerCase());
+  }
+  return targets;
+}
+
 /** @param {Tool} tool @param {Node} expr */
 function regexArgument({ ts }, expr) {
   const parent = expr.parent;

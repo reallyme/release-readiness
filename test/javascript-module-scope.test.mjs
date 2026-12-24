@@ -8,7 +8,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { aliasExposures, generatedPackageExports, privateLocalImports } from "../scripts/javascript-module-scope.mjs";
-import { javascriptRoles, localModuleNames, roleExport } from "../scripts/javascript-roles.mjs";
+import { exposedModules, javascriptRoles, localModuleNames, roleExport } from "../scripts/javascript-roles.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 import { tokenize } from "../scripts/protobuf-lex.mjs";
 
@@ -72,6 +72,36 @@ test("member calls named export do not publish an assertion runner or its helper
   assert.equal(role(source), undefined);
   files.set("src/service.mjs", "await import(process.env.MODULE);");
   assert.equal(role(source), undefined);
+});
+
+test("fixed URL imports expose their targets and transitive helpers without exposing unrelated tests", () => {
+  const helper = "tests/support.mjs";
+  const caller = "src/main.ts";
+  const wrapper = "tests/wrapper.mjs";
+  const roles = new Set([helper, wrapper]);
+  const edges = new Map([[wrapper, new Set([helper])]]);
+  const source = `const base = new URL("../services/", import.meta.url);
+    await import(new URL("storage/reader.mjs", base).href);
+    await import(new URL("../other/runtime.mjs", import.meta.url).href);`;
+  function exposed(body) {
+    return exposedModules({
+      trackedFiles: new Set([caller, ...roles]), generated: new Set(), commands: new Set(),
+      readText: name => name === caller ? body : "", decode: text => text,
+    }, roles, edges).has(helper);
+  }
+  assert.equal(exposed(source), false);
+  for (const change of [
+    source.replace("reader.mjs", "support.mjs"), source.replace("runtime.mjs", "wrapper.mjs"),
+    source.replace("reader.mjs", "wra\\u0070per.mjs"),
+    source.replace("const base", "let base"), source.replace("import.meta.url", "settings.root"),
+    source.replace('"storage/reader.mjs"', "settings.module"),
+    source.replace('"storage/reader.mjs"', '"storage/" + file'),
+    source.replace(".href", ".pathname"), source.replace("base).href", "other).href"),
+    "import { URL } from 'other'; " + source, source + " URL.prototype.href = name;",
+    source + " base.pathname = input;", source + " save(base);",
+    source + " await import(variable);", source + " require(variable);",
+    source + " { const URL = custom; await import(new URL('other.mjs', base).href); }",
+  ]) assert.ok(exposed(change), change);
 });
 
 test("private generator helpers still lose their role when reached by public modules", () => {
