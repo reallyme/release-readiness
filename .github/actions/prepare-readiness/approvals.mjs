@@ -76,7 +76,7 @@ export const approvals = {
   platform: {
     wasmNative: { "kits/mcp/Cargo.toml": "native" },
     config: "scripts/generation/generate-rust-contracts.sh",
-    digest: "edeea859cc2178aa8b2423eb26ccde195c88f4e805678cbb0652f3b4d0fc42b1",
+    digest: "f0ba1ce79c77fa3d6321984a396be226af0fd843f61fa4cb84f2285bc547bbd8",
     generators: [
       "apps/example/contract/buf.gen.yaml",
       "apps/example/contract/buf.yaml",
@@ -115,6 +115,7 @@ export const approvals = {
       "scripts/generation/http_views.py",
       "scripts/generation/import-connectrpc-source.sh",
       "scripts/generation/regenerate-isolated.sh",
+      "scripts/generation/sdk_declarations.py",
     ],
     driver: [
       "conformance/contracts/guarded-connect-codegen/Cargo.toml",
