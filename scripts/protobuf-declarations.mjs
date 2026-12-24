@@ -60,7 +60,6 @@ import { privateCryptoHelperExport } from "./protobuf-typescript.mjs";
  * @typedef {Readonly<{i: number, token: Token, value: string, before?: string, after?: string, authorized: boolean,
  *   rustImport: boolean}>} Site
  */
-
 const KOTLIN_DECLARATIONS = new Set(["fun", "val", "var", "class", "interface", "typealias", "object", "constructor"]);
 const FUNCTION_KEYWORDS = new Set(["fn", "func", "fun", "function"]);
 const IDENTIFIER = /^[A-Za-z_]\w*$/u;
@@ -72,14 +71,14 @@ function contractMatch({ contract, tokens, language, path }, state, i, name) {
   const key = nameKey(name);
   if (names.has(key) || names.has(key.replace(/(?:dto|model|wire|record|data)$/u, ""))) return "schema";
   if (!CONTRACT_SUFFIX.test(name)) return;
+  if (contract.typescript.disposition(path, tokens, i, name)) return;
   if (runtimeEnum(language, tokens, i, names, () => contract.references.parentTokens(path))) return;
   if (language === "rs" && tokens[i]?.value === "struct") {
     if (state.pending === "privateStruct") {
       if (name.endsWith("Policy") || contract.visibility.options.get(path) === name) return;
       if (name.endsWith("Options")) return "options";
     }
-    if (name.endsWith("Service") && contract.references.serviceAdapter(path, tokens, i)) return;
-    if (name.endsWith("Service")) return "service";
+    if (name.endsWith("Service")) return contract.references.serviceAdapter(path, tokens, i) ? undefined : "service";
   }
   if (language === "py" && name.endsWith("Policy") && contract.python.scopes.get(path)?.managed.has(tokens[i]?.line ?? 0)) return;
   if (language === "kt" && state.scopes.length === 0 && internalPolicyObject(tokens, i)) return;
@@ -294,6 +293,7 @@ function unverifiedExport(source, evidence, state, i, token) {
 
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
 function javascriptApi(source, evidence, state, { i, token, before, after, value, authorized }) {
+  if (source.contract.typescript.fixture(source.path, source.tokens, i)) return false;
   if (value === "export" && before !== "." && !authorized) {
     // An empty module marker exports no declarations.
     if (after === "{" && source.tokens[i + 2]?.value === "}" && source.tokens[i + 3]?.value !== "from") return false;

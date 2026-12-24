@@ -6,7 +6,6 @@
 import { assertRepositoryPrivacy } from "./repository-privacy.mjs";
 import { assertDocumentationPolicy } from "./documentation-policy.mjs";
 import { assertDependencyUpdates } from "./dependency-updates.mjs";
-
 assertRepositoryPrivacy();
 assertDocumentationPolicy();
 import { createReleaseReadinessContext, RELEASE_READINESS_VERSION } from "../core.mjs";
@@ -131,6 +130,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/protobuf_python_roles.py",
     "scripts/protobuf-framework.mjs",
     "scripts/javascript-evidence.mjs",
+    "scripts/javascript-fixtures.mjs",
     "scripts/javascript-output-probe.mjs",
     "scripts/javascript-projections.mjs",
     "scripts/javascript-module-scope.mjs",

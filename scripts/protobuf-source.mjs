@@ -430,7 +430,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readBytes, rea
   contract.joseFixture = contract.launcher && joseFixture(trackedFiles, readText);
   const isVerificationSource = path => verificationTool(path) ||
     /\.(?:test|spec)\.[cm]?[jt]sx?$/iu.test(path) || dedicatedTest(path, readText(path));
-  contract.typescript = typescriptBindings({ trackedFiles, generated, pending, readText, isVerificationSource });
+  contract.typescript = typescriptBindings({ trackedFiles, generated, pending, readText, isVerificationSource, operations: contract.operations, surfaces: contract.packagePrivate });
   contract.cryptoHelpers = privateCryptoHelpers({
     trackedFiles, generated, readText, isVerificationSource,
     lex: (text) => tokenize(text, "ts", () => {}),

@@ -203,3 +203,100 @@ test("a Zod JSON validator accepts existing data and confers no codec authority"
     assert.match(run(bad), /JSON/u);
   }
 });
+
+function workerPackage() {
+  const pkg = {
+    type: "module", exports: { import: "./out/index.js", types: "./out/index.d.ts" }, files: ["out"],
+    scripts: { test: "tsc --project tsconfig.test.json && node --test .build/tests/*.test.js" },
+  };
+  const build = { compilerOptions: { rootDir: ".", outDir: "out", declaration: true }, exclude: ["tests"] };
+  const suite = { compilerOptions: { rootDir: ".", outDir: ".build", noEmit: false }, include: ["tests/**/*.ts"] };
+  const files = new Map([
+    ["api.proto", "message Transfer {}"], ["client/package.json", JSON.stringify(pkg)],
+    ["client/tsconfig.package.json", JSON.stringify(build)], ["client/tsconfig.test.json", JSON.stringify(suite)],
+    ["client/index.ts", 'export function api() {}'], ["client/guard.ts", "export function check() {}"],
+    ["client/tests/check.test.ts", 'import { test } from "node:test"; import { run } from "./helper.ts"; test("check", run);'],
+    ["client/tests/helper.ts", "export async function run() {}"],
+  ]);
+  const artifacts = new Map([
+    ["client/out/index.js", "export function api() {}"], ["client/out/index.d.ts", "export declare function api(): void;"],
+    ["client/out/guard.js", "export function check() {}"], ["client/out/guard.d.ts", "export declare function check(): void;"],
+  ]);
+  function scan() {
+    const found = [];
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: p => files.get(p),
+      readPackageModule: p => artifacts.get(p), fail: m => found.push(m) });
+    return found.join("\n");
+  }
+  return { files, artifacts, scan };
+}
+
+test("only isolated fixtures reached from real tests can export test helpers", () => {
+  const { files, scan } = workerPackage();
+  const worker = "client/tests/worker.ts";
+  files.set(worker, 'import module from "./native.wasm"; export class LocalFixture { fetch() {} } export default { fetch() {} };');
+  files.set("client/tests/wasm.d.ts", "declare module '*.wasm' { const module: WebAssembly.Module; export default module; }");
+  files.set("host/tests/provider.mjs", 'import test from "node:test"; test("worker", () => new URL("../../client/tests/worker.ts", import.meta.url));');
+  assert.doesNotMatch(scan(), /tests\/.*handwritten public API/u);
+  files.set("client/guard.ts", 'import "./tests/worker.js"; export function check() {}');
+  assert.match(scan(), /worker.ts.*handwritten public API/u);
+  files.set("client/tests/helper.ts", "export async function run() { return JSON.parse(input); }");
+  assert.match(scan(), /helper.ts.*handwritten JSON/u);
+  files.delete("client/tests/check.test.ts");
+  assert.match(scan(), /helper.ts.*handwritten public API/u);
+});
+
+test("test compilation proof fails closed without a distinct build or with an exposed module", () => {
+  for (const key of ["tsconfig.test.json", "tsconfig.package.json", "package.json"]) {
+    const { files, scan } = workerPackage();
+    files.delete("client/" + key);
+    assert.match(scan(), /helper.ts.*handwritten public API/u);
+  }
+  const { files, scan } = workerPackage();
+  files.set("client/index.ts", 'export { run } from "./tests/helper.js";');
+  assert.match(scan(), /helper.ts.*handwritten public API/u);
+});
+
+test("HTTP handle alternatives must be private return annotations, without a schema duplicate", () => {
+  const { files, scan } = workerPackage();
+  const alias = "type CheckedRequest = Readonly<{status: 'ok'; request: Request}> | Readonly<{status: 'bad'; response: Response}>;";
+  const body = alias + " export function check(): CheckedRequest { throw failure; }";
+  files.set("client/guard.ts", body);
+  assert.doesNotMatch(scan(), /guard.ts.*contract type/u);
+  for (const source of [body.replace("Response", "string"), "export " + body,
+    body.replace("check()", "check(x: CheckedRequest)"), body + " type Leak = CheckedRequest;"]) {
+    files.set("client/guard.ts", source);
+    assert.match(scan(), /guard.ts.*contract type/u);
+  }
+  files.set("client/guard.ts", body);
+  files.set("api.proto", "message CheckedRequest {}");
+  assert.match(scan(), /guard.ts.*contract type/u);
+});
+
+test("a ProtoJSON vector field can only feed a single independent binary digest assertion", () => {
+  const fixture = `
+    import { createHash } from "node:crypto";
+    import { readFileSync } from "node:fs";
+    import { join } from "node:path";
+    const input = readFileSync(join(root, "vectors/input.binpb"));
+    const result = JSON.parse(readFileSync(join(root, "vectors/result.protojson"), "utf8"));
+    if (createHash("sha256").update(input).digest("base64") !== result.digest) { throw new VectorError(); }
+  `;
+  const scan = (source, file = "scripts/verify_vectors.mjs") => {
+    const files = new Map([
+      ["schema.proto", "message Transfer {}"], [file, source],
+      [".github/workflows/verify.yml", "jobs:\n  verify:\n    steps:\n      - run: node " + file + "\n"],
+    ]);
+    const found = [];
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: p => files.get(p), fail: m => found.push(m) });
+    return found.join("\n");
+  };
+  assert.equal(scan(fixture), "");
+  for (const source of [
+    fixture + "use(result);", fixture.replace("node:crypto", "./crypto.mjs"),
+    fixture.replace("throw new VectorError()", "consume()"), fixture.replace("result.protojson", "result.json"),
+    fixture.replace("input.binpb", "input.json"), fixture.replace("sha256", "sha1"),
+    fixture.replace("!==", "==="), fixture.replace("const result", "let result"),
+  ]) assert.match(scan(source), /handwritten JSON/u);
+  assert.match(scan(fixture, "src/codec.mjs"), /handwritten JSON/u);
+});

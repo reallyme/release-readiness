@@ -288,7 +288,7 @@ function runnerImport(path, source) {
 // consider even ambiguous references from outside the closed graph. A
 // production caller of a wrapper also disqualifies every transitive helper.
 /** @param {Sources} sources @param {ReadonlySet<string>} roles @param {Graph} edges */
-function exposedModules({ trackedFiles, readText, decode }, roles, edges) {
+export function exposedModules({ trackedFiles, readText, decode }, roles, edges) {
   const exposed = new Set([...trackedFiles].filter(path => !roles.has(path)));
   const byName = new Map();
   for (const path of roles) {

@@ -62,6 +62,7 @@
     "scripts/protobuf_python_roles.py",
     "scripts/protobuf-framework.mjs",
     "scripts/javascript-evidence.mjs",
+    "scripts/javascript-fixtures.mjs",
     "scripts/javascript-output-probe.mjs",
     "scripts/javascript-projections.mjs",
     "scripts/javascript-module-scope.mjs",

@@ -17,9 +17,10 @@ import {
   referencesWriter,
 } from "./typescript-entrypoints.mjs";
 import { toolEvidence } from "./javascript-evidence.mjs";
-import { javascriptRoles } from "./javascript-roles.mjs";
+import { dedicatedTest } from "./protobuf-package-surface.mjs";
+import { exposedModules, javascriptRoles } from "./javascript-roles.mjs";
 import { importedFunction, parseTool } from "./typescript-compiler.mjs";
-import { MAX_DEPTH } from "./protobuf-lex.mjs";
+import { MAX_DEPTH, nameKey, CONTRACT_SUFFIX, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
 import { posix } from "node:path";
 export { workflowCommands } from "./core-workflow-steps.mjs";
 export { writerPath } from "./typescript-entrypoints.mjs";
@@ -252,7 +253,16 @@ export function typescriptBindings(sources) {
   const waiting = !generated.has(descriptor) && pending.has(descriptor);
   const inventory = waiting ? { ...sources, generated: new Set([...generated, ...pending]) } : sources;
   const helpers = privateHelpers(inventory);
+  const fixtures = compiledFixtures(sources);
   return {
+    fixture(path, tokens, i) {
+      return fixtures.get(path)?.has(tokens[i]?.offset) ?? false;
+    },
+    disposition(path, tokens, i, name) {
+      const names = sources.surfaces?.get(path);
+      return names && !names.has(name) && tokens[i]?.value === "type" &&
+        privateDisposition(sources.readText(path), tokens[i]?.offset, names);
+    },
     validators: (path, tokens) => validationSites(sources, path, tokens),
     writer(path, tokens, lex) {
       if (path !== writerPath) return;
@@ -284,4 +294,182 @@ export function privateScriptHelpers(sources) {
       if (roles.has(path)) return evidence(path, tokens);
     },
   };
+}
+
+// Only a separate, executed test compilation can own a fixture. Exclusion
+// from the published entry points alone is insufficient evidence.
+function testCompilation({ trackedFiles, readText, surfaces }, dir) {
+  const read = name => JSON.parse(readText(posix.join(dir, name)));
+  if (!["package.json", "tsconfig.package.json"].every(name => trackedFiles.has(posix.join(dir, name)))) return;
+  const pkg = read("package.json");
+  const build = read("tsconfig.package.json");
+  const test = read("tsconfig.test.json");
+  if (!Array.isArray(build.exclude) || !Array.isArray(test.include) || !Array.isArray(pkg.files)) return;
+  const output = test.compilerOptions?.outDir;
+  const dist = build.compilerOptions?.outDir;
+  if (!/^[.\w-]+$/u.test(output ?? "") || output === "." || output === ".." || typeof dist !== "string" ||
+      output === dist.split("/")[0] || build.compilerOptions.rootDir !== "." || test.compilerOptions.rootDir !== "." ||
+      !build.exclude?.includes("tests") || !test.include?.includes("tests/**/*.ts") || test.compilerOptions.noEmit !== false ||
+      !pkg.files?.includes(dist) || ![...surfaces.keys()].some(path => posix.dirname(path) === dir)) return;
+  const commands = pkg.scripts?.test?.split(/\s*&&\s*/u) ?? [];
+  const compile = commands.indexOf("tsc --project tsconfig.test.json");
+  if (compile < 0 || commands.indexOf("node --test " + output + "/tests/*.test.js") <= compile) return;
+  const prefix = posix.join(dir, "tests") + "/";
+  const files = [...trackedFiles].filter(file => file.startsWith(prefix));
+  if (files.some(file => file.endsWith("/package.json") || surfaces.has(file))) return;
+  return files.filter(file => file.endsWith(".ts"));
+}
+
+function testImports(tool, path, targets) {
+  const { ts, strings } = tool;
+  const children = new Set();
+  for (const literal of strings) {
+    if (!/^\.{1,2}\//u.test(literal.text)) continue;
+    const node = literal.parent;
+    const direct = ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly;
+    const resource = ts.isNewExpression(node) && node.expression.getText() === "URL" &&
+      node.arguments?.[0] === literal && node.arguments[1]?.getText() === "import.meta.url";
+    if (!direct && !resource) continue;
+    const target = posix.join(posix.dirname(path), literal.text);
+    if (targets.has(target)) children.add(target);
+  }
+  return children;
+}
+
+function fixtureSites(tool, sources) {
+  const { ts, file } = tool;
+  const sites = new Set();
+  for (const item of file.statements) {
+    const token = item.modifiers?.find(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword);
+    if (!token && !ts.isExportAssignment(item)) continue;
+    if (ts.isFunctionDeclaration(item) && item.body && item.name && !CONTRACT_SUFFIX.test(item.name.text) &&
+        !sources.operations.has(nameKey(item.name.text))) {
+      sites.add(token.getStart());
+    }
+    if (ts.isClassDeclaration(item) && item.name?.text.endsWith("Fixture") &&
+        item.members.some(member => ts.isMethodDeclaration(member) && member.name.getText() === "fetch")) sites.add(token.getStart());
+    if (ts.isExportAssignment(item) && !item.isExportEquals && ts.isObjectLiteralExpression(item.expression) &&
+        item.expression.properties.every(p => ts.isMethodDeclaration(p) && p.name.getText() === "fetch")) sites.add(item.getStart());
+  }
+  return sites;
+}
+
+function testCaller(tool) {
+  return tool.names.some(id => tool.ts.isCallExpression(id.parent) && id.parent.expression === id &&
+    (importedFunction(tool, id, "node:test", "test") || importedFunction(tool, id, "node:test", "default")));
+}
+
+function compiledTargets(sources) {
+  const targets = new Set();
+  for (const path of sources.trackedFiles) {
+    if (posix.basename(path) !== "tsconfig.test.json") continue;
+    const files = testCompilation(sources, posix.dirname(path));
+    for (const file of files ?? []) targets.add(file);
+  }
+  return targets;
+}
+
+function compiledFixtures(sources) {
+  const { surfaces, trackedFiles, readText } = sources;
+  const result = new Map();
+  if (!surfaces?.size) return result;
+  try {
+    const targets = compiledTargets(sources);
+    if (!targets.size) return result;
+    const roots = new Set();
+    const edges = new Map();
+    const tools = new Map();
+    let bytes = 0;
+    for (const path of trackedFiles) {
+      if (!/\.(?:ts|mjs)$/u.test(path)) continue;
+      const source = readText(path);
+      const suite = source.includes("node:test") && dedicatedTest(path, source);
+      if (!suite && !targets.has(path)) continue;
+      bytes += Buffer.byteLength(source);
+      if (bytes > 4 * MAX_SOURCE_BYTES) return result;
+      const tool = parseTool(source, MAX_DEPTH, path.endsWith(".ts"));
+      if (!tool) return result;
+      if (suite && testCaller(tool)) roots.add(path);
+      tools.set(path, tool);
+      edges.set(path, testImports(tool, path, targets));
+    }
+    const roles = new Set(roots);
+    for (const caller of roles) for (const child of edges.get(caller) ?? []) roles.add(child);
+    const exposed = exposedModules({ ...sources, decode: decodeReference }, roles, edges);
+    for (const path of roles) {
+      if (roots.has(path) || exposed.has(path) || !targets.has(path)) continue;
+      const tool = tools.get(path);
+      result.set(path, fixtureSites(tool, sources));
+      if (wasmImport(tool)) {
+        bindWasmDeclaration(targets, path, readText, result);
+      }
+    }
+  } catch {
+    return new Map();
+  }
+  return result;
+}
+
+function wasmImport(tool) {
+  return tool.strings.some(s => s.text.endsWith(".wasm") && tool.ts.isImportDeclaration(s.parent));
+}
+
+// The ambient module describes the runtime loader, never fields in a payload.
+function bindWasmDeclaration(targets, path, readText, result) {
+  for (const file of targets) {
+    if (posix.dirname(file) !== posix.dirname(path) || !file.endsWith(".d.ts")) continue;
+    const tool = parseTool(readText(file), MAX_DEPTH, true);
+    const declaration = tool?.file.statements[0];
+    if (!declaration || tool.file.statements.length !== 1 || !tool.ts.isModuleDeclaration(declaration)) continue;
+    if (!/^declare module (?:'\*\.wasm'|"\*\.wasm") \{ const module: WebAssembly\.Module; export default module; \}$/u
+      .test(declaration.getText().replace(/\s+/gu, " "))) continue;
+    result.set(file, new Set([declaration.getStart(), declaration.body.statements[1].getStart()]));
+  }
+}
+
+// A private validation result can carry live HTTP handles. Restrict the
+// alias to return annotations of non-published functions, never arguments,
+// persisted state or a second name for a schema type.
+function privateDisposition(source, offset, published) {
+  try {
+    const tool = parseTool(source, MAX_DEPTH, true);
+    if (!tool) return false;
+    const { ts, file } = tool;
+    const alias = file.statements.find(item => item.getStart() === offset && ts.isTypeAliasDeclaration(item));
+    if (!alias || alias.modifiers || !ts.isUnionTypeNode(alias.type)) return false;
+    const uses = tool.references(alias.name);
+    if (!uses || uses.length < 2) return false;
+    for (const use of uses) {
+      if (use === alias.name) continue;
+      let ref = use.parent;
+      if (!ts.isTypeReferenceNode(ref)) return false;
+      if (ts.isTypeReferenceNode(ref.parent) && ref.parent.typeName.getText() === "Promise") ref = ref.parent;
+      const fn = ref.parent;
+      if (!ts.isFunctionDeclaration(fn) || fn.type !== ref || !fn.name || published.has(fn.name.text)) return false;
+    }
+    return handleAlternatives(ts, alias.type.types);
+  } catch {
+    return false;
+  }
+}
+
+function handleAlternatives(ts, alternatives) {
+  const handles = new Set();
+  const cases = new Set();
+  for (const type of alternatives) {
+    if (!ts.isTypeReferenceNode(type) || type.typeName.getText() !== "Readonly" || type.typeArguments?.length !== 1) return false;
+    const record = type.typeArguments[0];
+    if (!ts.isTypeLiteralNode(record)) return false;
+    const [tag, ...fields] = record.members;
+    if (!tag || tag.name?.getText() !== "status" || !tag.type || !ts.isLiteralTypeNode(tag.type) ||
+        !ts.isStringLiteral(tag.type.literal) || cases.has(tag.type.literal.text)) return false;
+    cases.add(tag.type.literal.text);
+    for (const field of fields) {
+      if (!ts.isPropertySignature(field) || !field.type) return false;
+      const name = field.type.getText();
+      if (["Request", "Response"].includes(name)) handles.add(name);
+      else if (!["unknown", "string", "number", "string | number"].includes(name)) return false;
+    }
+  }
+  return handles.size === 2;
 }

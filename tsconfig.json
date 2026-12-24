@@ -23,6 +23,7 @@
     "scripts/npm-declarations.mjs",
     "scripts/panic-safety.mjs",
     "scripts/javascript-evidence.mjs",
+    "scripts/javascript-fixtures.mjs",
     "scripts/javascript-output-probe.mjs",
     "scripts/javascript-projections.mjs",
     "scripts/javascript-module-scope.mjs",

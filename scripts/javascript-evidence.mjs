@@ -4,7 +4,8 @@
 
 import { posix } from "node:path";
 import { constant, indexedParameters, optionQuotes, rustArrays } from "./javascript-source-slots.mjs";
-import { boundAssertions, cargoPathQuotes, contextBinding, destructured, exclusivePolicy, fixtureExportMap, importedFrom, verifiedAssertion } from "./javascript-module-scope.mjs";
+import { boundAssertions, cargoPathQuotes, contextBinding, destructured, exclusivePolicy, importedFrom, verifiedAssertion } from "./javascript-module-scope.mjs";
+import { boundConstant, temporaryManifests, testFixtures, vectorAssertions } from "./javascript-fixtures.mjs";
 import { sourceQuotes } from "./javascript-projections.mjs";
 import { sourceOutputQuotes } from "./javascript-source-output.mjs";
 import { rustOutputQuotes } from "./javascript-rust-output.mjs";
@@ -20,12 +21,6 @@ import { MAX_DEPTH } from "./protobuf-lex.mjs";
  * @typedef {typeof import("typescript")} TS
  * @typedef {NonNullable<ReturnType<typeof parseTool>>} Tool
  */
-
-/** @param {Tool} tool @param {Node} expr */
-function boundConstant({ ts, checker }, expr) {
-  const declaration = ts.isIdentifier(expr) && checker.getSymbolAtLocation(expr)?.valueDeclaration;
-  return declaration ? constant(ts, declaration) : undefined;
-}
 
 /** @param {Tool} tool @param {Node} expr */
 function regexArgument({ ts }, expr) {
@@ -329,91 +324,6 @@ function policyCall(ts, use) {
   return { options: call.arguments[0], key };
 }
 
-/** @param {Tool} tool @param {Identifier} id */
-function localExports(tool, id) {
-  const { ts } = tool;
-  const owner = id.parent;
-  if (ts.isPropertyAssignment(owner) && owner.name === id) return true;
-  if (ts.isPropertyAccessExpression(owner) && owner.name === id) return owner.expression.getText() !== "module";
-  const declaration = boundConstant(tool, id);
-  return declaration && (declaration.name === id ||
-    (ts.isPropertyAccessExpression(owner) && owner.expression === id && owner.name.text === "get"));
-}
-
-/** @param {Tool} tool */
-function nodeSuite(tool) {
-  const { ts } = tool;
-  if (!tool.names.every(id => id.text !== "exports" || localExports(tool, id))) return false;
-  return tool.file.statements.some(statement => {
-    if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) return false;
-    const fn = statement.expression.expression;
-    return importedFunction(tool, fn, "node:test", "default") || importedFunction(tool, fn, "node:test", "test");
-  });
-}
-
-// A local map named exports and a package manifest's exports property are
-// not CommonJS exports. Verify the test runner and limit the evidence to
-// file and subprocess fixtures. Keep other codecs and contracts in scope.
-/** @param {Tool} tool @param {Set<number>} sites @param {string} path @param {readonly Token[]} tokens */
-function testFixtures(tool, sites, path, tokens) {
-  if (!/\.(?:spec|test)\.mjs$/u.test(path) || !nodeSuite(tool)) return;
-  if (tokens.some((t, i) => t.value === "export" || t.value === "module" && tokens[i + 1]?.value === "[")) return;
-  const closed = !tool.names.some(id => ["module", "arguments", "eval"].includes(id.text));
-  for (const id of tool.names) {
-    if (closed && id.text === "exports" && fixtureExportMap(tool, id)) sites.add(id.getStart());
-  }
-  fixtureCodecs(tool, sites);
-}
-
-/** @param {Tool} tool @param {Set<number>} sites */
-function fixtureCodecs(tool, sites) {
-  const { ts } = tool;
-  for (const id of tool.names) {
-    if (id.text !== "JSON") continue;
-    const member = id.parent;
-    if (!ts.isPropertyAccessExpression(member) || member.expression !== id) continue;
-    const call = member.parent;
-    if (!ts.isCallExpression(call) || call.arguments.length !== 1) continue;
-    const arg = call.arguments[0];
-    if (member.name.text === "parse" && arg && ts.isCallExpression(arg) &&
-        (importedFunction(tool, arg.expression, "node:fs", "readFileSync") ||
-         importedFunction(tool, arg.expression, "node:child_process", "execFileSync"))) sites.add(id.getStart());
-    const write = call.parent;
-    if (member.name.text === "stringify" && ts.isCallExpression(write) && write.arguments[1] === call &&
-        importedFunction(tool, write.expression, "node:fs", "writeFileSync")) sites.add(id.getStart());
-  }
-}
-
-/** @param {Tool} tool @param {Node | undefined} node @param {string} module @param {string} name @param {number} count
- * @returns {node is Call} */
-function builtinCall(tool, node, module, name, count) {
-  return !!node && tool.ts.isCallExpression(node) && !node.questionDotToken && node.arguments.length === count &&
-    importedFunction(tool, node.expression, "node:" + module, name);
-}
-
-// A static private module marker written inside a fresh Node sandbox is
-// local loader configuration. Reject even one additional manifest field.
-/** @param {Tool} tool @param {Set<number>} sites */
-function temporaryManifests(tool, sites) {
-  const { ts } = tool;
-  for (const literal of tool.strings) {
-    if (!/^\{\s*"private"\s*:\s*true\s*,\s*"type"\s*:\s*"module"\s*\}\s*$/u.test(literal.text)) continue;
-    const write = literal.parent;
-    if (!builtinCall(tool, write, "fs", "writeFileSync", 2) || write.arguments[1] !== literal) continue;
-    const target = write.arguments[0];
-    if (!builtinCall(tool, target, "path", "join", 2)) continue;
-    const [root, file] = target.arguments;
-    if (!root || !file || !ts.isStringLiteral(file) || file.text !== "package.json") continue;
-    const make = boundConstant(tool, root)?.initializer;
-    if (!builtinCall(tool, make, "fs", "mkdtempSync", 1)) continue;
-    const prefix = make.arguments[0];
-    if (!builtinCall(tool, prefix, "path", "join", 2)) continue;
-    const [temporary, label] = prefix.arguments;
-    if (builtinCall(tool, temporary, "os", "tmpdir", 0) && label && ts.isStringLiteral(label) &&
-        /^[A-Za-z0-9_-]+$/u.test(label.text)) sites.add(literal.getStart());
-  }
-}
-
 /** @param {Sources} sources @param {ReadonlyMap<string,string>} roles
  * @param {ReadonlyMap<string,ReadonlySet<string>> | undefined} edges */
 export function toolEvidence(sources, roles, edges) {
@@ -443,7 +353,10 @@ export function toolEvidence(sources, roles, edges) {
   function jsonSites(tool, sites, generator, path, tokens, uncertain) {
     if (!builtIn(tool, "JSON")) return;
     const role = roles.get(path);
-    if (role === "tool") cargoPathQuotes(tool, sites);
+    if (role === "tool") {
+      cargoPathQuotes(tool, sites);
+      vectorAssertions(tool, sites);
+    }
     if (role === "test") testFixtures(tool, sites, path, tokens);
     if (role === "tool" || generator) sourceQuotes(tool, sites, generator, builtIn(tool, "Buffer"), uncertain);
     if (generator && uncertain.size) rustOutputQuotes(tool, sources, path, sites, uncertain);
