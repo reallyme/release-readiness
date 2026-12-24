@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { posix } from "node:path";
+import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
+
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
  * @typedef {Readonly<{registry: (name:string) => boolean,
  *   generated: (crate:string, service:string) => boolean}>} Dependencies
@@ -131,4 +134,60 @@ export function bindQuotedVisibility(tokens, bindings) {
     }
     if (!depth) for (const site of sites) bindings.add(site);
   }
+}
+
+// Runtime import resolution needs to see anything that can introduce a new
+// binding. Only a single verified, direct include of passive SDK declarations
+// can be transparent to this check. Preserve every original token offset.
+/** @param {string} path @param {Tokens} tokens @param {ReadonlySet<string>} outputs
+ * @param {(path:string) => string} readText */
+export function runtimeScope(path, tokens, outputs, readText) {
+  const i = tokens.findIndex(t => t.value === "include");
+  if (i < 0 || tokens.slice(i + 1, i + 6).map(t => t.value).join("") !== "!(<literal>);" ||
+      ![undefined, ";", "}"].includes(tokens[i - 1]?.value)) return tokens;
+  const literal = tokens[i + 3]?.literal;
+  if (!literal || !/^[\w./-]+\.rs$/u.test(literal) || posix.isAbsolute(literal)) return tokens;
+  const target = posix.join(posix.dirname(path), literal);
+  if (!outputs.has(target) || target === path) return tokens;
+  let depth = 0;
+  for (let j = 0; j < i; j++) {
+    const value = tokens[j]?.value;
+    if (["{", "(", "["].includes(value ?? "")) depth++;
+    if (["}", ")", "]"].includes(value ?? "")) depth--;
+  }
+  if (depth !== 0 || !passiveDeclarations(readText(target))) return tokens;
+  return tokens.map((t, index) => index === i ? { ...t, value: "" } : t);
+}
+
+// A reproduced output could still alias a dependency or generate competing
+// implementations. Accept only data items and checked function pointers.
+/** @param {string} source */
+function passiveDeclarations(source) {
+  if (Buffer.byteLength(source) > MAX_SOURCE_BYTES) return false;
+  let valid = true;
+  const tokens = tokenize(source, "rs", () => { valid = false; });
+  if (!valid || !tokens.length) return false;
+  for (const [i, token] of tokens.entries()) {
+    const value = token.value;
+    if (/^(?:as|use|mod|extern|trait|impl|union|macro|macro_rules|include|static|unsafe|!)$/u.test(value)) return false;
+    if (value === "fn" && tokens[i + 1]?.value !== "(") return false;
+    if (value === "const" && tokens[i + 1]?.value !== "_") return false;
+    if (["type", "enum", "struct"].includes(value) && !passiveName(tokens[i + 1]?.value)) return false;
+    if (value === "#" && !passiveAttribute(tokens, i)) return false;
+  }
+  return true;
+}
+
+/** @param {string | undefined} name */
+function passiveName(name) {
+  return !!name && /^[A-Z]\w*$/u.test(name) && !/(?:Service|^(?:Health|Layer|Mutex|RwLock))$/u.test(name);
+}
+
+/** @param {Tokens} tokens @param {number} i */
+function passiveAttribute(tokens, i) {
+  const attribute = tokens.slice(i, i + 32).map(t => t.value).join(" ");
+  if (attribute.startsWith("# [ error ( <literal> ) ]")) return true;
+  const derive = /^# \[ derive \( ([\w :,]+) \) \]/u.exec(attribute);
+  return !!derive?.[1]?.split(" , ").every(name =>
+    ["Clone", "Copy", "Debug", "Default", "Eq", "PartialEq", "thiserror : : Error"].includes(name));
 }

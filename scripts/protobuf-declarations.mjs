@@ -14,8 +14,7 @@ import {
   fuzzJsonUse, fixtureJson,
   hasRestrictedRustVisibility,
   internalPolicyObject,
-  privateRuntimeState,
-  tracingFormat,
+  privateRuntimeState, tracingFormat,
   isPrivateRustStructField,
   smokePath, launcher,
   joseActivity,
@@ -78,7 +77,7 @@ function contractMatch({ contract, tokens, language, path }, state, i, name) {
       if (name.endsWith("Policy") || contract.visibility.options.get(path) === name) return;
       if (name.endsWith("Options")) return "options";
     }
-    if (name.endsWith("Service")) return contract.references.serviceAdapter(path, tokens, i) ? undefined : "service";
+    if (name.endsWith("Service")) return "service";
   }
   if (language === "py" && name.endsWith("Policy") && contract.python.scopes.get(path)?.managed.has(tokens[i]?.line ?? 0)) return;
   if (language === "kt" && state.scopes.length === 0 && internalPolicyObject(tokens, i)) return;
@@ -97,8 +96,9 @@ function rustEvidence({ path, tokens, contract, rejectAt }) {
   contract.references.quotedVisibility(path, tokens, bindings);
   bindFunctions(tokens, contract.checks.sources.get(path), bindings, contract.checks.methods?.get(path));
   storageBindings(path, tokens, contract, lex, bindings);
+  const runtime = contract.references.runtimeScope(path, tokens);
   return {
-    tracing: (/** @type {number} */ i) => tracingFormat(tokens, i) && contract.references.tracingSubscriber(path),
+    runtime, tracing: (/** @type {number} */ i) => tracingFormat(runtime, i) && contract.references.tracingSubscriber(path),
     primitives, bindings, fixtures: rustTestFixtureIndices(tokens, contract.proofs?.has(path)),
     stringData: contract.stringData(path, tokens),
     fuzz: fuzzJsonUse(path, tokens, contract.fuzzManifest) };
@@ -222,10 +222,11 @@ function inspectType(source, evidence, state, site) {
   if (site.authorized || !TYPE_KEYWORDS.has(value) || !after || before === "." || before === "import") return;
   if (value === "type" && evidence.javascript && !["=", "<"].includes(tokens[i + 2]?.value ?? "")) return;
   const match = contractMatch(source, state, i, after);
-  if (match === "service" && evidence.rust?.fixtures?.has(i)) return;
+  const runtime = evidence.rust?.runtime ?? tokens;
+  if (match === "service" && (evidence.rust?.fixtures?.has(i) || source.contract.references.serviceAdapter(source.path, runtime, i))) return;
   const record = evidence.records.get(i);
   if (match === "schema" && language === "rs" && state.pending === "privateStruct" &&
-      privateRuntimeState(tokens, i, record)) return;
+      privateRuntimeState(runtime, i, record)) return;
   if (match) reportContract(match, record, rejectAt, token.line);
   if (language === "kt" || language === "swift") state.pending = state.restricted ? "private" : "type";
 }

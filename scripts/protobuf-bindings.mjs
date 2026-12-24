@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { bindQuotedVisibility, serviceImplementation } from "./rust-service-roles.mjs";
+import { bindQuotedVisibility, runtimeScope, serviceImplementation } from "./rust-service-roles.mjs";
 import { posix } from "node:path";
 export { projectionInventory, verifiedProjections } from "./protobuf-projections.mjs";
 
@@ -424,6 +424,7 @@ export function generatedBindings(files, readText, cargo, lex, inputs) {
   const swiftConsts = new Map();
   const kotlinConsts = new Map();
   return {
+    runtimeScope: (path, tokens) => runtimeScope(path, tokens, outputs, readText),
     parentTokens(path) {
       const parent = posix.dirname(path) + ".rs";
       return files.has(parent) ? lex(parent, readText(parent), "rs") : [];

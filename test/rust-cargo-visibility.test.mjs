@@ -536,3 +536,37 @@ test("Wasm coverage defaults to every host feature set and rejects unusable prof
     assert.equal(wasmConfigurations(all, key, raw), undefined);
   }
 });
+
+test("verified SDK declarations preserve independent runtime imports without shadowing them", () => {
+  const support = "src/generated/runtime.rs";
+  const include = 'include!("../generated/runtime.rs");\n';
+  const output = [
+    "#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]",
+    'pub enum StatusReason { #[error("closed")] Closed }',
+    "type SetupSignature = fn() -> StatusReason;",
+    "const _: SetupSignature = self::setup;",
+  ].join("\n");
+  const scan = (source, generated, proven = true) => {
+    const files = new Map([
+      ["Cargo.toml", subscriber + '\ntower="0.5"'], ["schema.proto", store],
+      ["src/layers/guard.rs", source], [support, generated],
+    ]);
+    const messages = [];
+    analyzeProtobufBindings({ trackedFiles: new Set(files.keys()), readText: p => files.get(p),
+      fail: m => messages.push(m) }, new Set(proven ? [support] : []));
+    return messages.join();
+  };
+  const tracing = "use tracing_subscriber::fmt; fn init() { fmt::layer().json(); }";
+  for (const source of [tracing, state, tower]) {
+    assert.equal(scan(include + source, output), "");
+    assert.match(scan(include + source, output, false), /contract type|JSON/u);
+    assert.match(scan(include + include + source, output), /contract type|JSON/u);
+    for (const unsafe of ["use local::*;", "macro_rules! bind { () => {} }", "mod tower {}",
+      "type Mutex = Other;", "trait Service {}", "#[derive(Other)] struct Local;", "fn fmt() {}"]) {
+      assert.match(scan(include + source, output + unsafe), /contract type|JSON/u);
+    }
+  }
+  assert.match(scan(include + tracing + "fn load() { response.json(); }", output), /JSON/u);
+  assert.match(scan(include + tower.replace("struct Gate", "pub struct Gate"), output), /public API/u);
+  assert.match(scan(include + state.replace("slot:", "generation:"), output), /contract type/u);
+});
