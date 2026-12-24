@@ -34,6 +34,7 @@ export function review(repository, root) {
   files.delete("");
   const reviewed = verifyInputs(root, files, approval);
   if (approval.buf) verifyBufProfile(approval, files);
+  for (const file of approval.data) requireInput(files.has(file), "missing tracked data input: " + file);
   return { project, approval, files, reviewed };
 }
 
@@ -50,6 +51,18 @@ export function verifyInputs(root, files, approval, driverRoot = root) {
   requireInput(digest.digest("hex") === approval.digest,
     "Generator or configuration changed. Review its inputs before updating the shared action.");
   return reviewed;
+}
+
+// Copy only reviewed tool inputs. A checkout cannot add a build
+// script, Cargo configuration or auxiliary module to this compilation.
+export function stageCompiler(root, tools, { files, approval }) {
+  const source = join(tools, "compiler");
+  for (const file of [...approval.driver, ...approval.generators]) {
+    const target = join(source, file);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, regularInput(root, file), { flag: "wx" });
+  }
+  verifyInputs(source, files, approval);
 }
 
 function stageTest(root, tools, files, approval) {
@@ -94,15 +107,19 @@ function stageTest(root, tools, files, approval) {
 // inventory. Nested workspaces use the same isolated driver as root ones.
 export function verifyBufProfile({ buf, generators, outputs, driver, data }, files) {
   const directory = dirname(buf);
-  const schemaRoot = join(directory, "proto") + "/";
+  const modules = generators.filter(file => file.endsWith("/buf.yaml") || file === "buf.yaml").map(dirname);
+  const roots = modules.map(dir => join(dir, "proto") + "/");
   const schemas = [...files].filter(file => file.endsWith(".proto"));
   requireInput(isSafeRepoPath(buf) && buf === join(directory, "buf.gen.yaml") &&
     generators.includes(buf) && generators.includes(join(directory, "buf.yaml")) &&
-    !driver.length && !data.length, "invalid Buf profile");
-  requireInput(schemas.length && schemas.every(file => file.startsWith(schemaRoot)),
+    driver.every(isSafeRepoPath) && data.every(isSafeRepoPath), "invalid Buf profile");
+  requireInput(modules.every(dir => generators.includes(join(dir, "buf.gen.yaml")) &&
+    outputs.some(output => output.startsWith(dir + "/"))), "incomplete Buf module");
+  requireInput(roots.every(root => schemas.some(file => file.startsWith(root))) &&
+    schemas.every(file => roots.some(root => file.startsWith(root))),
     "schema outside the approved Buf module");
   requireInput(outputs.length && outputs.every(output => isSafeRepoPath(output) &&
-    ![...generators, ...schemas].some(input => input === output || input.startsWith(output + "/"))),
+    ![...generators, ...schemas, ...data, ...driver].some(input => input === output || input.startsWith(output + "/"))),
     "invalid Buf output roots");
 }
 
@@ -119,11 +136,11 @@ export function verifyPlan(environment, reviewed, approval, configPath) {
 }
 
 export function prepare(root, tools, { project, approval, files, reviewed }) {
-  const configPath = approval.buf ?? "buf.gen.yaml";
+  const configPath = approval.buf ?? approval.config ?? "buf.gen.yaml";
   const { outputs, generators, data } = approval;
   const extraInputs = [...generators.filter(file => file !== configPath), ...data];
   // Cargo fmt needs the module tree. Generated Rust must start absent.
-  if (!approval.buf && project !== "cose") {
+  if (project === "crypto" || project === "jose") {
     for (const file of files) {
       if (!/(?:^|\/)Cargo\.(?:toml|lock)$|\.rs$/u.test(file)) continue;
       if (!outputs.some(path => file === path || file.startsWith(path + "/"))) extraInputs.push(file);
@@ -135,7 +152,7 @@ export function prepare(root, tools, { project, approval, files, reviewed }) {
     root, outputDirectories: outputs, extraInputs,
     generators: [
       { id: "node", executablePath: process.execPath, version: process.versions.node, configPath },
-      ...plugins.map((id, index) => ({ id, executablePath: binaries[index], version: "0.1.5", configPath })),
+      ...plugins.map((id, index) => ({ id, executablePath: binaries[index], version: approval.buffa ?? "0.1.5", configPath })),
     ],
     commands: [
       ...binaries.map(path => [path, ["--version"]]),
@@ -156,7 +173,10 @@ function main() {
   requireInput(!tools.startsWith(root + sep) && tools !== root, "tools must be outside the checkout");
   requireInput(process.versions.node.startsWith("26."), "Node 26 is required");
   const reviewed = review(process.env.GITHUB_REPOSITORY, root);
-  if (mode === "review") return;
+  if (mode === "review") {
+    if (reviewed.approval.driver.length && reviewed.project !== "crypto") stageCompiler(root, tools, reviewed);
+    return;
+  }
   requireInput(mode === "launch", "invalid preparation mode");
   requireInput(!process.env.RELEASE_READINESS_GENERATOR_POLICY &&
     !process.env.RELEASE_READINESS_CI_GENERATORS && !process.env.RELEASE_READINESS_CI_STAGED_TEST,

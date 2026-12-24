@@ -35,12 +35,44 @@ download() {
   printf '%s  %s\n' "$3" "$1" | shasum -a 256 --check
 }
 
+# Both contract workspaces use the same pinned Rust generators. Install
+# only their required plugins, with no remote plugins during regeneration.
+if [[ "$GITHUB_REPOSITORY" == reallyme/authn || "$GITHUB_REPOSITORY" == reallyme/authz ]]; then
+  case "$buf" in
+    Linux-x86_64) buf_sha=fad1e38d6909bbb583a4da81d8c02a01046e2cd663bde7e337dd24277393764b ;;
+    Darwin-arm64) buf_sha=f71b009ebd8530b12fd85b060c6c245e15d6e5110ccc8da48d8b6fa71e59330b ;;
+  esac
+  download bin/buf "https://github.com/bufbuild/buf/releases/download/v1.75.0/buf-$buf" "$buf_sha"
+  chmod 755 bin/buf
+  rustup toolchain install 1.100.1 --profile minimal --no-self-update
+  for plugin in reallyme-protoc-gen-buffa reallyme-protoc-gen-buffa-packaging; do
+    cargo +1.100.1 install --root "$work" --locked --version '=0.1.3' "$plugin"
+  done
+  if [[ "$GITHUB_REPOSITORY" == reallyme/authz ]]; then
+    cargo +1.100.1 install --root "$work" --locked --version '=0.9.0' connectrpc-codegen
+    cargo +1.100.1 build --locked --manifest-path compiler/tools/connect-owned-codegen/Cargo.toml \
+      --target-dir "$work/build" --bin protoc-gen-reallyme-connect-owned
+    install -m 755 build/debug/protoc-gen-reallyme-connect-owned bin/
+  else
+    npm ci --prefix "$work/compiler/integrations/passkey" --ignore-scripts --no-audit --no-fund
+    ln -s "$work/compiler/integrations/passkey/node_modules" node_modules
+    rustup component add --toolchain 1.100.1 rustfmt
+    ln -s "$(rustup which --toolchain 1.100.1 rustfmt)" bin/rustfmt
+    ln -s "$(node -p 'process.execPath')" bin/node
+    ln -s "$(command -v jq)" bin/jq
+    ln -s "$(command -v python3)" bin/python3
+    GOBIN="$work/bin" GOENV=off GOWORK=off GOSUMDB=sum.golang.org \
+      go install github.com/the-protobuf-project/mcp/plugin/cmd/protoc-gen-mcp@v1.7.9
+    go version -m bin/protoc-gen-mcp | grep -Fx $'\tmod\tgithub.com/the-protobuf-project/mcp\tv1.7.9\th1:q4bD9yf4znwQ/xqGoDH906vglWhLfTyC9pRlEJnVG9I='
+    printf '%s\n' 'protobuf==7.37.1 --hash=sha256:4bd055200f6efc2ce1a7bdfc73c9849092b2c12b3a3f6be4d39cc1d1c4a7331d' > requirements.txt
+    python3 -I -m pip install --isolated --only-binary=:all: --no-deps --platform any --require-hashes \
+      --target "$work/python" -r requirements.txt
+  fi
+  exec node "$action/prepare.mjs" launch "$workspace" "$work"
+fi
+
 download bin/buf "https://github.com/bufbuild/buf/releases/download/v1.76.0/buf-$buf" "$buf_sha"
-download protoc.zip "https://github.com/protocolbuffers/protobuf/releases/download/v37.0/protoc-37.0-$protoc.zip" "$protoc_sha"
-unzip -q protoc.zip
-chmod 755 bin/buf bin/protoc
-cp "$action/package.json" "$action/package-lock.json" .
-npm ci --ignore-scripts --no-audit --no-fund
+chmod 755 bin/buf
 rustup toolchain install 1.100.1 --profile minimal --component rustfmt --no-self-update
 for tool in cargo cargo-fmt rustfmt rustc; do
   ln -s "$(rustup which --toolchain 1.100.1 "$tool")" "bin/$tool"
@@ -49,6 +81,29 @@ ln -s "$(node -p 'process.execPath')" bin/node
 for plugin in reallyme-protoc-gen-buffa reallyme-protoc-gen-buffa-packaging; do
   cargo +1.100.1 install --root "$work" --locked --version '=0.1.5' "$plugin"
 done
+if [[ "$GITHUB_REPOSITORY" == reallyme/platform ]]; then
+  ln -s "$(command -v python3)" bin/python3
+  ln -s "$(command -v jq)" bin/jq
+  bin/python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 11))'
+  download connectrpc-0.9.1.crate "https://static.crates.io/crates/connectrpc/connectrpc-0.9.1.crate" \
+    457cfa540c62e1b0b05db676cc9a9129162ad94d3a3eec6f2d19706c53acae7d
+  download pnpm.tgz "https://registry.npmjs.org/pnpm/-/pnpm-12.25.1.tgz" \
+    afbe1c8fc39c80df66d6ae92fb7454ef4849b51396dbdc0d21fd9c09680d6369
+  tar -xzf pnpm.tgz
+  cargo +1.100.1 install --root "$work" --locked --version '=0.9.0' connectrpc-codegen
+  cargo +1.100.1 build --locked --manifest-path compiler/conformance/contracts/guarded-connect-codegen/Cargo.toml     --target-dir "$work/build" --bin protoc-gen-guarded-connect
+  install -m 755 build/debug/protoc-gen-guarded-connect bin/
+  worker="$work/compiler/kits/mcp/worker"
+  node package/bin/pnpm.mjs --dir "$worker" install --frozen-lockfile --ignore-scripts
+  ln -s "$worker/node_modules" node_modules
+  exec node "$action/prepare.mjs" launch "$workspace" "$work"
+fi
+
+download protoc.zip "https://github.com/protocolbuffers/protobuf/releases/download/v37.0/protoc-37.0-$protoc.zip" "$protoc_sha"
+unzip -q protoc.zip
+chmod 755 bin/protoc
+cp "$action/package.json" "$action/package-lock.json" .
+npm ci --ignore-scripts --no-audit --no-fund
 swift_revision=d872f9c7082449ce9319f7c427afc411422be4de
 git init -q swift-protobuf
 git -C swift-protobuf fetch --depth=1 https://github.com/apple/swift-protobuf.git "$swift_revision"

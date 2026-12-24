@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { approvals } from "../.github/actions/prepare-readiness/approvals.mjs";
-import { environmentText, review, verifyBufProfile, verifyInputs, verifyPlan } from "../.github/actions/prepare-readiness/prepare.mjs";
+import { environmentText, review, stageCompiler, verifyBufProfile, verifyInputs, verifyPlan } from "../.github/actions/prepare-readiness/prepare.mjs";
 import { isSafeRepoPath } from "../scripts/isolated-regeneration.mjs";
 import { PolicyError } from "../scripts/diagnostics.mjs";
 
@@ -24,10 +24,11 @@ test("the action accepts only supported repositories and disjoint generator and 
   for (const name of ["crypto", "other/crypto", "reallyme/crypto/extra", "reallyme/unknown"]) {
     assert.throws(() => review(name, "."), PolicyError);
   }
-  assert.deepEqual(Object.keys(approvals).sort(), ["cose", "crypto", "jose"]);
-  for (const { outputs, generators, data, driver, digest } of Object.values(approvals)) {
+  assert.deepEqual(Object.keys(approvals).sort(), ["authn", "authz", "cose", "crypto", "jose", "platform"]);
+  for (const { outputs, generators, data, driver, digest, buf, config } of Object.values(approvals)) {
     assert.match(digest, /^[a-f0-9]{64}$/u);
-    assert(generators.includes("buf.gen.yaml") && generators.includes("buf.yaml"));
+    assert(generators.includes(config ?? buf ?? "buf.gen.yaml"));
+    assert(generators.some(path => path === "buf.yaml" || path.endsWith("/buf.yaml")));
     assert(outputs.length > 0);
     const paths = [...outputs, ...generators, ...data, ...driver];
     assert(paths.every(isSafeRepoPath));
@@ -49,6 +50,12 @@ test("review binds tracked paths, configuration, code and staged driver bytes", 
   }
   const approval = { generators: ["buf.gen.yaml", "generate.mjs"], driver: ["driver.py"], digest: hash.digest("hex") };
   verifyInputs(root, files, approval);
+  writeFileSync(join(root, "build.rs"), "unapproved");
+  stageCompiler(root, staging, { files, approval });
+  assert.deepEqual(readdirSync(join(staging, "compiler")).sort(), [...files].sort());
+  writeFileSync(join(root, "driver.py"), "changed");
+  assert.throws(() => stageCompiler(root, fixture(t), { files, approval }), PolicyError);
+  writeFileSync(join(root, "driver.py"), "driver.py");
   writeFileSync(join(staging, "driver.py"), "changed");
   assert.throws(() => verifyInputs(root, files, approval, staging), PolicyError);
   assert.throws(() => verifyInputs(root, new Set(approval.generators), approval), PolicyError);
@@ -123,4 +130,17 @@ test("the launcher rejects a generator or config swapped between review and plan
   plan.inputs["generator.mjs"] = reviewed.get("generator.mjs");
   plan.generators.node.configDigest = "0".repeat(64);
   assert.throws(verify, PolicyError);
+});
+
+test("additional Buf modules require reviewed configurations, schema inputs and dedicated outputs", () => {
+  const profile = approvals.authn;
+  const schemas = new Set(["contract/proto/service.proto", "integrations/recommendations/contract/proto/service.proto"]);
+  verifyBufProfile(profile, schemas);
+  assert.throws(() => verifyBufProfile(profile, new Set([...schemas, "other/proto/service.proto"])), PolicyError);
+  assert.throws(() => verifyBufProfile(profile, new Set(["contract/proto/service.proto"])), PolicyError);
+  for (const key of ["outputs", "generators"]) {
+    const subset = profile[key].filter(file => !file.startsWith("integrations/recommendations/contract/") ||
+      file.endsWith("buf.yaml"));
+    assert.throws(() => verifyBufProfile({ ...profile, [key]: subset }, schemas), PolicyError);
+  }
 });

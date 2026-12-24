@@ -16,8 +16,8 @@ const env = { PATH: join(tools, "bin"), HOME: state, TMPDIR: state, CARGO_NET_OF
 const run = (command, ...args) => execFileSync(command, args, { env, stdio: "inherit" });
 const generate = script => run("node", script);
 
-function withModules(operation) {
-  const link = "packages/ts/node_modules";
+function withModules(operation, directory = "packages/ts") {
+  const link = join(directory, "node_modules");
   symlinkSync(modules, link, "dir");
   try {
     operation();
@@ -45,8 +45,50 @@ function generateJose() {
   run("cargo", "fmt", "--package", "reallyme-jose-proto");
 }
 
+function generateAuth(project) {
+  const options = { cwd: "contract", env, stdio: "inherit" };
+  const buf = (...args) => execFileSync("buf", args, options);
+  buf("lint");
+  if (project === "authz") {
+    // The reviewed wrapper was built outside the checkout. Replace Cargo
+    // invocation with that exact executable, never a build from staged input.
+    const config = readFileSync(approvals.authz.buf, "utf8");
+    const start = config.indexOf("  - local:\n      - cargo\n");
+    const end = config.indexOf("    out: src/generated/connect\n", start);
+    if (start < 0 || end <= start) throw new PolicyError(POLICY_ERROR_CODES.INVALID_POLICY_CONFIG, "invalid Connect plugin");
+    buf("generate", "--template", config.slice(0, start) + "  - local: protoc-gen-reallyme-connect-owned\n" + config.slice(end));
+    return;
+  }
+  env.PYTHONPATH = join(tools, "python");
+  env.PYTHONSAFEPATH = "1";
+  env.PYTHONDONTWRITEBYTECODE = "1";
+  env.PYTHONNOUSERSITE = "1";
+  const vault = "proto/reallyme/auth/vault/v1";
+  buf("generate", "--exclude-path", vault);
+  buf("generate", "--template", "buf.gen.vault.yaml", "--path", vault);
+  for (const [name, type] of [["oauth_clients", "OauthClientRegistry"], ["authentication_policy", "AuthenticationDeploymentPolicy"]]) {
+    buf("convert", "--type", "reallyme.auth.v1." + type, "--from", "../config/" + name + ".json", "--to", "../config/" + name + ".binpb");
+  }
+  env.PATH += ":/usr/bin:/bin";
+  run("/bin/bash", "scripts/generate_recommendation_contract.sh");
+  withModules(() => {
+    run("/bin/bash", "integrations/passkey/generate.sh");
+    generate("integrations/passkey/build.mjs");
+  }, "integrations/passkey");
+}
+
 try {
   switch (project) {
+    case "authn":
+    case "authz":
+      generateAuth(project);
+      break;
+    case "platform":
+      execFileSync("/bin/bash", ["scripts/generation/regenerate-isolated.sh", tools], {
+        env: { HOME: process.cwd(), TMPDIR: process.cwd(), REALLYME_PROVENANCE_ISOLATED: "1" },
+        stdio: "inherit",
+      });
+      break;
     case "crypto":
       for (const crate of ["proto", "hpke"]) mkdirSync("crates/" + crate + "/src/generated", { recursive: true });
       withModules(() => {
