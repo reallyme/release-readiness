@@ -80,6 +80,14 @@ per library. JSON and SARIF reports list the affected declarations in
 establish that a declaration stays internal. Duplicate contracts and
 handwritten codecs remain prohibited regardless of visibility.
 
+When standalone compilation fails, the checker can use offline Cargo for
+standard library targets in a clean copy of tracked Rust sources and Cargo
+manifests. Cache dependencies first. Registry dependencies require a tracked
+lockfile. For registry build scripts or procedural macros, supply the SHA-256
+of the reviewed lockfile through `RELEASE_READINESS_CI_CARGO_LOCK_SHA256`
+in a protected environment. Never derive approval from the checkout under
+review. Local build scripts and procedural macros remain unsupported.
+
 Rust C, JNI, and WebAssembly exports require matching top-level declarations
 in verified generator output. Match the Rust name,
 export name, ABI, safety, named lifetime parameters and their uses,

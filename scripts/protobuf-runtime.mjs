@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
+import { CONTRACT_SUFFIX, MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
  * @typedef {import("./protobuf-lex.mjs").RejectAt} RejectAt
@@ -366,3 +366,112 @@ export {
   smokeRoot,
   joseFixture,
 };
+
+/** @param {(string|undefined)[]} parts @param {string} root @param {string} item
+ * @param {string|undefined} module @param {boolean} qualified */
+function importBinding(parts, root, item, module, qualified) {
+  if (parts.includes("*")) return "ambiguous";
+  if (!parts.includes(item) && !parts.includes(root)) return "other";
+  if (parts.slice(0, 3).join("") !== root + "::") return "ambiguous";
+  if (!parts.includes(item) || qualified) return "other";
+  if (module && parts.slice(3, 6).join("") !== module + "::") return "ambiguous";
+  if (parts[parts.indexOf(item) + 1] === ":") return "other";
+  const path = parts.slice(module ? 6 : 3);
+  if (path.length === 1 && path[0] === item) return "direct";
+  const group = path[0] === "{" && path.at(-1) === "}" && path.slice(1, -1).every((part, n) =>
+    n % 2 ? part === "," : /^[a-zA-Z_]\w*$/u.test(part ?? ""));
+  return group ? "direct" : "ambiguous";
+}
+
+// Only a direct, unconditional import can identify a runtime binding.
+// A nested binding, wildcard or alternative definition makes it ambiguous.
+/** @param {Tokens} tokens @param {string} root @param {string} item @param {string} [module] */
+function runtimeImport(tokens, root, item, module, qualified = false) {
+  let found = false;
+  let depth = 0;
+  for (const [i, { value }] of tokens.entries()) {
+    if (value === "{") depth++;
+    if (value === "}") depth--;
+    if (["macro_rules", "include", "macro"].includes(value)) return false;
+    if ((value === root || value === item) &&
+        ["mod", "as", "type", "struct", "enum", "trait", "crate", "fn", "union"].includes(tokens[i - 1]?.value ?? "")) {
+      return false;
+    }
+    if (value !== "use") continue;
+    const parts = [];
+    for (let j = i + 1; j < tokens.length && tokens[j]?.value !== ";"; j++) {
+      if (parts.length > 128) return false;
+      parts.push(tokens[j]?.value);
+    }
+    const binding = importBinding(parts, root, item, module, qualified);
+    if (binding === "ambiguous") return false;
+    if (binding === "other") continue;
+    if (depth || found || tokens[i - 1]?.value === "]") return false;
+    found = true;
+  }
+  return qualified || found;
+}
+
+// A format selector on tracing-subscriber's own builder has no message
+// operand. Never authorize the rest of the chain, including other json calls.
+/** @param {Tokens} tokens @param {number} i */
+export function tracingFormat(tokens, i) {
+  if (tokens[i]?.value !== "json" || tokens[i + 1]?.value !== "(" ||
+      tokens[i + 2]?.value !== ")" || tokens[i - 1]?.value !== ".") return false;
+  const layer = tokens[i - 4]?.value === "layer";
+  const start = i - (layer ? 7 : 4);
+  if (start < 0) return false;
+  const call = tokens.slice(start, i).map(t => t.value).join("");
+  if (call !== (layer ? "fmt::layer()." : "fmt().")) return false;
+  if (tokens[start - 1]?.value !== ":") {
+    return layer && tokens[start - 1]?.value !== "." && runtimeImport(tokens, "tracing_subscriber", "fmt");
+  }
+  return tokens[start - 2]?.value === ":" && tokens[start - 3]?.value === "tracing_subscriber" &&
+    ![":", "."].includes(tokens[start - 4]?.value ?? "") &&
+    runtimeImport(tokens, "tracing_subscriber", "fmt", undefined, true);
+}
+
+// A private guard holding a live synchronization primitive is process
+// state. The caller must first rule out shared schema names among its
+// fields, an equivalent shape, public exposure and contract suffixes.
+/** @param {Tokens} tokens @param {number} index */
+function synchronizationField(tokens, index) {
+  if (tokens[index + 2]?.value !== "{" || tokens[index - 1]?.value === "]" ||
+      ![undefined, ";", "}", "{"].includes(tokens[index - 1]?.value)) return false;
+  let lock;
+  let field;
+  for (let j = index + 3; j < tokens.length; j++) {
+    const value = tokens[j]?.value;
+    if (value === "}") break;
+    if (["pub", "#", "!", "{"].includes(value ?? "")) return false;
+    if (tokens[j - 1]?.value === ":" && tokens[j - 2]?.value !== ":" &&
+        (value === "Mutex" || value === "RwLock") && tokens[j + 1]?.value === "<") {
+      lock = value;
+      field = tokens[j - 2]?.value;
+    }
+  }
+  if (!lock || !field || !runtimeImport(tokens, "std", lock, "sync")) return false;
+  return { lock, field };
+}
+
+/** @param {Tokens} tokens @param {number} index
+ * @param {import("./protobuf-ownership.mjs").RecordEvidence | undefined} record */
+export function privateRuntimeState(tokens, index, record) {
+  const name = tokens[index + 1]?.value;
+  if (!name || CONTRACT_SUFFIX.test(name) || !record || record === "shape" ||
+      record.length !== 1 || record[0]?.partial || tokens[index]?.value !== "struct") return false;
+  const state = synchronizationField(tokens, index);
+  if (!state) return false;
+  const { field, lock } = state;
+  for (const [i, token] of tokens.entries()) {
+    if (i === index + 1 || token.value !== name || tokens[i + 1]?.value !== "{") continue;
+    let depth = 1;
+    for (let j = i + 2; depth && j < tokens.length; j++) {
+      if (tokens[j]?.value === "{") depth++;
+      if (tokens[j]?.value === "}") depth--;
+      if (depth === 1 && tokens[j]?.value === field &&
+          tokens.slice(j + 1, j + 7).map(t => t.value).join("") === ":" + lock + "::new(") return true;
+    }
+  }
+  return false;
+}

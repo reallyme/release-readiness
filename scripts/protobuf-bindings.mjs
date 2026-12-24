@@ -77,7 +77,7 @@ function swiftDeclarations(tokens, generated, visit) {
   }
 }
 
-function dependencyRoot(manifests, directory, name) {
+function dependencySpec(manifests, directory, name) {
   const owner = manifests.get(directory);
   if (!owner?.package || (owner.lib?.path && owner.lib.path !== "src/lib.rs")) return;
   let dependency = owner.dependencies?.[name];
@@ -89,6 +89,14 @@ function dependencyRoot(manifests, directory, name) {
     }
     dependency = manifests.get(directory).workspace.dependencies?.[name];
   }
+  return { dependency, directory };
+}
+
+function dependencyRoot(manifests, directory, name) {
+  const spec = dependencySpec(manifests, directory, name);
+  if (!spec) return;
+  const { dependency } = spec;
+  directory = spec.directory;
   if (typeof dependency?.path !== "string" || posix.isAbsolute(dependency.path) ||
       dependency.git || dependency.registry || dependency.optional) return;
   const root = posix.join(directory, dependency.path).replace(/\/$/u, "") || ".";
@@ -388,12 +396,34 @@ function matchKotlinConstants(tokens, constants) {
   return allowed;
 }
 
+function registrySubscriber(dep) {
+  return typeof dep?.version === "string" && !dep.path && !dep.git && !dep.package && !dep.registry &&
+    !dep.optional && Array.isArray(dep.features) && dep.features.includes("json");
+}
+
 export function generatedBindings(files, readText, cargo, lex) {
   const outputs = new Set();
   const symbols = new Map();
   const swiftConsts = new Map();
   const kotlinConsts = new Map();
   return {
+    tracingSubscriber(path) {
+      const manifests = cargo();
+      const src = path.lastIndexOf("src/");
+      if (src < 0 || src && path[src - 1] !== "/") return false;
+      const directory = posix.dirname(path.slice(0, src + 3));
+      const spec = dependencySpec(manifests, directory, "tracing-subscriber");
+      if (!registrySubscriber(spec?.dependency)) return false;
+      for (let dir = directory; ; dir = posix.dirname(dir)) {
+        const manifest = manifests.get(dir);
+        if (files.has(posix.join(dir, ".cargo/config")) || files.has(posix.join(dir, ".cargo/config.toml")) ||
+            manifest?.patch || manifest?.replace || manifest?.dependencies?.tracing_subscriber ||
+            manifest?.target && Object.values(manifest.target).some(t =>
+              t.dependencies?.["tracing-subscriber"] || t.dependencies?.tracing_subscriber)) return false;
+        if (dir === ".") break;
+      }
+      return true;
+    },
     constants: rustResolver(files, readText, lex, outputs, cargo),
     index(path, source) {
       if (path.endsWith(".rs")) outputs.add(path);

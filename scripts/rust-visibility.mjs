@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { cargoVisibility, libraryRoots, STANDALONE_FAILURE } from "./rust-cargo-visibility.mjs";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,6 +14,7 @@ import { metadataDepth, testModuleBody } from "./rust-targets.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
  * @typedef {ReadonlyMap<string,string>} Files
+ * @typedef {import("./rust-cargo-visibility.mjs").Compile} Compile
  * @typedef {Readonly<Record<string,unknown>>} RecordValue
  * @typedef {import("./rust-targets.mjs").Sources} Sources
  * @typedef {Map<string,Set<number>>} Sites
@@ -201,8 +203,8 @@ function reportsInvalidRestriction(output, path, start) {
 // item compiled out of this build. Ask rustc to distinguish them on a staged
 // copy. The restriction parses as a visibility, but `super` cannot resolve
 // after `crate::`. An inactive item is removed before name resolution.
-/** @param {string} dir @param {string[]} args @param {Files} files @param {string} site */
-function activeInBuild(dir, args, files, site) {
+/** @param {string} dir @param {() => ReturnType<Compile>} probe @param {Files} files @param {string} site */
+function activeInBuild(dir, probe, files, site) {
   const split = site.lastIndexOf(":");
   const path = site.slice(0, split);
   const offset = Number(site.slice(split + 1));
@@ -216,8 +218,8 @@ function activeInBuild(dir, args, files, site) {
   const staged = join(dir, path);
   try {
     writeFileSync(staged, changed);
-    const result = runCompiler(dir, args);
-    if (result.error || result.status === null) return null;
+    const result = probe();
+    if (!result) return null;
     if (result.status === 0) return unreachableSites(result.stderr, files) === null ? null : false;
     return reportsInvalidRestriction(result.stderr, path, offset + prefix.length) ? true : null;
   } finally {
@@ -227,33 +229,40 @@ function activeInBuild(dir, args, files, site) {
 
 /** @param {string} dir @param {string} root @param {Files} files @param {string[]} features @param {string} edition */
 function compileConfigurations(dir, root, files, features, edition) {
+  return verifyConfigurations(dir, files, features, (enabled) => {
+    const cfg = enabled.flatMap(name => ["--cfg", `feature="${name}"`]);
+    const result = runCompiler(dir, [
+      "--edition=" + edition, "--crate-name=visibility_check", "--crate-type=lib", "--emit=metadata",
+      "--error-format=json", "--force-warn=unreachable-pub", "--force-warn=unnameable-types",
+      "--allow=dead-code", ...cfg, root,
+    ]);
+    return result.error || result.status === null ? null : { status: result.status, stderr: result.stderr };
+  }, STANDALONE_FAILURE);
+}
+
+/** @param {string} dir @param {Files} files @param {string[]} features
+ * @param {Compile} compile @param {string} failure */
+function verifyConfigurations(dir, files, features, compile, failure) {
   const builds = [];
   /** @type {Set<string>} */
   const privateSites = new Set();
   for (let bits = 0; bits < 2 ** features.length; bits++) {
-    const cfg = features.flatMap((name, index) => bits & (1 << index) ? ["--cfg", `feature="${name}"`] : []);
-    const args = [
-      "--edition=" + edition, "--crate-name=visibility_check", "--crate-type=lib", "--emit=metadata",
-      "--error-format=json", "--force-warn=unreachable-pub", "--force-warn=unnameable-types",
-      "--allow=dead-code", ...cfg, root,
-    ];
-    const result = runCompiler(dir, args);
-    if (result.error) return { sites: null, reason: "rustc unavailable or resource limit reached" };
-    if (result.status !== 0) {
-      return { sites: null, reason: "standalone rustc could not compile the crate" };
-    }
+    const enabled = features.filter((_, index) => bits & (1 << index));
+    const result = compile(enabled, false);
+    if (!result) return { sites: null, reason: "rustc unavailable or resource limit reached" };
+    if (result.status !== 0) return { sites: null, reason: result.failure ?? failure };
     const sites = unreachableSites(result.stderr, files);
     if (!sites) return { sites: null, reason: "rustc reported errors or malformed diagnostics" };
-    builds.push({ args, sites });
+    builds.push({ probe: () => compile(enabled, true), sites });
     for (const site of sites) privateSites.add(site);
   }
   let remaining = MAX_VISIBILITY_PROBES;
   for (const site of privateSites) {
-    for (const { args, sites } of builds) {
+    for (const { probe, sites } of builds) {
       if (sites.has(site)) continue;
       if (!remaining) return { sites: null, reason: "conditional visibility verification limit reached" };
       remaining--;
-      const active = activeInBuild(dir, args, files, site);
+      const active = activeInBuild(dir, probe, files, site);
       if (active === null) return { sites: null, reason: "rustc could not verify conditional item visibility" };
       if (active) {
         privateSites.delete(site);
@@ -307,51 +316,6 @@ function privateIndices(path, source, sites) {
     if (sites.has(path + ":" + bytes)) result.add(index);
   }
   return result;
-}
-
-/** @param {string} dir @param {ReturnType<Sources["cargo"]>} manifests */
-function libraryEdition(dir, manifests) {
-  const pkg = manifests.get(dir)?.package;
-  if (!record(pkg)) return null;
-  /** @type {unknown} */
-  let edition = pkg.edition ?? "2015";
-  if (record(edition) && edition.workspace === true) {
-    for (;;) {
-      const workspace = manifests.get(dir)?.workspace;
-      if (record(workspace)) {
-        if (!record(workspace.package)) return null;
-        edition = workspace.package.edition;
-        break;
-      }
-      if (dir === ".") return null;
-      dir = posix.dirname(dir);
-    }
-  }
-  return typeof edition === "string" && ["2015", "2018", "2021", "2024"].includes(edition) ? edition : null;
-}
-
-/** @param {Sources} sources */
-function libraryRoots({ trackedFiles, cargo }) {
-  /** @type {Map<string, {edition: string | null, crateName: string}>} */
-  const roots = new Map();
-  const manifests = cargo();
-  for (const path of trackedFiles) {
-    if (!/(?:^|\/)src\/lib\.rs$/u.test(path)) continue;
-    const dir = posix.dirname(posix.dirname(path));
-    if (manifests.has(dir)) continue;
-    const edition = trackedFiles.has(posix.join(dir, "Cargo.toml")) ? null : "2024";
-    roots.set(path, { edition, crateName: path });
-  }
-  for (const [dir, manifest] of manifests) {
-    const path = record(manifest.lib) ? manifest.lib.path ?? "src/lib.rs" : "src/lib.rs";
-    if (!isSafeRepoPath(path)) continue;
-    const root = posix.join(dir, path);
-    if (!trackedFiles.has(root)) continue;
-    const name = record(manifest.package) ? manifest.package.name : null;
-    const crateName = typeof name === "string" && /^[A-Za-z0-9_-]+$/u.test(name) ? name : root;
-    roots.set(root, { edition: libraryEdition(dir, manifests), crateName });
-  }
-  return roots;
 }
 
 /** @param {string} root @param {ReadonlyArray<string>} prefixes @param {Sources} sources @param {ReadonlySet<string>} tests */
@@ -415,29 +379,34 @@ export function rustVisibility(sources, authored, graph, scopes, builds = []) {
   const unresolved = unverified &&
     "unresolved Rust module or inclusion at " + JSON.stringify(unverified.file) + ":" + unverified.line;
   const prefixes = [...roots.keys()].map(root => posix.dirname(root) === "." ? "" : posix.dirname(root) + "/");
-  for (const [root, { edition, crateName }] of roots) {
-    const files = crateSourceFiles(root, prefixes, sources, tests);
-    if (!/\bmod\b/u.test(sources.readText(root)) ||
-        ![...files].some(([path, text]) => authored.has(path) && /\bpub\b/u.test(text))) continue;
-    // A diagnostic from one Cargo invocation cannot prove privacy across
-    // feature combinations or source revisions. Use only our fresh builds.
-    const { sites, reason } = edition ? inspectCrate(root, files, edition)
-      : { sites: null, reason: "missing or invalid edition in Cargo.toml" };
-    for (const [path, source] of files) {
-      if (!authored.has(path)) continue;
-      if (!sites || shared.has(path) || unresolved) {
-        internal.delete(path);
-        const detail = shared.has(path) ? "shared across multiple module inclusions" :
-          (reason ?? unresolved ?? "standalone rustc could not verify crate");
-        unknown.set(path, { crateRoot: root, crateName, reason: detail, unresolved });
-        continue;
+  const cargoProof = cargoVisibility(sources, verifyConfigurations, MAX_FEATURES);
+  try {
+    for (const [root, { edition, crateName }] of roots) {
+      const files = crateSourceFiles(root, prefixes, sources, tests);
+      if (!/\bmod\b/u.test(sources.readText(root)) ||
+          ![...files].some(([path, text]) => authored.has(path) && /\bpub\b/u.test(text))) continue;
+      const result = edition ? inspectCrate(root, files, edition)
+        : { sites: null, reason: "missing or invalid edition in Cargo.toml" };
+      const { sites, reason } = result.reason === STANDALONE_FAILURE
+        ? cargoProof.inspect(root, files) : result;
+      for (const [path, source] of files) {
+        if (!authored.has(path)) continue;
+        if (!sites || shared.has(path) || unresolved) {
+          internal.delete(path);
+          const detail = shared.has(path) ? "shared across multiple module inclusions" :
+            (reason ?? unresolved ?? "standalone rustc could not verify crate");
+          unknown.set(path, { crateRoot: root, crateName, reason: detail, unresolved });
+          continue;
+        }
+        if (unknown.has(path)) continue;
+        const next = privateIndices(path, source, sites);
+        const existing = internal.get(path);
+        if (!existing) internal.set(path, next);
+        else for (const index of existing) if (!next.has(index)) existing.delete(index);
       }
-      if (unknown.has(path)) continue;
-      const next = privateIndices(path, source, sites);
-      const existing = internal.get(path);
-      if (!existing) internal.set(path, next);
-      else for (const index of existing) if (!next.has(index)) existing.delete(index);
     }
+  } finally {
+    cargoProof.close();
   }
   if (reachable?.size && !unverified && sources.cargo().size) {
     addMissingTargets(unknown, authored, roots, reachable, tests);

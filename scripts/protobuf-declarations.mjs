@@ -3,13 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import {
-  tokenize,
-  MAX_DEPTH,
-  hasUnreboundTomllib,
-  checkJson,
-  TYPE_KEYWORDS,
-  nameKey,
-  CONTRACT_SUFFIX,
+  tokenize, MAX_DEPTH, hasUnreboundTomllib, checkJson, TYPE_KEYWORDS, nameKey, CONTRACT_SUFFIX,
 } from "./protobuf-lex.mjs";
 import { localModuleNames, roleExport } from "./javascript-roles.mjs";
 import { checkRecordShapes, distinctRequestInputs, pythonCodecSites } from "./protobuf-ownership.mjs";
@@ -22,6 +16,8 @@ import {
   fixtureJson,
   hasRestrictedRustVisibility,
   internalPolicyObject,
+  privateRuntimeState,
+  tracingFormat,
   isPrivateRustStructField,
   smokePath,
   launcher,
@@ -105,7 +101,9 @@ function rustEvidence({ path, tokens, contract, rejectAt }) {
   contract.references.constants(path, tokens, bindings);
   bindFunctions(tokens, contract.checks.sources.get(path), bindings, contract.checks.methods?.get(path));
   storageBindings(path, tokens, contract, lex, bindings);
-  return { primitives, bindings, fixtures: rustTestFixtureIndices(tokens, contract.proofs?.has(path)),
+  return {
+    tracing: (/** @type {number} */ i) => tracingFormat(tokens, i) && contract.references.tracingSubscriber(path),
+    primitives, bindings, fixtures: rustTestFixtureIndices(tokens, contract.proofs?.has(path)),
     stringData: contract.stringData(path, tokens),
     fuzz: fuzzJsonUse(path, tokens, contract.fuzzManifest) };
 }
@@ -158,7 +156,6 @@ function declarationEvidence(source) {
 }
 
 /** @typedef {ReturnType<typeof declarationEvidence>} Evidence */
-
 /** @param {Evidence} evidence @param {number} index */
 function pendingGuard({ rust }, index) {
   if (rust?.primitives.pending?.has(index)) return { guardedCodec: rust.primitives.directory };
@@ -170,7 +167,7 @@ function inspectSerialization({ path, contract, language, tokens, rejectAt }, ev
   const { rust, unreboundTomllib, assertions: script } = evidence;
   if (authorized || rust?.primitives.verified?.has(i) || rust?.fixtures?.has(i)) return;
   if (evidence.kotlinTest?.fixtures.has(i) || rust?.stringData?.has(i) || evidence.base64?.has(i)) return;
-  if (evidence.diagnostics?.has(i)) return;
+  if (evidence.diagnostics?.has(i) || rust?.tracing(i)) return;
   if (token.offset !== undefined && script?.sites.has(token.offset)) return;
   if (token.offset !== undefined && evidence.python?.has(token.offset)) return;
   if (value === "serde_json" && rust?.fuzz?.(i)) return;
@@ -230,7 +227,10 @@ function inspectType(source, evidence, state, site) {
   const suffix = tokens[i + 2]?.value;
   if (value === "type" && evidence.javascript && suffix !== "=" && suffix !== "<") return;
   const match = contractMatch(source, state, i, after);
-  if (match) reportContract(match, evidence.records.get(i), rejectAt, token.line);
+  const record = evidence.records.get(i);
+  if (match === "schema" && language === "rs" && state.pending === "privateStruct" &&
+      privateRuntimeState(tokens, i, record)) return;
+  if (match) reportContract(match, record, rejectAt, token.line);
   if (language === "kt" || language === "swift") state.pending = state.restricted ? "private" : "type";
 }
 
