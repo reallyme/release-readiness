@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { bindQuotedVisibility, runtimeScope, serviceImplementation } from "./rust-service-roles.mjs";
+import { bindQuotedOutput, indexGeneratedSerializers, runtimeScope, serviceImplementation } from "./rust-service-roles.mjs";
 import { posix } from "node:path";
 export { projectionInventory, verifiedProjections } from "./protobuf-projections.mjs";
 
@@ -423,16 +423,17 @@ export function generatedBindings(files, readText, cargo, lex, inputs) {
   const symbols = new Map();
   const swiftConsts = new Map();
   const kotlinConsts = new Map();
+  const serializers = new Set();
   return {
     runtimeScope: (path, tokens) => runtimeScope(path, tokens, outputs, readText),
     parentTokens(path) {
       const parent = posix.dirname(path) + ".rs";
       return files.has(parent) ? lex(parent, readText(parent), "rs") : [];
     },
-    quotedVisibility(path, tokens, bindings) {
+    quotedOutput(path, tokens, bindings) {
       const dir = sourceDirectory(path);
       if (dir && inputs?.has(path) && registryDependency(files, cargo(), dir, "quote")) {
-        bindQuotedVisibility(tokens, bindings);
+        return bindQuotedOutput(tokens, bindings, serializers);
       }
     },
     hasSerde(path) {
@@ -470,6 +471,7 @@ export function generatedBindings(files, readText, cargo, lex, inputs) {
     constants: rustResolver(files, readText, lex, outputs, cargo),
     index(path, source) {
       if (path.endsWith(".rs")) outputs.add(path);
+      if (path.endsWith(".rs") && source.includes("to_writer_pretty")) indexGeneratedSerializers(lex(path, source, "rs"), serializers);
       if (path.endsWith(".swift")) {
         const tokens = lex(path, source, "swift");
         indexSwiftConstants(tokens, swiftConsts);

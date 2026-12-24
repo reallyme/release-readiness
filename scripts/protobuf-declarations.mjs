@@ -93,14 +93,14 @@ function rustEvidence({ path, tokens, contract, rejectAt }) {
     contract.rustProbes.has(path));
   for (const index of contract.visibility.native.bindings.get(path) ?? []) bindings.add(index);
   contract.references.constants(path, tokens, bindings);
-  contract.references.quotedVisibility(path, tokens, bindings);
+  const emitted = contract.references.quotedOutput(path, tokens, bindings);
   bindFunctions(tokens, contract.checks.sources.get(path), bindings, contract.checks.methods?.get(path));
   storageBindings(path, tokens, contract, lex, bindings);
   const runtime = contract.references.runtimeScope(path, tokens);
   return {
     runtime, tracing: (/** @type {number} */ i) => tracingFormat(runtime, i) && contract.references.tracingSubscriber(path),
     primitives, bindings, fixtures: rustTestFixtureIndices(tokens, contract.proofs?.has(path)),
-    stringData: contract.stringData(path, tokens),
+    codec: (/** @type {number} */ i) => primitives.verified?.has(i) || emitted?.has(i), stringData: contract.stringData(path, tokens),
     fuzz: fuzzJsonUse(path, tokens, contract.fuzzManifest) };
 }
 
@@ -162,7 +162,7 @@ function pendingGuard({ rust }, index) {
 function inspectSerialization({ path, contract, language, tokens, rejectAt }, evidence, site) {
   const { i, token, value, before, after, authorized } = site;
   const { rust, unreboundTomllib, assertions: script } = evidence;
-  if (authorized || rust?.primitives.verified?.has(i) || rust?.fixtures?.has(i)) return;
+  if (authorized || rust?.codec(i) || rust?.fixtures?.has(i)) return;
   if (evidence.kotlinTest?.fixtures.has(i) || rust?.stringData?.has(i) || evidence.base64?.has(i)) return;
   if (evidence.diagnostics?.has(i) || rust?.tracing(i)) return;
   if (token.offset !== undefined && (script?.sites.has(token.offset) || evidence.validators?.has(token.offset))) return;

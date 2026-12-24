@@ -613,3 +613,32 @@ test("large feature matrices retain their per-profile time allowance within an a
   assert.equal(matrixBudgetMs(512), 3_600_000);
   assert.equal(matrixBudgetMs(1024), 3_600_000);
 });
+
+test("a reviewed serializer template needs its entire regenerated item and never covers executable statements", () => {
+  const writer = "pub(super) trait Vector: sealed::Member + ::buffa::Message + ::serde::Serialize {" +
+    "fn encode(&self) -> ::zeroize::Zeroizing<Vec<u8>> {" +
+    "let mut buffer = ::zeroize::Zeroizing::new(Vec::new());" +
+    "::serde_json::to_writer_pretty(&mut *buffer, self); buffer } }";
+  const quote = "use quote::quote; fn emit() { let _ = quote! { " + writer + " }; }";
+  function scan({ source = quote, output = writer, pinned = true, regenerated = true, dependency = '"1"' } = {}) {
+    const path = "tools/src/emit.rs";
+    const target = "gen/fixture.rs";
+    const files = new Map([["schema.proto", "message Entry {}"], [path, source], [target, output],
+      ["tools/Cargo.toml", pkg("generator") + "[dependencies]\nquote=" + dependency]]);
+    const findings = [];
+    analyzeProtobufBindings({ trackedFiles: new Set(files.keys()), readText: p => files.get(p), fail: m => findings.push(m) },
+      new Set(regenerated ? [target] : []), { generatorInputs: new Set(pinned ? [path] : []) });
+    return findings.filter(m => m.includes(path) && m.includes("handwritten JSON"));
+  }
+  assert.deepEqual(scan(), []);
+  assert.deepEqual(scan({ output: writer.replace("&self)", "&self,)") }), []);
+  for (const options of [
+    { pinned: false }, { regenerated: false }, { dependency: '{path="local"}' },
+    { output: writer.replace("buffer }", "other }") }, { output: writer.replace("Vector", "Other") },
+    { source: quote.replace("quote! {", "custom::quote! {") }, { source: "macro_rules! quote {} " + quote },
+    { source: quote.replace(", self);", ", #value);") },
+    { source: quote.replace("sealed::Member", "public::Open"), output: writer.replace("sealed::Member", "public::Open") },
+    { source: quote.replace("to_writer_pretty", "from_reader"), output: writer.replace("to_writer_pretty", "from_reader") },
+  ]) assert.ok(scan(options).length > 0, JSON.stringify(options));
+  assert.equal(scan({ source: quote + " fn extra() { ::serde_json::to_writer_pretty(&mut *buffer, self); }" }).length, 1);
+});

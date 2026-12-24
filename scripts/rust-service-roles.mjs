@@ -113,14 +113,55 @@ export function serviceImplementation(tokens, index, dependencies) {
   return false;
 }
 
-// In a reviewed generator, a direct quote! invocation constructs tokens.
-// Only visibility tokens inside its balanced input belong to the emitted
-// source. The generator's own exports and codec checks are independent.
-/** @param {Tokens} tokens @param {Set<number>} bindings */
-export function bindQuotedVisibility(tokens, bindings) {
+/** @param {Tokens} tokens @param {number} i */
+function formatterComma(tokens, i) {
+  return tokens[i + 1]?.value === ">" || (tokens[i - 1]?.value === "self" && tokens[i + 1]?.value === ")");
+}
+
+// Compare only a complete, static output item. The formatter may wrap a
+// parameter list or a generic return type with a trailing comma. Tuple
+// punctuation in the body or types must retain its original meaning.
+/** @param {Tokens} tokens @param {number} start @param {number} limit */
+function serializerTrait(tokens, start, limit) {
+  if (tokens[start + 4]?.value !== "trait") return;
+  let depth = 0;
+  const sites = [];
+  const shape = [];
+  for (let i = start; i < limit && i - start < 512; i++) {
+    const value = tokens[i]?.value;
+    if (!value || ["#", "!", "<literal>"].includes(value)) return;
+    if (value === "{") depth++;
+    if (value === "Serialize" || value === "serde_json") sites.push(i);
+    if (value === "," && formatterComma(tokens, i)) continue;
+    shape.push(value);
+    if (value === "}" && --depth === 0) break;
+  }
+  const identity = shape.join(" ");
+  if (depth || sites.length !== 2 ||
+      !/^pub \( super \) trait \w+ : sealed : : \w+ \+ : : buffa : : Message \+ : : serde : : Serialize \{/u.test(identity) ||
+      !/ : : serde_json : : to_writer_pretty \( & mut \* \w+ , self \)/u.test(identity) ||
+      !identity.includes(" : : zeroize : : Zeroizing < ")) return;
+  return { identity, sites };
+}
+
+/** @param {Tokens} tokens @param {Set<string>} serializers */
+export function indexGeneratedSerializers(tokens, serializers) {
+  for (const [i, token] of tokens.entries()) {
+    if (token.value !== "pub") continue;
+    const output = serializerTrait(tokens, i, tokens.length);
+    if (output) serializers.add(output.identity);
+  }
+}
+
+// Only balanced quote! input in a reviewed generator represents output.
+// A serializer must also appear in the independently regenerated inventory.
+// Inspections of the generator's own exports and executable calls continue.
+/** @param {Tokens} tokens @param {Set<number>} bindings @param {ReadonlySet<string>} serializers */
+export function bindQuotedOutput(tokens, bindings, serializers) {
   const source = tokens.map(t => t.value).join(" ");
   if (!directImport(source, "quote", "quote") || /\bmacro_(?:rules|use|export)\b/u.test(source) ||
       !/(?:^| )use quote : : (?:quote|\{ format_ident , quote \}) ;/u.test(source)) return;
+  const codecs = new Set();
   for (let i = 0; i < tokens.length; i++) {
     if (tokens[i]?.value !== "quote" || tokens[i - 1]?.value === ":" ||
         tokens[i + 1]?.value !== "!" || tokens[i + 2]?.value !== "{") continue;
@@ -132,8 +173,14 @@ export function bindQuotedVisibility(tokens, bindings) {
       if (value === "}" && !--depth) break;
       if (value === "pub") sites.push(i);
     }
-    if (!depth) for (const site of sites) bindings.add(site);
+    if (depth) continue;
+    for (const site of sites) {
+      bindings.add(site);
+      const item = serializers.size && serializerTrait(tokens, site, i);
+      if (item && serializers.has(item.identity)) for (const index of item.sites) codecs.add(index);
+    }
   }
+  return codecs;
 }
 
 // Runtime import resolution needs to see anything that can introduce a new
