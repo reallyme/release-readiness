@@ -14,7 +14,7 @@ import { isSafeRepoPath } from "./isolated-regeneration.mjs";
  * @typedef {ReadonlyMap<string,string>} Files
  * @typedef {Record<string,unknown>} Entry
  * @typedef {{sites: Set<string>|null, reason: string|null}} Result
- * @typedef {(enabled: string[], probe: boolean) => {status: number, stderr: string, failure?: string}|null} Compile
+ * @typedef {(enabled: string[], probe: boolean, wasm: boolean) => {status: number, stderr: string, failure?: string}|null} Compile
  */
 
 /** @param {unknown} input @returns {input is Entry} */
@@ -33,9 +33,12 @@ function unavailable(reason) {
 /** @param {string} dir @param {string[]} args */
 function cargo(dir, args) {
   const { PATH, HOME, RUSTUP_HOME, CARGO_HOME } = process.env;
+  // Clang and native build scripts need a writable temporary directory
+  // even when the host default is unavailable to a sandboxed compiler.
+  const TMPDIR = mkdtempSync(join(dir, ".compiler-"));
   const result = spawnSync("cargo", args, {
     cwd: dir, encoding: "utf8", timeout: 180_000, maxBuffer: 32 * 1024 * 1024,
-    env: { PATH, HOME, LC_ALL: "C", RUSTUP_HOME, CARGO_HOME, CARGO_NET_OFFLINE: "true", CARGO_INCREMENTAL: "0" },
+    env: { PATH, HOME, TMPDIR, LC_ALL: "C", RUSTUP_HOME, CARGO_HOME, CARGO_NET_OFFLINE: "true", CARGO_INCREMENTAL: "0" },
   });
   return result.error || result.status === null ? null : { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
@@ -323,6 +326,8 @@ function consumerDirectory(base) {
 /** @param {string} stderr @param {string | undefined} code */
 function compileFailure(stderr, code) {
   if (/libclang|llvm-config/iu.test(stderr)) return "Cargo dependency needs a working Clang installation";
+  const failed = /^error: failed to run custom build command for .([a-zA-Z0-9_-]{1,64}) v[0-9]/mu.exec(stderr);
+  if (failed) return "Cargo dependency build script failed for " + failed[1];
   if (/failed to run custom build command/u.test(stderr)) return "Cargo dependency build script failed";
   if (/could not find native static library|linking with/u.test(stderr)) return "Cargo native linking failed";
   return "offline Cargo library compilation failed" + (code ? " (" + code + ")" : "");
@@ -331,7 +336,7 @@ function compileFailure(stderr, code) {
 // A single disposable target directory lets Cargo reuse dependencies only
 // within this verification. No artifact from a previous checkout is read.
 /** @param {Sources} sources
- * @param {(dir:string, files:Files, features:string[][] | null, compile:Compile, failure:string) => Result} verify */
+ * @param {(dir:string, files:Files, features:string[][] | null, compile:Compile, failure:string, wasmManifest?:string) => Result} verify */
 export function cargoVisibility(sources, verify) {
   /** @type {string | undefined} */
   let dir;
@@ -340,8 +345,8 @@ export function cargoVisibility(sources, verify) {
   let ready = false;
   return {
     /** @param {string} root @param {Files} files @param {string} manifest
-     * @param {Set<string>} referenced @returns {Result} */
-    inspect(root, files, manifest, referenced) {
+     * @param {Set<string>} referenced @param {boolean} wasm @returns {Result} */
+    inspect(root, files, manifest, referenced, wasm) {
       try {
         if (!base) {
           base = realpathSync(mkdtempSync(join(tmpdir(), "cargo-visibility-")));
@@ -360,8 +365,8 @@ export function cargoVisibility(sources, verify) {
         const check = checkFeatures ? ["--force-warn=unexpected-cfgs", "--check-cfg=cfg(feature,values(" + values + "))"] : [];
         const cwd = dir;
         let probeId = 0;
-        return verify(dir, files, featureBuilds(features, inputs.definitions), (enabled, probe) => {
-          const output = cargo(cwd, ["rustc", ...args, "--locked", "--profile", "check", "--lib",
+        return verify(dir, files, featureBuilds(features, inputs.definitions), (enabled, probe, worker) => {
+          const output = cargo(cwd, ["rustc", ...args, ...(worker ? ["--target=wasm32-unknown-unknown"] : []), "--locked", "--profile", "check", "--lib",
             "--message-format=json", "--no-default-features", ...enabled.flatMap(name => ["--features", name]),
             // An inactive module is absent from Cargo's dep-info. Give each
             // probe a distinct compiler invocation even in that configuration.
@@ -379,7 +384,7 @@ export function cargoVisibility(sources, verify) {
             failure: compileFailure(output.stderr, report.compilerCode),
             ...(report.missingInput ? { failure: "Cargo compilation requires a file missing from the tracked snapshot" } : {}),
           };
-        }, "offline Cargo library compilation failed");
+        }, "offline Cargo library compilation failed", wasm ? manifest : undefined);
       } catch {
         return unavailable("offline Cargo verification failed");
       }

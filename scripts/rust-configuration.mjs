@@ -1,0 +1,177 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { posix } from "node:path";
+import { isSafeRepoPath } from "./isolated-regeneration.mjs";
+import { hasRestrictedRustVisibility } from "./protobuf-runtime.mjs";
+import { cargoResource } from "./rust-cargo-visibility.mjs";
+import { metadataDepth } from "./rust-targets.mjs";
+
+/** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens */
+
+// Only resolve parent segments when the literal is relative to a known
+// invocation site and the normalized target is part of the staged crate.
+/** @param {string | undefined} literal @param {string} path @param {ReadonlySet<string>} files @param {boolean} direct */
+function stagedPath(literal, path, files, direct, data = false) {
+  if (!literal) return false;
+  if (!data && cargoResource(literal)) return false;
+  if (isSafeRepoPath(literal)) return true;
+  if (!direct || posix.isAbsolute(literal) || /[\\:\x00-\x1f\x7f]/u.test(literal)) return false;
+  const target = posix.join(posix.dirname(path), literal);
+  return isSafeRepoPath(target) && (files.has(target) || data && cargoResource(target));
+}
+
+/** @param {Tokens} tokens @param {number} i @param {string} path @param {ReadonlySet<string>} files
+ * @param {number} depth @param {number} braces */
+function supportedPath(tokens, i, path, files, depth, braces) {
+  if (tokens[i]?.value === "path") {
+    // Inline modules change the base directory. A macro can relocate its
+    // input. Only a direct, file-scope attribute has this known anchor.
+    const direct = depth === 1 && !braces && tokens[i - 2]?.value === "#" &&
+      tokens[i - 1]?.value === "[" && tokens[i + 3]?.value === "]";
+    return stagedPath(tokens[i + 2]?.literal, path, files, direct);
+  }
+  return tokens[i + 2]?.value === "(" && tokens[i + 4]?.value === ")" &&
+    stagedPath(tokens[i + 3]?.literal, path, files, depth === 0, tokens[i]?.value !== "include");
+}
+
+// A successful host build cannot certify privacy under an unexamined
+// conditional compilation branch or through an unresolved inclusion.
+/** @param {Tokens} tokens @param {Set<string>} features @param {string} path @param {ReadonlySet<string>} files
+ * @param {ReadonlySet<number>} tests @param {{wasm:boolean}} targets */
+export function unsupportedInput(tokens, features, path, files, tests, targets) {
+  let depth = 0;
+  let braces = 0;
+  /** @type {number[]} */
+  const stack = [];
+  for (const [i, token] of tokens.entries()) {
+    if (token.value === "{") braces++;
+    if (token.value === "}") braces--;
+    updateScope(stack, token.value, i);
+    if (tests.has(i)) continue;
+    depth = metadataDepth(tokens, i, depth);
+    const next = tokens[i + 1]?.value;
+    const include = ["include", "include_bytes", "include_str"].includes(token.value) && next === "!";
+    const assignment = depth > 0 && next === "=" && tokens[i + 2]?.value !== "=";
+    if ((include || token.value === "path" && assignment) && !supportedPath(tokens, i, path, files, depth, braces)) {
+      return "unresolved Rust include or module path";
+    }
+    if (token.value === "feature" && assignment) {
+      const name = tokens[i + 2]?.literal;
+      if (!name || !/^[A-Za-z0-9_+.-]+$/u.test(name)) return "invalid Rust feature name";
+      features.add(name);
+    }
+    if (depth && ["cfg", "cfg_attr"].includes(token.value) && next === "(" && !verifiedCondition(tokens, i, stack, targets)) {
+      return "unverified conditional compilation target (cfg)";
+    }
+  }
+}
+
+/** @param {number[]} stack @param {string} value @param {number} i */
+function updateScope(stack, value, i) {
+  if (["(", "[", "{"].includes(value)) stack.push(i);
+  if ([")", "]", "}"].includes(value)) stack.pop();
+}
+
+/** @param {Tokens} tokens @param {number} i @param {number[]} stack @param {{wasm:boolean}} targets */
+function verifiedCondition(tokens, i, stack, targets) {
+  if (knownConfiguration(tokens, i + 1)) return true;
+  if (tokens[i]?.value !== "cfg" || tokens[i - 1]?.value !== "[") return false;
+  const clause = tokens.slice(i, i + 24).map(t => t.literal === undefined ? t.value : JSON.stringify(t.literal)).join(" ");
+  if (/^cfg \( all \( feature = "[A-Za-z0-9_+.-]+" , target_arch = "wasm32" \) \) \]/u.test(clause) ||
+      /^cfg \( (?:not \( )?all \( target_arch = "wasm32" , target_os = "unknown" \) (?:\) )?\) \]/u.test(clause)) {
+    targets.wasm = true;
+    return true;
+  }
+  return localPlatformCondition(tokens, i, stack.slice(0, -1));
+}
+
+/** @param {Tokens} tokens @param {number} start */
+function knownConfiguration(tokens, start) {
+  let depth = 0;
+  for (let i = start; i < tokens.length; i++) {
+    const value = tokens[i]?.value;
+    if (value === "(") depth++;
+    else if (value === ")") {
+      if (!--depth) return true;
+    } else if (depth === 1 && value === "," && tokens[start - 1]?.value === "cfg_attr") return true;
+    else if (!["test", "feature", "all", "any", "not", ",", "=", "<literal>"].includes(value ?? "")) return false;
+  }
+  return false;
+}
+
+// An operating-system choice inside a private function can select a local
+// expression without selecting a different API. Require a direct source
+// item, never a token tree passed to an arbitrary macro or attribute.
+/** @param {Tokens} tokens @param {number} i @param {number[]} stack */
+function localPlatformCondition(tokens, i, stack) {
+  if (tokens[i - 2]?.value !== "#" || tokens[i - 1]?.value !== "[" || tokens[i]?.value !== "cfg") return false;
+  const end = tokens.slice(i, i + 16).findIndex(t => t.value === "]");
+  if (end < 0) return false;
+  const close = i + end;
+  const condition = tokens.slice(i + 1, close).map(t => t.value).join("");
+  if (!["(unix)", "(windows)", "(not(unix))", "(not(any(unix,windows)))"].includes(condition)) return false;
+  const item = enclosingItem(tokens, stack);
+  if (!item) return false;
+  const start = close + 1;
+  const after = tokens.slice(start, start + 14).map(t => t.value).join(" ");
+  if (item === "struct") {
+    return /^(?!pub )\w+ : \w+(?: : : \w+)* ,/u.test(after);
+  }
+  if (/^\w+ : : \w+ \( _ \) = > (?:true|false) ,/u.test(after)) return true;
+  if (/^Ok \( \w+ \{ \} \) \}/u.test(after)) return true;
+  return tokens[start]?.value === "{" && expressionBlock(tokens, start);
+}
+
+/** @param {Tokens} tokens @param {number[]} stack */
+function enclosingItem(tokens, stack) {
+  let open = stack.shift();
+  if (open === undefined || tokens[open]?.value !== "{") return;
+  if (tokens[open - 2]?.value === "impl") {
+    open = stack.shift();
+    if (open === undefined || tokens[open]?.value !== "{") return;
+  }
+  for (let j = open - 1; j >= 0; j--) {
+    const v = tokens[j]?.value;
+    if (v === "fn" || v === "struct") {
+      if (v === "struct" && stack.length) return;
+      if (!hasRestrictedRustVisibility(tokens, j, { allowOpenBrace: true })) return;
+      if (stack.some(k => tokens[k - 1]?.value === "!")) return;
+      return v;
+    }
+    if ([";", "{", "}", "!", "#", "="].includes(v ?? "")) return;
+  }
+}
+
+/** @param {Tokens} tokens @param {number} start */
+function expressionBlock(tokens, start) {
+  let depth = 0;
+  for (let i = start; i < tokens.length; i++) {
+    const value = tokens[i]?.value;
+    if (value === "{") depth++;
+    if (value === "}" && !--depth) return true;
+    if (["#", "pub", "impl", "mod", "fn", "extern", "trait", "struct", "enum", "type"].includes(value ?? "")) return false;
+    if (value === "!" && tokens.slice(i - 4, i).map(t => t.value).join(" ") !== "tokio : : select") return false;
+  }
+  return false;
+}
+
+// The protected launcher can identify a native-only dependency feature for
+// a supported Worker build. The host still compiles the full feature matrix.
+// Without reviewed target information every combination is required on Wasm.
+/** @param {string[][]} features @param {string} manifest @param {string | undefined} raw */
+export function wasmConfigurations(features, manifest, raw) {
+  if (raw === undefined) return features;
+  try {
+    /** @type {unknown} */
+    const profiles = JSON.parse(raw);
+    if (!profiles || typeof profiles !== "object" || Array.isArray(profiles)) return;
+    if (!Object.hasOwn(profiles, manifest)) return features;
+    const native = Object.entries(profiles).find(([path]) => path === manifest)?.[1];
+    if (typeof native !== "string" || !features.some(enabled => enabled.includes(native))) return;
+    return features.filter(enabled => !enabled.includes(native));
+  } catch {
+    return;
+  }
+}

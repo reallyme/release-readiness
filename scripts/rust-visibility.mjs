@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { cargoResource, cargoVisibility, featureBuilds, libraryRoots } from "./rust-cargo-visibility.mjs";
+import { unsupportedInput, wasmConfigurations } from "./rust-configuration.mjs";
+import { cargoVisibility, featureBuilds, libraryRoots } from "./rust-cargo-visibility.mjs";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,32 +28,6 @@ const MAX_CRATE_BYTES = 32 * 1024 * 1024;
 /** @param {unknown} value @returns {value is RecordValue} */
 function record(value) {
   return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
-// Only resolve parent segments when the literal is relative to a known
-// invocation site and the normalized target is part of the staged crate.
-/** @param {string | undefined} literal @param {string} path @param {ReadonlySet<string>} files @param {boolean} direct */
-function stagedPath(literal, path, files, direct, data = false) {
-  if (!literal) return false;
-  if (!data && cargoResource(literal)) return false;
-  if (isSafeRepoPath(literal)) return true;
-  if (!direct || posix.isAbsolute(literal) || /[\\:\x00-\x1f\x7f]/u.test(literal)) return false;
-  const target = posix.join(posix.dirname(path), literal);
-  return isSafeRepoPath(target) && (files.has(target) || data && cargoResource(target));
-}
-
-/** @param {Tokens} tokens @param {number} i @param {string} path @param {ReadonlySet<string>} files
- * @param {number} depth @param {number} braces */
-function supportedPath(tokens, i, path, files, depth, braces) {
-  if (tokens[i]?.value === "path") {
-    // Inline modules change the base directory. A macro can relocate its
-    // input. Only a direct, file-scope attribute has this known anchor.
-    const direct = depth === 1 && !braces && tokens[i - 2]?.value === "#" &&
-      tokens[i - 1]?.value === "[" && tokens[i + 3]?.value === "]";
-    return stagedPath(tokens[i + 2]?.literal, path, files, direct);
-  }
-  return tokens[i + 2]?.value === "(" && tokens[i + 4]?.value === ")" &&
-    stagedPath(tokens[i + 3]?.literal, path, files, depth === 0, tokens[i]?.value !== "include");
 }
 
 // A cfg(test) module is absent from every production build. Keep its tokens
@@ -80,49 +55,6 @@ function testIndices(tokens, file, tests) {
     if (test) indices.add(i);
   }
   return indices;
-}
-
-// A successful host build cannot certify privacy under an unexamined
-// conditional compilation branch or through an unresolved inclusion.
-/** @param {Tokens} tokens @param {Set<string>} features @param {string} path @param {ReadonlySet<string>} files
- * @param {ReadonlySet<number>} tests */
-function unsupportedInput(tokens, features, path, files, tests) {
-  let depth = 0;
-  let braces = 0;
-  for (const [i, token] of tokens.entries()) {
-    if (token.value === "{") braces++;
-    if (token.value === "}") braces--;
-    if (tests.has(i)) continue;
-    depth = metadataDepth(tokens, i, depth);
-    const next = tokens[i + 1]?.value;
-    const include = ["include", "include_bytes", "include_str"].includes(token.value) && next === "!";
-    const assignment = depth > 0 && next === "=" && tokens[i + 2]?.value !== "=";
-    if ((include || token.value === "path" && assignment) && !supportedPath(tokens, i, path, files, depth, braces)) {
-      return "unresolved Rust include or module path";
-    }
-    if (token.value === "feature" && assignment) {
-      const name = tokens[i + 2]?.literal;
-      if (!name || !/^[A-Za-z0-9_+.-]+$/u.test(name)) return "invalid Rust feature name";
-      features.add(name);
-    }
-    if (depth && ["cfg", "cfg_attr"].includes(token.value) && next === "(" && !knownConfiguration(tokens, i + 1)) {
-      return "unverified conditional compilation target (cfg)";
-    }
-  }
-}
-
-/** @param {Tokens} tokens @param {number} start */
-function knownConfiguration(tokens, start) {
-  let depth = 0;
-  for (let i = start; i < tokens.length; i++) {
-    const value = tokens[i]?.value;
-    if (value === "(") depth++;
-    else if (value === ")") {
-      if (!--depth) return true;
-    } else if (depth === 1 && value === "," && tokens[start - 1]?.value === "cfg_attr") return true;
-    else if (!["test", "feature", "all", "any", "not", ",", "=", "<literal>"].includes(value ?? "")) return false;
-  }
-  return false;
 }
 
 /** @param {RecordValue} span @param {Files} files */
@@ -259,23 +191,35 @@ function compileConfigurations(dir, root, files, features, edition) {
 }
 
 /** @param {string} dir @param {Files} files @param {string[][] | null} features
- * @param {Compile} compile @param {string} failure */
-function verifyConfigurations(dir, files, features, compile, failure) {
+ * @param {Compile} compile @param {string} failure @param {string} [wasmManifest]
+ * @param {ReadonlySet<string>} [generated] */
+function verifyConfigurations(dir, files, features, compile, failure, wasmManifest, generated) {
   const builds = [];
   /** @type {Set<string>} */
   const privateSites = new Set();
   if (!features) return { sites: null, reason: "distinct feature configurations exceed the verification budget" };
-  const deadline = performance.now() + 300_000;
-  for (const enabled of features) {
+  const workers = wasmManifest ? wasmConfigurations(features, wasmManifest, process.env.RELEASE_READINESS_CI_WASM_NATIVE) : [];
+  if (!workers) return { sites: null, reason: "invalid reviewed Wasm configuration" };
+  const matrix = [...features.map(enabled => ({ enabled, wasm: false })), ...workers.map(enabled => ({ enabled, wasm: true }))];
+  // Bound the entire matrix as well as each individual compiler process.
+  // A large, locked graph needs time for its initial clean dependency build.
+  const deadline = performance.now() + Math.min(1_200_000, 300_000 + matrix.length * 8_000);
+  for (const { enabled, wasm } of matrix) {
     if (performance.now() > deadline) return { sites: null, reason: "feature build time budget exhausted" };
-    const result = compile(enabled, false);
+    const result = compile(enabled, false, wasm);
     if (!result) return { sites: null, reason: "rustc unavailable or resource limit reached" };
-    const configuration = enabled.length ? "features " + JSON.stringify(enabled) : "no default features";
+    const configuration = (wasm ? "wasm32-unknown-unknown " : "") +
+      (enabled.length ? "features " + JSON.stringify(enabled) : "no default features");
     if (result.status !== 0) return { sites: null, reason: (result.failure ?? failure) + " with " + configuration };
     const sites = unreachableSites(result.stderr, files);
     if (!sites) return { sites: null, reason: "rustc reported errors or malformed diagnostics" };
-    builds.push({ configuration, probe: () => compile(enabled, true), sites });
-    for (const site of sites) privateSites.add(site);
+    builds.push({ configuration, probe: () => compile(enabled, true, wasm), sites });
+    // Rewriting verified outputs can invalidate their macro expansions.
+    // Only authored sites use these probes to establish privacy.
+    for (const site of sites) {
+      const file = site.slice(0, site.lastIndexOf(":"));
+      if (!generated?.has(file)) privateSites.add(site);
+    }
   }
   for (const { probe, sites, configuration } of builds) {
     const missing = new Set([...privateSites].filter(site => !sites.has(site)));
@@ -303,6 +247,7 @@ function inspectCrate(root, files, edition, cargo, manifest, tests, generated) {
   const dir = mkdtempSync(join(tmpdir(), "rust-visibility-"));
   try {
     const features = new Set();
+    const targets = { wasm: false };
     // Verified outputs can supply items across package boundaries. No
     // handwritten file outside the inspected crate inherits this role.
     const staged = new Set(files.keys());
@@ -316,7 +261,7 @@ function inspectCrate(root, files, edition, cargo, manifest, tests, generated) {
       }
       let valid = true;
       const tokens = tokenize(source, "rs", () => { valid = false; });
-      const reason = valid ? unsupportedInput(tokens, features, path, staged, testIndices(tokens, path, tests)) : "invalid Rust source";
+      const reason = valid ? unsupportedInput(tokens, features, path, staged, testIndices(tokens, path, tests), targets) : "invalid Rust source";
       if (reason) return { sites: null, reason: reason + " in " + JSON.stringify(path) };
       if (manifest) continue;
       mkdirSync(join(dir, posix.dirname(path)), { recursive: true });
@@ -324,7 +269,8 @@ function inspectCrate(root, files, edition, cargo, manifest, tests, generated) {
     }
     // Standalone rustc cannot establish the dependency or build configuration
     // of a package, even when it happens to compile without its dependencies.
-    if (manifest) return cargo.inspect(root, files, manifest, features);
+    if (manifest) return cargo.inspect(root, files, manifest, features, targets.wasm);
+    if (targets.wasm) return { sites: null, reason: "Wasm target verification requires Cargo" };
     return compileConfigurations(dir, root, files, [...features], edition);
   } catch {
     return { sites: null, reason: "Rust compiler inspection failed" };
@@ -411,7 +357,8 @@ export function rustVisibility(sources, authored, graph, scopes, builds = []) {
   const unresolved = unverified &&
     "unresolved Rust module or inclusion at " + JSON.stringify(unverified.file) + ":" + unverified.line;
   const prefixes = [...roots.keys()].map(root => posix.dirname(root) === "." ? "" : posix.dirname(root) + "/");
-  const cargoProof = cargoVisibility(sources, verifyConfigurations);
+  const cargoProof = cargoVisibility(sources, (dir, files, matrix, compile, failure, wasm) =>
+    verifyConfigurations(dir, files, matrix, compile, failure, wasm, sources.generated));
   try {
     for (const [root, { edition, crateName, manifest }] of roots) {
       const files = crateSourceFiles(root, prefixes, sources, tests);

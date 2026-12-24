@@ -312,7 +312,17 @@ export function detachedHarnesses(sources, graph, harnesses, testHarnesses, reje
       }
     }
   }
-  for (const [file, edges] of graph.inclusions) {
+  guardedHarnesses(sources, graph.inclusions, reject, harnesses, testHarnesses);
+}
+
+// Only a detached whole-file guard can disqualify an inclusion before
+// production reachability is known. Staging evidence is evaluated later.
+/** @param {import("./rust-targets.mjs").Sources} sources
+ * @param {ReadonlyMap<string, readonly unknown[]>} inclusions
+ * @param {(path: string, reason: string) => void} reject
+ * @param {Set<string>} [harnesses] @param {Set<string>} [testHarnesses] */
+export function guardedHarnesses(sources, inclusions, reject, harnesses = new Set(), testHarnesses = new Set()) {
+  for (const [file, edges] of inclusions) {
     if (edges.length || sources.generated?.has(file)) continue;
     const text = sources.readText(file);
     if (!text.includes("cfg")) continue;
@@ -331,6 +341,7 @@ export function detachedHarnesses(sources, graph, harnesses, testHarnesses, reje
       depth = metadataDepth(tokens, i, depth);
     }
   }
+  return harnesses;
 }
 
 // A test observer returns the result of a zero-argument callback. The RPC

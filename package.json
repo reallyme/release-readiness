@@ -81,6 +81,7 @@
     "scripts/rust-exports.mjs",
     "scripts/rust-build-evidence.mjs",
     "scripts/rust-cargo-visibility.mjs",
+    "scripts/rust-configuration.mjs",
     "scripts/rust-fixtures.mjs",
     "scripts/rust-service-roles.mjs",
     "scripts/rust-signatures.mjs",

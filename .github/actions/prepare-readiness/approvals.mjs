@@ -5,6 +5,7 @@
 // and Rust formatting inputs vary per candidate and cannot approve a tool.
 export const approvals = {
   authn: {
+    wasmNative: { "crates/authn-webauthn/Cargo.toml": "native-postgres" },
     buf: "contract/buf.gen.yaml",
     buffa: "0.1.3",
     digest: "4b1f67e37e1afb45d4e0eddfdaca80cab5d1748b97025fd3c4824f815f09941e",
@@ -73,6 +74,7 @@ export const approvals = {
     ],
   },
   platform: {
+    wasmNative: { "kits/mcp/Cargo.toml": "native" },
     config: "scripts/generation/generate-rust-contracts.sh",
     digest: "c12ad02b8fbfe6d1562c6c8b96106088c00a8cf875401bdd481d92477d06da44",
     generators: [

@@ -5,10 +5,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { analyzeProtobufBindings } from "../scripts/protobuf-source.mjs";
+import { wasmConfigurations } from "../scripts/rust-configuration.mjs";
 import { approvedLock, featureBuilds, pinnedCheckout } from "../scripts/rust-cargo-visibility.mjs";
 import { check } from "./source-fixtures.mjs";
 
@@ -435,4 +436,103 @@ test("only compiler-active feature attributes belong to the host crate", () => {
     /configuration missing/u);
   assert.throws(() => verify(quoted + ' pub use private::help;'), /handwritten public API/u);
   assert.throws(() => verify('fn broken() { let x: u8 = false; }'), /E0308/u);
+});
+
+test("only reviewed generator source owns quote tokens, never adjacent exports", () => {
+  const generator = "use quote::quote; fn emit() { let _ = quote! { pub struct #model {} }; }";
+  function scan(source, verified = true, quote = '"1"') {
+    const path = "tools/src/emit.rs";
+    const map = new Map([["schema.proto", "message Entry {}"], [path, source],
+      ["tools/Cargo.toml", pkg("generator") + '[dependencies]\nquote=' + quote]]);
+    const findings = [];
+    analyzeProtobufBindings({ trackedFiles: new Set(map.keys()), readText: p => map.get(p), fail: m => findings.push(m) },
+      new Set(), { generatorInputs: new Set(verified ? [path] : []) });
+    return findings;
+  }
+  assert.deepEqual(scan(generator), []);
+  assert(scan(generator, false).length);
+  assert(scan(generator, true, '{path="local"}').length);
+  for (const source of [generator + " pub fn extra() {}", generator + " mod quote {}",
+    generator + " fn extra() { serde_json::to_string(&data); }",
+    generator.replace("quote! {", "custom::quote! {"), "macro_rules! quote {} " + generator]) {
+    assert(scan(source).length);
+  }
+});
+
+test("runtime policy decisions and channel signals retain independent ownership and codec checks", () => {
+  const policy = "enum RoutePolicy { Deny, Rule(Rule) } fn allowed(value: RoutePolicy) -> bool {" +
+    "match value { RoutePolicy::Deny => false, RoutePolicy::Rule(_) => true } }";
+  const event = policy.replaceAll("RoutePolicy", "TaskEvent");
+  const sender = "fn send(sender: mpsc::Sender<TaskEvent>) { sender.try_send(TaskEvent::Deny); }";
+  const scan = (body, proto = "message Other {}") => check([["src/state.rs", body], ["extra.proto", proto]]);
+  scan(policy);
+  scan(event + sender);
+  for (const source of ["pub " + policy, "#[derive(Serialize)] " + policy, event,
+    policy.split(" fn ")[0], policy + " fn send() { serde_json::to_vec(&data); }"]) {
+    assert.throws(() => scan(source), /protobuf-first/u);
+  }
+  assert.throws(() => scan(policy, "message RoutePolicy {}"), /contract type/u);
+  assert.throws(() => scan(policy, "enum Access { ACCESS_DENY = 0; ACCESS_RULE = 1; }"), /contract type/u);
+});
+
+test("local OS expressions and private concrete fields do not select crate exports", () => {
+  verify(`
+    pub(crate) struct Signals { #[cfg(unix)] stream: u8, #[cfg(windows)] event: u8, }
+    impl Signals {
+        pub(crate) fn read(&self) -> u8 {
+            #[cfg(unix)] { self.stream }
+            #[cfg(windows)] { self.event }
+            #[cfg(not(any(unix, windows)))] { 0 }
+        }
+    }
+  `);
+  verify("fn local(x: Option<bool>) -> bool { match x { #[cfg(unix)] Option::Some(_) => true, _ => false } }");
+});
+
+test("conditional exports, macros and nested items still require target evidence", () => {
+  for (const tail of [
+    "#[cfg(windows)] pub use private::help;",
+    "struct Choice { #[cfg(windows)] pub active: u8, }",
+    "fn run() { #[cfg(windows)] { include!(\"bridge.rs\"); } }",
+    "fn run() { #[cfg(windows)] { impl Choice { pub fn export() {} } } }",
+    "fn run() { #[cfg(windows)] { emit!(); } }",
+    "fn run() { #[cfg(windows)] #[custom] { } }",
+    "macro_rules! m { () => { fn run() { #[cfg(windows)] { } } } }",
+  ]) assert.throws(() => verify(tail), /insufficient compiler evidence/u);
+});
+
+test("a detached proof does not create a second production route or exempt its input", () => {
+  const proof = '#![cfg(kani)] #[path="../src/private.rs"] mod helper; #[kani::proof] fn check() { assert!(true); }';
+  const harness = source => [["proof/verification.rs", source]];
+  verify("", harness(proof));
+  assert.throws(() => verify("pub use private::help;", harness(proof)), /private.rs.*handwritten public API/u);
+  for (const source of [proof.replace("kani)]", "any(kani, unix))]"), proof.split("#[kani")[0]]) {
+    assert.throws(() => verify("", harness(source)), /shared across multiple/u);
+  }
+});
+
+test("Wasm-only re-exports cannot inherit privacy from a native Cargo build", () => {
+  const guarded = '#[cfg(all(feature="export", target_arch="wasm32"))] ';
+  const bare = '#[cfg(all(target_arch="wasm32", target_os="unknown"))] ';
+  const libdir = execFileSync("rustc", ["--print", "target-libdir", "--target=wasm32-unknown-unknown"], { encoding: "utf8" }).trim();
+  if (!existsSync(libdir)) {
+    assert.throws(() => verify(guarded + "pub use private::help;"), /insufficient compiler evidence.*wasm32-unknown-unknown/u);
+    return;
+  }
+  verify(bare + "fn read() -> u8 { private::help() }");
+  for (const cfg of [guarded, bare]) {
+    assert.throws(() => verify(cfg + "pub use private::help;"), /private.rs.*handwritten public API/u);
+  }
+});
+
+test("Wasm coverage defaults to every host feature set and rejects unusable profiles", () => {
+  const all = [[], ["worker"], ["native"], ["native", "worker"]];
+  const key = "kit/Cargo.toml";
+  const reviewed = JSON.stringify({ [key]: "native" });
+  assert.deepEqual(wasmConfigurations(all, key, undefined), all);
+  assert.deepEqual(wasmConfigurations(all, "other/Cargo.toml", reviewed), all);
+  assert.deepEqual(wasmConfigurations(all, key, reviewed), [[], ["worker"]]);
+  for (const raw of ["{", "null", "[]", '{"kit/Cargo.toml":"unknown"}', '{"kit/Cargo.toml":[]}']) {
+    assert.equal(wasmConfigurations(all, key, raw), undefined);
+  }
 });

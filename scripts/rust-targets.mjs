@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { OPEN, CLOSE, metadataDepth, proofOperations, detachedHarnesses } from "./rust-fixtures.mjs";
+import { OPEN, CLOSE, metadataDepth, proofOperations, detachedHarnesses, guardedHarnesses } from "./rust-fixtures.mjs";
 export { metadataDepth, isolatedRustProbes } from "./rust-fixtures.mjs";
 import { posix } from "node:path";
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
@@ -358,7 +358,9 @@ export function rustSourceGraph(sources, reject) {
     index(tokenize(text, "rs", (_line, reason) => reject(path, reason), sources.generated?.has(path) ? index : undefined));
   }
   const tests = resolveTests(graph);
-  const { shared, reachable } = productionRoutes(graph, tests);
+  // Ignore only the guarded route. Its imported source retains production policy.
+  const guarded = guardedHarnesses(sources, graph, reject);
+  const { shared, reachable } = productionRoutes(graph, new Set([...tests, ...guarded]));
   // Only production inclusions can turn a test helper into a runtime
   // dependency. A test harness may itself load files from its build output.
   for (const file of [...dynamic.keys()].sort()) {

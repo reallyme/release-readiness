@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { hasRestrictedRustVisibility } from "./protobuf-runtime.mjs";
 import { MAX_DEPTH, TYPE_KEYWORDS, nameKey } from "./protobuf-lex.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
@@ -408,4 +409,55 @@ export function checkRecordShapes(tokens, contract, language, rejectAt, proof = 
     }
   }
   return records;
+}
+
+// A suffix is ambiguous for process-local decisions and channel signals.
+// Require data-carrying alternatives and their actual consumption. The
+// independent schema-name, record-shape and codec checks still take priority.
+/** @param {string} language @param {Tokens} tokens @param {number} i @param {Ownership["names"]} names @param {() => Tokens} parent */
+export function runtimeEnum(language, tokens, i, names, parent) {
+  if (language !== "rs" || tokens[i]?.value !== "enum" || !hasRestrictedRustVisibility(tokens, i)) return false;
+  const name = tokens[i + 1]?.value;
+  if (!name || !/(?:Event|Policy)$/u.test(name)) return false;
+  const variants = runtimeVariants(tokens, i + 2);
+  if (!variants || variants.size < 2) return false;
+  for (const owners of names.values()) {
+    for (const owner of owners) {
+      if (owner.kind !== "enum") continue;
+      const values = [...owner.fields.keys()].map(key => key.startsWith(owner.name) ? key.slice(owner.name.length) : key);
+      if ([...variants].every(key => values.includes(nameKey(key)))) return false;
+    }
+  }
+  const uses = [...tokens];
+  if (tokens[i - 1]?.value === ")" && tokens[i - 2]?.value === "super") {
+    for (const token of parent()) uses.push(token);
+  }
+  if (uses.some(t => /^(?:serde.*|Serialize|Deserialize|repr|prost|encode|decode)$/u.test(t.value))) return false;
+  const source = " " + uses.map(t => t.value).join(" ") + " ";
+  if (!source.includes(" match ") || ![...variants].every(v => source.includes(" " + name + " : : " + v + " "))) return false;
+  if (name.endsWith("Policy")) return true;
+  return source.includes(" mpsc : : Sender < " + name + " >") && /\. (?:try_)?send \( /u.test(source);
+}
+
+/** @param {Tokens} tokens @param {number} cursor */
+function runtimeVariants(tokens, cursor) {
+  if (tokens[cursor]?.value === "<" && tokens[cursor + 2]?.value === ">") cursor += 3;
+  if (tokens[cursor]?.value !== "{") return;
+  const variants = new Set();
+  let depth = 0;
+  let payload = false;
+  for (let i = cursor + 1; i < tokens.length; i++) {
+    const value = tokens[i]?.value;
+    if (!value || ["#", "=", "!", ";"].includes(value)) return;
+    if (!depth && value === "}") return payload ? variants : undefined;
+    if (!depth && ["{", ","].includes(tokens[i - 1]?.value ?? "")) {
+      if (!/^[A-Z]\w*$/u.test(value)) return;
+      variants.add(value);
+    }
+    if (value === "(" || value === "{") {
+      depth++;
+      payload = true;
+    }
+    if (value === ")" || value === "}") depth--;
+  }
 }

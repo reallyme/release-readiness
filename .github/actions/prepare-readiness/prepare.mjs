@@ -123,11 +123,17 @@ export function verifyBufProfile({ buf, generators, outputs, driver, data }, fil
     "invalid Buf output roots");
 }
 
+// A reviewed compiler is built outside the checkout. Bind its sources to
+// the plan as well so role analysis sees the very same compiler inputs.
+function generatorSources(approval) {
+  return [...approval.generators, ...(approval.driver ?? []).filter(file => file.endsWith(".rs"))];
+}
+
 // Bind the exact plan handed to the runner to the reviewed bytes, including
 // a change between the review and the launcher's independent file reads.
 export function verifyPlan(environment, reviewed, approval, configPath) {
   const plan = JSON.parse(environment.RELEASE_READINESS_CI_GENERATORS);
-  for (const file of approval.generators) {
+  for (const file of generatorSources(approval)) {
     const hash = reviewed.get(file);
     requireInput(hash && (file === configPath
       ? Object.values(plan.generators).every(pin => pin.configPath === file && pin.configDigest === hash)
@@ -137,8 +143,8 @@ export function verifyPlan(environment, reviewed, approval, configPath) {
 
 export function prepare(root, tools, { project, approval, files, reviewed }) {
   const configPath = approval.buf ?? approval.config ?? "buf.gen.yaml";
-  const { outputs, generators, data } = approval;
-  const extraInputs = [...generators.filter(file => file !== configPath), ...data];
+  const { outputs, data } = approval;
+  const extraInputs = [...generatorSources(approval).filter(file => file !== configPath), ...data];
   // Cargo fmt needs the module tree. Generated Rust must start absent.
   if (project === "crypto" || project === "jose") {
     for (const file of files) {
@@ -160,6 +166,7 @@ export function prepare(root, tools, { project, approval, files, reviewed }) {
     ],
   });
   verifyPlan(environment, reviewed, approval, configPath);
+  if (approval.wasmNative) environment.RELEASE_READINESS_CI_WASM_NATIVE = JSON.stringify(approval.wasmNative);
   if (project === "crypto") {
     environment.RELEASE_READINESS_CI_STAGED_TEST = stageTest(root, tools, files, approval);
   }
@@ -179,7 +186,7 @@ function main() {
   }
   requireInput(mode === "launch", "invalid preparation mode");
   requireInput(!process.env.RELEASE_READINESS_GENERATOR_POLICY &&
-    !process.env.RELEASE_READINESS_CI_GENERATORS && !process.env.RELEASE_READINESS_CI_STAGED_TEST,
+    !process.env.RELEASE_READINESS_CI_WASM_NATIVE && !process.env.RELEASE_READINESS_CI_GENERATORS && !process.env.RELEASE_READINESS_CI_STAGED_TEST,
     "conflicting verification environment");
   const environment = prepare(root, tools, reviewed);
   appendFileSync(process.env.GITHUB_ENV, environmentText(environment));

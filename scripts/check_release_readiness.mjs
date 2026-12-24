@@ -9,7 +9,6 @@ import { assertDependencyUpdates } from "./dependency-updates.mjs";
 
 assertRepositoryPrivacy();
 assertDocumentationPolicy();
-
 import { createReleaseReadinessContext, RELEASE_READINESS_VERSION } from "../core.mjs";
 
 const context = createReleaseReadinessContext({ scriptUrl: import.meta.url, requireTrackedFiles: false });
@@ -151,6 +150,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/rust-exports.mjs",
     "scripts/rust-build-evidence.mjs",
     "scripts/rust-cargo-visibility.mjs",
+    "scripts/rust-configuration.mjs",
     "scripts/rust-fixtures.mjs",
     "scripts/rust-service-roles.mjs",
     "scripts/rust-signatures.mjs",

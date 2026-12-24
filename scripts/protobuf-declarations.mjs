@@ -6,7 +6,7 @@ import {
   tokenize, MAX_DEPTH, hasUnreboundTomllib, checkJson, TYPE_KEYWORDS, nameKey, CONTRACT_SUFFIX,
 } from "./protobuf-lex.mjs";
 import { localModuleNames, roleExport } from "./javascript-roles.mjs";
-import { checkRecordShapes, distinctRequestInputs, pythonCodecSites, rpcBindingCandidate } from "./protobuf-ownership.mjs";
+import { checkRecordShapes, distinctRequestInputs, runtimeEnum, pythonCodecSites, rpcBindingCandidate } from "./protobuf-ownership.mjs";
 export { addSchema, ownershipEvidence, outputEvidence } from "./protobuf-ownership.mjs";
 import { nextApplicationFile, nextStaticRoute, nextFrameworkExport } from "./protobuf-framework.mjs";
 import {
@@ -72,8 +72,7 @@ function contractMatch({ contract, tokens, language, path }, state, i, name) {
   const key = nameKey(name);
   if (names.has(key) || names.has(key.replace(/(?:dto|model|wire|record|data)$/u, ""))) return "schema";
   if (!CONTRACT_SUFFIX.test(name)) return;
-  // Local execution settings may share a suffix with client-facing options.
-  // Schema identity, field shapes and serialization take precedence.
+  if (runtimeEnum(language, tokens, i, names, () => contract.references.parentTokens(path))) return;
   if (language === "rs" && tokens[i]?.value === "struct") {
     if (state.pending === "privateStruct") {
       if (name.endsWith("Policy") || contract.visibility.options.get(path) === name) return;
@@ -86,7 +85,6 @@ function contractMatch({ contract, tokens, language, path }, state, i, name) {
   if (language === "kt" && state.scopes.length === 0 && internalPolicyObject(tokens, i)) return;
   return "suffix";
 }
-
 /** @param {Source} source */
 function rustEvidence({ path, tokens, contract, rejectAt }) {
   /** @param {string} code */
@@ -97,6 +95,7 @@ function rustEvidence({ path, tokens, contract, rejectAt }) {
   const bindings = nativeDeclarations(tokens, rejectAt, MAX_DEPTH, contract.schemaNative.get(path) ?? contract.native,
     contract.rustProbes.has(path));
   contract.references.constants(path, tokens, bindings);
+  contract.references.quotedVisibility(path, tokens, bindings);
   bindFunctions(tokens, contract.checks.sources.get(path), bindings, contract.checks.methods?.get(path));
   storageBindings(path, tokens, contract, lex, bindings);
   return {

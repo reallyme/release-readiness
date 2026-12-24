@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { serviceImplementation } from "./rust-service-roles.mjs";
+import { bindQuotedVisibility, serviceImplementation } from "./rust-service-roles.mjs";
 import { posix } from "node:path";
 export { projectionInventory, verifiedProjections } from "./protobuf-projections.mjs";
 
@@ -418,12 +418,22 @@ function sourceDirectory(path) {
   return posix.dirname(path.slice(0, src + 3));
 }
 
-export function generatedBindings(files, readText, cargo, lex) {
+export function generatedBindings(files, readText, cargo, lex, inputs) {
   const outputs = new Set();
   const symbols = new Map();
   const swiftConsts = new Map();
   const kotlinConsts = new Map();
   return {
+    parentTokens(path) {
+      const parent = posix.dirname(path) + ".rs";
+      return files.has(parent) ? lex(parent, readText(parent), "rs") : [];
+    },
+    quotedVisibility(path, tokens, bindings) {
+      const dir = sourceDirectory(path);
+      if (dir && inputs?.has(path) && registryDependency(files, cargo(), dir, "quote")) {
+        bindQuotedVisibility(tokens, bindings);
+      }
+    },
     hasSerde(path) {
       const directory = sourceDirectory(path);
       return !!directory && ["serde", "serde_json"].every(name => registryDependency(files, cargo(), directory, name));

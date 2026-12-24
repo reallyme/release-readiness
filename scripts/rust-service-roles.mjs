@@ -109,3 +109,26 @@ export function serviceImplementation(tokens, index, dependencies) {
   }
   return false;
 }
+
+// In a reviewed generator, a direct quote! invocation constructs tokens.
+// Only visibility tokens inside its balanced input belong to the emitted
+// source. The generator's own exports and codec checks are independent.
+/** @param {Tokens} tokens @param {Set<number>} bindings */
+export function bindQuotedVisibility(tokens, bindings) {
+  const source = tokens.map(t => t.value).join(" ");
+  if (!directImport(source, "quote", "quote") || /\bmacro_(?:rules|use|export)\b/u.test(source) ||
+      !/(?:^| )use quote : : (?:quote|\{ format_ident , quote \}) ;/u.test(source)) return;
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i]?.value !== "quote" || tokens[i - 1]?.value === ":" ||
+        tokens[i + 1]?.value !== "!" || tokens[i + 2]?.value !== "{") continue;
+    let depth = 1;
+    const sites = [];
+    for (i += 3; i < tokens.length; i++) {
+      const value = tokens[i]?.value;
+      if (value === "{") depth++;
+      if (value === "}" && !--depth) break;
+      if (value === "pub") sites.push(i);
+    }
+    if (!depth) for (const site of sites) bindings.add(site);
+  }
+}
