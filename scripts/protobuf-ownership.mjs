@@ -270,8 +270,9 @@ export function addSchema(path, tokens, { names, operations, requests, rpcPairs,
   }
 }
 
-/** @param {Tokens} tokens @param {number} index */
-function startsRecordDeclaration(tokens, index) {
+/** @param {Tokens} tokens @param {number} index @param {ReadonlySet<number>} [emitted] */
+function startsRecordDeclaration(tokens, index, emitted) {
+  if (emitted?.has(index)) return false;
   const previous = tokens[index - 1]?.value;
   // A member called `type` cannot declare the next object literal.
   return TYPE_KEYWORDS.has(tokens[index]?.value ?? "") && /^[A-Za-z_$][\w$]*$/u.test(tokens[index + 1]?.value ?? "") &&
@@ -387,8 +388,9 @@ function fieldSeparator(tokens, i) {
   return tokens[i]?.value === ":" && tokens[i - 1]?.value !== ":" && tokens[i + 1]?.value !== ":";
 }
 
-/** @param {Tokens} tokens @param {Ownership} contract @param {string} language @param {Report} rejectAt */
-export function checkRecordShapes(tokens, contract, language, rejectAt, proof = false) {
+/** @param {Tokens} tokens @param {Ownership} contract @param {string} language @param {Report} rejectAt
+ * @param {boolean} [proof] @param {ReadonlySet<number>} [emitted] */
+export function checkRecordShapes(tokens, contract, language, rejectAt, proof = false, emitted) {
   const witnesses = proof ? proofWitnesses(tokens) : undefined;
   /** @type {Map<number, RecordEvidence>} */
   const records = new Map();
@@ -396,7 +398,7 @@ export function checkRecordShapes(tokens, contract, language, rejectAt, proof = 
   const stack = [];
   let declaration;
   for (const [i, { value, line }] of tokens.entries()) {
-    if (startsRecordDeclaration(tokens, i)) declaration = i;
+    if (startsRecordDeclaration(tokens, i, emitted)) declaration = i;
     if (value === ";" || value === "}") declaration = undefined;
     if (value === "{" || value === "(") {
       if (stack.length >= MAX_DEPTH) {

@@ -93,14 +93,14 @@ function rustEvidence({ path, tokens, contract, rejectAt }) {
     contract.rustProbes.has(path));
   for (const index of contract.visibility.native.bindings.get(path) ?? []) bindings.add(index);
   contract.references.constants(path, tokens, bindings);
-  const emitted = contract.references.quotedOutput(path, tokens, bindings);
+  const emitted = contract.references.generatorOutput(path, tokens, bindings);
   bindFunctions(tokens, contract.checks.sources.get(path), bindings, contract.checks.methods?.get(path));
   storageBindings(path, tokens, contract, lex, bindings);
   const runtime = contract.references.runtimeScope(path, tokens);
   return {
     runtime, tracing: (/** @type {number} */ i) => tracingFormat(runtime, i) && contract.references.tracingSubscriber(path),
-    primitives, bindings, fixtures: rustTestFixtureIndices(tokens, contract.proofs?.has(path)),
-    codec: (/** @type {number} */ i) => primitives.verified?.has(i) || emitted?.has(i), stringData: contract.stringData(path, tokens),
+    primitives, bindings, emitted, fixtures: rustTestFixtureIndices(tokens, contract.proofs?.has(path)),
+    codec: (/** @type {number} */ i) => primitives.verified?.has(i) || emitted?.codecs.has(i), stringData: contract.stringData(path, tokens),
     fuzz: fuzzJsonUse(path, tokens, contract.fuzzManifest) };
 }
 
@@ -132,9 +132,10 @@ function declarationEvidence(source) {
   const projected = language === "kt" && path === "packages/kotlin/src/main/kotlin/me/really/jose/Errors.kt"
     ? kotlinJoseExceptions(tokens, contract.joseSdkCodes, rejectAt)
     : language === "rs" ? contract.rustProjections.get(path) : contract.sdkBindings.get(path);
+  const rust = language === "rs" ? rustEvidence(source) : undefined;
   const capabilities = authorizeCapabilityTokens(path, tokens, language, contract.verifiedCapabilities);
   return {
-    records: checkRecordShapes(tokens, contract, language, rejectAt, contract.proofs?.has(path)),
+    records: checkRecordShapes(tokens, contract, language, rejectAt, contract.proofs?.has(path), rust?.emitted?.records),
     writer: javascript ? contract.typescript.writer(path, tokens, (/** @type {string} */ text) => tokenize(text, "ts", rejectAt)) : undefined,
     locals: javascript && contract.scriptHelpers?.roles.has(path) ? localModuleNames(tokens) : undefined,
     assertions: javascript ? contract.scriptHelpers?.assertions(path, tokens) : undefined,
@@ -146,9 +147,8 @@ function declarationEvidence(source) {
     kotlinTest: language === "kt" ? contract.kotlinTests.get(path) : undefined,
     base64: language === "kt" ? kotlinBase64Calls(tokens) : undefined,
     kotlin: language === "kt" ? contract.references.kotlin(tokens) : undefined,
-    rust: language === "rs" ? rustEvidence(source) : undefined,
     unreboundTomllib: language === "py" && hasUnreboundTomllib(tokens),
-    projected, capabilities,
+    rust, projected, capabilities,
   };
 }
 
@@ -489,7 +489,7 @@ export function checkSource(path, tokens, language, contract, rejectAt) {
     if (!advanceScope(source, state, site)) continue;
     if (language === "rs" && !rustScope(source, state, site)) continue;
     if (classLiteral(source, site)) continue;
-    inspectType(source, evidence, state, site);
+    if (!evidence.rust?.emitted?.records.has(i)) inspectType(source, evidence, state, site);
     if (publicApi(source, evidence, state, site)) reportPublicApi(source, token);
     inspectOperation(source, evidence, state, site);
     if (language === "kt" && KOTLIN_DECLARATIONS.has(value)) {

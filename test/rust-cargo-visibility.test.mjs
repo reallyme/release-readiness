@@ -666,3 +666,79 @@ test("a reviewed serializer template needs its entire regenerated item and never
   ]) assert.ok(scan(options).length > 0, JSON.stringify(options));
   assert.equal(scan({ source: quote + " fn extra() { ::serde_json::to_writer_pretty(&mut *buffer, self); }" }).length, 1);
 });
+
+test("quoted contract structs require a matching, unambiguous reproduced record", () => {
+  const record = "pub struct Failure { pub reason: Reason, pub index: u32, }";
+  const template = record.replace(": Reason", ": #reason");
+  const emitter = 'use quote::quote; fn emit() { output("failure.rs", &[SCHEMA], quote! { ' + template + ' }); }';
+  function scan(source, generated = [record], approved = true) {
+    const path = "tools/src/emit.rs";
+    const files = new Map([["schema.proto", "message Failure { string reason = 1; uint32 index = 2; }"],
+      ["tools/Cargo.toml", pkg("generator") + '[dependencies]\nquote="1"'], [path, source]]);
+    const outputs = new Set();
+    for (const [index, item] of generated.entries()) {
+      const output = "generated/" + index + "/failure.rs";
+      files.set(output, item);
+      outputs.add(output);
+    }
+    const found = [];
+    analyzeProtobufBindings({ trackedFiles: new Set(files.keys()), readText: p => files.get(p), fail: m => found.push(m) },
+      outputs, { generatorInputs: new Set(approved ? [path] : []) });
+    return found.filter(m => m.includes(path));
+  }
+  assert.deepEqual(scan(emitter), []);
+  assert.deepEqual(scan(emitter.replace(template, record)), []);
+  for (const output of [[], [record, record], [record.replace("Failure", "Request")],
+    [record.replace("index", "step")], [record.replace("u32", "u64")]]) {
+    assert.match(scan(emitter, output).join(" "), /duplicate/u);
+  }
+  assert.match(scan(emitter, [record], false).join(" "), /duplicate/u);
+  for (const text of [emitter.replace("failure.rs", "other.rs"), emitter.replace("quote!", "other::quote!"),
+    emitter + record, emitter + record.replace("pub struct Failure", "struct Local")]) {
+    assert.match(scan(text).join(" "), /duplicate/u);
+  }
+});
+
+test("a verified compiler may serialize only the closed native proof returned to its plugin", () => {
+  const source = String.raw`use serde::Serialize;
+    use buffa_codegen::generated::compiler::{CodeGeneratorRequest, code_generator_response::File};
+    const SOURCE: &str = "api.proto";
+    #[derive(Serialize)]
+    struct Inventory { items: Vec<Consumer>, root: &'static str, schema: String, version: u8, }
+    #[derive(Serialize)]
+    struct Consumer { declaration: String, guard: &'static str, probe: String, source: String, }
+    fn emit(request: &CodeGeneratorRequest) -> Result<File, GeneratorError> {
+        let items = project(request)?;
+        let proof = Inventory {
+            items, root: "src/lib.rs", schema: format!("contract/proto/{SOURCE}"), version: 1,
+        };
+        let mut content = serde_json::to_string_pretty(&proof).map_err(|_| INVALID)?;
+        content.push('\n');
+        Ok(File { name: Some("api.native-api.json".into()), content: Some(content), ..Default::default() })
+    }`;
+  const proof = JSON.stringify({ version: 1, root: "src/lib.rs", schema: "contract/proto/api.proto",
+    items: [{ declaration: "pub struct Entry {}", guard: "", probe: "fn verify(value: Entry) {}", source: "src/lib.rs" }] });
+  const path = "tools/src/emit.rs", output = "gen/api.native-api.json";
+  const manifest = pkg("generator") + '[dependencies]\nserde="1"\nserde_json="1"\n';
+  function scan({ code = source, approved = true, generated = [output], receipt = proof, cargo = manifest } = {}) {
+    const files = new Map([["contract/proto/api.proto", "message Entry {}"], ["tools/Cargo.toml", cargo],
+      [path, code], ["src/lib.rs", "pub struct Entry {}"], ...generated.map(p => [p, receipt])]);
+    const found = [];
+    analyzeProtobufBindings({ trackedFiles: new Set(files.keys()), readText: p => files.get(p), fail: m => found.push(m) },
+      new Set(generated), { generatorInputs: new Set(approved ? [path] : []) });
+    return found.filter(m => m.includes(path));
+  }
+  assert.deepEqual(scan(), []);
+  for (const change of [
+    { approved: false }, { generated: [] }, { generated: [output, "other/api.native-api.json"] },
+    { receipt: proof.replace("api.proto", "alternate.proto") }, { receipt: proof.replace("src/lib.rs", "src/main.rs") },
+    { receipt: proof.replace('"version":1', '"version":2') }, { receipt: "{}" },
+    { cargo: manifest.replace('serde_json="1"', 'serde_json={path="local"}') },
+    ...[["use serde", "use local"], ["serde_json::", "local::serde_json::"], ["struct Consumer", "pub struct Consumer"],
+      ["guard: &'static str", "guard: Vec<u8>"], ["&proof", "&payload"], ["version: 1", "version: 2"],
+      ["CodeGeneratorRequest)", "Payload)"], ["content.push", "send(&content); content.push"],
+      ["Some(content)", "Some(payload)"], ["api.native-api.json", "response.json"],
+      ["let proof", "let stolen = serde_json::to_string(&payload); let proof"],
+    ].map(([a, b]) => ({ code: source.replace(a, b) })),
+  ]) assert.match(scan(change).join(" "), /JSON/u, JSON.stringify(change));
+});

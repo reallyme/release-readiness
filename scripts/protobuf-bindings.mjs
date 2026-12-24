@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { bindQuotedOutput, indexGeneratedSerializers, runtimeScope, serviceImplementation } from "./rust-service-roles.mjs";
+import { bindGeneratorOutput, indexGeneratedSerializers, runtimeScope, serviceImplementation } from "./rust-service-roles.mjs";
 import { posix } from "node:path";
 export { projectionInventory, verifiedProjections } from "./protobuf-projections.mjs";
 
@@ -418,7 +418,7 @@ function sourceDirectory(path) {
   return posix.dirname(path.slice(0, src + 3));
 }
 
-export function generatedBindings(files, readText, cargo, lex, inputs) {
+export function generatedBindings(files, readText, cargo, lex, inputs, generated) {
   const outputs = new Set();
   const symbols = new Map();
   const swiftConsts = new Map();
@@ -430,11 +430,11 @@ export function generatedBindings(files, readText, cargo, lex, inputs) {
       const parent = posix.dirname(path) + ".rs";
       return files.has(parent) ? lex(parent, readText(parent), "rs") : [];
     },
-    quotedOutput(path, tokens, bindings) {
+    generatorOutput(path, tokens, bindings) {
+      if (!inputs?.has(path)) return;
       const dir = sourceDirectory(path);
-      if (dir && inputs?.has(path) && registryDependency(files, cargo(), dir, "quote")) {
-        return bindQuotedOutput(tokens, bindings, serializers);
-      }
+      const registry = name => registryDependency(files, cargo(), dir, name);
+      if (dir) return bindGeneratorOutput(tokens, bindings, serializers, registry, generated, readText);
     },
     hasSerde(path) {
       const directory = sourceDirectory(path);

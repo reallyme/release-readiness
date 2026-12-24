@@ -28,7 +28,7 @@ function tracked(value, suffix, sources) {
 }
 
 /** @param {string} text */
-function inventory(text) {
+export function nativeInventory(text) {
   if (Buffer.byteLength(text) > MAX_SOURCE_BYTES) return;
   try {
     /** @type {unknown} */
@@ -59,7 +59,7 @@ function collect(sources, authored, roots, failures) {
   const checks = new Map();
   for (const path of sources.generated ?? []) {
     if (!path.endsWith(".native-api.json")) continue;
-    const data = inventory(sources.readText(path));
+    const data = nativeInventory(sources.readText(path));
     if (!data || !tracked(data.root, ".rs", sources) || !roots.has(data.root) ||
         !tracked(data.schema, ".proto", sources) || !Array.isArray(data.items)) {
       failures.set(path, "invalid native API inventory, library root or schema");

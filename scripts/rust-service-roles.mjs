@@ -4,7 +4,8 @@
 
 import { posix } from "node:path";
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
-import { rustTokenGroups } from "./rust-native-declarations.mjs";
+import { nativeInventory } from "./rust-native-evidence.mjs";
+import { rustTokenGroups, rustTokens } from "./rust-native-declarations.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
  * @typedef {Readonly<{registry: (name:string) => boolean,
@@ -154,11 +155,154 @@ export function indexGeneratedSerializers(tokens, serializers) {
   }
 }
 
+// Resolve a literal response filename against the verified inventory only.
+// Different output directories can contain the same basename.
+/** @param {ReadonlySet<string>} files @param {string | undefined} name */
+function uniqueOutput(files, name) {
+  if (!name || !/^[\w.-]+$/u.test(name)) return;
+  const paths = [...files].filter(path => posix.basename(path) === name);
+  if (paths.length === 1) return paths[0];
+}
+
+// A quoted record is source text for the compiler plugin's output. Require
+// the same struct and ordered public fields in the reproduced file. A single
+// interpolated type identifier may resolve to a concrete type identifier.
+/** @param {Tokens} tokens @param {number} start */
+function recordFields(tokens, start) {
+  if (tokens[start]?.value !== "pub" || tokens[start + 1]?.value !== "struct" ||
+      tokens[start + 3]?.value !== "{") return;
+  const fields = [];
+  let i = start + 4;
+  while (tokens[i]?.value === "pub") {
+    if (tokens[i + 2]?.value !== ":") return;
+    const name = tokens[i + 1]?.value;
+    i += 3;
+    const interpolated = tokens[i]?.value === "#";
+    if (interpolated) i++;
+    const type = tokens[i++]?.value;
+    if (!name || !type || !/^[A-Za-z_]\w*$/u.test(type)) return;
+    fields.push({ name, type, interpolated });
+    if (tokens[i]?.value !== ",") break;
+    i++;
+  }
+  if (fields.length && tokens[i]?.value === "}") return fields;
+}
+
+/** @param {Tokens} tokens @param {number} start @param {Tokens} output */
+function matchesRecord(tokens, start, output) {
+  const fields = recordFields(tokens, start);
+  if (!fields) return false;
+  const name = tokens[start + 2]?.value;
+  const candidates = output.flatMap((t, i) => t.value === "struct" && output[i + 1]?.value === name ? [i - 1] : []);
+  if (candidates.length !== 1) return false;
+  const actual = recordFields(output, candidates[0] ?? -1);
+  return actual?.length === fields.length && fields.every((f, i) => f.name === actual[i]?.name &&
+    !actual[i]?.interpolated && (f.interpolated || f.type === actual[i]?.type));
+}
+
+/** @param {Tokens} tokens @param {number} start @param {ReadonlySet<string>} files
+ * @param {(path:string)=>string} readText */
+function quotedFile(tokens, start, files, readText) {
+  // output("file.rs", &[SCHEMA], quote! { ... })
+  if (start < 9 || tokens.slice(start - 9, start).map(t => t.value).join(" ") !==
+      "output ( <literal> , & [ " + tokens[start - 3]?.value + " ] ,") return;
+  const path = uniqueOutput(files, tokens[start - 7]?.literal);
+  if (!path?.endsWith(".rs")) return;
+  const source = readText(path);
+  if (Buffer.byteLength(source) <= MAX_SOURCE_BYTES) return rustTokens(source);
+}
+
+// The serialized value is compiler evidence, never an application payload.
+// Require the two private records, the versioned initializer, and the entire
+// value flow from the single serializer to the returned plugin response.
+const inventoryTypes = rustTokens(`
+  #[derive(Serialize)]
+  struct Inventory { items: Vec<Consumer>, root: &'static str, schema: String, version: u8, }
+  #[derive(Serialize)]
+  struct Consumer { declaration: String, guard: &'static str, probe: String, source: String, }
+`);
+const inventoryWriter = rustTokens(String.raw`
+  let proof = Inventory {
+    items, root: "ROOT", schema: format!("contract/proto/{SOURCE}"), version: 1,
+  };
+  let mut content = serde_json::to_string_pretty(&proof).map_err(|_| INVALID)?;
+  content.push('\n');
+  Ok(File { name: Some("OUTPUT".into()), content: Some(content), ..Default::default() })
+  }
+`);
+
+/** @param {Tokens} tokens @param {Tokens} pattern @param {number} start */
+function matchesTokens(tokens, pattern, start) {
+  return start >= 0 && pattern.length > 0 && pattern.every((p, i) => {
+    const token = tokens[start + i];
+    return token?.value === p.value && token.quote === p.quote &&
+      (p.literal === "ROOT" || p.literal === "OUTPUT" || p.literal === token.literal);
+  });
+}
+
+const emitter = rustTokens("fn emit(request: &CodeGeneratorRequest) -> Result<File, GeneratorError> {");
+
+/** @param {Tokens} tokens @param {number} start @param {ReadonlySet<string>} files
+ * @param {(path:string)=>string} readText */
+function inventoryDestination(tokens, start, files, readText) {
+  const filename = tokens[start + inventoryWriter.findIndex(t => t.literal === "OUTPUT")]?.literal;
+  const path = uniqueOutput(files, filename);
+  if (!path?.endsWith(".native-api.json")) return false;
+  const inventory = nativeInventory(readText(path));
+  const root = tokens[start + inventoryWriter.findIndex(t => t.literal === "ROOT")]?.literal;
+  const schema = tokens.findIndex(t => t.value === "SOURCE");
+  return !!inventory && inventory.root === root && schema > 0 &&
+    tokens.slice(schema - 1, schema + 6).map(t => t.value).join(" ") === "const SOURCE : & str = <literal>" &&
+    inventory.schema === "contract/proto/" + tokens[schema + 5]?.literal;
+}
+
+/** @param {Tokens} tokens @param {number} start */
+function pluginResponse(tokens, start) {
+  if (!matchesTokens(tokens, inventoryWriter, start)) return false;
+  const end = start + inventoryWriter.length;
+  const fn = tokens.findIndex((t, i) => t.value === "fn" && tokens[i + 1]?.value === "emit");
+  if (!matchesTokens(tokens, emitter, fn) || rustTokenGroups(tokens)?.get(fn + emitter.length - 1) !== end - 1) return false;
+  return !tokens.some((t, i) => (i < start || i >= end) &&
+    (t.value === "proof" || t.value === "content" || t.value === "serde_json"));
+}
+
+/** @param {Tokens} tokens @param {ReadonlySet<string>} files @param {(path:string)=>string} readText */
+function inventorySites(tokens, files, readText) {
+  const source = tokens.map(t => t.value).join(" ");
+  if (!directImport(source, "serde", "Serialize") || !directImport(source, "buffa_codegen", "File") ||
+      /\bmacro_(?:rules|use|export)\b/u.test(source)) return;
+  const imported = tokens.findIndex(t => t.value === "Serialize");
+  if (tokens.slice(imported - 4, imported + 2).map(t => t.value).join(" ") !== "use serde : : Serialize ;") return;
+  const first = tokens.findIndex((t, i) => i > imported && t.value === "Serialize") - 4;
+  if (tokens[first - 1]?.value === "]" || !matchesTokens(tokens, inventoryTypes, first)) return;
+  const serializer = tokens.findIndex(t => t.value === "serde_json");
+  const write = serializer - inventoryWriter.findIndex(t => t.value === "serde_json");
+  if (!pluginResponse(tokens, write) || !inventoryDestination(tokens, write, files, readText)) return;
+  const derives = inventoryTypes.flatMap((t, i) => t.value === "Serialize" ? [first + i] : []);
+  const sites = new Set([imported, serializer, ...derives]);
+  if (tokens.some((t, i) => t.value === "Serialize" && !sites.has(i))) return;
+  return sites;
+}
+
+/** @param {Tokens} tokens @param {Set<number>} bindings @param {ReadonlySet<string>} serializers
+ * @param {(name:string)=>boolean} registry @param {ReadonlySet<string>} files @param {(path:string)=>string} readText */
+export function bindGeneratorOutput(tokens, bindings, serializers, registry, files, readText) {
+  const records = new Set();
+  const codecs = new Set();
+  if (registry("quote")) bindQuotedOutput(tokens, bindings, serializers, records, codecs, files, readText);
+  if (registry("serde") && registry("serde_json")) {
+    for (const index of inventorySites(tokens, files, readText) ?? []) codecs.add(index);
+  }
+  return { records, codecs };
+}
+
 // Only balanced quote! input in a reviewed generator represents output.
 // A serializer must also appear in the independently regenerated inventory.
 // Inspections of the generator's own exports and executable calls continue.
-/** @param {Tokens} tokens @param {Set<number>} bindings @param {ReadonlySet<string>} serializers */
-export function bindQuotedOutput(tokens, bindings, serializers) {
+/** @param {Tokens} tokens @param {Set<number>} bindings @param {ReadonlySet<string>} serializers
+ * @param {Set<number>} records @param {Set<number>} codecs
+ * @param {ReadonlySet<string>} files @param {(path:string)=>string} readText */
+function bindQuotedOutput(tokens, bindings, serializers, records, codecs, files, readText) {
   const source = tokens.map(t => t.value).join(" ");
   if (!directImport(source, "quote", "quote") || /\bmacro_(?:rules|use|export)\b/u.test(source) ||
       !/(?:^| )use quote : : (?:quote|\{ format_ident , quote \}) ;/u.test(source)) return;
@@ -166,21 +310,21 @@ export function bindQuotedOutput(tokens, bindings, serializers) {
   // a complete token tree so a malformed quote cannot absorb a real export.
   const groups = rustTokenGroups(tokens);
   if (!groups) return;
-  const codecs = new Set();
   for (let i = 0; i < tokens.length; i++) {
     if (tokens[i]?.value !== "quote" || tokens[i - 1]?.value === ":" ||
         tokens[i + 1]?.value !== "!") continue;
     const end = groups.get(i + 2);
     if (end === undefined) continue;
+    const output = quotedFile(tokens, i, files, readText);
     for (let site = i + 3; site < end; site++) {
       if (tokens[site]?.value !== "pub") continue;
       bindings.add(site);
+      if (output && matchesRecord(tokens, site, output)) records.add(site + 1);
       const item = serializers.size && serializerTrait(tokens, site, end);
       if (item && serializers.has(item.identity)) for (const index of item.sites) codecs.add(index);
     }
     i = end;
   }
-  return codecs;
 }
 
 // Runtime import resolution needs to see anything that can introduce a new
