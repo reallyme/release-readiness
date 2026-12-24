@@ -308,6 +308,17 @@ test("only isolated fixtures reached from real tests can export test helpers", (
   assert.match(scan(), /helper.ts.*handwritten public API/u);
 });
 
+test("fixture exports are checked against RPCs even when the schema is indexed last", () => {
+  const { files, scan } = workerPackage();
+  const helper = "client/tests/helper.ts";
+  files.set(helper, "export function* run() { yield 1; }");
+  assert.doesNotMatch(scan(), /helper.ts.*handwritten public API/u);
+  files.set("service.proto", "service Actions { rpc Run (Transfer) returns (Transfer); }");
+  assert.match(scan(), /helper.ts.*handwritten public API/u);
+  files.set(helper, "export async function* run() { yield 1; }");
+  assert.match(scan(), /helper.ts.*handwritten public API/u);
+});
+
 test("test compilation proof fails closed without a distinct build or with an exposed module", () => {
   for (const key of ["tsconfig.test.json", "tsconfig.package.json", "package.json"]) {
     const { files, scan } = workerPackage();

@@ -424,7 +424,6 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readBytes, rea
   contract.joseFixture = contract.launcher && joseFixture(trackedFiles, readText);
   const isVerificationSource = path => verificationTool(path) ||
     /\.(?:test|spec)\.[cm]?[jt]sx?$/iu.test(path) || dedicatedTest(path, readText(path));
-  contract.typescript = typescriptBindings({ trackedFiles, generated, pending, readText, isVerificationSource, operations: contract.operations, surfaces: contract.packagePrivate });
   contract.cryptoHelpers = privateCryptoHelpers({
     trackedFiles, generated, readText, isVerificationSource,
     lex: (text) => tokenize(text, "ts", () => {}),
@@ -442,6 +441,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readBytes, rea
     }
   }
   contract.kotlinTests = kotlinTestEvidence(trackedFiles, readText);
+  contract.typescript = typescriptBindings({ trackedFiles, generated, pending, readText, isVerificationSource, operations: contract.operations, surfaces: contract.packagePrivate });
   const python = pythonScopes({ trackedFiles, readText }, new Set(contract.shapes.keys()), commands, generatorInputs, generated);
   contract.python = python;
   contract.visibility = rustVisibility({ trackedFiles, readText, readBytes, cargo, generated, pinProject: contract.references.pinProject }, authored, graph, python.scopes, rustRoles);
