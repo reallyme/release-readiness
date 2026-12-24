@@ -6,9 +6,8 @@
 
 import ast
 from pathlib import PurePosixPath
-import re
 
-from protobuf_python_calls import rebound
+from protobuf_python_calls import consumed_callback, rebound
 from protobuf_python_commands import clean_module, dotted
 from protobuf_python_probes import assignment, constant, repository_root
 
@@ -126,7 +125,7 @@ def plugin_output(call, parents, sibling, known):
     return output
 
 
-def sibling_calls(tree, path, reached, defs):
+def sibling_calls(tree, path, reached, defs, callbacks):
     """Trace calls through a fixed runpy namespace without executing the plugin."""
     if not clean_module(tree, "runpy") or rebound(tree, "str") or rebound(tree, "__file__"):
         return {}
@@ -155,12 +154,25 @@ def sibling_calls(tree, path, reached, defs):
             continue
         fn, call = defs.get(key), parents[lookup]
         if (not isinstance(fn, ast.FunctionDef) or fn.decorator_list
-                or not isinstance(call, ast.Call) or call.func is not lookup):
+                or not isinstance(call, ast.Call)):
             return {}
+        if call.func is not lookup:
+            callbacks.setdefault(path, []).append((call, lookup))
+            calls[fn] = (None, parents)
+            continue
         # A compiler helper can emit several sources. Repeated calls prove
         # reachability but cannot attest a unique inventory destination.
         calls[fn] = (None if fn in calls else call, parents)
     return calls
+
+
+def callback_bindings(tree, path, definitions):
+    # Namespace inspection can expose a parameter without a visible read.
+    if any(isinstance(n, ast.Name) and n.id in {"exec", "eval", "locals", "globals", "vars"}
+           for n in ast.walk(tree)):
+        return {}
+    return {key: (path, n) for key, n in definitions(tree).items()
+            if isinstance(n, ast.FunctionDef) and not rebound(tree, key, original=n)}
 
 
 def generator_roles(modules, reviewed, tests, users, entry, definitions, reachable, exposes, plugins):
@@ -185,7 +197,7 @@ def generator_roles(modules, reviewed, tests, users, entry, definitions, reachab
             active[path] = reachable(roots, definitions(tree))
     # Resolve sibling imports from proven entry points, including callbacks.
     commands = set(active)
-    outputs = {}
+    outputs, callbacks, targets = {}, {}, {}
     for path in approved - commands:
         defs = definitions(modules[path])
         roots = set()
@@ -195,7 +207,10 @@ def generator_roles(modules, reviewed, tests, users, entry, definitions, reachab
             tree = modules[caller]
             if caller in plugins and users[path.stem] == {caller} and not any(
                     {"runpy", "pathlib"}.intersection((*p.parts, p.stem)) for p in modules):
-                calls = sibling_calls(tree, path, active[caller], defs)
+                calls = sibling_calls(tree, path, active[caller], defs, callbacks)
+                for fn, (call, _) in calls.items():
+                    if call:
+                        targets[call] = (path, fn)
                 roots.update(calls)
                 outputs.update(calls)
             names = {n.id for root in active[caller] for n in ast.walk(root) if isinstance(n, ast.Name)}
@@ -207,8 +222,23 @@ def generator_roles(modules, reviewed, tests, users, entry, definitions, reachab
                                  if isinstance(n, ast.Attribute) and dotted(n.value) == path.stem and defs.get(n.attr))
         if roots:
             active[path] = reachable(roots, defs)
+    # Forwarding a compiler helper can establish private use only if the
+    # receiving module remains reviewed and every use ends in a direct call.
+    dependencies, bindings = {}, {}
+    for path, sites in callbacks.items():
+        for call, argument in sites:
+            target = targets.get(call)
+            if target and target[0] not in bindings:
+                owner = target[0]
+                bindings[owner] = callback_bindings(modules[owner], owner, definitions)
+            if (not target or target[1].name not in bindings[target[0]] or argument not in call.args
+                    or not consumed_callback(bindings, target[0], call, argument, 8, target=target)):
+                active.pop(path, None)
+                break
+            dependencies.setdefault(path, set()).add(target[0])
     while True:
-        exposed = [p for p in active if users[p.stem] - active.keys() - isolated]
+        exposed = [p for p in active if users[p.stem] - active.keys() - isolated
+                   or dependencies.get(p, set()) - active.keys()]
         if not exposed:
             break
         for path in exposed:
@@ -464,32 +494,3 @@ def inventory_sites(path, modules, approved, inventories, entry, outputs):
         return []
     return [(n.end_lineno, n.end_col_offset - len("dumps")) for n in ast.walk(loop.body[-1])
             if isinstance(n, ast.Attribute) and dotted(n) == "json.dumps"]
-
-
-def static_text_sites(tree):
-    # A label list is inert data. Prove its binding and each use without
-    # evaluating the expression or trusting a variable's spelling.
-    bindings = {target.id: node for node in tree.body if (target := assignment(node))}
-    definition = bindings.get("JSON")
-    if not definition or rebound(tree, "JSON", original=assignment(definition)):
-        return []
-    value = definition.value
-    parts = (value.left, value.right) if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add) else (value,)
-    for part in parts:
-        if isinstance(part, ast.Name):
-            prior = bindings.get(part.id)
-            if not prior or prior.end_lineno >= definition.lineno or rebound(tree, part.id, original=assignment(prior)):
-                return []
-            part = prior.value
-        if not re.fullmatch(r"[A-Za-z_, ]+", constant(part)):
-            return []
-    target = assignment(definition)
-    sites = [(target.lineno, target.col_offset)]
-    for node in tree.body:
-        if not assignment(node) or node.lineno <= definition.end_lineno:
-            continue
-        parts = list(ast.walk(node.value))
-        if all(isinstance(n, (ast.Name, ast.Load, ast.Constant, ast.Dict, ast.Tuple, ast.List, ast.BinOp, ast.Add))
-               for n in parts):
-            sites.extend((n.lineno, n.col_offset) for n in parts if isinstance(n, ast.Name) and n.id == "JSON")
-    return sites

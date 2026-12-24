@@ -386,3 +386,32 @@ def probe_sources(path, modules, private, quotes, copies):
                         if dotted(arg) == directory and not rebound(helper, param.arg, original=param):
                             found.update(fixture_sources(helper, param.arg, 0, roots, functions))
     return sorted(found)
+
+
+def static_text_sites(tree):
+    # A label list is inert data. Prove its binding and each use without
+    # evaluating the expression or trusting a variable's spelling.
+    bindings = {target.id: node for node in tree.body if (target := assignment(node))}
+    definition = bindings.get("JSON")
+    if not definition or rebound(tree, "JSON", original=assignment(definition)):
+        return []
+    value = definition.value
+    parts = (value.left, value.right) if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add) else (value,)
+    for part in parts:
+        if isinstance(part, ast.Name):
+            prior = bindings.get(part.id)
+            if not prior or prior.end_lineno >= definition.lineno or rebound(tree, part.id, original=assignment(prior)):
+                return []
+            part = prior.value
+        if not re.fullmatch(r"[A-Za-z_, ]+", constant(part)):
+            return []
+    target = assignment(definition)
+    sites = [(target.lineno, target.col_offset)]
+    for node in tree.body:
+        if not assignment(node) or node.lineno <= definition.end_lineno:
+            continue
+        parts = list(ast.walk(node.value))
+        if all(isinstance(n, (ast.Name, ast.Load, ast.Constant, ast.Dict, ast.Tuple, ast.List, ast.BinOp, ast.Add))
+               for n in parts):
+            sites.extend((n.lineno, n.col_offset) for n in parts if isinstance(n, ast.Name) and n.id == "JSON")
+    return sites

@@ -390,12 +390,12 @@ def local_calls_only(owner, function, patterns):
     return not uses
 
 
-def consumed_callback(bindings, path, call, argument, budget):
+def consumed_callback(bindings, path, call, argument, budget, *, target=None):
     # A reference forwarded to a known local parameter is a callback only
     # when every use ends in a call. Cycles or unknown consumers cannot prove it.
-    if budget <= 0 or not isinstance(call.func, ast.Name):
+    if budget <= 0 or (target is None and not isinstance(call.func, ast.Name)):
         return False
-    parameter = parameter_use(binding(bindings, path, call.func.id), call, argument)
+    parameter = parameter_use(target or binding(bindings, path, call.func.id), call, argument)
     if not parameter:
         return False
     owner, fn, name = parameter
