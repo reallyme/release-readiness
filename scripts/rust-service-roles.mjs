@@ -4,6 +4,7 @@
 
 import { posix } from "node:path";
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
+import { rustTokenGroups } from "./rust-native-declarations.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
  * @typedef {Readonly<{registry: (name:string) => boolean,
@@ -161,24 +162,23 @@ export function bindQuotedOutput(tokens, bindings, serializers) {
   const source = tokens.map(t => t.value).join(" ");
   if (!directImport(source, "quote", "quote") || /\bmacro_(?:rules|use|export)\b/u.test(source) ||
       !/(?:^| )use quote : : (?:quote|\{ format_ident , quote \}) ;/u.test(source)) return;
+  // Rust permits all three delimiter pairs for a macro invocation. Require
+  // a complete token tree so a malformed quote cannot absorb a real export.
+  const groups = rustTokenGroups(tokens);
+  if (!groups) return;
   const codecs = new Set();
   for (let i = 0; i < tokens.length; i++) {
     if (tokens[i]?.value !== "quote" || tokens[i - 1]?.value === ":" ||
-        tokens[i + 1]?.value !== "!" || tokens[i + 2]?.value !== "{") continue;
-    let depth = 1;
-    const sites = [];
-    for (i += 3; i < tokens.length; i++) {
-      const value = tokens[i]?.value;
-      if (value === "{") depth++;
-      if (value === "}" && !--depth) break;
-      if (value === "pub") sites.push(i);
-    }
-    if (depth) continue;
-    for (const site of sites) {
+        tokens[i + 1]?.value !== "!") continue;
+    const end = groups.get(i + 2);
+    if (end === undefined) continue;
+    for (let site = i + 3; site < end; site++) {
+      if (tokens[site]?.value !== "pub") continue;
       bindings.add(site);
-      const item = serializers.size && serializerTrait(tokens, site, i);
+      const item = serializers.size && serializerTrait(tokens, site, end);
       if (item && serializers.has(item.identity)) for (const index of item.sites) codecs.add(index);
     }
+    i = end;
   }
   return codecs;
 }

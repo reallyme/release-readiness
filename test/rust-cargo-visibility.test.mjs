@@ -486,6 +486,21 @@ test("only reviewed generator source owns quote tokens, never adjacent exports",
     return findings;
   }
   assert.deepEqual(scan(generator), []);
+  for (const invocation of ["quote!(pub)", "quote![pub]", "quote! { pub }",
+    "quote!(pub fn view(x: [u8; 2]) { wrap([x]); })"]) {
+    const visibility = generator.replace("quote! { pub struct #model {} }", invocation);
+    assert.deepEqual(scan(visibility), []);
+    assert(scan(visibility, false).length);
+    assert(scan(visibility, true, '{path="local"}').length);
+    assert(scan(visibility.replace("quote!", "other::quote!")).length);
+    assert(scan("macro_rules! quote {} " + visibility).length);
+    assert.equal(scan(visibility + " pub fn extra() {}").length, 1);
+    assert.equal(scan(visibility + " pub use x::y as z;").length, 1);
+    assert(scan(visibility + " fn extra() { serde_json::to_string(&data); }").length);
+  }
+  for (const malformed of ["quote!(pub]", "quote! { pub fn f([)] {} }", "quote![pub"]) {
+    assert(scan(generator.replace("quote! { pub struct #model {} }", malformed)).length);
+  }
   const alias = generator.replace("pub struct #model {}", "pub use generated::#module::v1 as #module;");
   assert.deepEqual(scan(alias), []);
   assert(scan(alias, false).length);

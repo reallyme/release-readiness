@@ -34,6 +34,8 @@ function groups(tokens) {
   if (!open.length) return pairs;
 }
 
+export { groups as rustTokenGroups };
+
 /** @param {Tokens} tokens @param {Map<number,number>} pairs @param {number} start @param {number} end */
 function* items(tokens, pairs, start, end) {
   let first = start;
