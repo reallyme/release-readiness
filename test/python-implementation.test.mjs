@@ -550,8 +550,7 @@ if __name__ == "__main__":
   assert(scan(tool.replace('Path("Cargo.toml").read_text()', '"text"')).includes("CONTRACT-002"));
 });
 
-test("only reproduced, isolated generator inputs can read a bounded descriptor set", () => {
-  const helper = `import json
+const descriptorReader = `import json
 MAX_DESCRIPTOR_BYTES = 4096
 def read_descriptor_set(stream):
     raw = stream.read(MAX_DESCRIPTOR_BYTES + 1)
@@ -570,6 +569,9 @@ def read_descriptor_set(stream):
 def unrelated():
     return 0
 `;
+
+test("only reproduced, isolated generator inputs can read a bounded descriptor set", () => {
+  const helper = descriptorReader;
   const main = `import sys
 from reader import read_descriptor_set
 def main():
@@ -594,4 +596,56 @@ if __name__ == "__main__":
     helper.replace("return 0", "return json.loads(input())"), helper.replace("return descriptor", "return raw")]) {
     assert.equal(probe(source, true).quotes.size, 0);
   }
+});
+
+test("native inventory writes require a reviewed descriptor pipeline and matching regenerated paths", () => {
+  const writer = String.raw`import json
+import sys
+from pathlib import Path
+from reader import read_descriptor_set
+
+ROOT = Path(__file__).resolve().parents[0]
+def generate(descriptors):
+    results = {}
+    for item in descriptors["file"]:
+        name = item["name"]
+        path = Path(f"evidence/{name}.native-api.json")
+        require(path not in results)
+        results[path] = dict(version=1, schema=name, root="src/lib.rs", items=item["items"])
+    require(results)
+    return results
+
+if __name__ == "__main__":
+    for dest, metadata in generate(read_descriptor_set(sys.stdin.buffer)).items():
+        file = ROOT / dest
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(json.dumps(metadata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+`;
+  const generated = ["evidence/library.native-api.json"];
+  const reviewed = ["reader.py", "generate.py"];
+  function sites({ source = writer, reader = descriptorReader, inputs = reviewed, artifacts = generated, extra = [] } = {}) {
+    const files = new Map([["generate.py", source], ["reader.py", reader], ...extra]);
+    const result = pythonScopes({ trackedFiles: new Set(files.keys()), readText: f => files.get(f) },
+      new Set(), new Set(), new Set(inputs), new Set(artifacts));
+    assert.equal(result.failure, undefined);
+    return [...result.scopes.get("generate.py").quotes];
+  }
+  assert.deepEqual(sites(), [writer.indexOf("dumps")]);
+  assert.deepEqual(sites({ source: writer + "payload = json.dumps(request)\n" }), [writer.indexOf("dumps")]);
+  for (const changed of [
+    { inputs: ["generate.py"] }, { inputs: ["reader.py"] }, { artifacts: [] },
+    { artifacts: ["other/library.native-api.json"] }, { artifacts: ["evidence/library.json"] },
+    { extra: [["json.py", ""]] }, { extra: [["pathlib/__init__.py", ""]] },
+    { extra: [["app.py", "from generate import generate"]] },
+    { reader: descriptorReader.replace("MAX_DESCRIPTOR_BYTES + 1", "") },
+    ...[
+      ['version=1', 'version=2'], ['items=item', 'payload=item'], ["results = {}", "results = custom()"],
+      ["results[path]", "results[other]"], ["require(results)", "results.update(other)"],
+      ['{name}.native-api.json', '{name}.json'], ['ROOT / dest', 'ROOT / "payload.json"'],
+      ["dumps(metadata", "dumps(other"], ["read_descriptor_set(sys.stdin.buffer)", "request"],
+      ['descriptors["file"]', 'request["file"]'], ["import sys", "import sys\njson.dumps = custom"],
+      ["require(results)", "return request"], ["from reader", "from other"],
+      ["from pathlib", "from elsewhere"], ["import sys", "import sys\ndict = override"],
+    ].map(([a, b]) => ({ source: writer.replace(a, b) })),
+  ]) assert.deepEqual(sites(changed), [], JSON.stringify(changed));
 });

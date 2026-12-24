@@ -115,12 +115,11 @@ export function pythonRoleFinding({ file, reason, sites }) {
 // Analyze the tracked Python graph in one isolated process. No imported user
 // modules, and no concessions if the evidence is incomplete or malformed.
 /** @param {Sources} sources @param {ReadonlySet<string>} shapes @param {ReadonlySet<string>} commands
- * @param {ReadonlySet<string>} [inputs] @returns {PythonAnalysis} */
-export function pythonScopes({ trackedFiles, readText }, shapes, commands, inputs = new Set()) {
+ * @param {ReadonlySet<string>} [inputs] @param {ReadonlySet<string>} [generated] @returns {PythonAnalysis} */
+export function pythonScopes({ trackedFiles, readText }, shapes, commands, inputs = new Set(), generated = new Set()) {
   /** @type {Array<[string,string]>} */
   const files = [];
-  let bytes = 0;
-  let closed = true;
+  let bytes = 0, closed = true;
   for (const path of trackedFiles) {
     if (/(?:^|\/)(?:pyproject\.toml|setup\.py|setup\.cfg|[^/]+\.pyi)$/iu.test(path)) closed = false;
     if (!/\.py$/iu.test(path)) continue;
@@ -135,7 +134,8 @@ export function pythonScopes({ trackedFiles, readText }, shapes, commands, input
   if (first === undefined) return { scopes: new Map() };
   const worker = fileURLToPath(new URL("./protobuf-python.py", import.meta.url));
   const result = spawnSync("python3", ["-I", "-S", "-B", worker], {
-    input: JSON.stringify([files, closed, [...shapes], [...commands], [...inputs].filter(p => p.endsWith(".py"))]), encoding: "utf8", timeout: 10_000, maxBuffer: MAX_SOURCE_BYTES,
+    input: JSON.stringify([files, closed, [...shapes], [...commands], [...inputs].filter(p => p.endsWith(".py")),
+      [...generated].filter(p => p.endsWith(".native-api.json"))]), encoding: "utf8", timeout: 10_000, maxBuffer: MAX_SOURCE_BYTES,
   });
   if (result.status !== 0 || result.error) {
     const code = result.error && "code" in result.error && result.error.code;

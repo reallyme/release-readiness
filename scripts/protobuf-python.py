@@ -18,7 +18,8 @@ sys.path.append(str(Path(__file__).resolve().parent))
 from protobuf_python_commands import command_entry, command_roots, dotted, json_consumers, resource_managers, stderr_paths
 from protobuf_python_calls import bound_pattern, function_body, functions, local_calls_only, module_nodes, rebound
 from protobuf_python_errors import local_error
-from protobuf_python_probes import probe_sources, generator_roles, descriptor_sites
+from protobuf_python_probes import probe_sources
+from protobuf_python_generators import generator_roles, descriptor_sites, inventory_sites
 from protobuf_python_roles import command_scope, test_cases
 
 
@@ -437,7 +438,7 @@ def utf16_sites(source, positions):
 
 
 def main():
-    sources, closed, shapes, commands, reviewed = json.load(sys.stdin)
+    sources, closed, shapes, commands, reviewed, inventories = json.load(sys.stdin)
     modules = {}
     for index, (filename, source) in enumerate(sources):
         try:
@@ -471,6 +472,8 @@ def main():
         if path in approved:
             private.extend(n.lineno for n in approved[path])
             quotes.extend(descriptor_sites(tree, approved[path]))
+            if inventories:
+                quotes.extend(inventory_sites(path, modules, approved, inventories, entry))
         copies = []
         probes = probe_sources(path, modules, internal.get(path, ()), quotes, copies) if path in eligible else []
         if path in eligible:

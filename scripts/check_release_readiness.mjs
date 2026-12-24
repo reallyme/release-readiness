@@ -14,10 +14,9 @@ const context = createReleaseReadinessContext({ scriptUrl: import.meta.url, requ
 assertDependencyUpdates(context, new Set([...context.loadTrackedFiles(), ...context.listFiles(".github")]));
 
 const {
-  assertContains,
+  assertContains, assertNotContains,
   assertFormalVerificationWorkflow,
   assertNodeWorkflowJobsPinNode,
-  assertNotContains,
   assertRepositoryShapePolicy,
   assertSelfCompliancePolicy,
   assertSpdxHeaders,
@@ -124,6 +123,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/protobuf_python_calls.py",
     "scripts/protobuf_python_commands.py",
     "scripts/protobuf_python_errors.py",
+    "scripts/protobuf_python_generators.py",
     "scripts/protobuf_python_probes.py",
     "scripts/protobuf_python_roles.py",
     "scripts/protobuf-framework.mjs",
