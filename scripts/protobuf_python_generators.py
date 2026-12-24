@@ -12,13 +12,33 @@ from protobuf_python_commands import clean_module, dotted
 from protobuf_python_probes import assignment, constant, repository_root
 
 
-def inventory_output(mapping, value, sibling):
+def only_return(fn):
+    returns = [n for n in ast.walk(fn) if isinstance(n, (ast.Return, ast.Yield, ast.YieldFrom))]
+    return returns == [fn.body[-1]] and isinstance(returns[0], ast.Return)
+
+
+def literal_outputs(fn):
+    if not only_return(fn) or not isinstance(fn.body[-1].value, ast.Dict):
+        return None
+    keys = [constant(key) for key in fn.body[-1].value.keys]
+    return keys if all(keys) and len(set(keys)) == len(keys) else None
+
+
+def inventory_output(mapping, value, sibling, known):
     """Return the literal output name and the expression that supplies its bytes."""
     index = mapping.values.index(value)
     keys = [constant(key) for key in mapping.keys]
     # Later computed keys and ** expansions can silently replace the proof.
-    if not all(keys[index + 1:]):
-        return None
+    for i, key in enumerate(mapping.keys):
+        if i == index or keys[i]:
+            continue
+        # Only an exact call to a reviewed sibling with a closed output
+        # dictionary can establish that a later expansion is disjoint.
+        names = known.get(mapping.values[i]) if key is None else None
+        if names:
+            keys.extend(names)
+        elif i > index:
+            return None
     result = sibling.body[-1]
     if not isinstance(result, ast.Return):
         return None
@@ -50,12 +70,12 @@ def inventory_output(mapping, value, sibling):
     return name, write.value
 
 
-def plugin_output(call, parents, sibling):
+def plugin_output(call, parents, sibling, known):
     """Follow one literal output through the plugin's response file loop."""
     result = parents[call]
     if not (isinstance(result, ast.Dict) and call in result.values and isinstance(parents[result], ast.Return)):
         return None
-    output = inventory_output(result, call, sibling)
+    output = inventory_output(result, call, sibling, known)
     builder = parents[parents[result]]
     if not output or not isinstance(builder, ast.FunctionDef):
         return None
@@ -136,7 +156,7 @@ def sibling_calls(tree, path, reached, defs):
         if (not isinstance(fn, ast.FunctionDef) or fn.decorator_list or fn in calls
                 or not isinstance(call, ast.Call) or call.func is not lookup):
             return {}
-        calls[fn] = plugin_output(call, parents, fn)
+        calls[fn] = (call, parents)
     return calls
 
 
@@ -195,7 +215,10 @@ def generator_roles(modules, reviewed, tests, users, entry, definitions, reachab
         local = {n for n in reached if isinstance(n, ast.FunctionDef) and not n.decorator_list}
         result[path] = local | {child for fn in local for child in fn.body
                                 if isinstance(child, ast.FunctionDef) and not child.decorator_list}
-    return result, outputs
+    active_functions = set().union(*result.values())
+    known = {call: literal_outputs(fn) for fn, (call, _) in outputs.items() if fn in active_functions}
+    return result, {fn: plugin_output(call, parents, fn, known)
+                    for fn, (call, parents) in outputs.items() if fn in active_functions}
 
 
 def descriptor_sites(tree, functions):
@@ -357,14 +380,37 @@ def writer_bindings(loop):
     return names
 
 
-def plugin_inventory(fn, output, inventories):
+def consumer_list(call, tree, approved):
+    if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and not call.keywords
+            and len(call.args) == 1 and isinstance(call.args[0], ast.Name)):
+        return False
+    helpers = [n for n in tree.body if n in approved and n.name == call.func.id]
+    if len(helpers) != 1 or rebound(tree, call.func.id, original=helpers[0]) or not only_return(helpers[0]):
+        return False
+    args = helpers[0].args
+    if len(args.args) != 1 or args.vararg or args.kwarg or args.posonlyargs or args.kwonlyargs or args.defaults:
+        return False
+    records = helpers[0].body[-1].value
+    if not isinstance(records, ast.List) or not 1 <= len(records.elts) <= 4096:
+        return False
+    for record in records.elts:
+        if not isinstance(record, ast.Dict) or len(record.keys) != 4 or {
+                constant(k) for k in record.keys} != {"source", "guard", "declaration", "probe"}:
+            return False
+        for value in record.values:
+            if any(not isinstance(n, (ast.Name, ast.Load, ast.JoinedStr, ast.FormattedValue, ast.BinOp, ast.Add))
+                   and not (isinstance(n, ast.Constant) and isinstance(n.value, str)) for n in ast.walk(value)):
+                return False
+    return True
+
+
+def plugin_inventory(fn, output, inventories, tree, approved):
     if not output:
         return []
     name, call = output
     if sum(PurePosixPath(p).name == name for p in inventories) != 1:
         return []
-    returns = [n for n in ast.walk(fn) if isinstance(n, (ast.Return, ast.Yield, ast.YieldFrom))]
-    if returns != [fn.body[-1]] or not isinstance(returns[0], ast.Return):
+    if not only_return(fn):
         return []
     if not (isinstance(call, ast.Call) and dotted(call.func) == "json.dumps" and len(call.args) == 1
             and len(call.keywords) == 1 and call.keywords[0].arg == "indent"
@@ -372,13 +418,16 @@ def plugin_inventory(fn, output, inventories):
         return []
     data = call.args[0]
     if not (isinstance(data, ast.Dict) and [constant(k) for k in data.keys] == ["version", "schema", "root", "items"]
-            and ast.unparse(data.values[0]) == "1" and isinstance(data.values[3], ast.Name)):
+            and ast.unparse(data.values[0]) == "1"):
         return []
-    items = data.values[3].id
-    builds = [stmt for stmt in fn.body if assignment(stmt) and assignment(stmt).id == items]
-    if (len(builds) != 1 or not isinstance(builds[0].value, ast.ListComp)
-            or not isinstance(builds[0].value.elt, ast.Call)
-            or rebound(fn, items, original=assignment(builds[0]))):
+    items = data.values[3]
+    if isinstance(items, ast.Name):
+        builds = [stmt for stmt in fn.body if assignment(stmt) and assignment(stmt).id == items.id]
+        if (len(builds) != 1 or not isinstance(builds[0].value, ast.ListComp)
+                or not isinstance(builds[0].value.elt, ast.Call)
+                or rebound(fn, items.id, original=assignment(builds[0]))):
+            return []
+    elif not consumer_list(items, tree, approved):
         return []
     return [(call.func.end_lineno, call.func.end_col_offset - len("dumps"))]
 
@@ -391,7 +440,7 @@ def inventory_sites(path, modules, approved, inventories, entry, outputs):
         return []
     if any(fn in outputs for fn in approved[path]):
         return [site for fn in approved[path] if fn in outputs
-                for site in plugin_inventory(fn, outputs[fn], inventories)]
+                for site in plugin_inventory(fn, outputs[fn], inventories, tree, approved[path])]
     if not clean_module(tree, "sys"):
         return []
     paths = [a for n in tree.body if isinstance(n, ast.ImportFrom) and n.module == "pathlib" and not n.level

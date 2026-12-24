@@ -45,6 +45,18 @@ test("schema-owned generic async methods retain private state and handwritten be
   assert.match(run({ generated: false }).join("\n"), /handwritten public API/u);
 });
 
+test("grouped Rust imports preserve the consumer boundary and require a real call", () => {
+  const imports = "use crate::runtime::{Store}; use ::std::{fmt::{Debug, Display}};";
+  const probe = read.probe.replace("use crate::runtime::Store;", imports);
+  const check = candidate => run({ items: [handle, { ...read, probe: candidate }] });
+  assert.deepEqual(check(probe), []);
+  for (const invalid of [
+    probe.replace("}};", "}}"), probe.replace("}};", "};"), probe.replace("crate::", "other::"),
+    probe.replace("}};", "}}; fn unused() {}"), probe.replace("Store::read(s)", "other(s)"),
+    probe.replace("Debug, Display", "NotInModule"),
+  ]) assert.match(check(invalid).join("\n"), /native (?:declaration|API)/u);
+});
+
 test("a compiler-bound opaque service handle resolves only the suffix ambiguity", () => {
   const item = {
     ...handle, declaration: "pub struct StoreService<T> {}",

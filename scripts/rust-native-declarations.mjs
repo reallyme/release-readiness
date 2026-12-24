@@ -46,6 +46,12 @@ function* items(tokens, pairs, start, end) {
       if (close === undefined || !["allow", "deny", "forbid", "warn"].includes(tokens[i + 3]?.value ?? "")) return;
       i = close;
       first = i + 1;
+    } else if (value === "{" && tokens[first]?.value === "use" &&
+        tokens[i - 2]?.value === ":" && tokens[i - 1]?.value === ":") {
+      // A grouped import ends at the semicolon, including nested use trees.
+      const close = pairs.get(i);
+      if (close === undefined || tokens[close + 1]?.value !== ";") return;
+      i = close;
     } else if (value === "{" || value === ";") {
       let item = first;
       while (tokens[item]?.value === "#" && pairs.has(item + 1)) item = (pairs.get(item + 1) ?? end) + 1;

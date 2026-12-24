@@ -641,6 +641,37 @@ def unrelated():
   const sibling = helper.replace("return json.dumps", "proof = json.dumps")
     .replace("def unrelated", '    return {**sources(), "core.native-api.json": proof}\ndef unrelated');
   assert.deepEqual([...scan({ plugin, sibling }).quotes], [sibling.indexOf("dumps")]);
+  const multiple = plugin.replace("def generate", `second = runpy.run_path(str(Path(__file__).resolve().with_name("second.py")))
+def generate`).replace('native["SOURCE"])}', 'native["SOURCE"]), **second["generate_extra"](request)}');
+  const second = 'def generate_extra(request):\n    return {"other.rs": request.name}';
+  const approved = [...inputs, "scripts/second.py"];
+  function combined(source, code = second, options = {}) {
+    return [...scan({ plugin: multiple, sibling: source, approved, extra: [[approved[2], code]], ...options }).quotes];
+  }
+  assert.deepEqual(combined(sibling), [sibling.indexOf("dumps")]);
+  assert.deepEqual(combined(sibling, second, { approved: inputs }), []);
+  const earlier = multiple.replace('**others()', '**second["generate_extra"](request)')
+    .replace(', **second["generate_extra"](request)}', '}');
+  assert.deepEqual(combined(sibling, second.replace("other.rs", "core.native-api.json"), { plugin: earlier }), []);
+  for (const altered of [
+    second.replace("other.rs", "core.native-api.json"),
+    second.replace('"other.rs"', "computed"), second.replace("request.name}", "request.name, **more()}"),
+    second.replace("return", "if request: return {}\n    return"), second.replace("def", "@wrapper\ndef"),
+  ]) assert.deepEqual(combined(sibling, altered), []);
+  const consumers = sibling.replace('"items": items', '"items": consumers(request)') + `
+def consumers(request):
+    source = "src/adapter.rs"
+    return [{"source": source, "guard": "", "declaration": f"pub fn {source}", "probe": source + "suffix"}]
+`;
+  assert.deepEqual(combined(consumers), [consumers.indexOf("dumps")]);
+  for (const altered of [
+    consumers + "consumers = other\n", consumers.replace("def consumers", "@wrap\ndef consumers"),
+    consumers.replace("def consumers(request)", "def consumers(*request)"),
+    consumers.replace("return [{", "if request: return []\n    return [{"),
+    consumers.replace('"probe":', '"source":'), consumers.replace('"guard":', '"extra": "", "guard":'),
+    consumers.replace('source + "suffix"', "serialize(request)"), consumers.replace("return [{", "return [other, {"),
+    consumers.replace('"items": consumers(request)', '"items": other.consumers(request)'),
+  ]) assert.deepEqual(combined(altered), []);
   for (const change of [
     { outputs: [] }, { approved: inputs.slice(1) }, { plugin: command }, { sibling: helper },
     { plugin: plugin.replace("**others()", '"core.native-api.json": other') },
