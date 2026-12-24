@@ -637,6 +637,26 @@ def unrelated():
   const scope = scan();
   assert.deepEqual([...scope.implementation].sort(), [3, 5]);
   assert.deepEqual([...scope.quotes], [helper.indexOf("dumps")]);
+  const plugin = command.replace('"core.native-api.json": native', '**others(), **native');
+  const sibling = helper.replace("return json.dumps", "proof = json.dumps")
+    .replace("def unrelated", '    return {**sources(), "core.native-api.json": proof}\ndef unrelated');
+  assert.deepEqual([...scan({ plugin, sibling }).quotes], [sibling.indexOf("dumps")]);
+  for (const change of [
+    { outputs: [] }, { approved: inputs.slice(1) }, { plugin: command }, { sibling: helper },
+    { plugin: plugin.replace("**others()", '"core.native-api.json": other') },
+    { plugin: plugin.replace('native["SOURCE"])}', 'native["SOURCE"]), **others()}') },
+    { plugin: plugin.replace("content=body", "content=publish(body)") },
+    ...[
+      ['"core.native-api.json"', '"payload.json"'], ['"core.native-api.json"', 'path'],
+      ["proof}", "proof, **more()}"], ["proof}", "proof, key: other}"],
+      ["proof}", "proof, 'other.rs': proof}"], ["proof}", "publish(proof)}"],
+      ["proof}", "proof, 'core.native-api.json': other}"],
+      ["proof = ", "global proof\n    proof = "], ["proof = ", "send(proof)\n    proof = "],
+      ["return {**sources()", "proof = other\n    return {**sources()"],
+      ['"version": 1', '"version": 2'], ["items = [", "if error: return {}\n    items = ["],
+    ].map(([a, b]) => ({ sibling: sibling.replace(a, b) })),
+  ]) assert.equal(scan({ plugin, sibling, ...change }).quotes.size, 0, JSON.stringify(change));
+  assert.equal(scan({ plugin: command.replace('native["SOURCE"])}', 'native["SOURCE"]), **more()}') }).quotes.size, 0);
   for (const change of [
     { approved: inputs.slice(1) }, { approved: inputs.slice(0, 1) },
     { extra: [["app.py", "from scripts.native import build"]] },

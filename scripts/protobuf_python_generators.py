@@ -12,60 +12,97 @@ from protobuf_python_commands import clean_module, dotted
 from protobuf_python_probes import assignment, constant, repository_root
 
 
-def plugin_output(call, parents):
+def inventory_output(mapping, value, sibling):
+    """Return the literal output name and the expression that supplies its bytes."""
+    index = mapping.values.index(value)
+    keys = [constant(key) for key in mapping.keys]
+    # Later computed keys and ** expansions can silently replace the proof.
+    if not all(keys[index + 1:]):
+        return None
+    result = sibling.body[-1]
+    if not isinstance(result, ast.Return):
+        return None
+    if mapping.keys[index] is not None:
+        name = keys[index]
+        if not name.endswith(".native-api.json") or keys.count(name) != 1:
+            return None
+        return name, result.value
+    if len(sibling.body) < 2 or not isinstance(result.value, ast.Dict):
+        return None
+    write = sibling.body[-2]
+    target = assignment(write)
+    if not target or rebound(sibling, target.id, original=target):
+        return None
+    if any(isinstance(n, (ast.Global, ast.Nonlocal)) and target.id in n.names for n in ast.walk(sibling)):
+        return None
+    # The serialized string must go straight to one output, never a second
+    # consumer, another filename or a nested application payload.
+    reads = [n for n in ast.walk(sibling) if isinstance(n, ast.Name) and n.id == target.id and n is not target]
+    if len(reads) != 1 or reads[0] not in result.value.values:
+        return None
+    inner = result.value
+    index = inner.values.index(reads[0])
+    names = [constant(key) for key in inner.keys]
+    name = names[index]
+    if (not name.endswith(".native-api.json") or names.count(name) != 1
+            or name in keys or not all(names[index + 1:])):
+        return None
+    return name, write.value
+
+
+def plugin_output(call, parents, sibling):
     """Follow one literal output through the plugin's response file loop."""
     result = parents[call]
     if not (isinstance(result, ast.Dict) and call in result.values and isinstance(parents[result], ast.Return)):
-        return ""
-    keys = [constant(k) for k in result.keys]
-    name = keys[result.values.index(call)]
+        return None
+    output = inventory_output(result, call, sibling)
     builder = parents[parents[result]]
-    if not name.endswith(".native-api.json") or keys.count(name) != 1 or not isinstance(builder, ast.FunctionDef):
-        return ""
+    if not output or not isinstance(builder, ast.FunctionDef):
+        return None
     uses = [n for n in parents if isinstance(n, ast.Name) and n.id == builder.name]
     if (len(uses) != 1 or not isinstance(parents[uses[0]], ast.Call)
             or parents[uses[0]].func is not uses[0]):
-        return ""
+        return None
     member = parents[parents[uses[0]]]
     if (not isinstance(member, ast.Attribute) or member.attr != "items" or not isinstance(parents[member], ast.Call)
             or parents[member].func is not member or parents[member].args or parents[member].keywords):
-        return ""
+        return None
     loop = parents[parents[member]]
     if not (isinstance(loop, ast.For) and loop.iter is parents[member] and isinstance(loop.target, ast.Tuple)
             and len(loop.target.elts) == 2 and all(isinstance(n, ast.Name) for n in loop.target.elts)):
-        return ""
+        return None
     filename, body = loop.target.elts
     if filename.id == body.id or rebound(loop, filename.id, original=filename):
-        return ""
+        return None
     last = loop.body[-1]
     if not (isinstance(last, ast.Expr) and isinstance(last.value, ast.Call) and not last.value.args):
-        return ""
+        return None
     # The destination must be the same plugin response that is serialized,
     # not an unrelated object that also happens to have a file.add method.
     owner = parents[loop]
     if isinstance(owner, ast.Try):
         owner = parents[owner]
     if not isinstance(owner, ast.FunctionDef):
-        return ""
+        return None
     response = assignment(owner.body[0])
     if (not response or not isinstance(owner.body[0].value, ast.Call)
             or dotted(owner.body[0].value.func) != "plugin_pb2.CodeGeneratorResponse"
             or rebound(owner, response.id, original=response, member="file")
             or dotted(last.value.func) != response.id + ".file.add"
             or ast.unparse(owner.body[-1]) != f"return {response.id}.SerializeToString()"):
-        return ""
+        return None
     args = last.value.keywords
     if [k.arg for k in args] != ["name", "content"] or dotted(args[0].value) != filename.id:
-        return ""
+        return None
     reads = [n for n in ast.walk(loop) if isinstance(n, ast.Name) and n.id == body.id and n is not body]
     if len(reads) != 1 or reads[0] not in ast.walk(args[1].value):
-        return ""
+        return None
     node = reads[0]
     while node is not args[1].value:
         node = parents[node]
         if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Add):
-            return ""
-    return name
+            return None
+    return output
 
 
 def sibling_calls(tree, path, reached, defs):
@@ -99,7 +136,7 @@ def sibling_calls(tree, path, reached, defs):
         if (not isinstance(fn, ast.FunctionDef) or fn.decorator_list or fn in calls
                 or not isinstance(call, ast.Call) or call.func is not lookup):
             return {}
-        calls[fn] = plugin_output(call, parents)
+        calls[fn] = plugin_output(call, parents, fn)
     return calls
 
 
@@ -320,13 +357,15 @@ def writer_bindings(loop):
     return names
 
 
-def plugin_inventory(fn, name, inventories):
-    if not name or sum(PurePosixPath(p).name == name for p in inventories) != 1:
+def plugin_inventory(fn, output, inventories):
+    if not output:
+        return []
+    name, call = output
+    if sum(PurePosixPath(p).name == name for p in inventories) != 1:
         return []
     returns = [n for n in ast.walk(fn) if isinstance(n, (ast.Return, ast.Yield, ast.YieldFrom))]
     if returns != [fn.body[-1]] or not isinstance(returns[0], ast.Return):
         return []
-    call = returns[0].value
     if not (isinstance(call, ast.Call) and dotted(call.func) == "json.dumps" and len(call.args) == 1
             and len(call.keywords) == 1 and call.keywords[0].arg == "indent"
             and ast.unparse(call.keywords[0].value) == "2"):
