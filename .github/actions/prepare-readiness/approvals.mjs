@@ -8,7 +8,7 @@ export const approvals = {
     wasmNative: { "crates/authn-webauthn/Cargo.toml": "native-postgres" },
     buf: "contract/buf.gen.yaml",
     buffa: "0.1.3",
-    digest: "4b1f67e37e1afb45d4e0eddfdaca80cab5d1748b97025fd3c4824f815f09941e",
+    digest: "bb139b94d64d89e05e61e709833e608bbf7ac90844ee517fcc93e93fc0a46657",
     generators: [
       "contract/buf.gen.yaml",
       "contract/buf.yaml",
