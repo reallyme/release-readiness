@@ -188,6 +188,41 @@ test("only a tracked in-tree JSONC input can satisfy a Cargo include_str", () =>
   assert.throws(() => scan("../../outside.jsonc", inputs), /insufficient compiler evidence/u);
 });
 
+test("a public layer exposes its service and completion type through associated types", () => {
+  const scan = exports => {
+    const files = new Map([
+      ["schema.proto", "message Entry {}"],
+      ["src/lib.rs", "mod api; pub use api::{Layer, Serve}; mod hidden; " + exports],
+      ["src/api.rs", "pub trait Layer { type Service: Serve; } pub trait Serve { type Future: std::future::Future; }"],
+      ["src/hidden.rs", `pub struct Adapter;
+pub struct Wrapped;
+pub struct Pending(std::future::Ready<()>);
+impl crate::Layer for Adapter { type Service = Wrapped; }
+impl crate::Serve for Wrapped { type Future = Pending; }
+impl std::future::Future for Pending {
+    type Output = ();
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        std::pin::Pin::new(&mut self.get_mut().0).poll(cx)
+    }
+}`],
+    ]);
+    const messages = [];
+    analyzeProtobufBindings({ trackedFiles: new Set(files.keys()), readText: path => files.get(path),
+      fail: message => messages.push(message) }, new Set(["src/api.rs"]));
+    return messages;
+  };
+  assert.deepEqual(scan(""), []);
+  for (const guard of ["", '#[cfg(feature="http")] ']) {
+    const messages = scan(guard + "pub use hidden::Adapter;");
+    assert.equal(messages.length, 3);
+    for (const line of [1, 2, 3]) {
+      assert.ok(messages.some(message => message.includes('"src/hidden.rs":' + line + " ") &&
+        message.includes("handwritten public API")), messages.join("\n"));
+    }
+  }
+  assert.match(scan("pub use api::{Layer as Middleware, Serve as Handler};").join(), /lib.rs.*handwritten public API/u);
+});
+
 const tower = `use tower::{Layer, Service};
 impl<S> Layer<S> for GateLayer {
     type Service = GateService<S>;
