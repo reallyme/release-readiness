@@ -158,3 +158,56 @@ def consumers(request):
     ].map(([a, b]) => ({ sibling: helper.replace(a, b) })),
   ]) assert.equal(scan(change).quotes.size, 0, JSON.stringify(change));
 });
+
+test("each native inventory from one plugin has a distinct verified destination", () => {
+  const driver = `import runpy
+import sys
+from pathlib import Path
+from google.protobuf.compiler import plugin_pb2
+native = runpy.run_path(str(Path(__file__).resolve().with_name("native.py")))
+def generate(request):
+    return {**native["sources"](request)}
+def compile_request(data):
+    response = plugin_pb2.CodeGeneratorResponse()
+    request = plugin_pb2.CodeGeneratorRequest.FromString(data)
+    for name, body in generate(request).items():
+        response.file.add(name=name, content=body + "\\n")
+    return response.SerializeToString()
+if __name__ == "__main__":
+    sys.stdout.buffer.write(compile_request(sys.stdin.buffer.read(4097)))
+`;
+  const helper = `import json
+def binding(item):
+    return item.name
+def sources(request):
+    a = [binding(x) for x in request.proto_file]
+    first = json.dumps({"version": 1, "schema": "api.proto", "root": "a/lib.rs", "items": a}, indent=2)
+    b = [binding(x) for x in request.proto_file]
+    second = json.dumps({"version": 1, "schema": "api.proto", "root": "b/lib.rs", "items": b}, indent=2)
+    return {"a.native-api.json": first, "b.native-api.json": second}
+`;
+  const paths = ["gen/a.native-api.json", "gen/b.native-api.json"];
+  function recognized(source, outputs = paths) {
+    const files = new Map([["scripts/plugin.py", driver], ["scripts/native.py", source]]);
+    const result = pythonScopes({ trackedFiles: new Set(files.keys()), readText: f => files.get(f) },
+      new Set(), new Set(), new Set(files.keys()), new Set(outputs));
+    assert.equal(result.failure, undefined);
+    const sites = result.scopes.get("scripts/native.py").quotes;
+    return [...source.matchAll(/json\.(dumps)/gu)].map(m => sites.has(m.index + 5));
+  }
+  assert.deepEqual(recognized(helper), [true, true]);
+  assert.deepEqual(recognized(helper, paths.slice(1)), [false, true]);
+  assert.deepEqual(recognized(helper, paths.slice(0, 1)), [true, false]);
+  assert.deepEqual(recognized(helper, [...paths, "elsewhere/a.native-api.json"]), [false, true]);
+  for (const [from, to] of [
+    ["b = [", "send(first)\n    b = ["], ["b = [", "first = other\n    b = ["],
+    ["a.native-api.json", "response.json"], ['"items": a', '"items": request'],
+    ['"a.native-api.json": first', '"a.native-api.json": wrap(first)'],
+    ['"a.native-api.json": first', '"a.native-api.json": first, "copy.rs": first'],
+    ["first = ", "global first\n    first = "],
+  ]) assert.deepEqual(recognized(helper.replace(from, to)), [false, true], to);
+  for (const [from, to] of [
+    ["b.native-api.json", "a.native-api.json"], ["second}", "second, **other()}"],
+    ["second}", "first}"], ["b = [", "inspect(locals())\n    b = ["],
+  ]) assert.deepEqual(recognized(helper.replace(from, to)), [false, false], to);
+});

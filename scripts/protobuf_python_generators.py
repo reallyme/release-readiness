@@ -24,8 +24,8 @@ def literal_outputs(fn):
     return keys if all(keys) and len(set(keys)) == len(keys) else None
 
 
-def inventory_output(mapping, value, sibling, known):
-    """Return the literal output name and the expression that supplies its bytes."""
+def inventory_outputs(mapping, value, sibling, known):
+    """Trace each literal inventory destination to the expression that supplies its bytes."""
     index = mapping.values.index(value)
     keys = [constant(key) for key in mapping.keys]
     # Later computed keys and ** expansions can silently replace the proof.
@@ -46,36 +46,37 @@ def inventory_output(mapping, value, sibling, known):
         name = keys[index]
         if not name.endswith(".native-api.json") or keys.count(name) != 1:
             return None
-        return name, result.value
-    if len(sibling.body) < 2 or not isinstance(result.value, ast.Dict):
+        return [(name, result.value)]
+    if not isinstance(result.value, ast.Dict):
         return None
-    write = sibling.body[-2]
-    target = assignment(write)
-    if not target or rebound(sibling, target.id, original=target):
+    # Each inventory must travel from one assignment to one literal return
+    # entry. A second consumer, rebinding or an unknown later key breaks proof.
+    if any(isinstance(n, ast.Name) and n.id in {"exec", "eval", "locals", "globals", "vars"} for n in ast.walk(sibling)):
         return None
-    if any(isinstance(n, (ast.Global, ast.Nonlocal)) and target.id in n.names for n in ast.walk(sibling)):
-        return None
-    # The serialized string must go straight to one output, never a second
-    # consumer, another filename or a nested application payload.
-    reads = [n for n in ast.walk(sibling) if isinstance(n, ast.Name) and n.id == target.id and n is not target]
-    if len(reads) != 1 or reads[0] not in result.value.values:
-        return None
-    inner = result.value
-    index = inner.values.index(reads[0])
-    names = [constant(key) for key in inner.keys]
-    name = names[index]
-    if (not name.endswith(".native-api.json") or names.count(name) != 1
-            or name in keys or not all(names[index + 1:])):
-        return None
-    return name, write.value
+    writes = {target.id: (target, stmt.value) for stmt in sibling.body if (target := assignment(stmt))}
+    names = [constant(key) for key in result.value.keys]
+    outputs = []
+    for i, (name, read) in enumerate(zip(names, result.value.values)):
+        if (not name.endswith(".native-api.json") or names.count(name) != 1
+                or name in keys or not all(names[i + 1:]) or not isinstance(read, ast.Name) or read.id not in writes):
+            continue
+        target, expression = writes[read.id]
+        if rebound(sibling, read.id, original=target):
+            continue
+        if any(isinstance(n, (ast.Global, ast.Nonlocal)) and read.id in n.names for n in ast.walk(sibling)):
+            continue
+        if any(isinstance(n, ast.Name) and n.id == read.id and n not in (target, read) for n in ast.walk(sibling)):
+            continue
+        outputs.append((name, expression))
+    return outputs
 
 
 def plugin_output(call, parents, sibling, known):
-    """Follow one literal output through the plugin's response file loop."""
+    """Follow the literal outputs through the plugin's response file loop."""
     result = parents[call]
     if not (isinstance(result, ast.Dict) and call in result.values and isinstance(parents[result], ast.Return)):
         return None
-    output = inventory_output(result, call, sibling, known)
+    output = inventory_outputs(result, call, sibling, known)
     builder = parents[parents[result]]
     if not output or not isinstance(builder, ast.FunctionDef):
         return None
@@ -472,8 +473,8 @@ def inventory_sites(path, modules, approved, inventories, entry, outputs):
     if not clean_module(tree, "json"):
         return []
     if any(fn in outputs for fn in approved[path]):
-        return [site for fn in approved[path] if fn in outputs
-                for site in plugin_inventory(fn, outputs[fn], inventories, tree, approved[path])]
+        return [site for fn in approved[path] for output in outputs.get(fn) or ()
+                for site in plugin_inventory(fn, output, inventories, tree, approved[path])]
     if not clean_module(tree, "sys"):
         return []
     paths = [a for n in tree.body if isinstance(n, ast.ImportFrom) and n.module == "pathlib" and not n.level
