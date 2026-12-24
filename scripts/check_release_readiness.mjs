@@ -24,9 +24,7 @@ const {
   assertWorkflowActionsPinned,
   assertWorkflowRunStep,
   assertWorkflowUsesStepPinnedTo,
-  fail,
-  readJson,
-  readText,
+  fail, readJson, readText,
 } = context;
 
 /** @param {unknown} value @returns {value is Readonly<Record<string, unknown>>} */
@@ -152,6 +150,8 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/rust-cargo-visibility.mjs",
     "scripts/rust-configuration.mjs",
     "scripts/rust-fixtures.mjs",
+    "scripts/rust-native-declarations.mjs",
+    "scripts/rust-native-evidence.mjs",
     "scripts/rust-service-roles.mjs",
     "scripts/rust-signatures.mjs",
     "scripts/rust-string-data.mjs",

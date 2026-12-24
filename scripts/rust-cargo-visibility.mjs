@@ -336,8 +336,9 @@ function compileFailure(stderr, code) {
 // A single disposable target directory lets Cargo reuse dependencies only
 // within this verification. No artifact from a previous checkout is read.
 /** @param {Sources} sources
- * @param {(dir:string, files:Files, features:string[][] | null, compile:Compile, failure:string, wasmManifest?:string) => Result} verify */
-export function cargoVisibility(sources, verify) {
+ * @param {(dir:string, files:Files, features:string[][] | null, compile:Compile, failure:string, wasmManifest?:string) => Result} verify
+ * @param {(root:string)=>string[]} flags */
+export function cargoVisibility(sources, verify, flags) {
   /** @type {string | undefined} */
   let dir;
   /** @type {string | undefined} */
@@ -371,7 +372,7 @@ export function cargoVisibility(sources, verify) {
             // An inactive module is absent from Cargo's dep-info. Give each
             // probe a distinct compiler invocation even in that configuration.
             "--", ...(probe ? ["-Cmetadata=visibility_probe_" + ++probeId] : []),
-            ...check, "--force-warn=unreachable-pub", "--force-warn=unnameable-types", "--allow=dead-code"]);
+            ...check, ...flags(root), "--force-warn=unreachable-pub", "--force-warn=unnameable-types", "--allow=dead-code"]);
           if (!output) return null;
           const report = diagnostics(output.stdout, join(cwd, root), id, workspace, cwd);
           // An inactive-item probe must have actually recompiled the changed file.

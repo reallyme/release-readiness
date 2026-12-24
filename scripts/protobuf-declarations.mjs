@@ -45,7 +45,7 @@ import { privateCryptoHelperExport } from "./protobuf-typescript.mjs";
  *     assertions: (path: string, tokens: Tokens) => {sites: Indices, uncertain: Indices, assertions?: Indices} | undefined
  *   }>, proofs?: ReadonlySet<string>,
  *   stringData: ReturnType<typeof import("./rust-string-data.mjs").rustStringData>,
- *   visibility: {internal: FileIndices, options: ReadonlyMap<string,string>, staged: ReadonlyMap<string, ReadonlySet<string>>,
+ *   visibility: {internal: FileIndices, native: {bindings: FileIndices}, options: ReadonlyMap<string,string>, staged: ReadonlyMap<string, ReadonlySet<string>>,
  *     unknown: ReadonlyMap<string, import("./rust-visibility.mjs").UnknownVisibility>},
  *   recordUnknownVisibility: (path: string, token: Token) => void,
  *   python: import("./protobuf-package-surface.mjs").PythonAnalysis,
@@ -88,10 +88,10 @@ function rustEvidence({ path, tokens, contract, rejectAt }) {
   /** @param {string} code */
   const lex = code => tokenize(code, "rs", rejectAt);
   const primitives = codecPrimitives(path, tokens, contract, lex, rejectAt);
-  // Calling convention alone cannot establish visibility. A linkage attribute
-  // on a private function may still expose an ABI symbol.
+  // A linkage attribute on a private function may still expose an ABI symbol.
   const bindings = nativeDeclarations(tokens, rejectAt, MAX_DEPTH, contract.schemaNative.get(path) ?? contract.native,
     contract.rustProbes.has(path));
+  for (const index of contract.visibility.native.bindings.get(path) ?? []) bindings.add(index);
   contract.references.constants(path, tokens, bindings);
   contract.references.quotedVisibility(path, tokens, bindings);
   bindFunctions(tokens, contract.checks.sources.get(path), bindings, contract.checks.methods?.get(path));

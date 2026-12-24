@@ -9,8 +9,7 @@ import { PolicyError, POLICY_ERROR_CODES } from "./diagnostics.mjs";
 import { codecEvidence, serdeReport } from "./protobuf-json.mjs";
 import { generatedBindings, projectionInventory, verifiedProjections } from "./protobuf-bindings.mjs";
 import {
-  reject,
-  MAX_SOURCE_BYTES,
+  reject, MAX_SOURCE_BYTES,
   tokenize,
   hasNativeChecks,
   hasGeneratorHeader,
@@ -450,7 +449,8 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readBytes, rea
   contract.kotlinTests = kotlinTestEvidence(trackedFiles, readText);
   const python = pythonScopes({ trackedFiles, readText }, new Set(contract.shapes.keys()), commands, generatorInputs);
   contract.python = python;
-  contract.visibility = rustVisibility({ trackedFiles, readText, readBytes, cargo, generated }, authored, graph, python.scopes, rustRoles);
+  contract.visibility = rustVisibility({ trackedFiles, readText, readBytes, cargo, generated, pinProject: contract.references.pinProject }, authored, graph, python.scopes, rustRoles);
+  for (const [file, reason] of contract.visibility.native.failures) reject(fail, file, 1, reason, collector, "EVIDENCE-004");
   contract.stringData = rustStringData(graph, contract.visibility.roots, readText, contract.references.hasMime);
   const visibilityTracker = createUnknownVisibilityTracker(contract.visibility.unknown, pending);
   contract.recordUnknownVisibility = visibilityTracker.record;

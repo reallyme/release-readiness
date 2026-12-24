@@ -439,10 +439,8 @@ export function generatedBindings(files, readText, cargo, lex, inputs) {
       const directory = sourceDirectory(path);
       return !!directory && ["serde", "serde_json"].every(name => registryDependency(files, cargo(), directory, name));
     },
-    hasMime(path) {
-      const directory = sourceDirectory(path);
-      return !!directory && registryDependency(files, cargo(), directory, "mime");
-    },
+    hasMime: path => registryDependency(files, cargo(), sourceDirectory(path), "mime"),
+    pinProject: path => registryDependency(files, cargo(), sourceDirectory(path), "pin-project-lite"),
     tracingSubscriber(path) {
       const directory = sourceDirectory(path);
       if (!directory || !registryDependency(files, cargo(), directory, "tracing-subscriber")) return false;

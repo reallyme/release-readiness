@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { nativeEvidence } from "./rust-native-evidence.mjs";
 import { unsupportedInput, wasmConfigurations } from "./rust-configuration.mjs";
 import { cargoVisibility, featureBuilds, libraryRoots } from "./rust-cargo-visibility.mjs";
 import { spawnSync } from "node:child_process";
@@ -17,7 +18,8 @@ import { metadataDepth, testModule } from "./rust-targets.mjs";
  * @typedef {ReadonlyMap<string,string>} Files
  * @typedef {import("./rust-cargo-visibility.mjs").Compile} Compile
  * @typedef {Readonly<Record<string,unknown>>} RecordValue
- * @typedef {import("./rust-targets.mjs").Sources} Sources
+ * @typedef {import("./rust-targets.mjs").Sources & {pinProject?:(file:string)=>boolean}} Sources
+ * @typedef {ReturnType<typeof nativeEvidence>} Native
  * @typedef {Map<string,Set<number>>} Sites
  * @typedef {Readonly<{crateRoot: string, crateName: string, reason: string, unresolved?: string, detached?: boolean, staging?: string}>} UnknownVisibility
  * @typedef {import("./protobuf-package-surface.mjs").PythonAnalysis["scopes"]} PythonScopes
@@ -177,17 +179,17 @@ function activeInBuild(dir, probe, files, missing) {
   }
 }
 
-/** @param {string} dir @param {string} root @param {Files} files @param {string[]} features @param {string} edition */
-function compileConfigurations(dir, root, files, features, edition) {
+/** @param {string} dir @param {string} root @param {Files} files @param {string[]} features @param {string} edition @param {Native} native */
+function compileConfigurations(dir, root, files, features, edition, native) {
   return verifyConfigurations(dir, files, featureBuilds(features), (enabled) => {
     const cfg = enabled.flatMap(name => ["--cfg", `feature="${name}"`]);
     const result = runCompiler(dir, [
       "--edition=" + edition, "--crate-name=visibility_check", "--crate-type=lib", "--emit=metadata",
       "--error-format=json", "--force-warn=unreachable-pub", "--force-warn=unnameable-types",
-      "--allow=dead-code", ...cfg, root,
+      "--allow=dead-code", ...native.flags(root), ...cfg, root,
     ]);
     return result.error || result.status === null ? null : { status: result.status, stderr: result.stderr };
-  }, "standalone rustc could not compile the crate");
+  }, "standalone rustc could not compile the crate", native);
 }
 
 // Allow a clean dependency build plus time for each requested profile.
@@ -202,9 +204,9 @@ export function matrixBudgetMs(profiles) {
 }
 
 /** @param {string} dir @param {Files} files @param {string[][] | null} features
- * @param {Compile} compile @param {string} failure @param {string} [wasmManifest]
+ * @param {Compile} compile @param {string} failure @param {Native} native @param {string} [wasmManifest]
  * @param {ReadonlySet<string>} [generated] */
-function verifyConfigurations(dir, files, features, compile, failure, wasmManifest, generated) {
+function verifyConfigurations(dir, files, features, compile, failure, native, wasmManifest, generated) {
   const builds = [];
   /** @type {Set<string>} */
   const privateSites = new Set();
@@ -224,6 +226,7 @@ function verifyConfigurations(dir, files, features, compile, failure, wasmManife
     if (result.status !== 0) return { sites: null, reason: (result.failure ?? failure) + " with " + configuration };
     const sites = unreachableSites(result.stderr, files);
     if (!sites) return { sites: null, reason: "rustc reported errors or malformed diagnostics" };
+    native.observe(files, result.stderr);
     builds.push({ configuration, probe: () => compile(enabled, true, wasm), sites });
     // Rewriting verified outputs can invalidate their macro expansions.
     // Only authored sites use these probes to establish privacy.
@@ -253,8 +256,8 @@ function verifyConfigurations(dir, files, features, compile, failure, wasmManife
 /** @param {string} root @param {Files} files @param {string} edition
  * @param {ReturnType<typeof cargoVisibility>} cargo @param {string | undefined} manifest
  * @param {ReadonlySet<string>} tests
- * @param {ReadonlySet<string> | undefined} generated */
-function inspectCrate(root, files, edition, cargo, manifest, tests, generated) {
+ * @param {ReadonlySet<string> | undefined} generated @param {Native} native */
+function inspectCrate(root, files, edition, cargo, manifest, tests, generated, native) {
   const dir = mkdtempSync(join(tmpdir(), "rust-visibility-"));
   try {
     const features = new Set();
@@ -282,7 +285,7 @@ function inspectCrate(root, files, edition, cargo, manifest, tests, generated) {
     // of a package, even when it happens to compile without its dependencies.
     if (manifest) return cargo.inspect(root, files, manifest, features, targets.wasm);
     if (targets.wasm) return { sites: null, reason: "Wasm target verification requires Cargo" };
-    return compileConfigurations(dir, root, files, [...features], edition);
+    return compileConfigurations(dir, root, files, [...features], edition, native);
   } catch {
     return { sites: null, reason: "Rust compiler inspection failed" };
   } finally {
@@ -292,8 +295,10 @@ function inspectCrate(root, files, edition, cargo, manifest, tests, generated) {
 
 // Rustc reports UTF-8 byte offsets. Resolve each pub token once, even if
 // several declarations share a line or a comment contains non-ASCII text.
-/** @param {string} path @param {string} source @param {ReadonlySet<string>} sites */
-function privateIndices(path, source, sites) {
+/** @param {string} path @param {string} source @param {ReadonlySet<string>} sites @param {Native} native */
+function privateIndices(path, source, sites, native) {
+  const shifts = native.snapshot.shifts(path);
+  let shift = 0;
   const tokens = tokenize(source, "rs", () => {});
   const result = testIndices(tokens);
   let previous = 0;
@@ -302,7 +307,8 @@ function privateIndices(path, source, sites) {
     if (token.value !== "pub" || token.offset === undefined) continue;
     bytes += Buffer.byteLength(source.slice(previous, token.offset));
     previous = token.offset;
-    if (sites.has(path + ":" + bytes)) result.add(index);
+    while (shift < shifts.length && (shifts[shift] ?? Infinity) <= previous) shift++;
+    if (sites.has(path + ":" + (bytes + shift * native.snapshot.width))) result.add(index);
   }
   return result;
 }
@@ -363,21 +369,38 @@ export function rustVisibility(sources, authored, graph, scopes, builds = []) {
   /** @type {Map<string, UnknownVisibility>} */
   const unknown = new Map();
   const roots = libraryRoots(sources);
+  const native = nativeEvidence(sources, authored, roots);
+  const snapshot = { ...sources, readText: native.snapshot.readText };
   // An unresolved inclusion may add a route into any crate. It invalidates
   // a negative visibility proof without establishing a second inclusion.
   const unresolved = unverified &&
     "unresolved Rust module or inclusion at " + JSON.stringify(unverified.file) + ":" + unverified.line;
   const prefixes = [...roots.keys()].map(root => posix.dirname(root) === "." ? "" : posix.dirname(root) + "/");
-  const cargoProof = cargoVisibility(sources, (dir, files, matrix, compile, failure, wasm) =>
-    verifyConfigurations(dir, files, matrix, compile, failure, wasm, sources.generated));
+  const cargoProof = cargoVisibility(sources, (dir, files, matrix, compile, failure, wasm) => {
+    // Each Cargo target must see its dependencies exactly as published.
+    // Diagnostic attributes from another crate can trip deny(warnings)
+    // or change which declaration a consumer sees as deprecated.
+    const originals = new Map();
+    try {
+      for (const [path, staged] of files) {
+        if (!native.snapshot.changed(path)) continue;
+        const target = join(dir, path);
+        originals.set(target, sources.readText(path));
+        writeFileSync(target, staged);
+      }
+      return verifyConfigurations(dir, files, matrix, compile, failure, native, wasm, sources.generated);
+    } finally {
+      for (const [target, original] of originals) writeFileSync(target, original);
+    }
+  }, native.flags);
   try {
     for (const [root, { edition, crateName, manifest }] of roots) {
-      const files = crateSourceFiles(root, prefixes, sources, tests);
-      if (!/\bmod\b/u.test(sources.readText(root)) ||
+      const files = crateSourceFiles(root, prefixes, snapshot, tests);
+      if (!native.required(root) && !/\bmod\b/u.test(sources.readText(root)) ||
           ![...files].some(([path, text]) => authored.has(path) && /\bpub\b/u.test(text))) continue;
-      const { sites, reason } = edition ? inspectCrate(root, files, edition, cargoProof, manifest, tests, sources.generated)
+      const { sites, reason } = edition ? inspectCrate(root, files, edition, cargoProof, manifest, tests, sources.generated, native)
         : { sites: null, reason: "missing or invalid edition in Cargo.toml" };
-      for (const [path, source] of files) {
+      for (const path of files.keys()) {
         if (!authored.has(path)) continue;
         if (!sites || shared.has(path) || unresolved) {
           internal.delete(path);
@@ -387,7 +410,7 @@ export function rustVisibility(sources, authored, graph, scopes, builds = []) {
           continue;
         }
         if (unknown.has(path)) continue;
-        const next = privateIndices(path, source, sites);
+        const next = privateIndices(path, sources.readText(path), sites, native);
         const existing = internal.get(path);
         if (!existing) internal.set(path, next);
         else for (const index of existing) if (!next.has(index)) existing.delete(index);
@@ -402,7 +425,7 @@ export function rustVisibility(sources, authored, graph, scopes, builds = []) {
   }
   const staged = stagedInputs(sources, graph, scopes, builds, unknown);
   const options = commandOptions(graph, builds);
-  return { internal, unknown, roots, staged, options };
+  return { internal, unknown, roots, staged, options, native: native.finish(internal, unknown) };
 }
 
 /** @param {ReadonlyMap<string, UnknownVisibility>} unknown @param {ReadonlySet<string>} pending */

@@ -145,13 +145,35 @@ source check still validates their bodies and types. A route that declares
 and other methods retain the application API checks. A configured Fumadocs
 application may also export its MDX build configuration.
 
-Keep borrowed readers and validated native helpers private. A protobuf
-message alone does not authorize a public method. Rust functions may bind
-to generated function-pointer checks that identify the implementation and
-match its signature. Guarded Buffa storage requires unconditional production
-wiping. Swift and Kotlin public declarations must come from generated code.
+Keep implementation helpers private. For public Rust operations, generate
+the interface or bind its implementation to the schema with a generated
+function-pointer check or compiler-verified native declaration. A message
+definition alone cannot authorize a method. Guarded Buffa storage requires
+unconditional production wiping. Swift and Kotlin public declarations must
+come from generated code.
 A TypeScript re-export cannot establish an implementation's parameter or
 return types. Keep internal validation helpers out of package entry points.
+
+### Compiler-verified Rust APIs
+
+For generic, borrowed, async or unsafe functions, traits and opaque handles,
+have the approved generator project typed protobuf declarations into a
+`*.native-api.json` file under a verified output root. Generate both the
+declaration and a Rust consumer from the schema independently of the
+implementation. Never copy signatures from the source being checked.
+
+Use version `1`, repository-relative `schema` and library `root` paths and
+an `items` array. Each item gives the Rust `source` path, exact `declaration`
+with empty bodies or private storage omitted, the crate-level `guard`
+(`#[cfg(...)]` or an empty string), and a `probe` with explicit imports and
+one `fn verify` that uses the API. Set `scope` to `module` only when the
+probe needs access to the declaring module. Emit UTF-8 JSON with unique
+keys and either compact or two-space formatting.
+
+The checker matches the declaration and compiles the consumer in a disposable
+snapshot. The probe must resolve to that declaration and agree on availability
+in every supported build. Missing proof blocks release. Continue generating
+wire formats, serializers, SDK data models, records and public error contracts.
 
 ### Generated source evidence
 

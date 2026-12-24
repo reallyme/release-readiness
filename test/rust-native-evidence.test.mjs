@@ -1,0 +1,216 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import assert from "node:assert/strict";
+import test from "node:test";
+import { analyzeProtobufBindings } from "../scripts/protobuf-source.mjs";
+import { declarationIndex, matchingSite, projectionImport } from "../scripts/rust-native-declarations.mjs";
+
+const path = "gen/store.native-api.json";
+const schema = "schema/service.proto";
+const root = "src/lib.rs";
+const source = "src/runtime.rs";
+const handle = {
+  source, guard: "", declaration: "pub struct Store<T> {}",
+  probe: "use crate::runtime::Store; fn verify<T>(_: &Store<T>) {}",
+};
+const read = {
+  source, guard: "",
+  declaration: "impl<T: Sync> Store<T> { pub async fn read<'a>(&'a self) -> &'a T {} }",
+  probe: "use crate::runtime::Store; fn verify<'a, T: Sync>(s: &'a Store<T>) -> impl Future<Output = &'a T> { Store::read(s) }",
+};
+const implementation = "/// Dépôt\npub struct Store<T> { inner: T }\n" +
+  "impl<T: Sync> Store<T> { pub async fn read<'a>(&'a self) -> &'a T { &self.inner } }";
+const cargo = '[package]\nname="storage"\nversion="0.1.0"\nedition="2024"\n[features]\nfast=[]\n';
+
+function run({ items = [handle, read], body = implementation, lib = "pub mod runtime;", manifest = false,
+  generated = true, text, extra = [], proto = 'syntax="proto3"; message Record {}' } = {}) {
+  const files = new Map([
+    [root, lib], [source, body], [schema, proto],
+    [path, text ?? JSON.stringify({ version: 1, root, schema, items })],
+    ...(manifest ? [["Cargo.toml", cargo]] : []), ...extra,
+  ]);
+  const messages = [];
+  analyzeProtobufBindings({
+    trackedFiles: new Set(files.keys()), readText: file => files.get(file), fail: message => messages.push(message),
+  }, new Set(generated ? [path] : []));
+  return messages;
+}
+
+test("schema-owned generic async methods retain private state and handwritten behavior", () => {
+  assert.deepEqual(run(), []);
+  assert.deepEqual(run({ manifest: true }), []);
+  assert.deepEqual(run({ body: implementation.replace("inner", "field").replace("self.inner", "self.field") }), []);
+  assert.match(run({ generated: false }).join("\n"), /handwritten public API/u);
+});
+
+test("compiler profiles must agree on availability through modules, impls and local guards", () => {
+  const guard = '#[cfg(feature = "fast")]';
+  const guarded = { ...read, guard, declaration: guard + read.declaration };
+  const body = implementation.replace("impl", guard + " impl");
+  assert.deepEqual(run({ body, items: [handle, guarded], manifest: true }), []);
+  assert.match(run({ body, manifest: true }).join("\n"), /native declaration/u);
+  assert.match(run({ body, items: [handle, { ...guarded, guard: "" }] }).join("\n"), /native API/u);
+  assert.match(run({ lib: guard + " pub mod runtime;", items: [handle, read] }).join("\n"), /native API/u);
+  assert.deepEqual(run({ lib: guard + " pub mod runtime;", items: [{ ...handle, guard }, { ...read, guard }] }), []);
+});
+
+test("a regenerated skeleton cannot authorize a missing, inactive, ambiguous or differently scoped implementation", () => {
+  for (const options of [
+    { body: "" }, { lib: "mod other {}", extra: [["src/other.rs", implementation]] },
+    { items: [handle, handle, read] }, { items: [handle, { ...read, source: "elsewhere.rs" }] },
+    { body: implementation + implementation }, { body: implementation.replace("inner: T", "pub inner: T") },
+    { body: implementation.replace("T: Sync", "T: Sync + Send") },
+    { body: implementation.replace("async fn", "unsafe fn") },
+    { items: [handle, { ...read, probe: "fn verify() {}" }] },
+    { items: [handle, { ...read, probe: "fn verify() { /* Store::read() */ }" }] },
+    { items: [handle, { ...read, probe: read.probe.replace("Output = &'a T", "Output = u32") }] },
+    { items: [handle, { ...read, probe: read.probe.replace("crate::runtime", "crate::other") }] },
+    { items: [handle, { ...read, guard: "#[cfg(any())]" }] },
+    { items: [handle, { ...read, declaration: read.declaration.replace("{}", "{ 0 }") }] },
+  ]) assert.ok(run(options).length > 0, JSON.stringify(options));
+});
+
+test("native checks preserve independent duplicate, serialization and unrelated API checks", () => {
+  const body = implementation + "\npub fn encode_json() {}";
+  assert.match(run({ body }).join("\n"), /handwritten JSON codec/u);
+  assert.match(run({ body }).join("\n"), /handwritten public API/u);
+  assert.match(run({ proto: 'syntax="proto3"; message Store { string inner = 1; }' }).join("\n"), /duplicate or handwritten contract type/u);
+});
+
+test("signature matching includes the entire owning impl, callback and higher-ranked lifetimes", () => {
+  const skeleton = "impl<T> Store<T> where T: Sync { pub async unsafe fn open<'s, F>(&'s self, f: F) -> &'s T " +
+    "where F: for<'v> FnMut(&'v T) + Send, {} }";
+  const index = declarationIndex(skeleton.replace("{}", "{ &self.inner }"));
+  assert.ok(matchingSite(index, skeleton));
+  for (const [from, to] of [
+    ["Store", "Other"], ["T: Sync", "T: Send"], ["unsafe", ""], ["async", ""], ["pub", "pub(crate)"],
+    ["'s self", "'s mut self"], ["'v T", "'s T"], ["for<'v>", "for<'b>"], ["FnMut", "FnOnce"],
+    ["f: F", "callback: F"], ["-> &'s T", "-> &'static T"], ["+ Send", "+ Sync"],
+    ["impl", '#[cfg(feature = "enabled")] impl'], ["pub", '#[cfg(feature = "enabled")] pub'],
+  ]) assert.equal(matchingSite(index, skeleton.replace(from, to)), undefined, from);
+});
+
+test("unsupported or ambiguous native inventories cannot authorize a declaration", () => {
+  const valid = JSON.stringify({ version: 1, root, schema, items: [read, handle] });
+  for (const text of ["{}", "{", valid.replace('"version":', '"version":1,"version":'),
+    valid.replace(schema, "missing.proto"), valid.replace(root, "../src/lib.rs"), valid.replace("version", "typo")]) {
+    assert.match(run({ text }).join("\n"), /invalid native API inventory/u);
+  }
+});
+
+test("a same-named compiler-resolved decoy cannot supply proof, even through a re-export", () => {
+  const options = {
+    extra: [["src/other.rs", implementation]], lib: "pub mod runtime; mod other; use other::Store as Decoy;",
+    items: [handle, { ...read, probe: read.probe.replace("crate::runtime::Store", "crate::Decoy as Store") }],
+  };
+  assert.match(run(options).join("\n"), /lacks matching compiler evidence/u);
+  assert.deepEqual(run({ ...options, lib: "pub mod runtime; mod other; use runtime::Store as Decoy;" }), []);
+});
+
+test("private module probes bind opaque tuple handles without publishing storage", () => {
+  const tuple = {
+    source, scope: "module", guard: "", declaration: "pub struct Key<T>() where T: Sync;",
+    probe: "use self::Key; fn verify<T: Sync>(_: Key<T>) {}",
+  };
+  const body = "pub struct Key<T>(pub(super) T) where T: Sync;";
+  const lib = "mod runtime; pub use runtime::Key;";
+  assert.deepEqual(run({ body, lib, items: [tuple] }), []);
+  for (const mutation of [body.replace("pub(super)", "pub"), body.replace("Sync", "Send"),
+    body.replace("pub(super) T", "pub (T,)"), body.replace("Key<T>", "Key<'a,T>")]) {
+    assert.ok(run({ body: mutation, lib, items: [tuple] }).length);
+  }
+  assert.ok(run({ body, lib: '#[cfg(feature="fast")] ' + lib.replace("pub use", '#[cfg(feature="fast")] pub use'),
+    items: [tuple] }).length);
+});
+
+test("associated type bounds and the availability of default trait methods belong to the contract", () => {
+  const declaration = "pub trait Access: Sync { type View<'a>: Send where Self: 'a; " +
+    "fn view(&self) -> Self::View<'_>; fn close(&self) {} }";
+  const probe = "use crate::runtime::Access; fn verify<A: Access>(a: &A) -> A::View<'_> { a.close(); a.view() }";
+  const item = { source, guard: "", declaration, probe };
+  assert.match(run({ items: [{ ...item, probe: probe.replace("a.close();", "") }], body: declaration }).join("\n"),
+    /native declaration/u);
+  assert.deepEqual(run({ items: [item], body: declaration.replace("{}", "{ let _closed = true; }") }), []);
+  assert.deepEqual(run({ items: [item], body: declaration.replace("view(&self)", "view(&self,)") }), []);
+  for (const body of [declaration.replace("Send", "Sync"), declaration.replace("{}", ";"),
+    declaration.replace("Sync", "Send"), declaration.replace("fn close", "fn reset")]) {
+    assert.match(run({ items: [item], body }).join("\n"), /native declaration/u);
+  }
+});
+
+test("unsafe consumer calls require exact qualifiers, arguments and bounds", () => {
+  const item = {
+    source, guard: "", declaration: "#[allow(unsafe_code)] pub unsafe fn attach<T: Copy>(input: T) -> T {}",
+    probe: "use crate::runtime::attach; fn verify<T: Copy>(input: T) -> T { unsafe { attach::<T>(input) } }",
+  };
+  const body = item.declaration.replace("{}", "{ input }");
+  const lib = "#![deny(unsafe_code)] pub mod runtime;";
+  assert.deepEqual(run({ items: [item], body, lib }), []);
+  assert.match(run({ items: [item], body: body.replace("unsafe fn", "fn"), lib }).join("\n"), /native declaration/u);
+  const incorrect = { ...item, probe: item.probe.replace("attach::<T>", "attach::<u8>") };
+  assert.ok(run({ items: [incorrect], body, lib }).length);
+});
+
+test("native API checks cannot authorize a handwritten serializer or wire type", () => {
+  const codec = {
+    source, guard: "", declaration: "pub fn encode_json() {}",
+    probe: "use crate::runtime::encode_json; fn verify() { encode_json() }",
+  };
+  assert.match(run({ items: [codec], body: codec.declaration }).join("\n"), /handwritten JSON codec/u);
+  const model = "#[derive(Serialize)] pub struct User { internal: u8 }";
+  assert.equal(matchingSite(declarationIndex(model), "#[derive(Serialize)] pub struct User {}"), undefined);
+});
+
+test("marker offsets remain stable for private declarations after multiple checks in the same file", () => {
+  const body = implementation + "\nmod helpers { pub fn hidden() {} }";
+  assert.deepEqual(run({ body }), []);
+  assert.match(run({ body: body.replace("mod helpers", "pub mod helpers") }).join("\n"), /handwritten public API/u);
+});
+
+test("compiler-only attributes stay out of dependent crates under deny(warnings)", () => {
+  const files = new Map([
+    ["Cargo.toml", '[workspace]\nmembers=["dep","app"]\nresolver="3"'],
+    ["dep/Cargo.toml", cargo.replace("storage", "dep")],
+    ["app/Cargo.toml", cargo.replace("storage", "app") + '[dependencies]\ndep={path="../dep"}'],
+    ["dep/src/lib.rs", "#![deny(warnings)] pub fn answer() -> u8 { 42 }"],
+    ["app/src/lib.rs", "#![deny(warnings)] pub fn read() -> u8 { dep::answer() }"],
+    [schema, 'syntax="proto3"; message Test {}'],
+  ]);
+  const generated = new Set();
+  for (const [pkg, name] of [["dep", "answer"], ["app", "read"]]) {
+    const file = pkg + ".native-api.json";
+    const source = pkg + "/src/lib.rs";
+    const declaration = "pub fn " + name + "() -> u8 {}";
+    const probe = "fn verify() -> u8 { crate::" + name + "() }";
+    generated.add(file);
+    files.set(file, JSON.stringify({ version: 1, root: source, schema, items: [{ source, declaration, guard: "", probe }] }));
+  }
+  const messages = [];
+  analyzeProtobufBindings({
+    trackedFiles: new Set(files.keys()), readText: file => files.get(file), fail: message => messages.push(message),
+  }, generated);
+  assert.deepEqual(messages, []);
+});
+
+test("formatting a function argument list cannot change tuple arity", () => {
+  const signature = "pub fn consume<T: Fn(u8) -> u8>(f: T, input: (u8,)) {}";
+  const index = declarationIndex(signature.replace("))", "),)"));
+  assert.ok(matchingSite(index, signature));
+  assert.equal(matchingSite(index, signature.replace("(u8,)", "(u8)")), undefined);
+});
+
+test("an opaque future requires the direct projection import and verified dependency", () => {
+  const declaration = "pin_project! { pub struct Work<F> {} }";
+  const importLine = "use pin_project_lite::pin_project;";
+  const body = importLine + declaration.replace("{}", "{ #[pin] inner: F }");
+  const probe = "use self::Work; fn verify<F>(_: Work<F>) {}";
+  const item = { source, declaration, guard: "", scope: "module", probe };
+  assert.ok(matchingSite(declarationIndex(body), declaration));
+  assert.ok(projectionImport(body));
+  assert.equal(projectionImport(body.replace("pin_project_lite", "other")), false);
+  assert.equal(projectionImport(body + "macro_rules! pin_project { () => {} }"), false);
+  assert.equal(projectionImport("mod hidden { " + importLine + " }"), false);
+  assert.match(run({ items: [item], body }).join("\n"), /native declaration/u);
+});
