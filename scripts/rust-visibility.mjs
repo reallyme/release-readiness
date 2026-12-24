@@ -190,6 +190,17 @@ function compileConfigurations(dir, root, files, features, edition) {
   }, "standalone rustc could not compile the crate");
 }
 
+// Allow a clean dependency build plus time for each requested profile.
+// A ceiling still bounds the largest combined native and Wasm matrices.
+// A timeout never establishes visibility, even after a partial success.
+/** @param {number} profiles */
+export function matrixBudgetMs(profiles) {
+  const initialBuildMs = 300_000;
+  const perProfileMs = 8_000;
+  const maximumMs = 3_600_000;
+  return Math.min(maximumMs, initialBuildMs + profiles * perProfileMs);
+}
+
 /** @param {string} dir @param {Files} files @param {string[][] | null} features
  * @param {Compile} compile @param {string} failure @param {string} [wasmManifest]
  * @param {ReadonlySet<string>} [generated] */
@@ -201,11 +212,11 @@ function verifyConfigurations(dir, files, features, compile, failure, wasmManife
   const workers = wasmManifest ? wasmConfigurations(features, wasmManifest, process.env.RELEASE_READINESS_CI_WASM_NATIVE) : [];
   if (!workers) return { sites: null, reason: "invalid reviewed Wasm configuration" };
   const matrix = [...features.map(enabled => ({ enabled, wasm: false })), ...workers.map(enabled => ({ enabled, wasm: true }))];
-  // Bound the entire matrix as well as each individual compiler process.
-  // A large, locked graph needs time for its initial clean dependency build.
-  const deadline = performance.now() + Math.min(1_200_000, 300_000 + matrix.length * 8_000);
+  const deadline = performance.now() + matrixBudgetMs(matrix.length);
   for (const { enabled, wasm } of matrix) {
-    if (performance.now() > deadline) return { sites: null, reason: "feature build time budget exhausted" };
+    if (performance.now() > deadline) {
+      return { sites: null, reason: "feature build time budget exhausted after " + builds.length + " of " + matrix.length + " builds" };
+    }
     const result = compile(enabled, false, wasm);
     if (!result) return { sites: null, reason: "rustc unavailable or resource limit reached" };
     const configuration = (wasm ? "wasm32-unknown-unknown " : "") +
@@ -226,7 +237,7 @@ function verifyConfigurations(dir, files, features, compile, failure, wasmManife
     // Compilers can truncate diagnostics. Only a successful build proves
     // the remaining sites inactive. Retry after removing proven exports.
     while (missing.size) {
-      if (performance.now() > deadline) return { sites: null, reason: "conditional probe time budget exhausted" };
+      if (performance.now() > deadline) return { sites: null, reason: "conditional probe time budget exhausted with " + configuration };
       const active = activeInBuild(dir, probe, files, missing);
       if (!active) return { sites: null, reason: "rustc could not verify conditional item visibility with " + configuration };
       if (!active.size) break;

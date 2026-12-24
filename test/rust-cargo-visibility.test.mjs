@@ -9,6 +9,7 @@ import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { analyzeProtobufBindings } from "../scripts/protobuf-source.mjs";
+import { matrixBudgetMs } from "../scripts/rust-visibility.mjs";
 import { wasmConfigurations } from "../scripts/rust-configuration.mjs";
 import { approvedLock, featureBuilds, pinnedCheckout } from "../scripts/rust-cargo-visibility.mjs";
 import { check } from "./source-fixtures.mjs";
@@ -569,4 +570,11 @@ test("verified SDK declarations preserve independent runtime imports without sha
   assert.match(scan(include + tracing + "fn load() { response.json(); }", output), /JSON/u);
   assert.match(scan(include + tower.replace("struct Gate", "pub struct Gate"), output), /public API/u);
   assert.match(scan(include + state.replace("slot:", "generation:"), output), /contract type/u);
+});
+
+test("large feature matrices retain their per-profile time allowance within an absolute ceiling", () => {
+  assert.equal(matrixBudgetMs(1), 308_000);
+  assert.equal(matrixBudgetMs(362), 3_196_000);
+  assert.equal(matrixBudgetMs(512), 3_600_000);
+  assert.equal(matrixBudgetMs(1024), 3_600_000);
 });
