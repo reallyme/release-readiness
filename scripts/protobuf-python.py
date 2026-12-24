@@ -460,7 +460,8 @@ def main():
             drivers.add(path)
     eligible = command_roots(modules, commands, entry, references, exposes_names) if closed else {}
     internal, inputs = command_scope(modules, eligible, users, tests, references, exposes_names)
-    approved = generator_roles(modules, reviewed, tests, users, entry, references, reachable, exposes_names) if closed else {}
+    approved, outputs = generator_roles(modules, reviewed, tests, users, entry, references, reachable,
+                                        exposes_names, plugins) if closed else ({}, {})
     evidence = []
     for filename, source in sources:
         path = PurePosixPath(filename)
@@ -473,7 +474,7 @@ def main():
             private.extend(n.lineno for n in approved[path])
             quotes.extend(descriptor_sites(tree, approved[path]))
             if inventories:
-                quotes.extend(inventory_sites(path, modules, approved, inventories, entry))
+                quotes.extend(inventory_sites(path, modules, approved, inventories, entry, outputs))
         copies = []
         probes = probe_sources(path, modules, internal.get(path, ()), quotes, copies) if path in eligible else []
         if path in eligible:

@@ -598,6 +598,74 @@ if __name__ == "__main__":
   }
 });
 
+test("a reviewed protobuf plugin can load a fixed sibling and return only proven native metadata", () => {
+  const command = `import runpy
+import sys
+from pathlib import Path
+from google.protobuf.compiler import plugin_pb2
+native = runpy.run_path(str(Path(__file__).resolve().with_name("native.py")))
+def generate(request):
+    return {"core.native-api.json": native["build"](request, native["SOURCE"])}
+def compile_request(data):
+    response = plugin_pb2.CodeGeneratorResponse()
+    request = plugin_pb2.CodeGeneratorRequest.FromString(data)
+    for name, body in generate(request).items():
+        response.file.add(name=name, content=body + "\\n")
+    return response.SerializeToString()
+if __name__ == "__main__":
+    sys.stdout.buffer.write(compile_request(sys.stdin.buffer.read(4097)))
+`;
+  const helper = `import json
+SOURCE = "api.proto"
+def handle(item):
+    return item.name
+def build(request, source):
+    items = [handle(x) for x in request.proto_file]
+    return json.dumps({"version": 1, "schema": source, "root": "src/lib.rs", "items": items}, indent=2)
+def unrelated():
+    return json.dumps(payload)
+`;
+  const inputs = ["scripts/plugin.py", "scripts/native.py"];
+  const verified = ["generated/core.native-api.json"];
+  function scan({ plugin = command, sibling = helper, approved = inputs, outputs = verified, extra = [] } = {}) {
+    const files = new Map([[inputs[0], plugin], [inputs[1], sibling], ...extra]);
+    const result = pythonScopes({ trackedFiles: new Set(files.keys()), readText: f => files.get(f) },
+      new Set(), new Set(), new Set(approved), new Set(outputs));
+    assert.equal(result.failure, undefined);
+    return result.scopes.get(inputs[1]);
+  }
+  const scope = scan();
+  assert.deepEqual([...scope.implementation].sort(), [3, 5]);
+  assert.deepEqual([...scope.quotes], [helper.indexOf("dumps")]);
+  for (const change of [
+    { approved: inputs.slice(1) }, { approved: inputs.slice(0, 1) },
+    { extra: [["app.py", "from scripts.native import build"]] },
+    { extra: [["runpy.py", ""]] }, { extra: [["pathlib.py", ""]] },
+    ...[
+      ["native.py", "../native.py"], ["runpy.run_path", "other.run_path"], ["__file__", "other"],
+      ["from pathlib", "from tools"], ["import runpy", "import runpy\nrunpy.run_path = other"],
+      ["def generate", "publish(native)\ndef generate"], ['native["build"]', "native[key]"],
+      ["def generate", 'native["build"] = custom\ndef generate'],
+      ["CodeGeneratorRequest.FromString", "other"], ["__main__", "other"],
+    ].map(([a, b]) => ({ plugin: command.replace(a, b) })),
+  ]) {
+    assert.equal(scan(change).implementation.size, 0, JSON.stringify(change));
+  }
+  for (const change of [
+    { outputs: [] }, { outputs: ["elsewhere.native-api.json"] }, { outputs: [...verified, "other/core.native-api.json"] },
+    { extra: [["json.py", ""]] }, { plugin: command.replace("core.native-api.json", "other.json") },
+    { plugin: command.replace("response.file.add", "unrelated.file.add") },
+    { plugin: command.replace("return response.", "return other.") },
+    { plugin: command.replace("name=name", "name=other") }, { plugin: command.replace("content=body", "content=send(body)") },
+    { plugin: command.replace("response.file.add", "send(body)\n        response.file.add") },
+    ...[
+      ['"version": 1', '"version": 2'], ['"items": items', '"items": request'],
+      ["indent=2", "default=send"], ["import json", "import json\njson.dumps = other"],
+      ["return json.dumps", "if other: return payload\n    return json.dumps"],
+    ].map(([a, b]) => ({ sibling: helper.replace(a, b) })),
+  ]) assert.equal(scan(change).quotes.size, 0, JSON.stringify(change));
+});
+
 test("native inventory writes require a reviewed descriptor pipeline and matching regenerated paths", () => {
   const writer = String.raw`import json
 import sys
