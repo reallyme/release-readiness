@@ -46,6 +46,34 @@ test("configuration aliases expose only their possible targets and ambiguous tar
   assert.deepEqual([...aliasExposures("apps/docs/tsconfig.json", '{"extends":"external"}', candidates)], [...candidates]);
 });
 
+test("member calls named export do not publish an assertion runner or its helpers", () => {
+  const entry = "tests/exercise.mjs";
+  const helper = "tests/compare.mjs";
+  const source = 'import assert from "node:assert/strict"; import { check } from "./compare.mjs"; ' +
+    'import { generateKeyPairSync } from "node:crypto"; const { publicKey } = generateKeyPairSync("ed25519"); ' +
+    'assert.ok(check(publicKey.export({format:"jwk"})));';
+  const files = new Map([
+    ["package.json", '{"private":true,"exports":{}}'],
+    [helper, "export function check(value) { return value !== null; }"],
+  ]);
+  function role(body) {
+    files.set(entry, body);
+    return javascriptRoles({
+      trackedFiles: new Set(files.keys()), readText: path => files.get(path),
+      generated: new Set(), commands: new Set(), decode: value => value,
+    })?.roles.get(helper);
+  }
+  assert.equal(role(source), "test");
+  for (const declaration of [
+    "export { check };", "export default publicKey;", 'export * from "./compare.mjs";',
+    "export async function run() {}", "export const compare = check;",
+  ]) assert.equal(role(source + declaration), undefined, declaration);
+  files.set("src/service.mjs", 'import "../tests/compare.mjs";');
+  assert.equal(role(source), undefined);
+  files.set("src/service.mjs", "await import(process.env.MODULE);");
+  assert.equal(role(source), undefined);
+});
+
 test("private generator helpers still lose their role when reached by public modules", () => {
   const files = new Map([
     ["package.json", '{"private":true,"exports":{"./contract":{"import":"./gen/contract.js"}}}'],

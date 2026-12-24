@@ -133,6 +133,14 @@ function eligible(path) {
   return helperPath(path) && (verificationTool(path) || testPath(path));
 }
 
+// A method such as key.export() cannot declare a module export. Require
+// both the member access and the call so ambiguous uses stay blocking.
+/** @param {readonly Token[]} tokens */
+function hasExport(tokens) {
+  return tokens.some((token, i) => token.value === "export" &&
+    (tokens[i - 1]?.value !== "." || tokens[i + 1]?.value !== "("));
+}
+
 /** @param {readonly Token[]} tokens @param {readonly string[]} requests */
 function processEntry(tokens, requests) {
   const code = tokens.map(t => t.value).join(" ");
@@ -141,7 +149,7 @@ function processEntry(tokens, requests) {
   if (guarded && code.includes("process . exitCode =")) return true;
   // A process script can consume arguments and terminate. An exporting
   // module needs an independent entry point or an actual caller.
-  if (tokens.some(t => t.value === "export")) return false;
+  if (hasExport(tokens)) return false;
   if (code.includes("process . stdin") && code.includes("fromBinary ( CodeGeneratorRequestSchema ,") &&
       code.includes("process . stdout . write ( toBinary ( CodeGeneratorResponseSchema ,")) return true;
   if (!code.includes("process . argv")) return false;
@@ -181,7 +189,7 @@ function testEntry(path, source, imports, tokens) {
   if (imports.includes("node:test") && dedicatedTest(path, source)) return true;
   // Some conformance executables use assertions directly. Keep checking the
   // entire body, including any codecs, even when tracing their imports.
-  if (!imports.includes("node:assert/strict") || tokens.some(t => t.value === "export")) return false;
+  if (!imports.includes("node:assert/strict") || hasExport(tokens)) return false;
   return tokens.some((token, i) => token.value === "assert" && tokens[i + 1]?.value === "." &&
     tokens[i + 3]?.value === "(");
 }
@@ -219,8 +227,7 @@ function invocationGraph(sources, paths, requests, closed) {
     const source = readText(path);
     let valid = true;
     const tokens = tokenize(source, "mjs", () => { valid = false; });
-    if (!valid || (boundary.scope === "command" &&
-        (!boundary.command || tokens.some(token => token.value === "export")))) continue;
+    if (!valid || (boundary.scope === "command" && (!boundary.command || hasExport(tokens)))) continue;
     if (testEntry(path, source, imports, tokens)) tests.add(path);
     if (verificationTool(path) && (commands.has(path) || boundary.command || processEntry(tokens, imports))) {
       tools.add(path);
@@ -229,7 +236,7 @@ function invocationGraph(sources, paths, requests, closed) {
     // A closed private package can also have unregistered build callers.
     // Keep the caller in the graph so a production import invalidates both.
     if (eligible(path) && children.size && [...children].every(child => closed.has(child)) &&
-        !tokens.some(t => t.value === "export")) tools.add(path);
+        !hasExport(tokens)) tools.add(path);
     edges.set(path, children);
   }
   return classifyModules(tests, tools, edges, closed);
