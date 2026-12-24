@@ -10,7 +10,7 @@ import { MAX_DEPTH, TYPE_KEYWORDS, nameKey } from "./protobuf-lex.mjs";
  * @typedef {Readonly<{names: Map<string, Owner[]>, shapes: Map<string, Owner[]>}>} Ownership
  * @typedef {readonly Owner[] | "shape"} RecordEvidence
  * @typedef {readonly Owner[] | "service" | "options" | "operation" | "rpc-binding" | "generator-quote" | "codec-import" | "codec-receiver" | "codec-fragment" | Readonly<{derive: string}>
- *   | "codec-assertion" | Readonly<{dependency: string}> | Readonly<{guardedCodec: string}>} Conflict
+ *   | "tool-compiler" | "codec-assertion" | Readonly<{dependency: string}> | Readonly<{guardedCodec: string}>} Conflict
  * @typedef {(line: number, reason: string, conflict?: Conflict, index?: number) => void} Report
  */
 
@@ -65,6 +65,13 @@ export function ownershipEvidence(reason, conflict, visibility) {
         "Prove clean regeneration before deciding whether the binding is a " + reason + ".",
       authoritativeSource: conflict.dependency, rootCause: "unverified-typescript-binding",
       remediation: "verify-generated-typescript-binding",
+    };
+  }
+  if (conflict === "tool-compiler") {
+    return {
+      message: "possible " + reason + ". Cannot verify JavaScript tool usage without the pinned TypeScript compiler. " +
+        "Run npm ci --include=dev --ignore-scripts in the release-readiness checkout and repeat the check.",
+      authoritativeSource: null, rootCause: "unverified-javascript-tool", remediation: "install-pinned-checker-dependencies",
     };
   }
   if (conflict === "generator-quote") {

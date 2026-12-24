@@ -42,7 +42,7 @@ import { privateCryptoHelperExport } from "./protobuf-typescript.mjs";
  *   cryptoHelpers?: ReadonlyMap<string, unknown>,
  *   primitiveSites: FileIndices, scriptHelpers?: Readonly<{
  *     roles: ReadonlyMap<string, "test" | "tool">,
- *     assertions: (path: string, tokens: Tokens) => {sites: Indices, uncertain: Indices, assertions?: Indices} | undefined
+ *     assertions: (path: string, tokens: Tokens) => {sites: Indices, uncertain: Indices, assertions?: Indices, compilerUnavailable?: boolean} | undefined
  *   }>, proofs?: ReadonlySet<string>,
  *   stringData: ReturnType<typeof import("./rust-string-data.mjs").rustStringData>,
  *   visibility: {internal: FileIndices, native: {bindings: FileIndices}, options: ReadonlyMap<string,string>, staged: ReadonlyMap<string, ReadonlySet<string>>,
@@ -173,6 +173,7 @@ function inspectSerialization({ path, contract, language, tokens, rejectAt }, ev
     ? "generator-quote" : pendingGuard(evidence, i);
   /** @type {Reject} */
   const report = (line, reason, conflict) => {
+    if (value === "JSON" && script?.compilerUnavailable) return rejectAt(line, reason, "tool-compiler", i);
     const assertion = conflict === "codec-fragment" && token.offset !== undefined && script?.assertions?.has(token.offset);
     rejectAt(line, reason, dependency ?? (assertion ? "codec-assertion" : conflict), i);
   };

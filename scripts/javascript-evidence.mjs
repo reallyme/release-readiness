@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { posix } from "node:path";
+import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
 import { constant, indexedParameters, optionQuotes, rustArrays } from "./javascript-source-slots.mjs";
 import { boundAssertions, cargoPathQuotes, contextBinding, destructured, exclusivePolicy, importedFrom, verifiedAssertion } from "./javascript-module-scope.mjs";
 import { boundConstant, temporaryManifests, testFixtures, vectorAssertions } from "./javascript-fixtures.mjs";
@@ -324,6 +325,14 @@ function policyCall(ts, use) {
   return { options: call.arguments[0], key };
 }
 
+/** @param {Tool} tool @param {Set<number>} sites */
+function patternSites(tool, sites) {
+  if (!builtIn(tool, "RegExp")) return;
+  for (const literal of tool.strings) {
+    if (consumesPattern(tool, literal)) sites.add(literal.getStart());
+  }
+}
+
 /** @param {Sources} sources @param {ReadonlyMap<string,string>} roles
  * @param {ReadonlyMap<string,ReadonlySet<string>> | undefined} edges */
 export function toolEvidence(sources, roles, edges) {
@@ -389,16 +398,18 @@ export function toolEvidence(sources, roles, edges) {
       if (roles.get(path) !== "tool") return { sites, uncertain };
       if (temporary) temporaryManifests(tool, sites);
       if (config) directPolicies(tool, sources, sites, path === runner);
-      if (pattern && builtIn(tool, "RegExp")) for (const literal of tool.strings) {
-        if (consumesPattern(tool, literal)) sites.add(literal.getStart());
-      }
+      if (pattern) patternSites(tool, sites);
       const policies = config && approvedPolicy(path);
       if (policies) checkPolicies(tool, sources, policies, sites);
       if (!config) return { sites, uncertain };
       const trusted = path === runner && stableRunner(tool) && boundAssertions(tool);
       return { sites, uncertain, assertions: assertionCandidates(tool, sources, trusted ? sites : undefined) };
-    } catch {
-      // An unavailable compiler or unsupported syntax supplies no permission.
+    } catch (error) {
+      // A failed compiler pin cannot establish whether a tool reads a fixture.
+      // Keep the lexical check blocking and distinguish missing prerequisites.
+      if (error instanceof PolicyError && error.code === POLICY_ERROR_CODES.INVALID_COMPILER_INVENTORY) {
+        return { sites: new Set(), uncertain: new Set(), compilerUnavailable: true };
+      }
       return;
     }
   };

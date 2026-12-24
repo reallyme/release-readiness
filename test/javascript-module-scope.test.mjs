@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import assert from "node:assert/strict";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { aliasExposures, generatedPackageExports, privateLocalImports } from "../scripts/javascript-module-scope.mjs";
 import { javascriptRoles, localModuleNames, roleExport } from "../scripts/javascript-roles.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
@@ -273,8 +277,7 @@ test("HTTP handle alternatives must be private return annotations, without a sch
   assert.match(scan(), /guard.ts.*contract type/u);
 });
 
-test("a ProtoJSON vector field can only feed a single independent binary digest assertion", () => {
-  const fixture = `
+const vectorFixture = `
     import { createHash } from "node:crypto";
     import { readFileSync } from "node:fs";
     import { join } from "node:path";
@@ -282,6 +285,9 @@ test("a ProtoJSON vector field can only feed a single independent binary digest 
     const result = JSON.parse(readFileSync(join(root, "vectors/result.protojson"), "utf8"));
     if (createHash("sha256").update(input).digest("base64") !== result.digest) { throw new VectorError(); }
   `;
+
+test("a ProtoJSON vector field can only feed a single independent binary digest assertion", () => {
+  const fixture = vectorFixture;
   const scan = (source, file = "scripts/verify_vectors.mjs") => {
     const files = new Map([
       ["schema.proto", "message Transfer {}"], [file, source],
@@ -299,4 +305,34 @@ test("a ProtoJSON vector field can only feed a single independent binary digest 
     fixture.replace("!==", "==="), fixture.replace("const result", "let result"),
   ]) assert.match(scan(source), /handwritten JSON/u);
   assert.match(scan(fixture, "src/codec.mjs"), /handwritten JSON/u);
+});
+
+test("a missing compiler pin blocks tool verification without asserting a confirmed codec", async t => {
+  const root = mkdtempSync(join(tmpdir(), "tool-compiler-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  cpSync(new URL("../scripts", import.meta.url), join(root, "scripts"), { recursive: true });
+  // Force an unverified compiler even if node_modules exists above the fixture.
+  const dependency = join(root, "node_modules", "typescript");
+  mkdirSync(dependency, { recursive: true });
+  writeFileSync(join(dependency, "index.js"), "module.exports = {};");
+  const isolated = file => import(pathToFileURL(join(root, "scripts", file)).href);
+  const { assertProtobufSources: inspect } = await isolated("protobuf-source.mjs");
+  const { createDiagnosticCollector } = await isolated("diagnostics.mjs");
+  const collector = createDiagnosticCollector();
+  const files = new Map([
+    ["schema.proto", "message Transfer {}"],
+    ["scripts/verify.mjs", vectorFixture],
+    ["src/codec.mjs", vectorFixture],
+    [".github/workflows/verify.yml", "jobs:\n  test:\n    steps:\n      - run: node scripts/verify.mjs\n"],
+  ]);
+  const errors = [];
+  inspect({ trackedFiles: new Set(files.keys()), readText: path => files.get(path), collector,
+    fail: message => errors.push(message) });
+  assert.equal(errors.length, 2);
+  const tool = collector.all().find(d => d.file === "scripts/verify.mjs");
+  assert.equal(tool.rule, "CONTRACT-003");
+  assert.equal(tool.severity, "error");
+  assert.equal(tool.classification, "insufficient-verification-evidence");
+  assert.match(tool.message, /pinned TypeScript compiler/u);
+  assert.equal(collector.all().find(d => d.file === "src/codec.mjs").rootCause, "handwritten-wire-codec");
 });
