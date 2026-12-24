@@ -448,7 +448,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readBytes, rea
     }
   }
   contract.kotlinTests = kotlinTestEvidence(trackedFiles, readText);
-  const python = pythonScopes({ trackedFiles, readText }, new Set(contract.shapes.keys()), commands);
+  const python = pythonScopes({ trackedFiles, readText }, new Set(contract.shapes.keys()), commands, generatorInputs);
   contract.python = python;
   contract.visibility = rustVisibility({ trackedFiles, readText, readBytes, cargo, generated }, authored, graph, python.scopes, rustRoles);
   contract.stringData = rustStringData(graph, contract.visibility.roots, readText, contract.references.hasMime);

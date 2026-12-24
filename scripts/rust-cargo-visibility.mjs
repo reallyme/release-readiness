@@ -174,20 +174,35 @@ function dependencies(graph, id) {
   return needed;
 }
 
+// Return only a compiler error code. Dependency messages can contain
+// private paths, source lines or configuration values.
+/** @param {Entry} event */
+function buildIssue(event) {
+  if (event.reason !== "compiler-message" || !record(event.message)) return;
+  const message = event.message;
+  const code = record(message.code) ? message.code.code : undefined;
+  if (code === "unexpected_cfgs") return code;
+  if (message.level !== "error") return;
+  if (typeof message.message === "string" && /^couldn't (?:find file|read) /u.test(message.message)) return "missing";
+  if (typeof code === "string" && /^E[0-9]{4}$/u.test(code)) return code;
+}
+
 /** @param {string} output @param {string} root @param {string} id @param {string} workspace @param {string} snapshot */
 function diagnostics(output, root, id, workspace, snapshot) {
   const lines = [];
   let missingInput = false;
+  let unexpectedCfg = false;
+  let compilerCode;
   let artifact = false;
   let fresh = false;
   for (const line of output.trim().split("\n")) {
     /** @type {unknown} */
     const event = JSON.parse(line);
     if (!record(event)) return null;
-    if (event.reason === "compiler-message" && record(event.message) && event.message.level === "error" &&
-        typeof event.message.message === "string" && /^couldn't (?:find file|read) /u.test(event.message.message)) {
-      missingInput = true;
-    }
+    const issue = buildIssue(event);
+    if (issue === "missing") missingInput = true;
+    else if (issue === "unexpected_cfgs") unexpectedCfg ||= event.package_id === id;
+    else compilerCode ??= issue;
     if (event.package_id !== id || !record(event.target) || event.target.src_path !== root) continue;
     if (event.reason === "compiler-artifact") {
       artifact = true;
@@ -202,7 +217,7 @@ function diagnostics(output, root, id, workspace, snapshot) {
     }
     lines.push(JSON.stringify(message));
   }
-  return { artifact, fresh, missingInput, stderr: lines.join("\n") };
+  return { artifact, fresh, missingInput, unexpectedCfg, compilerCode, stderr: lines.join("\n") };
 }
 
 // Only exact, local Cargo feature implications merge configurations.
@@ -305,6 +320,14 @@ function consumerDirectory(base) {
   return dir;
 }
 
+/** @param {string} stderr @param {string | undefined} code */
+function compileFailure(stderr, code) {
+  if (/libclang|llvm-config/iu.test(stderr)) return "Cargo dependency needs a working Clang installation";
+  if (/failed to run custom build command/u.test(stderr)) return "Cargo dependency build script failed";
+  if (/could not find native static library|linking with/u.test(stderr)) return "Cargo native linking failed";
+  return "offline Cargo library compilation failed" + (code ? " (" + code + ")" : "");
+}
+
 // A single disposable target directory lets Cargo reuse dependencies only
 // within this verification. No artifact from a previous checkout is read.
 /** @param {Sources} sources
@@ -330,9 +353,11 @@ export function cargoVisibility(sources, verify) {
         const inputs = resolvePackage(dir, sources, manifest, base);
         if ("reason" in inputs) return inputs;
         const { features, id, args, workspace } = inputs;
-        if ([...referenced].some(name => !features.includes(name))) {
-          return unavailable("source references a feature missing from the Cargo package");
-        }
+        // Quoted generator output can contain features of a different crate.
+        // Let rustc decide which attributes actually configure this target.
+        const checkFeatures = [...referenced].some(name => !features.includes(name));
+        const values = features.map(name => JSON.stringify(name)).join(",");
+        const check = checkFeatures ? ["--force-warn=unexpected-cfgs", "--check-cfg=cfg(feature,values(" + values + "))"] : [];
         const cwd = dir;
         let probeId = 0;
         return verify(dir, files, featureBuilds(features, inputs.definitions), (enabled, probe) => {
@@ -341,13 +366,17 @@ export function cargoVisibility(sources, verify) {
             // An inactive module is absent from Cargo's dep-info. Give each
             // probe a distinct compiler invocation even in that configuration.
             "--", ...(probe ? ["-Cmetadata=visibility_probe_" + ++probeId] : []),
-            "--force-warn=unreachable-pub", "--force-warn=unnameable-types", "--allow=dead-code"]);
+            ...check, "--force-warn=unreachable-pub", "--force-warn=unnameable-types", "--allow=dead-code"]);
           if (!output) return null;
           const report = diagnostics(output.stdout, join(cwd, root), id, workspace, cwd);
           // An inactive-item probe must have actually recompiled the changed file.
           if (!report || output.status === 0 && (!report.artifact || probe && report.fresh)) return null;
+          if (checkFeatures && report.unexpectedCfg) {
+            return { status: 1, stderr: "", failure: "source references a configuration missing from the Cargo package" };
+          }
           return {
             status: output.status, stderr: report.stderr,
+            failure: compileFailure(output.stderr, report.compilerCode),
             ...(report.missingInput ? { failure: "Cargo compilation requires a file missing from the tracked snapshot" } : {}),
           };
         }, "offline Cargo library compilation failed");

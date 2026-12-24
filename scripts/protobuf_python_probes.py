@@ -386,3 +386,106 @@ def probe_sources(path, modules, private, quotes, copies):
                         if dotted(arg) == directory and not rebound(helper, param.arg, original=param):
                             found.update(fixture_sources(helper, param.arg, 0, roots, functions))
     return sorted(found)
+
+
+def generator_roles(modules, reviewed, tests, users, entry, definitions, reachable, exposes):
+    """Follow only reviewed code reached from guarded generator commands.
+
+    A manifest input by itself proves neither execution nor isolation.
+    Invalidate the whole import chain if another consumer can expose it.
+    """
+    from protobuf_python_roles import suite_helpers
+    if users["*"]:
+        return {}
+    approved = {PurePosixPath(f) for f in reviewed} & modules.keys()
+    isolated = {p for p in modules if tests[p] and not exposes(modules[p])
+                and suite_helpers(p, tests[p], users, definitions(modules[p]))}
+    approved = {p for p in approved if not exposes(modules[p]) and not any(
+        d / "__init__.py" in modules for d in p.parents)}
+    active = {}
+    for path in approved:
+        tree = modules[path]
+        roots = [n for n in tree.body if entry(n)]
+        if len(roots) == 1:
+            active[path] = reachable(roots, definitions(tree))
+    # Resolve sibling imports from proven entry points, including callbacks.
+    commands = set(active)
+    for path in approved - commands:
+        defs = definitions(modules[path])
+        roots = set()
+        for caller in users[path.stem] & commands:
+            if caller.parent != path.parent:
+                continue
+            tree = modules[caller]
+            names = {n.id for root in active[caller] for n in ast.walk(root) if isinstance(n, ast.Name)}
+            for stmt in tree.body:
+                if isinstance(stmt, ast.ImportFrom) and stmt.module == path.stem and not stmt.level:
+                    roots.update(defs[a.name] for a in stmt.names if not a.asname and a.name in names and defs.get(a.name))
+                if isinstance(stmt, ast.Import) and any(a.name == path.stem and not a.asname for a in stmt.names):
+                    roots.update(defs[n.attr] for root in active[caller] for n in ast.walk(root)
+                                 if isinstance(n, ast.Attribute) and dotted(n.value) == path.stem and defs.get(n.attr))
+        if roots:
+            active[path] = reachable(roots, defs)
+    while True:
+        exposed = [p for p in active if users[p.stem] - active.keys() - isolated]
+        if not exposed:
+            break
+        for path in exposed:
+            del active[path]
+    result = {}
+    for path, reached in active.items():
+        local = {n for n in reached if isinstance(n, ast.FunctionDef) and not n.decorator_list}
+        result[path] = local | {child for fn in local for child in fn.body
+                                if isinstance(child, ast.FunctionDef) and not child.decorator_list}
+    return result
+
+
+def descriptor_sites(tree, functions):
+    """Identify the bounded Buf descriptor handoff, never arbitrary JSON reads."""
+    if not clean_module(tree, "json"):
+        return []
+    uses = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "json"]
+    loads = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and dotted(n.func) == "json.loads"]
+    if len(loads) != 1 or len(uses) != 2 or not any(isinstance(n, ast.Attribute)
+            and n.attr == "JSONDecodeError" and n.value in uses for n in ast.walk(tree)):
+        return []
+    call = loads[0]
+    if len(call.args) != 1 or not isinstance(call.args[0], ast.Call) or dotted(call.args[0].func) != "raw.decode":
+        return []
+    if {k.arg for k in call.keywords} != {"object_pairs_hook", "parse_constant"}:
+        return []
+    for fn in functions:
+        if not descriptor_reader(fn, call):
+            continue
+        return [(n.end_lineno, n.end_col_offset - 4) for n in tree.body if isinstance(n, ast.Import)
+                and len(n.names) == 1 and n.names[0].name == "json"] + [
+                    (call.func.end_lineno, call.func.end_col_offset - 5)]
+    return []
+
+
+def descriptor_reader(fn, call):
+    # Compare AST nodes. Docstrings or examples containing the same
+    # statements cannot establish a bounded compiler handoff.
+    def matches(node, source):
+        return ast.dump(node) == ast.dump(ast.parse(source).body[0])
+
+    def rejects(stmt, condition):
+        return (isinstance(stmt, ast.If) and not stmt.orelse and len(stmt.body) == 1
+                and isinstance(stmt.body[0], ast.Raise)
+                and ast.dump(stmt.test) == ast.dump(ast.parse(condition, mode="eval").body))
+
+    if len(fn.body) < 7:
+        return False
+    read, limit, decoder, shape, files, nonempty = fn.body[:6]
+    if not (isinstance(decoder, ast.Try) and not decoder.orelse and not decoder.finalbody
+            and len(decoder.body) == 1 and assignment(decoder.body[0])
+            and decoder.body[0].value is call and decoder.body[0].targets[0].id == "descriptor"
+            and all(len(h.body) == 1 and isinstance(h.body[0], ast.Raise) for h in decoder.handlers)):
+        return False
+    return (matches(read, "raw = stream.read(MAX_DESCRIPTOR_BYTES + 1)")
+            and rejects(limit, "len(raw) > MAX_DESCRIPTOR_BYTES")
+            and rejects(shape, "not isinstance(descriptor, dict) or set(descriptor) != {'file'}")
+            and matches(files, "files = descriptor['file']")
+            and rejects(nonempty, "not isinstance(files, list) or not files")
+            and matches(fn.body[-1], "return descriptor")
+            and sum(isinstance(n, ast.Return) for n in ast.walk(fn)) == 1)

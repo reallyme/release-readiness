@@ -426,3 +426,13 @@ test("private Wasm host imports never authorize exported Rust implementations", 
     assert.throws(() => scan(source), /handwritten public API/u);
   }
 });
+
+test("only compiler-active feature attributes belong to the host crate", () => {
+  const quoted = 'macro_rules! data { ($($t:tt)*) => { stringify!($($t)*) } }\n' +
+    'const SOURCE: &str = data! { #[cfg(feature="consumer")] fn generated() {} };';
+  verify(quoted);
+  assert.throws(() => verify(quoted + ' #[allow(unexpected_cfgs)] #[cfg(feature="other")] pub use private::help;'),
+    /configuration missing/u);
+  assert.throws(() => verify(quoted + ' pub use private::help;'), /handwritten public API/u);
+  assert.throws(() => verify('fn broken() { let x: u8 = false; }'), /E0308/u);
+});

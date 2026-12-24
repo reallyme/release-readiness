@@ -322,3 +322,99 @@ export {
   cryptoDeserializeSensitive,
   cryptoJwkDeserialize,
 };
+
+// IgnoredAny consumes a value without producing a model. Require a direct
+// Boolean check and the real import. Nothing else in the file inherits it.
+function discardedInput(tokens, find) {
+  if (!find("use serde::de::IgnoredAny;") || tokens.filter(t => t.value === "IgnoredAny").length !== 2) return [];
+  const call = find("serde_json::from_slice::<IgnoredAny>(", undefined, false);
+  if (!call) return [];
+  const start = call.end + Number(tokens[call.end]?.value === "&");
+  if (!/^[a-zA-Z_]\w*$/u.test(tokens[start]?.value)) return [];
+  const tail = tokens.slice(start + 1, start + 6).map(t => t.value).join(" ");
+  return /^\) \. is_(?:ok|err) \( \)$/u.test(tail) ? [call] : [];
+}
+
+// A validation visitor may reject keys or depth, but must discard scalars
+// and recurse through the same visitor. Never grant its containing function,
+// its entire module, or the subsequent payload decoder a codec exemption.
+function discardsScalars(tokens, visitor, marker) {
+  if (!visitor) return false;
+  const seen = new Set();
+  let scalar = false;
+  for (let i = visitor.start; i < visitor.end; i++) {
+    const method = tokens[i].value;
+    if (method.startsWith("next_")) {
+      if (seen.has(method)) return false;
+      seen.add(method);
+    }
+    if (["cfg", "cfg_attr", "unsafe", "static"].includes(method)) return false;
+    if (tokens[i - 1]?.value !== "fn" || !method.startsWith("visit_")) continue;
+    if (method === "visit_map" || method === "visit_seq") continue;
+    if (!/^visit_(?:unit|none|bool|i64|u64|f64|str|string)$/u.test(method)) return false;
+    while (i < visitor.end && tokens[i].value !== "{") i++;
+    const expected = marker ? ["Ok", "(", marker, ")", "}"] : ["Ok", "(", "(", ")", ")", "}"];
+    if (!expected.every((value, j) => tokens[i + 1 + j]?.value === value)) return false;
+    scalar = true;
+  }
+  const suffix = marker ? "" : "_seed";
+  return scalar && seen.size === 3 && seen.has("next_key") &&
+    seen.has("next_value" + suffix) && seen.has("next_element" + suffix);
+}
+
+function markerGuard(tokens, { find, body, ordered }) {
+  const declaration = find("impl<'de> Deserialize<'de> for");
+  const marker = tokens[declaration?.end]?.value;
+  if (!marker || !find("struct " + marker + ";")) return [];
+  const visitorName = tokens[find("impl<'de> Visitor<'de> for")?.end]?.value;
+  if (!visitorName || !find("struct " + visitorName + ";")) return [];
+  const visitor = body(find("impl<'de> Visitor<'de> for " + visitorName + " {"));
+  if (!discardsScalars(tokens, visitor, marker) || !ordered(visitor,
+    "type Value = " + marker + ";", ".next_element::<" + marker + ">()?",
+    ".next_key::<String>()?", ".insert(", ".next_value::<" + marker + ">()?;")) return [];
+  return [
+    find("use serde::{Deserialize, Deserializer};"),
+    find("-> Result<(), serde_json::Error> { let mut deserializer = serde_json::Deserializer::from_str(value); " +
+      marker + "::deserialize(&mut deserializer)?; deserializer.end() }"),
+    find("impl<'de> Deserialize<'de> for " + marker + " { fn deserialize<D>(deserializer: D) -> Result<Self, D::Error> " +
+      "where D: Deserializer<'de>, { deserializer.deserialize_any(" + visitorName + ") } }"),
+  ];
+}
+
+function seedGuard(tokens, { find, body, ordered }) {
+  const name = tokens[find("impl<'de> DeserializeSeed<'de> for")?.end]?.value;
+  if (!name) return [];
+  const seed = find("struct " + name + ";") ? name : name + "<'_>";
+  const visitor = body(find("impl<'de> Visitor<'de> for " + seed + " {"));
+  if (!discardsScalars(tokens, visitor) || !ordered(visitor, "type Value = ();", ".next_key::<String>()?",
+    ".next_value_seed(", ".next_element_seed(")) return [];
+  const decode = find("impl<'de> DeserializeSeed<'de> for " + seed + " { type Value = (); " +
+    "fn deserialize<D: Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> { decoder.deserialize_any(self) } }");
+  const input = find("let mut decoder = serde_json::Deserializer::from_str(value); decoder.deserialize_map(" +
+    name + ").and_then(|()| decoder.end())", undefined, false);
+  const ranges = [find("use serde::Deserializer;"), decode];
+  const errorType = find("-> Result<(), serde_json::Error> {");
+  if (errorType && errorType.end === input?.start) ranges.push(errorType);
+  if (input && seed === name && find("map.next_value_seed(" + name + ")?;", visitor, false) &&
+      find("sequence.next_element_seed(" + name + ")?", visitor, false)) return [...ranges, input];
+  if (seed === name || !find("struct " + name + "<'a> { state: &'a Audit, depth: u8, location: Location, }") ||
+      !find("struct Audit { invalid_structure: Cell<bool>, duplicate_argument: Cell<bool>, }") ||
+      !find("map.next_value_seed(Self { location, ..child })?;", visitor, false) ||
+      !find("seq.next_element_seed(child)?", visitor, false)) return [];
+  return [...ranges, find("use serde_json::value::RawValue;"),
+    find("let mut decoder = serde_json::Deserializer::from_slice(bytes); let audit = " + name +
+      " { state: &state, depth: 0, location: Location::Root, }; if audit.deserialize(&mut decoder)" +
+      ".and_then(|()| decoder.end()).is_err()", undefined, false)];
+}
+
+export function validationSites(tokens, lex) {
+  if (tokens.some((t, i) => ["serde", "serde_json", "IgnoredAny", "Deserializer", "Visitor"].includes(t.value) &&
+      ["mod", "as", "type", "trait", "struct", "enum"].includes(tokens[i - 1]?.value))) return [];
+  const matches = matcher(tokens, lex);
+  const ignored = discardedInput(tokens, matches.find);
+  if (ignored.length) return ignored;
+  if (!tokens.some(t => t.value === "Visitor") ||
+      tokens.some(t => ["disable_recursion_limit", "serialize", "Serialize"].includes(t.value))) return [];
+  const ranges = [...markerGuard(tokens, matches), ...seedGuard(tokens, matches)];
+  return ranges.every(Boolean) ? ranges : [];
+}

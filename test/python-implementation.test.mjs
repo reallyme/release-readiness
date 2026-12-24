@@ -7,6 +7,7 @@ import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
 import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
+import { pythonScopes } from "../scripts/protobuf-package-surface.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 
 function pythonFindings(source, extra = []) {
@@ -510,4 +511,69 @@ class AuditError(Exception):
   assert.ok(reported(local, [["api.py", "from . import check\npublic = check.Failure"]]));
   assert.ok(reported(imported + "\nregister(Failure.INVALID)", [["support.py", errors]]));
   assert.ok(pythonTool(local.replaceAll("Failure", "StorePolicy")).includes("CONTRACT-001"));
+});
+
+test("a local command reading files and reporting errors still loses helper privacy on production import", () => {
+  const tool = `import sys
+from pathlib import Path
+def verify(value):
+    return bool(value)
+def main() -> int:
+    if not verify(Path("Cargo.toml").read_text()):
+        print("invalid input", file=sys.stderr)
+        return 1
+    return 0
+if __name__ == "__main__":
+    sys.exit(main())
+`;
+  const scan = (source, extra = []) => pythonTool(source, [[".github/workflows/verify.yml", ""], ...extra]);
+  assert.deepEqual(scan(tool), []);
+  assert(scan(tool, [["api.py", "from check import verify"]]).includes("CONTRACT-002"));
+  assert(scan(tool.replace('Path("Cargo.toml").read_text()', '"text"')).includes("CONTRACT-002"));
+});
+
+test("only reproduced, isolated generator inputs can read a bounded descriptor set", () => {
+  const helper = `import json
+MAX_DESCRIPTOR_BYTES = 4096
+def read_descriptor_set(stream):
+    raw = stream.read(MAX_DESCRIPTOR_BYTES + 1)
+    if len(raw) > MAX_DESCRIPTOR_BYTES:
+        raise ValueError()
+    try:
+        descriptor = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=reject)
+    except json.JSONDecodeError:
+        raise ValueError()
+    if not isinstance(descriptor, dict) or set(descriptor) != {"file"}:
+        raise ValueError()
+    files = descriptor["file"]
+    if not isinstance(files, list) or not files:
+        raise ValueError()
+    return descriptor
+def unrelated():
+    return 0
+`;
+  const main = `import sys
+from reader import read_descriptor_set
+def main():
+    for item in read_descriptor_set(sys.stdin.buffer)["file"]:
+        print(item["name"])
+if __name__ == "__main__":
+    main()
+`;
+  function probe(source, verified, extra = []) {
+    const files = new Map([["reader.py", source], ["generate.py", main], ...extra]);
+    const result = pythonScopes({ trackedFiles: new Set(files.keys()), readText: f => files.get(f) },
+      new Set(), new Set(), verified ? new Set(["generate.py", "reader.py"]) : undefined);
+    assert.equal(result.failure, undefined);
+    return result.scopes.get("reader.py");
+  }
+  const valid = probe(helper, true);
+  assert.deepEqual([...valid.implementation], [3]);
+  assert.equal(valid.quotes.size, 2);
+  assert.equal(probe(helper, false).quotes.size, 0);
+  assert.equal(probe(helper, true, [["api.py", "from reader import read_descriptor_set"]]).quotes.size, 0);
+  for (const source of [helper.replace("MAX_DESCRIPTOR_BYTES + 1", ""), helper.replace('{"file"}', '{"payment"}'),
+    helper.replace("return 0", "return json.loads(input())"), helper.replace("return descriptor", "return raw")]) {
+    assert.equal(probe(source, true).quotes.size, 0);
+  }
 });

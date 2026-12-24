@@ -18,7 +18,7 @@ sys.path.append(str(Path(__file__).resolve().parent))
 from protobuf_python_commands import command_entry, command_roots, dotted, json_consumers, resource_managers, stderr_paths
 from protobuf_python_calls import bound_pattern, function_body, functions, local_calls_only, module_nodes, rebound
 from protobuf_python_errors import local_error
-from protobuf_python_probes import probe_sources
+from protobuf_python_probes import probe_sources, generator_roles, descriptor_sites
 from protobuf_python_roles import command_scope, test_cases
 
 
@@ -434,7 +434,7 @@ def utf16_sites(source, positions):
 
 
 def main():
-    sources, closed, shapes, commands = json.load(sys.stdin)
+    sources, closed, shapes, commands, reviewed = json.load(sys.stdin)
     modules = {}
     for index, (filename, source) in enumerate(sources):
         try:
@@ -456,6 +456,7 @@ def main():
             drivers.add(path)
     eligible = command_roots(modules, commands, entry, references, exposes_names) if closed else {}
     internal, inputs = command_scope(modules, eligible, users, tests, references, exposes_names)
+    approved = generator_roles(modules, reviewed, tests, users, entry, references, reachable, exposes_names) if closed else {}
     evidence = []
     for filename, source in sources:
         path = PurePosixPath(filename)
@@ -464,6 +465,9 @@ def main():
             evidence.append([[], [], [], [], [], [], [], [], utf16_sites(source, json_consumers(tree, []))])
             continue
         ignored, private, quotes = classify(path, modules, tests, plugins, drivers, users, shapes, closed, internal)
+        if path in approved:
+            private.extend(n.lineno for n in approved[path])
+            quotes.extend(descriptor_sites(tree, approved[path]))
         copies = []
         probes = probe_sources(path, modules, internal.get(path, ()), quotes, copies) if path in eligible else []
         if path in eligible:

@@ -6,6 +6,7 @@ import { parseFeatureGuard, topLevel } from "./rust-signatures.mjs";
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 import { posix } from "node:path";
 import {
+  validationSites,
   guardedViewRefusal,
   checkWireGuard,
   secretBoxOwner,
@@ -258,7 +259,9 @@ function verifiedSites(path, tokens, contract, lex, rejectAt) {
     else if (path === "crates/jose/src/reject_duplicate_json_members.rs") ranges = joseDuplicateMemberGuard(tokens, lex);
     else {
       const imports = serdeImports(path, tokens, contract, lex, rejectAt);
-      ranges = [...imports, ...verifiedProjectionJsonValue(tokens, contract.projections)];
+      const validation = tokens.some(t => t.value === "serde_json") && contract.references.hasSerde(path)
+        ? validationSites(tokens, lex) : [];
+      ranges = [...imports, ...validation, ...verifiedProjectionJsonValue(tokens, contract.projections)];
       if (ranges.length === 0) return;
     }
   }

@@ -424,6 +424,10 @@ export function generatedBindings(files, readText, cargo, lex) {
   const swiftConsts = new Map();
   const kotlinConsts = new Map();
   return {
+    hasSerde(path) {
+      const directory = sourceDirectory(path);
+      return !!directory && ["serde", "serde_json"].every(name => registryDependency(files, cargo(), directory, name));
+    },
     hasMime(path) {
       const directory = sourceDirectory(path);
       return !!directory && registryDependency(files, cargo(), directory, "mime");

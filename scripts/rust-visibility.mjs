@@ -270,20 +270,21 @@ function verifyConfigurations(dir, files, features, compile, failure) {
     if (performance.now() > deadline) return { sites: null, reason: "feature build time budget exhausted" };
     const result = compile(enabled, false);
     if (!result) return { sites: null, reason: "rustc unavailable or resource limit reached" };
-    if (result.status !== 0) return { sites: null, reason: result.failure ?? failure };
+    const configuration = enabled.length ? "features " + JSON.stringify(enabled) : "no default features";
+    if (result.status !== 0) return { sites: null, reason: (result.failure ?? failure) + " with " + configuration };
     const sites = unreachableSites(result.stderr, files);
     if (!sites) return { sites: null, reason: "rustc reported errors or malformed diagnostics" };
-    builds.push({ probe: () => compile(enabled, true), sites });
+    builds.push({ configuration, probe: () => compile(enabled, true), sites });
     for (const site of sites) privateSites.add(site);
   }
-  for (const { probe, sites } of builds) {
+  for (const { probe, sites, configuration } of builds) {
     const missing = new Set([...privateSites].filter(site => !sites.has(site)));
     // Compilers can truncate diagnostics. Only a successful build proves
     // the remaining sites inactive. Retry after removing proven exports.
     while (missing.size) {
       if (performance.now() > deadline) return { sites: null, reason: "conditional probe time budget exhausted" };
       const active = activeInBuild(dir, probe, files, missing);
-      if (!active) return { sites: null, reason: "rustc could not verify conditional item visibility" };
+      if (!active) return { sites: null, reason: "rustc could not verify conditional item visibility with " + configuration };
       if (!active.size) break;
       for (const site of active) {
         privateSites.delete(site);

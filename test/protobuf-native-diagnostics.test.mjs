@@ -63,3 +63,70 @@ test("pending generation cannot authorize an ABI export or establish handwritten
   assert.equal(candidate.line, 2);
   assert.ok(abi.every(d => d === candidate || d.classification === "policy-violation"));
 });
+
+function validationFindings(source, deps = 'serde="1"\nserde_json="1"') {
+  const files = new Map([
+    ["schema/ledger.proto", 'syntax = "proto3"; message Transfer {}'],
+    ["Cargo.toml", '[package]\nname="validator"\nversion="1.0.0"\n[dependencies]\n' + deps],
+    ["src/validate.rs", source],
+  ]);
+  const findings = [];
+  assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: file => files.get(file),
+    fail: reason => findings.push(reason) });
+  return findings;
+}
+
+test("discard-only JSON validation requires the registry type and a direct status check", () => {
+  const validate = "use serde::de::IgnoredAny; fn valid(bytes: &[u8]) -> bool {" +
+    "serde_json::from_slice::<IgnoredAny>(bytes).is_ok() }";
+  assert.deepEqual(validationFindings(validate), []);
+  for (const source of [validate.replace("IgnoredAny>(bytes)", "Transfer>(bytes)"),
+    validate.replace(".is_ok()", ""), validate + " struct IgnoredAny;",
+    validate + " fn read() { serde_json::from_slice::<Transfer>(bytes); }"]) {
+    assert(validationFindings(source).length > 0);
+  }
+  assert(validationFindings(validate, 'serde="1"\nserde_json={path="local"}').length > 0);
+});
+
+test("a recursive unit visitor cannot authorize a second decode or retain scalar values", () => {
+  const validator = `
+    use serde::Deserializer;
+    use serde::de::{Visitor, DeserializeSeed, MapAccess, SeqAccess};
+    struct Check;
+    fn validate(value: &str) -> Result<(), serde_json::Error> {
+      let mut decoder = serde_json::Deserializer::from_str(value);
+      decoder.deserialize_map(Check).and_then(|()| decoder.end())
+    }
+    impl<'de> DeserializeSeed<'de> for Check {
+      type Value = ();
+      fn deserialize<D: Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
+        decoder.deserialize_any(self)
+      }
+    }
+    impl<'de> Visitor<'de> for Check {
+      type Value = ();
+      fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("object") }
+      fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+      fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut keys = std::collections::HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+          if !keys.insert(key) { return Err(serde::de::Error::custom("duplicate")); }
+          map.next_value_seed(Check)?;
+        }
+        Ok(())
+      }
+      fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<(), A::Error> {
+        while sequence.next_element_seed(Check)?.is_some() {}
+        Ok(())
+      }
+    }`;
+  assert.deepEqual(validationFindings(validator), []);
+  for (const source of [validator.replace("decoder.end()", "Ok(())"),
+    validator.replace("next_value_seed(Check)", "next_value::<Transfer>()"),
+    validator.replace("next_value_seed(Check)", "next_value_seed(Check)?; map.next_value::<Transfer>()"),
+    validator.replace("Result<(), E> { Ok(())", "Result<(), E> { store(); Ok(())"),
+    validator.replace("type Value = ();", "type Value = Transfer;"),
+    validator + " fn extra() { serde_json::to_string(&data); }"]) {
+    assert(validationFindings(source).length > 0);
+  }
+});

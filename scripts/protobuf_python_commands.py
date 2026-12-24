@@ -240,6 +240,11 @@ def process_entry(tree, node, shadowed):
         return True
     if "os.environ.get" in operations and available("os"):
         return True
+    if available("sys") and "print" in operations and any(
+            isinstance(n.func, ast.Attribute) and n.func.attr == "read_text" for n in calls) and any(
+            dotted(n.func) == "print" and any(k.arg == "file" and dotted(k.value) == "sys.stderr"
+                                               for k in n.keywords) for n in calls):
+        return True
     if "argparse.ArgumentParser" not in operations or not available("argparse"):
         return False
     parsers = {n.targets[0].id for n in node.body if isinstance(n, ast.Assign) and len(n.targets) == 1
