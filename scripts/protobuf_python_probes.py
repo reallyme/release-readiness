@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Identify sources consumed by temporary, non-publishable Cargo builds."""
+"""Trace source and literal uses in verification tools and reviewed generators."""
 
 import ast
 from pathlib import PurePosixPath
@@ -415,3 +415,80 @@ def static_text_sites(tree):
                for n in parts):
             sites.extend((n.lineno, n.col_offset) for n in parts if isinstance(n, ast.Name) and n.id == "JSON")
     return sites
+
+
+def option_reader(tree, fn, metadata):
+    # Follow the descriptor decoder rather than accepting an object which
+    # happens to expose an Extensions attribute or overloaded equality.
+    imports = [a for node in tree.body if isinstance(node, ast.ImportFrom) and not node.level
+               and node.module == "google.protobuf" for a in node.names
+               if a.name == "message_factory" and not a.asname]
+    if len(imports) != 1 or rebound(tree, "message_factory", original=imports[0]):
+        return False
+    readers = {target.id + ".FromString" for stmt in fn.body if (target := assignment(stmt))
+               and isinstance(stmt.value, ast.Call) and dotted(stmt.value.func) == "message_factory.GetMessageClass"
+               and not rebound(fn, target.id, original=target)}
+    writes = [s for s in function_body(fn) if assignment(s) and assignment(s).id == metadata]
+    if not writes or rebound(fn, metadata, verified_writes=[assignment(s) for s in writes]):
+        return False
+    for stmt in writes:
+        call = stmt.value
+        if not (isinstance(call, ast.Call) and dotted(call.func) in readers
+                and not call.keywords and len(call.args) == 1 and isinstance(call.args[0], ast.Call)
+                and dotted(call.args[0].func).endswith(".options.SerializeToString")
+                and not call.args[0].args and not call.args[0].keywords):
+            return False
+    return True
+
+
+def rejection_guard(tree, fn):
+    if (fn.decorator_list or len(fn.args.args) != 1 or len(fn.body) != 1 or fn.args.posonlyargs
+            or fn.args.vararg or fn.args.kwarg or fn.args.kwonlyargs or fn.args.defaults
+            or rebound(tree, fn.name, original=fn)):
+        return False
+    guard = fn.body[0]
+    if not (isinstance(guard, ast.If) and not guard.orelse and len(guard.body) == 1
+            and isinstance(guard.test, ast.UnaryOp) and isinstance(guard.test.op, ast.Not)
+            and dotted(guard.test.operand) == fn.args.args[0].arg and isinstance(guard.body[0], ast.Raise)
+            and guard.body[0].cause is None):
+        return False
+    error = guard.body[0].exc
+    return (isinstance(error, ast.Call) and dotted(error.func) == "ValueError"
+            and not error.keywords and len(error.args) == 1 and bool(constant(error.args[0])))
+
+
+def option_assertion(stmt, guards, fields):
+    if not (fields and isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
+            and dotted(stmt.value.func) in guards and not stmt.value.keywords and len(stmt.value.args) == 1):
+        return None
+    expr = stmt.value.args[0]
+    if (isinstance(expr, ast.Compare) and len(expr.ops) == 1 and isinstance(expr.ops[0], ast.Eq)
+            and isinstance(expr.left, ast.Name) and expr.left.id in fields
+            and isinstance(expr.comparators[0], ast.Constant) and isinstance(expr.comparators[0].value, bytes)):
+        return fields[expr.left.id], expr.comparators[0]
+
+
+def option_assertions(tree, approved):
+    # The literal is consumed only by equality. The generated value must
+    # still come from the descriptor. Never authorize a whole line or call.
+    guards = {fn.name for fn in approved if isinstance(fn, ast.FunctionDef) and rejection_guard(tree, fn)}
+    if not guards:
+        return
+    for fn in approved:
+        for block in function_body(fn):
+            if not isinstance(block, ast.If):
+                continue
+            fields = {}
+            for stmt in block.body:
+                target = assignment(stmt)
+                if target and isinstance(stmt.value, ast.Subscript):
+                    field = stmt.value.value
+                    if (isinstance(field, ast.Attribute) and field.attr == "Extensions"
+                            and isinstance(field.value, ast.Name) and isinstance(stmt.value.slice, ast.Name)
+                            and not rebound(fn, target.id, original=target)):
+                        fields[target.id] = field.value.id
+                check = option_assertion(stmt, guards, fields)
+                if check and option_reader(tree, fn, check[0]):
+                    # The scanner emits a token for the b prefix before the quote.
+                    literal = check[1]
+                    yield literal.lineno, literal.col_offset + 1

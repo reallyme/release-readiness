@@ -42,6 +42,42 @@ def unrelated():
     assert.equal(result.failure, undefined);
     return result.scopes.get(inputs[1]);
   }
+  const expected = `b'{"alg":"HS256","typ":"JWT"}'`;
+  const checks = helper.replace("import json", "import json\nfrom google.protobuf import message_factory")
+    .replace("def handle(item):", `def require(valid):
+    if not valid:
+        raise ValueError("invalid option")
+def handle(item):
+    reader = message_factory.GetMessageClass(item.containing_type)
+    options = reader.FromString(item.options.SerializeToString())
+    if item.name:
+        header = options.Extensions[field]
+        require(header == ${expected})`);
+  function accepted(source, options) {
+    return scan({ sibling: source, ...options }).quotes.has(source.indexOf(expected) + 1);
+  }
+  assert.ok(accepted(checks));
+  assert.ok(!accepted(checks, { outputs: [] }));
+  assert.ok(!accepted(checks, { approved: inputs.slice(0, 1) }));
+  for (const changed of [
+    checks.replace("header == ", ""), checks.replace("header == ", "header + "),
+    checks.replace("header == ", "header != "), checks.replace("header == ", "other == "),
+    checks.replace("header == ", "header == other == "),
+    checks.replace("require(header", "send(header"),
+    checks.replace("require(header", "return (header"),
+    checks.replace("if not valid:", "if valid:"),
+    checks.replace("raise ValueError", "return ValueError"),
+    checks.replace("options.Extensions[field]", "supplied_header"),
+    checks.replace("reader.FromString", "imitation.FromString"),
+    checks.replace("message_factory.GetMessageClass", "local.GetMessageClass"),
+    checks.replace("if item.name:", "reader = other\n    if item.name:"),
+    checks.replace("require(header", "header = other\n        require(header"),
+    checks.replace("def require", "@capture\ndef require"),
+    checks + "require = send\n",
+  ]) assert.equal(accepted(changed), false);
+  const mixed = checks.replace(`require(header == ${expected})`, `require(header == ${expected}); send(${expected})`);
+  assert.ok(accepted(mixed));
+  assert.ok(!scan({ sibling: mixed }).quotes.has(mixed.lastIndexOf(expected) + 1));
   const scope = scan();
   assert.deepEqual([...scope.implementation].sort(), [3, 5]);
   assert.deepEqual([...scope.quotes], [helper.indexOf("dumps")]);

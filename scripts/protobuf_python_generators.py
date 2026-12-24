@@ -9,7 +9,7 @@ from pathlib import PurePosixPath
 
 from protobuf_python_calls import consumed_callback, rebound
 from protobuf_python_commands import clean_module, dotted
-from protobuf_python_probes import assignment, constant, repository_root
+from protobuf_python_probes import assignment, constant, option_assertions, repository_root
 
 
 def only_return(fn):
@@ -473,8 +473,9 @@ def inventory_sites(path, modules, approved, inventories, entry, outputs):
     if not clean_module(tree, "json"):
         return []
     if any(fn in outputs for fn in approved[path]):
-        return [site for fn in approved[path] for output in outputs.get(fn) or ()
-                for site in plugin_inventory(fn, output, inventories, tree, approved[path])]
+        sites = [site for fn in approved[path] for output in outputs.get(fn) or ()
+                 for site in plugin_inventory(fn, output, inventories, tree, approved[path])]
+        return sites + list(option_assertions(tree, approved[path])) if sites else []
     if not clean_module(tree, "sys"):
         return []
     paths = [a for n in tree.body if isinstance(n, ast.ImportFrom) and n.module == "pathlib" and not n.level
