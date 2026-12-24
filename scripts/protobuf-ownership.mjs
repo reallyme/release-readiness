@@ -10,7 +10,8 @@ import { MAX_DEPTH, TYPE_KEYWORDS, nameKey } from "./protobuf-lex.mjs";
  * @typedef {Readonly<{names: Map<string, Owner[]>, shapes: Map<string, Owner[]>}>} Ownership
  * @typedef {readonly Owner[] | "shape"} RecordEvidence
  * @typedef {readonly Owner[] | "service" | "options" | "operation" | "rpc-binding" | "generator-quote" | "codec-import" | "codec-receiver" | "codec-fragment" | Readonly<{derive: string}>
- *   | "tool-compiler" | "codec-assertion" | Readonly<{dependency: string}> | Readonly<{guardedCodec: string}>} Conflict
+ *   | "tool-compiler" | "codec-assertion" | Readonly<{dependency: string}> | Readonly<{guardedCodec: string}>
+ *   | Readonly<{pythonAnalyzer: string}>} Conflict
  * @typedef {(line: number, reason: string, conflict?: Conflict, index?: number) => void} Report
  */
 
@@ -48,18 +49,22 @@ export function outputEvidence(rule, reason, manifest) {
   };
 }
 
-// A Rust struct can implement a service or hold local runtime settings.
-// Neither a name nor an impl block proves ownership of a contract.
-/** @param {string} reason @param {Conflict} conflict @param {import("./rust-visibility.mjs").UnknownVisibility} [visibility] */
-export function ownershipEvidence(reason, conflict, visibility) {
-  if (typeof conflict === "object" && "guardedCodec" in conflict) {
+/** @param {string} reason @param {Exclude<Conflict, string>} conflict */
+function sourceEvidence(reason, conflict) {
+  if ("pythonAnalyzer" in conflict) {
+    return {
+      message: "Possible " + reason + " in a reviewed generator. Restore Python analysis and verify the output destination.",
+      authoritativeSource: conflict.pythonAnalyzer, rootCause: "unverified-python-roles", remediation: "restore-python-analysis",
+    };
+  }
+  if ("guardedCodec" in conflict) {
     return {
       message: "Guarded codec matches an unverified binding. Prove clean regeneration and verify the pinned Buffa runtime.",
       authoritativeSource: conflict.guardedCodec, rootCause: "unverified-guarded-codec",
       remediation: "verify-generated-codec-binding",
     };
   }
-  if (typeof conflict === "object" && "dependency" in conflict) {
+  if ("dependency" in conflict) {
     return {
       message: "TypeScript export depends on an unverified generated module. " +
         "Prove clean regeneration before deciding whether the binding is a " + reason + ".",
@@ -67,6 +72,26 @@ export function ownershipEvidence(reason, conflict, visibility) {
       remediation: "verify-generated-typescript-binding",
     };
   }
+  if ("derive" in conflict) {
+    return {
+      message: "Serde import matches a derive in " + conflict.derive + ". Prove clean regeneration of the included model.",
+      authoritativeSource: conflict.derive, rootCause: "unverified-derive-origin", remediation: "verify-generated-model",
+    };
+  }
+  const owners = conflict.map(owner => owner.path + ":" + owner.line).sort();
+  return {
+    message: "possible " + reason + " at " + owners.slice(0, 3).join(", ") +
+      ". The Rust and protobuf representations differ. Verify ownership before changing the native type.",
+    authoritativeSource: conflict.length === 1 ? conflict[0]?.path : null,
+    rootCause: "conflicting-contract-representations", remediation: "verify-contract-ownership",
+  };
+}
+
+// A Rust struct can implement a service or hold local runtime settings.
+// Neither a name nor an impl block proves ownership of a contract.
+/** @param {string} reason @param {Conflict} conflict @param {import("./rust-visibility.mjs").UnknownVisibility} [visibility] */
+export function ownershipEvidence(reason, conflict, visibility) {
+  if (typeof conflict === "object") return sourceEvidence(reason, conflict);
   if (conflict === "tool-compiler") {
     return {
       message: "possible " + reason + ". Cannot verify JavaScript tool usage without the pinned TypeScript compiler. " +
@@ -109,12 +134,6 @@ export function ownershipEvidence(reason, conflict, visibility) {
       authoritativeSource: null, rootCause: "unverified-codec-import", remediation: "verify-codec-ownership",
     };
   }
-  if (typeof conflict === "object" && "derive" in conflict) {
-    return {
-      message: "Serde import matches a derive in " + conflict.derive + ". Prove clean regeneration of the included model.",
-      authoritativeSource: conflict.derive, rootCause: "unverified-derive-origin", remediation: "verify-generated-model",
-    };
-  }
   if (conflict === "rpc-binding") {
     return {
       message: "possible " + reason + ". The signature names the RPC request and response. " +
@@ -145,13 +164,6 @@ export function ownershipEvidence(reason, conflict, visibility) {
       authoritativeSource: null, rootCause: "unverified-options-role", remediation: "verify-contract-ownership",
     };
   }
-  const owners = conflict.map(owner => owner.path + ":" + owner.line).sort();
-  return {
-    message: "possible " + reason + " at " + owners.slice(0, 3).join(", ") +
-      ". The Rust and protobuf representations differ. Verify ownership before changing the native type.",
-    authoritativeSource: conflict.length === 1 ? conflict[0]?.path : null,
-    rootCause: "conflicting-contract-representations", remediation: "verify-contract-ownership",
-  };
 }
 
 // Short names and field sets need not be unique across protobuf packages.

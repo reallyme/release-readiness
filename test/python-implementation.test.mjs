@@ -8,7 +8,7 @@ import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
 import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
 import { pythonScopes } from "../scripts/protobuf-package-surface.mjs";
-import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
+import { analyzeProtobufBindings, assertProtobufSources } from "../scripts/protobuf-source.mjs";
 
 function pythonFindings(source, extra = []) {
   const files = new Map([["service.proto", "message StorePolicy { string key = 1; }"], ["check.py", source],
@@ -61,6 +61,38 @@ test("missing Python analysis groups API candidates without concealing independe
   } finally {
     process.env.PATH = previous;
   }
+});
+
+test("incomplete generator analysis keeps every possible codec blocking and independent violations visible", () => {
+  const generator = "scripts/generate.py";
+  const files = new Map([
+    ["service.proto", "message Request { string id = 1; }"],
+    [generator, "import json\nmetadata = json.dumps(data)\nclass Request: pass"],
+    ["app.py", "wire = json.dumps(data)"],
+  ]);
+  function scan() {
+    const collector = createDiagnosticCollector();
+    analyzeProtobufBindings({
+      trackedFiles: new Set(files.keys()), readText: path => files.get(path), collector, fail: () => {},
+    }, new Set(), { generatorInputs: new Set([generator]) });
+    assert.ok(collector.hasErrors());
+    return collector.all();
+  }
+  files.set("bad.py", "value = ");
+  const issues = scan();
+  const candidates = issues.filter(d => d.file === generator && d.rule === "CONTRACT-003");
+  assert.deepEqual(candidates.map(d => d.line), [1, 2]);
+  for (const item of candidates) {
+    assert.equal(item.severity, "error");
+    assert.equal(item.classification, "insufficient-verification-evidence");
+    assert.equal(item.authoritativeSource, "bad.py");
+    assert.equal(item.rootCause, "unverified-python-roles");
+  }
+  assert.ok(issues.some(d => d.file === "bad.py" && d.rule === "EVIDENCE-004"));
+  assert.ok(issues.some(d => d.rule === "CONTRACT-001" && d.file === generator));
+  assert.ok(issues.some(d => d.file === "app.py" && d.classification === "policy-violation"));
+  files.delete("bad.py");
+  assert.ok(scan().some(d => d.file === generator && d.line === 2 && d.classification === "policy-violation"));
 });
 
 test("an unreadable Python consumer invalidates the graph and identifies the failing input", () => {

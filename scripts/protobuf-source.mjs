@@ -36,12 +36,7 @@ import {
 } from "./protobuf-rust.mjs";
 import { posix } from "node:path";
 import { smokeRoot, joseFixture } from "./protobuf-runtime.mjs";
-import {
-  privateCryptoHelpers,
-  typescriptBindings,
-  privateScriptHelpers,
-  workflowCommands,
-} from "./protobuf-typescript.mjs";
+import { privateCryptoHelpers, typescriptBindings, privateScriptHelpers, workflowCommands } from "./protobuf-typescript.mjs";
 import { addSchema, checkSource, ownershipEvidence, outputEvidence } from "./protobuf-declarations.mjs";
 import { isolatedRustProbes, rustSourceGraph, swiftTestExecutables } from "./rust-targets.mjs";
 import { cargoManifestReader } from "./cargo-manifests.mjs";
@@ -477,6 +472,11 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readBytes, rea
           remediation: "resolve-rust-module-inclusion",
         });
         return reject(fail, path, line, message, null, rule);
+      }
+      // Reviewed generators can emit compiler metadata. An unavailable AST
+      // cannot distinguish that use from a wire codec. Keep each site blocking.
+      if (language === "py" && rule === "CONTRACT-003" && generatorInputs?.has(path) && python.failure) {
+        conflict = { pythonAnalyzer: python.failure.file };
       }
       const evidence = pending.has(path) ? outputEvidence(rule, reason, provenanceManifestPath) :
         conflict && ownershipEvidence(reason, conflict, contract.visibility.unknown.get(path));
