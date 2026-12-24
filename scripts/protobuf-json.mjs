@@ -275,7 +275,7 @@ function verifiedSites(path, tokens, contract, lex, rejectAt) {
     else {
       const imports = serdeImports(path, tokens, contract, lex, rejectAt);
       const validation = tokens.some(t => t.value === "serde_json") && contract.references.hasSerde(path)
-        ? validationSites(tokens, lex) : [];
+        ? validationSites(tokens, lex, path, contract.serde) : [];
       ranges = [...imports, ...validation, ...verifiedProjectionJsonValue(tokens, contract.projections)];
       if (ranges.length === 0) return;
     }

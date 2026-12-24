@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { matcher } from "./codec-framing.mjs";
+import { verifiedInclusion } from "./rust-service-roles.mjs";
 
 // This trait implementation enforces access control. It discards the
 // serializer and cannot inspect the view or produce a serialized value.
@@ -422,7 +423,7 @@ function boundedMapInput(tokens, find, name, reason) {
 // A top-level uniqueness check needs decoded keys, but never the values.
 // Match the entire key lifetime, including the rejection path. A unit
 // return type alone cannot rule out copying keys into external state.
-function uniqueKeysOnly(tokens, { find, body }) {
+function uniqueKeysOnly(tokens, { find, body }, path, serde) {
   const imports = find("use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};");
   const wipe = find("use zeroize::Zeroizing;");
   if (!imports || !wipe || (imports.start && ![";", "}"].includes(tokens[imports.start - 1].value))) return [];
@@ -442,12 +443,28 @@ function uniqueKeysOnly(tokens, { find, body }) {
   const reason = tokens.slice(prefix.end, suffix.start).map(t => t.value).join("");
   const input = boundedMapInput(tokens, find, name, reason);
   if (!input || tokens.slice(0, Math.max(visitor.end, input.end)).some(t => t.value === "#")) return [];
-  if (!unshadowedMapVisitor(tokens, map, imports, wipe)) return [];
+  if (!unshadowedMapVisitor(tokens, map, imports, wipe, path, serde)) return [];
   const decoder = find("serde_json::Deserializer::from_slice(bytes); decoder.deserialize_map(" + name + ")", input, false);
   return decoder ? [imports, decoder] : [];
 }
 
-function unshadowedMapVisitor(tokens, map, imports, wipe) {
+// A generated reader may follow the validation code. Reject imports,
+// competing bindings and further expansion, even in reproduced output.
+function readerInclude(path, tokens, index, { generated, readText }, protectedNames) {
+  const site = verifiedInclusion(path, tokens, generated, readText);
+  if (!site || site.index + 1 !== index) return false;
+  const { output } = site;
+  return output.every(({ value }, i) => {
+    if (value === "#") return output.slice(i, i + 10).map(t => t.value).join(" ") === "# [ derive ( zeroize : : ZeroizeOnDrop ) ]";
+    if (["!", "use", "mod", "impl", "trait", "type", "extern", "as", "macro"].includes(value)) return false;
+    if (["Ok", "Err", "Some", "Result", "Option"].includes(value) || protectedNames.has(value)) {
+      return !["struct", "enum", "union", "fn", "const", "static"].includes(output[i - 1]?.value);
+    }
+    return true;
+  });
+}
+
+function unshadowedMapVisitor(tokens, map, imports, wipe, path, serde) {
   const protectedNames = new Set(["serde", "serde_json", "Visitor", "MapAccess", "IgnoredAny", "Deserializer",
     "zeroize", "Zeroizing", "String", "Vec"]);
   let importing = false;
@@ -455,7 +472,8 @@ function unshadowedMapVisitor(tokens, map, imports, wipe) {
     const value = token.value;
     if (value === "use") importing = true;
     if (value === ";") importing = false;
-    if (value === "!" || value === "macro_use" || importing && value === "*") return false;
+    if (value === "!" && !readerInclude(path, tokens, i, serde, protectedNames)) return false;
+    if (value === "macro_use" || importing && value === "*") return false;
     if (protectedNames.has(value)) {
       if (["mod", "as", "type", "trait", "struct", "enum", "union", "crate"].includes(tokens[i - 1]?.value)) return false;
       if (importing && (i < imports.start || i >= imports.end) && (i < wipe.start || i >= wipe.end)) return false;
@@ -466,7 +484,7 @@ function unshadowedMapVisitor(tokens, map, imports, wipe) {
   return true;
 }
 
-export function validationSites(tokens, lex) {
+export function validationSites(tokens, lex, path, serde) {
   if (tokens.some((t, i) => ["serde", "serde_json", "IgnoredAny", "Deserializer", "Visitor"].includes(t.value) &&
       ["mod", "as", "type", "trait", "struct", "enum"].includes(tokens[i - 1]?.value))) return [];
   const matches = matcher(tokens, lex);
@@ -474,6 +492,6 @@ export function validationSites(tokens, lex) {
   if (ignored.length) return ignored;
   if (!tokens.some(t => t.value === "Visitor") ||
       tokens.some(t => ["disable_recursion_limit", "serialize", "Serialize"].includes(t.value))) return [];
-  const ranges = [...markerGuard(tokens, matches), ...seedGuard(tokens, matches), ...uniqueKeysOnly(tokens, matches)];
+  const ranges = [...markerGuard(tokens, matches), ...seedGuard(tokens, matches), ...uniqueKeysOnly(tokens, matches, path, serde)];
   return ranges.every(Boolean) ? ranges : [];
 }

@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
+import { analyzeProtobufBindings, assertProtobufSources } from "../scripts/protobuf-source.mjs";
 import { createDiagnosticCollector, PolicyError } from "../scripts/diagnostics.mjs";
 
 test("invalid source readers stop verification before an inventory can be accepted", () => {
@@ -160,6 +160,7 @@ test("a bounded object visitor can reject duplicate names while discarding every
       }
     }`;
   assert.deepEqual(validationFindings(source), []);
+  checkValidationReader(source);
   for (const altered of [
     source.replace("type Value = ();", "type Value = Transfer;"),
     source.replace("next_value::<IgnoredAny>", "next_value::<Transfer>"),
@@ -179,3 +180,41 @@ test("a bounded object visitor can reject duplicate names while discarding every
   ]) assert.ok(validationFindings(altered).length, altered);
   assert.ok(validationFindings(source, 'serde="1"\nserde_json={path="local"}').length);
 });
+
+function checkValidationReader(validator) {
+  const include = 'include!("../generated/reader.rs");';
+  const generated = "generated/reader.rs";
+  const reader = `#[derive(zeroize::ZeroizeOnDrop)]
+    struct Envelope { subject: Option<String> }
+    fn read(bytes: &[u8]) -> Result<serde_json::Value, InputError> {
+      validate(bytes)?;
+      serde_json::from_slice(bytes).map_err(InputError::from)
+    }`;
+  function inspect(body, output, verified = true) {
+    const files = new Map([
+      ["schema.proto", 'syntax = "proto3"; message Transfer {}'],
+      ["Cargo.toml", '[package]\nname="validation"\nversion="1.0.0"\n[dependencies]\nserde="1"\nserde_json="1"'],
+      ["src/validate.rs", body], [generated, output],
+    ]);
+    const findings = [];
+    analyzeProtobufBindings({
+      trackedFiles: new Set(files.keys()), readText: name => files.get(name), fail: reason => findings.push(reason),
+    }, new Set(verified ? [generated] : []));
+    return findings.filter(item => item.includes("src/validate.rs"));
+  }
+  const source = validator + "\n" + include;
+  assert.deepEqual(inspect(source, reader), []);
+  assert.ok(inspect(source, reader, false).length);
+  for (const extra of [
+    " use other::IgnoredAny;", " use other::*;", " struct Zeroizing;", " enum Result {}",
+    " type MapAccess = Other;", " mod serde_json {}", " include!(\"second.rs\");",
+    " #[cfg(feature = \"alternate\")] fn read_other() {}", " macro_rules! nested { () => {} }",
+    " struct Broken {",
+  ]) assert.ok(inspect(source, reader + extra).length, extra);
+  for (const changed of [
+    source + include, source + " other!();", validator + " fn nested() { " + include + " }",
+    validator + " #[cfg(test)] " + include, source.replace("reader.rs", "unknown.rs"),
+    source.replace("next_value::<IgnoredAny>", "next_value::<Transfer>"),
+    source + " fn extra(bytes: &[u8]) { serde_json::from_slice::<Transfer>(bytes); }",
+  ]) assert.ok(inspect(changed, reader).length, changed);
+}

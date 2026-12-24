@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { posix } from "node:path";
-import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
+import { MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
 import { testIndices } from "./rust-visibility.mjs";
 import { nativeInventory } from "./rust-native-evidence.mjs";
 import { rustTokenGroups, rustTokens } from "./rust-native-declarations.mjs";
@@ -430,37 +430,43 @@ function bindQuotedOutput(tokens, bindings, serializers, records, codecs, files,
   }
 }
 
-// Runtime import resolution needs to see anything that can introduce a new
-// binding. Only a single verified, direct include of passive SDK declarations
-// can be transparent to this check. Preserve every original token offset.
+// Prove the inclusion site and destination here. Each caller still has to
+// establish that the output cannot shadow the particular bindings it uses.
 /** @param {string} path @param {Tokens} tokens @param {ReadonlySet<string>} outputs
  * @param {(path:string) => string} readText */
-export function runtimeScope(path, tokens, outputs, readText) {
+export function verifiedInclusion(path, tokens, outputs, readText) {
   const i = tokens.findIndex(t => t.value === "include");
   if (i < 0 || tokens.slice(i + 1, i + 6).map(t => t.value).join("") !== "!(<literal>);" ||
-      ![undefined, ";", "}"].includes(tokens[i - 1]?.value)) return tokens;
+      ![undefined, ";", "}"].includes(tokens[i - 1]?.value)) return;
   const literal = tokens[i + 3]?.literal;
-  if (!literal || !/^[\w./-]+\.rs$/u.test(literal) || posix.isAbsolute(literal)) return tokens;
+  if (!literal || !/^[\w./-]+\.rs$/u.test(literal) || posix.isAbsolute(literal)) return;
   const target = posix.join(posix.dirname(path), literal);
-  if (!outputs.has(target) || target === path) return tokens;
+  if (!outputs.has(target) || target === path) return;
   let depth = 0;
   for (let j = 0; j < i; j++) {
     const value = tokens[j]?.value;
     if (["{", "(", "["].includes(value ?? "")) depth++;
     if (["}", ")", "]"].includes(value ?? "")) depth--;
   }
-  if (depth !== 0 || !passiveDeclarations(readText(target))) return tokens;
-  return tokens.map((t, index) => index === i ? { ...t, value: "" } : t);
+  if (depth !== 0) return;
+  const source = readText(target);
+  if (Buffer.byteLength(source) > MAX_SOURCE_BYTES) return;
+  const output = rustTokens(source);
+  if (output.length && rustTokenGroups(output)) return { index: i, output };
+}
+
+/** @param {string} path @param {Tokens} tokens @param {ReadonlySet<string>} outputs
+ * @param {(path:string) => string} readText */
+export function runtimeScope(path, tokens, outputs, readText) {
+  const site = verifiedInclusion(path, tokens, outputs, readText);
+  if (!site || !passiveDeclarations(site.output)) return tokens;
+  return tokens.map((t, index) => index === site.index ? { ...t, value: "" } : t);
 }
 
 // A reproduced output could still alias a dependency or generate competing
 // implementations. Accept only data items and checked function pointers.
-/** @param {string} source */
-function passiveDeclarations(source) {
-  if (Buffer.byteLength(source) > MAX_SOURCE_BYTES) return false;
-  let valid = true;
-  const tokens = tokenize(source, "rs", () => { valid = false; });
-  if (!valid || !tokens.length) return false;
+/** @param {Tokens} tokens */
+function passiveDeclarations(tokens) {
   for (const [i, token] of tokens.entries()) {
     const value = token.value;
     if (/^(?:as|use|mod|extern|trait|impl|union|macro|macro_rules|include|static|unsafe|!)$/u.test(value)) return false;
