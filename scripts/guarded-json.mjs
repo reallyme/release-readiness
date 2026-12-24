@@ -465,6 +465,7 @@ function readerInclude(path, tokens, index, { generated, readText }, protectedNa
 }
 
 function unshadowedMapVisitor(tokens, map, imports, wipe, path, serde) {
+  const contains = (range, index) => index >= range.start && index < range.end;
   const protectedNames = new Set(["serde", "serde_json", "Visitor", "MapAccess", "IgnoredAny", "Deserializer",
     "zeroize", "Zeroizing", "String", "Vec"]);
   let importing = false;
@@ -476,10 +477,10 @@ function unshadowedMapVisitor(tokens, map, imports, wipe, path, serde) {
     if (value === "macro_use" || importing && value === "*") return false;
     if (protectedNames.has(value)) {
       if (["mod", "as", "type", "trait", "struct", "enum", "union", "crate"].includes(tokens[i - 1]?.value)) return false;
-      if (importing && (i < imports.start || i >= imports.end) && (i < wipe.start || i >= wipe.end)) return false;
+      if (importing && !contains(imports, i) && !contains(wipe, i)) return false;
     }
     if (value.startsWith("visit_") && value !== "visit_map") return false;
-    if (value.startsWith("next_") && (i < map.start || i >= map.end)) return false;
+    if (value.startsWith("next_") && !contains(map, i)) return false;
   }
   return true;
 }
