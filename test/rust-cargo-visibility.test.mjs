@@ -486,6 +486,15 @@ test("only reviewed generator source owns quote tokens, never adjacent exports",
     return findings;
   }
   assert.deepEqual(scan(generator), []);
+  const alias = generator.replace("pub struct #model {}", "pub use generated::#module::v1 as #module;");
+  assert.deepEqual(scan(alias), []);
+  assert(scan(alias, false).length);
+  assert(scan(alias, true, '{path="local"}').length);
+  assert(scan(alias.replace("quote! {", "custom::quote! {")).length);
+  assert(scan("macro_rules! quote {} " + alias).length);
+  assert(scan(alias.replace(" }; }", "")).length);
+  assert.equal(scan(alias + " pub use generated::v1 as public_api;").length, 1);
+  assert.equal(scan("pub use generated::{v1 as public_api}; " + alias).length, 1);
   assert(scan(generator, false).length);
   assert(scan(generator, true, '{path="local"}').length);
   for (const source of [generator + " pub fn extra() {}", generator + " mod quote {}",

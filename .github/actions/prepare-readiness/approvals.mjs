@@ -50,7 +50,7 @@ export const approvals = {
   authz: {
     buf: "contract/buf.gen.yaml",
     buffa: "0.1.3",
-    digest: "9b080e38f6ee62d14b41c14dac52e078c507a986270aed6227fe295e4e9b92f0",
+    digest: "c55002915baa5eeefa469b052c6079a29d1f0727c1021fcc18e719c21920ea75",
     generators: [
       "contract/buf.gen.yaml",
       "contract/buf.yaml",
@@ -61,6 +61,7 @@ export const approvals = {
       "tools/connect-owned-codegen/src/emit_fixtures.rs",
       "tools/connect-owned-codegen/src/emit_object_ref.rs",
       "tools/connect-owned-codegen/src/emit_operations.rs",
+      "tools/connect-owned-codegen/src/emit_port.rs",
       "tools/connect-owned-codegen/src/emit_service.rs",
       "tools/connect-owned-codegen/src/error.rs",
       "tools/connect-owned-codegen/src/extract_bindings.rs",

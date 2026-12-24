@@ -245,7 +245,7 @@ function reportContract(match, record, rejectAt, line) {
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
 function rustApi({ path, tokens, contract }, { rust }, { scopes, parens }, { i, value, authorized, after }) {
   if (authorized || value !== "pub" || contract.visibility.internal.get(path)?.has(i)) return false;
-  if (contract.primitiveSites.get(path)?.has(i) || contract.visibility.staged.has(path)) return false;
+  if (rust?.bindings.has(i) || contract.primitiveSites.get(path)?.has(i) || contract.visibility.staged.has(path)) return false;
   if (after === "use") {
     // An unchanged re-export preserves the original declaration. Aliases
     // introduce a second interface and require their own schema authority.
@@ -256,8 +256,7 @@ function rustApi({ path, tokens, contract }, { rust }, { scopes, parens }, { i, 
     }
     return true;
   }
-  return after !== "(" && after !== "mod" && !rust?.bindings.has(i) &&
-    !isPrivateRustStructField(tokens, i, scopes, parens);
+  return after !== "(" && after !== "mod" && !isPrivateRustStructField(tokens, i, scopes, parens);
 }
 
 /** @param {Source} source @param {number} index */
