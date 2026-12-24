@@ -118,15 +118,17 @@ const FEATURE_NAME = /^[A-Za-z0-9_][A-Za-z0-9_-]*$/u;
 function parseFeatureGuard(tokens, start, { allowOtherAttributes = false } = {}) {
   let cursor = start;
   let guard = null;
+  let attributes = 0;
   let supported = true;
   while (tokens[cursor]?.value === "#" && tokens[cursor + 1]?.value === "[") {
     cursor += 2;
+    attributes++;
     const begin = cursor;
     let depth = 1;
     while (cursor < tokens.length && depth > 0) {
       if (tokens[cursor].value === "[") depth++;
       if (tokens[cursor].value === "]") depth--;
-      if (depth > 256) return { supported: false, guard: null, item: cursor };
+      if (depth > 256) return { supported: false, guard: null, item: tokens.length };
       cursor++;
     }
     if (depth !== 0) return { supported: false, guard: null, item: cursor };
@@ -165,7 +167,7 @@ function parseFeatureGuard(tokens, start, { allowOtherAttributes = false } = {})
       supported = false;
     }
   }
-  return { supported, guard, item: cursor };
+  return { supported, guard, item: cursor, attributes };
 }
 
 export function indexFunctionChecks(tokens) {
@@ -304,7 +306,9 @@ export function checkedFunctions(path, tokens, checks, resolve) {
   }
 }
 
-function attributeEnd(tokens, cursor) {
+function moduleAttributeEnd(tokens, i) {
+  if (tokens[i].value !== "#" || tokens[i + 1]?.value !== "!" || tokens[i + 2]?.value !== "[") return i;
+  let cursor = i + 3;
   let bracketDepth = 1;
   while (cursor < tokens.length && bracketDepth > 0) {
     if (tokens[cursor].value === "[") bracketDepth++;
@@ -312,74 +316,74 @@ function attributeEnd(tokens, cursor) {
     cursor++;
   }
   if (bracketDepth !== 0) return;
-  return cursor;
+  const inner = tokens.slice(i + 3, cursor - 1);
+  if (!inner.some(token => token.value === "cfg" || token.value === "cfg_attr")) return cursor;
+}
+
+function inherentImpl(tokens, parsed) {
+  const index = parsed.item;
+  if (!parsed.supported || !/^[A-Z]\w*$/u.test(tokens[index + 1]?.value ?? "") ||
+      tokens[index + 2]?.value !== "{") return null;
+  // Only a single feature predicate can be inherited by the methods.
+  // A second constraint, including an inner attribute, changes that scope.
+  if (parsed.guard !== null && (!parsed.guard.startsWith("feature:") || parsed.attributes !== 1)) return null;
+  if (tokens[index + 3]?.value === "#" && tokens[index + 4]?.value === "!") return null;
+  return { owner: tokens[index + 1].value, guard: parsed.guard };
+}
+
+function matchesGuard(parsed, implementation, expected) {
+  if (!parsed.supported) return false;
+  if (implementation?.guard) return parsed.guard === null && implementation.guard === expected.guard;
+  return parsed.guard === expected.guard;
+}
+
+function collectFunction(tokens, parsed, implementation, checks, candidates, localGuard) {
+  const i = parsed.item;
+  const fnPos = tokens[i + 1]?.value === "const" ? i + 2 : i + 1;
+  if (tokens[fnPos]?.value !== "fn") return;
+  const name = tokens[fnPos + 1]?.value;
+  const key = implementation ? `${implementation.owner}::${name}` : name;
+  const expected = checks?.get(key);
+  if (!expected || (localGuard && !expected.localGuard)) return;
+  if (candidates.has(key) || !matchesGuard(parsed, implementation, expected)) {
+    candidates.set(key, undefined);
+    return;
+  }
+  let end = fnPos + 2;
+  while (end < tokens.length && end - i < 256 && tokens[end].value !== "{") end++;
+  const lifetime = tokens.slice(fnPos + 2, fnPos + 6).map(({ value }) => value).join("") === "<'a>";
+  const type = functionType(tokens, fnPos + (lifetime ? 6 : 2), end, true, implementation?.owner);
+  candidates.set(key, tokens[end]?.value === "{" && expected.type === (lifetime ? "for " : "") + type ? [i, fnPos] : undefined);
 }
 
 export function bindFunctions(tokens, types, bindings, methods) {
   if (!types?.size && !methods?.size) return;
   const candidates = new Map();
   let depth = 0;
-  let attrStart;
-  let implOwner = null;
+  let implementation = null;
   const start = localGuardEnd(tokens);
   for (let i = start; i < tokens.length; i++) {
-    const value = tokens[i].value;
-    if (depth === 0 && value === "#" && tokens[i + 1]?.value === "!" && tokens[i + 2]?.value === "[") {
-      const cursor = attributeEnd(tokens, i + 3);
-      if (!cursor) return;
-      const inner = tokens.slice(i + 3, cursor - 1);
-      if (inner.some((token) => token.value === "cfg" || token.value === "cfg_attr")) return;
-      attrStart = undefined;
-      i = cursor - 1;
-      continue;
-    }
-    if ((depth === 0 || (depth === 1 && implOwner !== null)) && value === "#" && tokens[i + 1]?.value === "[") {
-      if (attrStart === undefined) attrStart = i;
-      const cursor = attributeEnd(tokens, i + 2);
-      if (!cursor) return;
-      i = cursor - 1;
-      continue;
-    }
-    if (depth === 0 && value === "impl" && /^[A-Z]\w*$/u.test(tokens[i + 1]?.value ?? "") &&
-        tokens[i + 2]?.value === "{") {
-      const parsed = parseFeatureGuard(tokens, attrStart ?? i, { allowOtherAttributes: true });
-      attrStart = undefined;
-      implOwner = parsed.supported && parsed.guard === null && parsed.item === i ? tokens[i + 1].value : null;
-      depth++;
-      i += 2;
-      continue;
-    }
-    const atTopFn = depth === 0 && types?.size;
-    const atImplMethod = depth === 1 && implOwner !== null && methods?.size;
-    if ((atTopFn || atImplMethod) && value === "pub" &&
-        (tokens[i + 1]?.value === "fn" || (tokens[i + 1]?.value === "const" && tokens[i + 2]?.value === "fn"))) {
-      const fnPos = tokens[i + 1].value === "fn" ? i + 1 : i + 2;
-      const parsed = parseFeatureGuard(tokens, attrStart ?? i, { allowOtherAttributes: true });
-      attrStart = undefined;
-      const name = tokens[fnPos + 1]?.value;
-      const key = atImplMethod ? `${implOwner}::${name}` : name;
-      const expected = atImplMethod ? methods.get(key) : types.get(name);
-      if (!expected || (start && !expected.localGuard)) continue;
-      if (candidates.has(key)) {
-        candidates.set(key, undefined);
+    if (depth === 0) {
+      const cursor = moduleAttributeEnd(tokens, i);
+      if (cursor === undefined) return;
+      if (cursor !== i) {
+        i = cursor - 1;
         continue;
       }
-      if (!parsed.supported || parsed.item !== i || parsed.guard !== expected.guard) {
-        candidates.set(key, undefined);
-        continue;
-      }
-      let end = fnPos + 2;
-      while (end < tokens.length && end - i < 256 && tokens[end].value !== "{") end++;
-      const lifetime = tokens.slice(fnPos + 2, fnPos + 6).map(({ value }) => value).join("") === "<'a>";
-      const type = functionType(tokens, fnPos + (lifetime ? 6 : 2), end, true, atImplMethod ? implOwner : null);
-      candidates.set(key, tokens[end]?.value === "{" && expected.type === (lifetime ? "for " : "") + type ? [i, fnPos] : undefined);
-      continue;
     }
-    if (depth === 0 || (depth === 1 && implOwner !== null)) attrStart = undefined;
+    if (depth === 0 || (depth === 1 && implementation)) {
+      const parsed = parseFeatureGuard(tokens, i, { allowOtherAttributes: true });
+      i = parsed.item;
+      if (depth === 0 && tokens[i]?.value === "impl") implementation = inherentImpl(tokens, parsed);
+      if (tokens[i]?.value === "pub") {
+        collectFunction(tokens, parsed, implementation, implementation ? methods : types, candidates, start);
+      }
+    }
+    const value = tokens[i]?.value;
     if (["{", "(", "["].includes(value)) depth++;
     if (["}", ")", "]"].includes(value)) {
       depth--;
-      if (depth === 0) implOwner = null;
+      if (depth === 0) implementation = null;
     }
     if (depth < 0) return;
   }
