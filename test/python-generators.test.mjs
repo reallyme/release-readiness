@@ -96,6 +96,23 @@ def handle(item):
   const scope = scan();
   assert.deepEqual([...scope.implementation].sort(), [3, 5]);
   assert.deepEqual([...scope.quotes], [helper.indexOf("dumps")]);
+  // One analysis can cover multiple entry points with the same local
+  // namespace name. A second plugin cannot supply or invalidate the first
+  // plugin's evidence unless it actually consumes the same helper.
+  const other = command.replace("native.py", "other.py").replace("core.native", "other.native");
+  const twoPlugins = {
+    approved: [...inputs, "scripts/other.py", "scripts/extra.py"],
+    outputs: [...verified, "generated/other.native-api.json"],
+    extra: [["scripts/other.py", helper], ["scripts/extra.py", other]],
+  };
+  const duplicate = command.replace("def generate",
+    'again = runpy.run_path(str(Path(__file__).resolve().with_name("native.py")))\ndef generate');
+  for (const plugin of [duplicate, command.replace("def generate", "Path = other\ndef generate")]) {
+    assert.equal(scan({ ...twoPlugins, plugin }).quotes.size, 0);
+  }
+  assert.deepEqual(scan({ ...twoPlugins, extra: [
+    ["scripts/other.py", helper], ["scripts/extra.py", other.replace("def generate", "Path = other\ndef generate")],
+  ] }).quotes, scope.quotes);
   const repeat = command.replace('native["SOURCE"])}',
     'native["SOURCE"]), "second.rs": native["build"](request, "another.proto")}');
   const records = helper.replace('return json.dumps({"version": 1, "schema": source, "root": "src/lib.rs", "items": items}, indent=2)',

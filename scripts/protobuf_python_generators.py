@@ -7,7 +7,7 @@
 import ast
 from pathlib import PurePosixPath
 
-from protobuf_python_calls import consumed_callback, joined_constants, rebound
+from protobuf_python_calls import consumed_callback, joined_constants, module_nodes, rebound
 from protobuf_python_commands import clean_module, dotted
 from protobuf_python_probes import assignment, constant, option_assertions, repository_root
 
@@ -126,22 +126,29 @@ def plugin_output(call, parents, sibling, known):
     return output
 
 
-def sibling_calls(tree, path, reached, defs, callbacks):
-    """Trace calls through a fixed runpy namespace without executing the plugin."""
-    if not clean_module(tree, "runpy") or rebound(tree, "str") or rebound(tree, "__file__"):
-        return {}
+def path_import(tree):
     paths = [a for n in tree.body if isinstance(n, ast.ImportFrom) and n.module == "pathlib" and not n.level
              for a in n.names if a.name == "Path" and not a.asname]
-    if len(paths) != 1 or rebound(tree, "Path", original=paths[0]):
-        return {}
+    return len(paths) == 1 and not rebound(tree, "Path", original=paths[0])
+
+
+def plugin_context(tree, reached):
+    """Index the immutable command once. Each sibling still needs its own unique loader and uses."""
+    if not path_import(tree) or not clean_module(tree, "runpy") or rebound(tree, "str") or rebound(tree, "__file__"):
+        return None
+    loaders = [(ast.dump(n.value), assignment(n)) for n in tree.body if assignment(n)]
+    parents = {child: node for node in module_nodes(tree) for child in ast.iter_child_nodes(node)}
+    return loaders, parents, {node for root in reached for node in ast.walk(root)}
+
+
+def sibling_calls(tree, path, context, defs, callbacks):
+    loaders, parents, active = context
     loader = f"runpy.run_path(str(Path(__file__).resolve().with_name({path.name!r})))"
     expected = ast.dump(ast.parse(loader, mode="eval").body)
-    matches = [assignment(n) for n in tree.body if assignment(n) and ast.dump(n.value) == expected]
+    matches = [target for value, target in loaders if value == expected]
     if len(matches) != 1 or rebound(tree, matches[0].id, original=matches[0]):
         return {}
     namespace = matches[0]
-    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-    active = {node for root in reached for node in ast.walk(root)}
     calls = {}
     for node in parents:
         if not isinstance(node, ast.Name) or node.id != namespace.id or node is namespace:
@@ -154,8 +161,7 @@ def sibling_calls(tree, path, reached, defs, callbacks):
         if (key.isupper() and assignment(defs.get(key))) or joined_constants(lookup, parents, defs):
             continue
         fn, call = defs.get(key), parents[lookup]
-        if (not isinstance(fn, ast.FunctionDef) or fn.decorator_list
-                or not isinstance(call, ast.Call)):
+        if not isinstance(fn, ast.FunctionDef) or fn.decorator_list or not isinstance(call, ast.Call):
             return {}
         if call.func is not lookup:
             callbacks.setdefault(path, []).append((call, lookup))
@@ -177,11 +183,7 @@ def callback_bindings(tree, path, definitions):
 
 
 def generator_roles(modules, reviewed, tests, users, entry, definitions, reachable, exposes, plugins):
-    """Follow only reviewed code reached from guarded generator commands.
-
-    A manifest input by itself proves neither execution nor isolation.
-    Invalidate the whole import chain if another consumer can expose it.
-    """
+    """A manifest input by itself proves neither execution nor isolation."""
     from protobuf_python_roles import suite_helpers
     if users["*"]:
         return {}, {}
@@ -198,6 +200,8 @@ def generator_roles(modules, reviewed, tests, users, entry, definitions, reachab
             active[path] = reachable(roots, definitions(tree))
     # Resolve sibling imports from proven entry points, including callbacks.
     commands = set(active)
+    reads = {p: {n.id for root in active[p] for n in ast.walk(root) if isinstance(n, ast.Name)} for p in commands}
+    contexts = {p: plugin_context(modules[p], active[p]) for p in commands & plugins}
     outputs, callbacks, targets = {}, {}, {}
     for path in approved - commands:
         defs = definitions(modules[path])
@@ -206,15 +210,15 @@ def generator_roles(modules, reviewed, tests, users, entry, definitions, reachab
             if caller.parent != path.parent:
                 continue
             tree = modules[caller]
-            if caller in plugins and users[path.stem] == {caller} and not any(
+            if contexts.get(caller) and users[path.stem] == {caller} and not any(
                     {"runpy", "pathlib"}.intersection((*p.parts, p.stem)) for p in modules):
-                calls = sibling_calls(tree, path, active[caller], defs, callbacks)
+                calls = sibling_calls(tree, path, contexts[caller], defs, callbacks)
                 for fn, (call, _) in calls.items():
                     if call:
                         targets[call] = (path, fn)
                 roots.update(calls)
                 outputs.update(calls)
-            names = {n.id for root in active[caller] for n in ast.walk(root) if isinstance(n, ast.Name)}
+            names = reads[caller]
             for stmt in tree.body:
                 if isinstance(stmt, ast.ImportFrom) and stmt.module == path.stem and not stmt.level:
                     roots.update(defs[a.name] for a in stmt.names if not a.asname and a.name in names and defs.get(a.name))
@@ -476,11 +480,7 @@ def inventory_sites(path, modules, approved, inventories, entry, outputs):
         sites = [site for fn in approved[path] for output in outputs.get(fn) or ()
                  for site in plugin_inventory(fn, output, inventories, tree, approved[path])]
         return sites + list(option_assertions(tree, approved[path])) if sites else []
-    if not clean_module(tree, "sys"):
-        return []
-    paths = [a for n in tree.body if isinstance(n, ast.ImportFrom) and n.module == "pathlib" and not n.level
-             for a in n.names if a.name == "Path" and not a.asname]
-    if len(paths) != 1 or rebound(tree, "Path", original=paths[0]) or rebound(tree, "dict"):
+    if not clean_module(tree, "sys") or not path_import(tree) or rebound(tree, "dict"):
         return []
     guards = [n for n in tree.body if entry(n)]
     if len(guards) != 1 or len(guards[0].body) != 1:

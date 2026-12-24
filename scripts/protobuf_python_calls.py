@@ -342,7 +342,7 @@ def parameter_use(target, call, argument):
 
 
 def rebound(scope, name, *, original=None, member=None, verified_writes=()):
-    for n in ast.walk(scope):
+    for n in module_nodes(scope) if isinstance(scope, ast.Module) else ast.walk(scope):
         if n is original or n in verified_writes:
             continue
         if isinstance(n, ast.Name) and n.id == name and not isinstance(n.ctx, ast.Load):
