@@ -6,21 +6,18 @@ import {
   tokenize, MAX_DEPTH, hasUnreboundTomllib, checkJson, TYPE_KEYWORDS, nameKey, CONTRACT_SUFFIX,
 } from "./protobuf-lex.mjs";
 import { localModuleNames, roleExport } from "./javascript-roles.mjs";
-import { checkRecordShapes, distinctRequestInputs, pythonCodecSites } from "./protobuf-ownership.mjs";
+import { checkRecordShapes, distinctRequestInputs, pythonCodecSites, rpcBindingCandidate } from "./protobuf-ownership.mjs";
 export { addSchema, ownershipEvidence, outputEvidence } from "./protobuf-ownership.mjs";
 import { nextApplicationFile, nextStaticRoute, nextFrameworkExport } from "./protobuf-framework.mjs";
 import {
-  kotlinJoseExceptions,
-  kotlinBase64Calls,
-  fuzzJsonUse,
-  fixtureJson,
+  kotlinJoseExceptions, kotlinBase64Calls,
+  fuzzJsonUse, fixtureJson,
   hasRestrictedRustVisibility,
   internalPolicyObject,
   privateRuntimeState,
   tracingFormat,
   isPrivateRustStructField,
-  smokePath,
-  launcher,
+  smokePath, launcher,
   joseActivity,
 } from "./protobuf-runtime.mjs";
 import { rustTestFixtureIndices, stagedCallback } from "./rust-fixtures.mjs";
@@ -36,7 +33,7 @@ import { privateCryptoHelperExport } from "./protobuf-typescript.mjs";
  * @typedef {ReadonlySet<number>} Indices
  * @typedef {ReadonlyMap<string, Indices>} FileIndices
  * @typedef {Readonly<{
- *   operations: ReadonlySet<string>, requests: ReadonlySet<string>,
+ *   operations: ReadonlySet<string>, requests: ReadonlySet<string>, rpcPairs: ReadonlySet<string>,
  *   nextApplications: unknown, joseSdkCodes: ReadonlySet<string>, rustProjections: FileIndices,
  *   sdkBindings: FileIndices, verifiedCapabilities?: unknown, packagePrivate: ReadonlyMap<string, ReadonlySet<string>>,
  *   fuzzManifest?: string, schemaNative: ReadonlyMap<string, unknown>, native: unknown,
@@ -82,6 +79,7 @@ function contractMatch({ contract, tokens, language, path }, state, i, name) {
       if (name.endsWith("Policy") || contract.visibility.options.get(path) === name) return;
       if (name.endsWith("Options")) return "options";
     }
+    if (name.endsWith("Service") && contract.references.serviceAdapter(path, tokens, i)) return;
     if (name.endsWith("Service")) return "service";
   }
   if (language === "py" && name.endsWith("Policy") && contract.python.scopes.get(path)?.managed.has(tokens[i]?.line ?? 0)) return;
@@ -430,15 +428,17 @@ function operationFinding({ path, language, contract }, operation, line) {
 // A matching request is independent evidence even in a staged module.
 // A name alone cannot identify a target or prove a parallel operation.
 /** @param {Source} source @param {string} operation @param {number} start */
-function uncertainOperation({ language, contract, path, tokens }, operation, start) {
-  if (language !== "rs" || !contract.visibility.unknown.get(path)?.detached) return false;
+function operationConflict({ language, contract, path, tokens }, operation, start) {
+  if (language !== "rs") return;
+  if (rpcBindingCandidate(tokens, start, operation, contract)) return "rpc-binding";
+  if (!contract.visibility.unknown.get(path)?.detached) return;
   for (let i = start; i < tokens.length; i++) {
     const value = tokens[i]?.value;
     if (!value || value === "{" || value === ";") break;
-    if (value === "fn") return false;
-    if (contract.requests.has(operation + ":" + value)) return false;
+    if (value === "fn") return;
+    if (contract.requests.has(operation + ":" + value)) return;
   }
-  return true;
+  return "operation";
 }
 
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
@@ -454,8 +454,8 @@ function inspectOperation(source, evidence, state, site) {
       !state.override && !state.scopes.length && !state.restricted &&
       !(language === "rs" && hasRestrictedRustVisibility(tokens, i))) {
     const operation = nameKey(after);
-    const conflict = uncertainOperation(source, operation, i + 2) ? "operation" : undefined;
-    if (conflict && stagedCallback(tokens, i, contract.visibility.staged.get(source.path))) return;
+    const conflict = operationConflict(source, operation, i + 2);
+    if (conflict === "operation" && stagedCallback(tokens, i, contract.visibility.staged.get(source.path))) return;
     const reason = operationFinding(source, operation, token.line);
     if (reason) rejectAt(token.line, reason, conflict);
   }

@@ -121,9 +121,14 @@ function testPath(path) {
 }
 
 /** @param {string} path */
-function eligible(path) {
-  return path.endsWith(".mjs") && (verificationTool(path) || testPath(path)) &&
+function helperPath(path) {
+  return path.endsWith(".mjs") &&
     !/(?:^|\/)(?:src|sources|dist|adapters?|facades?|wrappers?)\//iu.test(path);
+}
+
+/** @param {string} path */
+function eligible(path) {
+  return helperPath(path) && (verificationTool(path) || testPath(path));
 }
 
 /** @param {readonly Token[]} tokens @param {readonly string[]} requests */
@@ -221,7 +226,7 @@ function invocationGraph(sources, paths, requests, closed) {
     const children = childModules(path, tokens, imports, files);
     // A closed private package can also have unregistered build callers.
     // Keep the caller in the graph so a production import invalidates both.
-    if (children.size && [...children].every(child => closed.has(child)) &&
+    if (eligible(path) && children.size && [...children].every(child => closed.has(child)) &&
         !tokens.some(t => t.value === "export")) tools.add(path);
     edges.set(path, children);
   }
@@ -266,10 +271,11 @@ function exposedModules({ trackedFiles, readText, decode }, roles, edges) {
     if (!/\.(?:[cm]?[jt]sx?|vue|svelte|astro)$/iu.test(path)) continue;
     const source = readText(path);
     if (source.length > MAX_SOURCE_BYTES) return roles;
-    const decoded = decode(scrubJavaScriptCommentsAndStrings(source, { preserveStrings: true }));
+    const decoded = decode(scrubJavaScriptCommentsAndStrings(source, { preserveStrings: true }))
+      .replace(/%([0-9a-f]{2})/giu, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)));
     if (/\b(?:import|require)\s*\(\s*(?!\s*['"][^'"\r\n]+['"]\s*(?:[,)]))/u.test(decoded)) return roles;
     for (const [, key] of decoded.matchAll(/(?:["'`/])([\w.-]+?)(?:\.[cm]?[jt]s)?(?=["'`?#])/gu)) {
-      for (const file of byName.get(key) ?? []) exposed.add(file);
+      for (const file of byName.get(key?.toLowerCase()) ?? []) exposed.add(file);
     }
   }
   return exposed;
@@ -284,7 +290,10 @@ export function javascriptRoles(sources) {
     if (sources.generated.has(path)) continue;
     if (verificationTool(path) && /\.[cm]?[jt]s$/u.test(path) &&
         packageBoundary(path, sources)?.scope === "private") closed.add(path);
-    if (!eligible(path)) continue;
+    // Follow helper modules outside conventional tool directories only
+    // inside a package with a closed export map. A helper needs a verified
+    // caller and loses its role if a production edge also reaches it.
+    if (!helperPath(path) || !eligible(path) && packageBoundary(path, sources)?.scope !== "private") continue;
     const size = Buffer.byteLength(sources.readText(path));
     bytes += size;
     if (size > MAX_SOURCE_BYTES || bytes > MAX_SOURCE_BYTES * 4) return;

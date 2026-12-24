@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { approvals } from "../.github/actions/prepare-readiness/approvals.mjs";
-import { environmentText, review, verifyInputs } from "../.github/actions/prepare-readiness/prepare.mjs";
+import { environmentText, review, verifyBufProfile, verifyInputs, verifyPlan } from "../.github/actions/prepare-readiness/prepare.mjs";
 import { isSafeRepoPath } from "../scripts/isolated-regeneration.mjs";
 import { PolicyError } from "../scripts/diagnostics.mjs";
 
@@ -84,4 +84,43 @@ test("the regeneration process rejects unknown projects and remote plugins befor
     assert.match(result.stderr, /INVALID_POLICY_CONFIG/u);
     assert.deepEqual(readdirSync(tools), []);
   }
+});
+
+test("a shared Buf profile binds a nested schema root, both configurations and exact output roots", () => {
+  const profile = {
+    buf: "contract/buf.gen.yaml",
+    generators: ["contract/buf.gen.yaml", "contract/buf.yaml"],
+    data: [], driver: [], outputs: ["contract/src/generated"],
+  };
+  const files = new Set([...profile.generators, "contract/proto/v1/auth.proto"]);
+  verifyBufProfile(profile, files);
+  for (const invalid of [
+    { buf: "../contract/buf.gen.yaml" }, { generators: ["contract/buf.gen.yaml"] },
+    { outputs: ["contract/proto"] }, { outputs: [] }, { outputs: ["../copies"] },
+  ]) assert.throws(() => verifyBufProfile({ ...profile, ...invalid }, files), PolicyError);
+  assert.throws(() => verifyBufProfile(profile, new Set(profile.generators)), PolicyError);
+  assert.throws(() => verifyBufProfile(profile, new Set([...files, "elsewhere.proto"])), PolicyError);
+});
+
+test("the launcher rejects a generator or config swapped between review and plan creation", t => {
+  const root = fixture(t);
+  const generators = ["buf.gen.yaml", "buf.yaml", "generator.mjs"];
+  const hash = createHash("sha256");
+  for (const file of generators) {
+    writeFileSync(join(root, file), file);
+    hash.update(file + "\0").update(createHash("sha256").update(file).digest());
+  }
+  const approval = { generators, driver: [], digest: hash.digest("hex") };
+  const reviewed = verifyInputs(root, new Set(generators), approval);
+  const plan = {
+    generators: { node: { configPath: "buf.gen.yaml", configDigest: reviewed.get("buf.gen.yaml") } },
+    inputs: Object.fromEntries(reviewed),
+  };
+  const verify = () => verifyPlan({ RELEASE_READINESS_CI_GENERATORS: JSON.stringify(plan) }, reviewed, approval, "buf.gen.yaml");
+  verify();
+  plan.inputs["generator.mjs"] = "0".repeat(64);
+  assert.throws(verify, PolicyError);
+  plan.inputs["generator.mjs"] = reviewed.get("generator.mjs");
+  plan.generators.node.configDigest = "0".repeat(64);
+  assert.throws(verify, PolicyError);
 });

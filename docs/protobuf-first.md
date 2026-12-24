@@ -80,10 +80,11 @@ per library. JSON and SARIF reports list the affected declarations in
 establish that a declaration stays internal. Duplicate contracts and
 handwritten codecs remain prohibited regardless of visibility.
 
-When standalone compilation fails, the checker can use offline Cargo for
-standard library targets in a clean copy of tracked Rust sources and Cargo
-manifests. Cache dependencies first. Registry dependencies require a tracked
-lockfile. For registry build scripts or procedural macros, supply the SHA-256
+For library targets with tracked manifests, the checker uses offline Cargo
+in a clean copy of tracked Rust sources and Cargo manifests. Standalone
+compilation is reserved for sources without a Cargo manifest. Cache dependencies
+first. Registry dependencies require a tracked lockfile. For registry
+build scripts or procedural macros, supply the SHA-256
 of the reviewed lockfile through `RELEASE_READINESS_CI_CARGO_LOCK_SHA256`
 in a protected environment. Never derive approval from the checkout under
 review. Local build scripts and procedural macros remain unsupported.

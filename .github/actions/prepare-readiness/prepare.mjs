@@ -9,13 +9,13 @@ import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { generatorEnvironment } from "../../../scripts/provenance.mjs";
+import { isSafeRepoPath } from "../../../scripts/isolated-regeneration.mjs";
 import { approvals } from "./approvals.mjs";
 
 function requireInput(condition, message) {
   if (!condition) throw new PolicyError(POLICY_ERROR_CODES.INVALID_POLICY_CONFIG, message);
 }
 
-const configPath = "buf.gen.yaml";
 const plugins = ["protoc-gen-reallyme-buffa", "protoc-gen-reallyme-buffa-packaging"];
 
 function regularInput(root, file) {
@@ -26,25 +26,30 @@ function regularInput(root, file) {
 }
 
 export function review(repository, root) {
-  const match = /^reallyme\/(crypto|cose|jose)$/u.exec(repository);
-  requireInput(match, "unsupported generator repository");
+  const match = /^reallyme\/([a-z0-9][a-z0-9._-]*)$/u.exec(repository);
+  requireInput(match && Object.hasOwn(approvals, match[1]), "unsupported generator repository");
   const project = match[1];
   const approval = approvals[project];
   const files = new Set(execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8" }).split("\0"));
   files.delete("");
-  verifyInputs(root, files, approval);
-  return { project, approval, files };
+  const reviewed = verifyInputs(root, files, approval);
+  if (approval.buf) verifyBufProfile(approval, files);
+  return { project, approval, files, reviewed };
 }
 
 export function verifyInputs(root, files, approval, driverRoot = root) {
   const digest = createHash("sha256");
+  const reviewed = new Map();
   for (const file of [...approval.generators, ...approval.driver].sort()) {
     requireInput(files.has(file), "missing tracked generator input: " + file);
     const bytes = regularInput(approval.driver.includes(file) ? driverRoot : root, file);
-    digest.update(file + "\0").update(createHash("sha256").update(bytes).digest());
+    const hash = createHash("sha256").update(bytes).digest();
+    reviewed.set(file, hash.toString("hex"));
+    digest.update(file + "\0").update(hash);
   }
   requireInput(digest.digest("hex") === approval.digest,
     "Generator or configuration changed. Review its inputs before updating the shared action.");
+  return reviewed;
 }
 
 function stageTest(root, tools, files, approval) {
@@ -85,11 +90,40 @@ function stageTest(root, tools, files, approval) {
   });
 }
 
-export function prepare(root, tools, { project, approval, files }) {
+// For standard Buf projects the action owns the schema root and output
+// inventory. Nested workspaces use the same isolated driver as root ones.
+export function verifyBufProfile({ buf, generators, outputs, driver, data }, files) {
+  const directory = dirname(buf);
+  const schemaRoot = join(directory, "proto") + "/";
+  const schemas = [...files].filter(file => file.endsWith(".proto"));
+  requireInput(isSafeRepoPath(buf) && buf === join(directory, "buf.gen.yaml") &&
+    generators.includes(buf) && generators.includes(join(directory, "buf.yaml")) &&
+    !driver.length && !data.length, "invalid Buf profile");
+  requireInput(schemas.length && schemas.every(file => file.startsWith(schemaRoot)),
+    "schema outside the approved Buf module");
+  requireInput(outputs.length && outputs.every(output => isSafeRepoPath(output) &&
+    ![...generators, ...schemas].some(input => input === output || input.startsWith(output + "/"))),
+    "invalid Buf output roots");
+}
+
+// Bind the exact plan handed to the runner to the reviewed bytes, including
+// a change between the review and the launcher's independent file reads.
+export function verifyPlan(environment, reviewed, approval, configPath) {
+  const plan = JSON.parse(environment.RELEASE_READINESS_CI_GENERATORS);
+  for (const file of approval.generators) {
+    const hash = reviewed.get(file);
+    requireInput(hash && (file === configPath
+      ? Object.values(plan.generators).every(pin => pin.configPath === file && pin.configDigest === hash)
+      : plan.inputs[file] === hash), "reviewed generator changed before launch");
+  }
+}
+
+export function prepare(root, tools, { project, approval, files, reviewed }) {
+  const configPath = approval.buf ?? "buf.gen.yaml";
   const { outputs, generators, data } = approval;
   const extraInputs = [...generators.filter(file => file !== configPath), ...data];
   // Cargo fmt needs the module tree. Generated Rust must start absent.
-  if (project !== "cose") {
+  if (!approval.buf && project !== "cose") {
     for (const file of files) {
       if (!/(?:^|\/)Cargo\.(?:toml|lock)$|\.rs$/u.test(file)) continue;
       if (!outputs.some(path => file === path || file.startsWith(path + "/"))) extraInputs.push(file);
@@ -108,6 +142,7 @@ export function prepare(root, tools, { project, approval, files }) {
       [process.execPath, [script, project, tools], { timeoutMs: 450000 }],
     ],
   });
+  verifyPlan(environment, reviewed, approval, configPath);
   if (project === "crypto") {
     environment.RELEASE_READINESS_CI_STAGED_TEST = stageTest(root, tools, files, approval);
   }

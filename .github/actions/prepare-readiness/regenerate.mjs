@@ -3,7 +3,8 @@
 
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { approvals } from "./approvals.mjs";
 import { POLICY_ERROR_CODES, PolicyError } from "../../../scripts/diagnostics.mjs";
 
 // The runner provides an empty workspace containing only approved inputs.
@@ -65,8 +66,13 @@ try {
     case "jose":
       generateJose();
       break;
-    default:
-      throw new PolicyError(POLICY_ERROR_CODES.INVALID_POLICY_CONFIG, "unsupported generator project");
+    default: {
+      const template = Object.hasOwn(approvals, project) && approvals[project].buf;
+      if (!template) throw new PolicyError(POLICY_ERROR_CODES.INVALID_POLICY_CONFIG, "unsupported generator project");
+      const options = { cwd: dirname(template), env, stdio: "inherit" };
+      execFileSync("buf", ["lint"], options);
+      execFileSync("buf", ["generate"], options);
+    }
   }
 } finally {
   rmSync(state, { recursive: true, force: true });

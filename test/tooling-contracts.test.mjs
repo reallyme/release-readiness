@@ -779,3 +779,20 @@ if __name__ == "__main__": raise SystemExit(main())
   assert.ok(scan(rust + "\nstruct Transfer { owner_id: String, amount: u32 }").length);
   assert.ok(scan(rust + "\nfn write() { serde_json::to_vec(&data); }").length);
 });
+
+test("closed command dependencies require exclusive reachability, including indirect re-exports", () => {
+  const helper = "support/Inspect.mjs";
+  const body = "export function inspect() { return 1; }";
+  const files = [
+    ["package.json", '{"private":true,"exports":{},"scripts":{"check":"node scripts/check.mjs"}}'],
+    ["scripts/check.mjs", 'import { inspect } from "../support/Inspect.mjs"; inspect();'],
+  ];
+  assert.deepEqual(inspect(helper, body, files), []);
+  for (const source of ['export * from "../support/Inspect.mjs";', 'export * from "../support/%49nspect.mjs";',
+    'import "../scripts/check.mjs";', 'import(name);']) {
+    assert.match(inspect(helper, body, [...files, ["src/index.mjs", source]]).join(), /public API/u);
+  }
+  assert.match(inspect(helper, body, files.slice(0, 1)).join(), /public API/u);
+  assert.match(inspect(helper, body.replace("inspect", "send"), files).join(), /parallel protobuf operation/u);
+  assert.match(inspect(helper, body + " JSON.parse(input);", files).join(), /JSON/u);
+});

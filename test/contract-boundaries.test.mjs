@@ -708,3 +708,46 @@ test("unverified options identify the blocking crate without granting schema dup
   assert.match(pending.message, /tool\/src\/lib.rs.*cfg/u);
   assert.equal(check("NetworkOptions").classification, "policy-violation");
 });
+
+test("matching RPC type paths require evidence and cannot authorize a handwritten API", () => {
+  const scan = signature => {
+    const files = new Map([
+      ["schema.proto", "message Input {} message Output {} service Auth { rpc CheckPermission(.auth.Input) returns (.auth.Output); }"],
+      ["src/lib.rs", "pub mod app; pub use app::check_permission;"],
+      ["src/app.rs", "use crate::local as pb; pub async fn check_permission" + signature],
+    ]);
+    const collector = createDiagnosticCollector();
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: f => files.get(f), fail() {}, collector });
+    return collector.all();
+  };
+  const matching = scan("(caller: &Caller, request: &pb::Input) -> Result<pb::Output> { todo!() }");
+  const rpc = matching.find(d => d.rootCause === "unverified-rpc-binding");
+  assert.equal(rpc?.classification, "insufficient-verification-evidence");
+  assert.equal(rpc?.severity, "error");
+  assert(matching.some(d => d.rule === "EVIDENCE-004"));
+  for (const signature of ["(r: &pb::Input) -> Other {}", "(r: &pb::Other) -> pb::Output {}", "() {}"]) {
+    assert(scan(signature).some(d => d.rule === "CONTRACT-001" && d.classification === "policy-violation"));
+  }
+});
+
+test("reading a Cargo installation receipt does not authorize adjacent protocol codecs", () => {
+  const receipt = `import { homedir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+const home = process.env.CARGO_HOME || join(homedir(), ".cargo");
+const file = join(home, ".crates2.json");
+const { default: receipt } = await import(pathToFileURL(file).href, { with: { type: "json" } });
+const installs = receipt?.installs;
+if (!installs || typeof installs !== "object" || Array.isArray(installs) ||
+    !Object.hasOwn(installs, "tool")) process.exitCode = 1;`;
+  const scan = body => {
+    const files = new Map([["api.proto", "message Input {}"], ["scripts/verify.mjs", body]]);
+    const collector = createDiagnosticCollector();
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: path => files.get(path), fail() {}, collector });
+    return collector.all();
+  };
+  assert.deepEqual(scan(receipt), []);
+  for (const call of ["JSON.parse(wire);", "JSON.stringify(installs);"]) {
+    assert(scan(receipt + "\n" + call).some(d => d.rule === "CONTRACT-003" && d.severity === "error"));
+  }
+});

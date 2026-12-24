@@ -385,7 +385,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readPackageMod
   const schemas = [...trackedFiles].filter(path => path.endsWith(".proto"));
   const contract = {
     verifiedCapabilities, joseSdkCodes: new Set(), names: new Map(), operations: new Set(),
-    requests: new Set(), shapes: new Map(), fieldsByName: new Set(), native: new Map(),
+    requests: new Set(), rpcPairs: new Set(), shapes: new Map(), fieldsByName: new Set(), native: new Map(),
   };
   if (trackedFiles.has("fuzz/Cargo.toml")) contract.fuzzManifest = readText("fuzz/Cargo.toml");
   contract.nextApplications = nextApplications(trackedFiles, readText);

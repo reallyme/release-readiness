@@ -8,7 +8,7 @@ import { MAX_DEPTH, TYPE_KEYWORDS, nameKey } from "./protobuf-lex.mjs";
  * @typedef {Readonly<{path: string, line: number, kind: string, name: string, fields: Map<string,string>}> & {partial?: boolean}} Owner
  * @typedef {Readonly<{names: Map<string, Owner[]>, shapes: Map<string, Owner[]>}>} Ownership
  * @typedef {readonly Owner[] | "shape"} RecordEvidence
- * @typedef {readonly Owner[] | "service" | "options" | "operation" | "generator-quote" | "codec-import" | "codec-receiver" | "codec-fragment" | Readonly<{derive: string}>
+ * @typedef {readonly Owner[] | "service" | "options" | "operation" | "rpc-binding" | "generator-quote" | "codec-import" | "codec-receiver" | "codec-fragment" | Readonly<{derive: string}>
  *   | "codec-assertion" | Readonly<{dependency: string}> | Readonly<{guardedCodec: string}>} Conflict
  * @typedef {(line: number, reason: string, conflict?: Conflict, index?: number) => void} Report
  */
@@ -107,6 +107,13 @@ export function ownershipEvidence(reason, conflict, visibility) {
       authoritativeSource: conflict.derive, rootCause: "unverified-derive-origin", remediation: "verify-generated-model",
     };
   }
+  if (conflict === "rpc-binding") {
+    return {
+      message: "possible " + reason + ". The signature names the RPC request and response. " +
+        "Verify the compiler-resolved types, generated service binding and any independently exported API.",
+      authoritativeSource: null, rootCause: "unverified-rpc-binding", remediation: "verify-contract-ownership",
+    };
+  }
   if (conflict === "operation") {
     return {
       message: "possible " + reason + ". The name matches an RPC, but the source has no verified Cargo target " +
@@ -164,6 +171,37 @@ function requestName(tokens, start) {
   return tokens[cursor + 1]?.value === ")" ? tokens[cursor]?.value : undefined;
 }
 
+/** @param {Tokens} tokens @param {number} start @param {string} operation
+ * @param {string | undefined} request @param {Set<string>} pairs */
+function indexResponse(tokens, start, operation, request, pairs) {
+  if (!request) return;
+  let end = start;
+  while (tokens[end] && tokens[end]?.value !== ")" && end - start < 128) end++;
+  if (tokens[end + 1]?.value !== "returns" || tokens[end + 2]?.value !== "(") return;
+  const response = requestName(tokens, end + 3);
+  if (response) pairs.add(operation + ":" + request + ":" + response);
+}
+
+// Spelled type paths can point to local aliases. Use a matching pair only
+// to request compiler evidence, never to authorize a public declaration.
+/** @param {Tokens} tokens @param {number} start @param {string} operation
+ * @param {{requests: ReadonlySet<string>, rpcPairs: ReadonlySet<string>}} schema */
+export function rpcBindingCandidate(tokens, start, operation, schema) {
+  const requests = new Set();
+  let result = false;
+  for (let i = start; i < tokens.length && i - start < 256; i++) {
+    const value = tokens[i]?.value;
+    if (!value || ["{", ";", "fn"].includes(value)) break;
+    if (value === "-" && tokens[i + 1]?.value === ">") result = true;
+    if (tokens[i - 1]?.value !== ":" || tokens[i - 2]?.value !== ":") continue;
+    if (!result && schema.requests.has(operation + ":" + value)) requests.add(value);
+    if (result) {
+      for (const request of requests) if (schema.rpcPairs.has(operation + ":" + request + ":" + value)) return true;
+    }
+  }
+  return false;
+}
+
 // Only a proved implementation role can supply these inputs. A name collision
 // is still ambiguous when any overload is missing or shares request fields.
 /** @param {Ownership & { requests: ReadonlySet<string> }} schema
@@ -185,9 +223,9 @@ export function distinctRequestInputs({ names, requests }, operation, inputs) {
 }
 
 /** @param {string} path @param {Tokens} tokens
- * @param {Ownership & { operations: Set<string>, requests: Set<string>, fieldsByName: Set<string> }} schema
+ * @param {Ownership & { operations: Set<string>, requests: Set<string>, rpcPairs: Set<string>, fieldsByName: Set<string> }} schema
  */
-export function addSchema(path, tokens, { names, operations, requests, shapes, fieldsByName }) {
+export function addSchema(path, tokens, { names, operations, requests, rpcPairs, shapes, fieldsByName }) {
   /** @type {Array<Owner | null>} */
   const bodies = [];
   for (const [i, { value: kind }] of tokens.entries()) {
@@ -219,6 +257,7 @@ export function addSchema(path, tokens, { names, operations, requests, shapes, f
       operations.add(name);
       const request = requestName(tokens, i + 3);
       requests.add(name + ":" + (request ?? ""));
+      indexResponse(tokens, i + 3, name, request, rpcPairs);
     }
   }
 }

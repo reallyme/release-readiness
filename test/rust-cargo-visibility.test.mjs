@@ -4,6 +4,8 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { analyzeProtobufBindings } from "../scripts/protobuf-source.mjs";
+import { featureBuilds } from "../scripts/rust-cargo-visibility.mjs";
 import { check } from "./source-fixtures.mjs";
 
 const pkg = name => '[package]\nname="' + name + '"\nversion="0.1.0"\nedition="2021"\n';
@@ -102,4 +104,158 @@ test("native synchronization state is distinct from an unrelated storage message
   assert.throws(() => inspect(state, store + " message Slot { string deadline = 1; bytes slot = 2; }"), /field set/u);
   assert.throws(() => inspect("struct Reservation { generation:u64, claimant:Vec<u8>, expires_at:i64 }"), /field set/u);
   assert.throws(() => inspect("struct Reservation { cache: String }"), /contract type/u);
+});
+
+test("a nested standalone package resolves compiler spans and custom library paths against the snapshot", () => {
+  const custom = [
+    ["nested/Cargo.toml", pkg("nested") + '[lib]\npath="engine/root.rs"\n[dependencies]\nhelper={path="../dep"}'],
+    ["dep/Cargo.toml", pkg("helper")],
+    ["dep/src/lib.rs", "pub use std::u8::MAX;"],
+    ["nested/engine/root.rs", "mod inner;"],
+    ["nested/engine/inner.rs", "pub fn limit() -> u8 { helper::MAX }"],
+  ];
+  check(custom);
+  assert.throws(() => check([...custom, ["nested/engine/root.rs", "mod inner; pub use inner::limit;"]]),
+    /inner.rs.*handwritten public API/u);
+});
+
+test("standalone success cannot bypass Cargo dependencies, feature declarations or build code", () => {
+  for (const invalid of [
+    ["dep/build.rs", "fn main() {}"],
+    ["Cargo.toml", pkg("host") + '[dependencies]\nmissing={path="absent"}'],
+    ["src/lib.rs", 'mod private; #[cfg(feature="unknown")] pub use private::help;'],
+  ]) {
+    assert.throws(() => verify("", [["src/private.rs", "pub fn help() {}"], invalid]), /insufficient compiler evidence/u);
+  }
+});
+
+test("uncovered feature combinations and target conditions identify the blocking input", () => {
+  const names = Array.from({ length: 10 }, (_, n) => "f" + n);
+  assert.equal(featureBuilds(names.slice(0, 6))?.length, 64);
+  assert.equal(featureBuilds(names), null);
+  assert.throws(() => check([["Cargo.toml", pkg("host") + "[features]\n" + names.map(n => n + "=[]").join("\n")],
+    ["src/lib.rs", "mod private { pub fn hidden() {} }"]]), /feature configurations exceed/u);
+  assert.throws(() => verify('#[cfg(target_os="linux")] pub use private::help;'),
+    /unverified conditional compilation target.*src\/lib.rs/u);
+});
+
+test("an exclusively test-owned parent path cannot invalidate production module visibility", () => {
+  const scan = guard => check([
+    ["Cargo.toml", pkg("host") + "[features]\nextra=[]"],
+    ["src/lib.rs", "mod internal;"],
+    ["src/internal.rs", 'pub fn run() {}\n' + guard + '\n#[path="../tests/unit/check.rs"] mod checks;'],
+    ["tests/unit/check.rs", "#[test] fn verifies() { super::run(); }"],
+  ]);
+  scan("#[cfg(test)]");
+  assert.throws(() => scan('#[cfg(any(test, feature="extra"))]'), /insufficient compiler evidence/u);
+});
+
+test("Cargo feature implications retain every distinct build beyond five declared features", () => {
+  const names = ["a", "b", "c", "d", "e", "f"];
+  const rows = names.map((n, i) => n + "=" + (i ? '["' + names[i - 1] + '"]' : "[]"));
+  const scan = tail => check([
+    ["Cargo.toml", pkg("matrix") + "[features]\n" + rows.join("\n")],
+    ["src/lib.rs", names.map(n => '#[cfg(feature="' + n + '")] mod m' + n + ' { pub fn value() {} }').join("\n") + tail],
+  ]);
+  scan("");
+  assert.throws(() => scan('\n#[cfg(feature="f")] pub use ma::value;'), /handwritten public API/u);
+});
+
+test("batched visibility probes separate active exports from more than 32 conditional sites", () => {
+  const body = Array.from({ length: 40 }, (_, i) => '    pub fn item' + i + '() {}').join("\n");
+  const scan = tail => check([["src/lib.rs", 'mod private {\n// μ\n' + body +
+    '\n#[cfg(feature="a")] pub fn extra() {}\n}\n' + tail]]);
+  scan("");
+  const visible = Array.from({ length: 40 }, (_, i) => "item" + i).join(",");
+  assert.throws(() => scan('#[cfg(feature="b")] pub use private::{' + visible + '};'), /handwritten public API/u);
+  check([["src/lib.rs", '#[cfg(feature="a")] mod private {\n' + body + '\n}']]);
+});
+
+test("only a tracked in-tree JSONC input can satisfy a Cargo include_str", () => {
+  const scan = (path, files) => check([
+    ["Cargo.toml", pkg("document")], ["src/lib.rs", "mod app;"],
+    ["src/app.rs", 'pub fn load() -> &\'static str { include_str!("' + path + '") }'], ...files,
+  ]);
+  const inputs = [["config/local.jsonc", "// local\n{}"]];
+  scan("../config/local.jsonc", inputs);
+  assert.throws(() => scan("../config/local.jsonc", []), /insufficient compiler evidence/u);
+  assert.throws(() => scan("../../outside.jsonc", inputs), /insufficient compiler evidence/u);
+});
+
+const tower = `use tower::{Layer, Service};
+impl<S> Layer<S> for GateLayer {
+    type Service = GateService<S>;
+    fn layer(&self, inner: S) -> Self::Service { GateService { inner } }
+}
+struct GateService<S> { inner: S }
+impl<S> Service<Request<Body>> for GateService<S> where S: Service<Request<Body>> {
+    type Response = S::Response;
+    type Future = S::Future;
+    type Error = S::Error;
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> { self.inner.poll_ready(cx) }
+    fn call(&mut self, request: Request<Body>) -> Self::Future { self.inner.call(request) }
+}`;
+const middleware = (body, dependency = 'tower="0.5"', schema = "message Entry {}") =>
+  check([["schema.proto", schema], ["Cargo.toml", pkg("host") + "[dependencies]\n" + dependency], ["src/lib.rs", body]]);
+
+test("a Tower middleware role applies only to the associated layer output with the matching service impl", () => {
+  middleware(tower);
+  for (const body of [
+    tower.replace("type Service = Gate", "type Service = Other"),
+    tower.replace("for GateService", "for OtherService"),
+    tower.replace("use tower", "use local"),
+    tower.replace("inner: S }", "pub inner: S }"),
+    tower.replace("fn call", "fn transform"),
+    "trait Service {} " + tower, "#[cfg(test)] " + tower,
+    tower.replace("struct Gate", "#[derive(Serialize)] struct Gate"),
+  ]) assert.throws(() => middleware(body), /contract type|JSON/u);
+  assert.throws(() => middleware(tower, 'tower={path="other"}'), /contract type/u);
+  assert.throws(() => middleware(tower, undefined, "service GateService {}"), /contract type/u);
+  assert.throws(() => middleware(tower + " fn encode() { serde_json::to_vec(&1); }"), /JSON/u);
+  assert.throws(() => middleware(tower.replace("struct Gate", "pub struct Gate")), /public API/u);
+});
+
+test("a Tonic health delegate needs the framework trait and calls, and a descriptor carries only a static name", () => {
+  const adapter = `use tonic_health::pb::health_server::Health;
+struct RuntimeService { inner: Arc<HealthService>, }
+impl Health for RuntimeService {
+  async fn check(&self, request: R) { self.inner.check(request).await }
+  async fn watch(&self, request: R) { self.inner.watch(request).await }
+}`;
+  middleware(adapter, 'tonic-health="0.14"');
+  assert.throws(() => middleware(adapter, 'tonic-health={path="fake"}'), /contract type/u);
+  assert.throws(() => middleware(adapter.replace(".watch(", ".other("), 'tonic-health="0.14"'), /contract type/u);
+  const descriptor = `struct NamedService { service_name: &'static str, }
+impl NamedService {
+  pub const fn new(service_name: &'static str) -> Self { Self { service_name } }
+  pub const fn service_name(self) -> &'static str { self.service_name }
+}`;
+  assert.throws(() => middleware(descriptor), /public API/u);
+  assert.throws(() => middleware(descriptor.replace("service_name:", "pub service_name:")), /contract type/u);
+});
+
+test("a Connect trait requires an independently verified output from the imported dependency", () => {
+  const adapter = "use contract::generated::connect::ledger::v1::PaymentService; " +
+    "struct PaymentAdapterService(Context); impl PaymentService for PaymentAdapterService {}";
+  const target = "contract/src/generated/connect/ledger.v1.__connect.rs";
+  const scan = (source, file, trait) => {
+    const files = new Map([
+      ["api.proto", "service PaymentService {}"],
+      ["Cargo.toml", pkg("host") + '[dependencies]\ncontract={path="contract"}'],
+      ["src/lib.rs", source], ["contract/Cargo.toml", pkg("contract")],
+      [file, "pub trait " + trait + " {}"],
+    ]);
+    const failures = [];
+    analyzeProtobufBindings({
+      trackedFiles: new Set(files.keys()), readText: path => files.get(path), fail: error => failures.push(error),
+    }, new Set([file]));
+    return failures;
+  };
+  assert.deepEqual(scan(adapter, target, "PaymentService"), []);
+  for (const args of [
+    [adapter, target, "OtherService"],
+    [adapter, "elsewhere/src/ledger.v1.__connect.rs", "PaymentService"],
+    [adapter.replace("contract::", "unknown::"), target, "PaymentService"],
+    ["trait PaymentService {} " + adapter, target, "PaymentService"],
+  ]) assert.match(scan(...args).join(), /contract type/u);
 });

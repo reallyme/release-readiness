@@ -92,6 +92,17 @@ export const RULE_CATALOG = Object.freeze({
   "PERF-001": rule("resource-performance", "error", "performance-baseline-regression", "investigate-and-resolve-performance-regression", "Measured operation exceeds allowed latency, memory, or allocation regression tolerance."),
 });
 
+// Keep the policy domain independent of severity and evidence quality.
+// In particular a structural error and a missing proof both block release.
+/** @param {keyof typeof RULE_CATALOG} id */
+function requirement(id) {
+  if (id.startsWith("SOURCE-") || id.startsWith("ARCH-") && id !== "ARCH-007") return "maintainability";
+  if (id.startsWith("EVIDENCE-")) return "verification";
+  if (id.startsWith("PERF-")) return "performance";
+  if (id.startsWith("PACKAGE-")) return "packaging";
+  return "security";
+}
+
 /** @param {unknown} value
  * @returns {value is number}
  */
@@ -166,6 +177,7 @@ export function createDiagnostic(input) {
   return Object.freeze({
     rule: input.rule,
     category: spec.category,
+    requirement: requirement(input.rule),
     severity,
     file: typeof input.file === "string" ? input.file : null,
     line,
@@ -183,7 +195,7 @@ export function createDiagnostic(input) {
 /** @param {ReadonlyArray<ReturnType<typeof createDiagnostic>>} diagnostics */
 export function groupDiagnosticsByRootCause(diagnostics) {
   /** @type {Map<string, {
-   * rule: string, category: string, severity: string, symbol: string | null, authoritativeSource: string | null,
+   * rule: string, category: string, requirement: string, severity: string, symbol: string | null, authoritativeSource: string | null,
    * rootCause: string, classification: string, remediation: string, relatedFindings: number,
    * locations: Array<{file: string, line: number | null, column?: number}>, message: string
    * }>} */
@@ -206,6 +218,7 @@ export function groupDiagnosticsByRootCause(diagnostics) {
       group = {
         rule: item.rule,
         category: item.category,
+        requirement: item.requirement,
         severity: item.severity,
         symbol: item.symbol,
         authoritativeSource: item.authoritativeSource,
@@ -289,6 +302,7 @@ function buildSarifResult(item) {
     message: { text: item.message },
     properties: {
       category: item.category,
+      requirement: item.requirement,
       symbol: item.symbol,
       authoritativeSource: item.authoritativeSource,
       rootCause: item.rootCause,
@@ -312,6 +326,7 @@ export function toSarifReport(diagnostics, version = "0.10.0") {
     shortDescription: { text: RULE_CATALOG[id].summary },
     properties: {
       category: RULE_CATALOG[id].category,
+      requirement: requirement(id),
       defaultRootCause: RULE_CATALOG[id].rootCause,
       remediation: RULE_CATALOG[id].remediation,
     },
@@ -328,7 +343,7 @@ export function formatHumanDiagnostics(diagnostics) {
   if (diagnostics.length === 0) return "No architectural diagnostics reported.";
   const lines = [];
   for (const group of groupDiagnosticsByRootCause(diagnostics)) {
-    lines.push(`[${group.rule}] (${group.severity}/${group.category}) rootCause=${group.rootCause} findings=${group.relatedFindings}`);
+    lines.push(`[${group.rule}] (${group.severity}/${group.category}) requirement=${group.requirement} rootCause=${group.rootCause} findings=${group.relatedFindings}`);
     lines.push(`  message: ${group.message}`);
     if (group.symbol !== null) lines.push(`  symbol: ${group.symbol}`);
     if (group.authoritativeSource !== null) lines.push(`  authoritativeSource: ${group.authoritativeSource}`);

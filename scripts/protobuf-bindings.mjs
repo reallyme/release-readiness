@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { serviceImplementation } from "./rust-service-roles.mjs";
 import { posix } from "node:path";
 export { projectionInventory, verifiedProjections } from "./protobuf-projections.mjs";
 
@@ -77,11 +78,11 @@ function swiftDeclarations(tokens, generated, visit) {
   }
 }
 
-function dependencySpec(manifests, directory, name) {
+function dependencySpec(manifests, directory, name, optional = false) {
   const owner = manifests.get(directory);
   if (!owner?.package || (owner.lib?.path && owner.lib.path !== "src/lib.rs")) return;
   let dependency = owner.dependencies?.[name];
-  if (dependency?.optional) return;
+  if (!optional && dependency?.optional) return;
   if (dependency?.workspace === true) {
     while (!manifests.get(directory)?.workspace) {
       if (directory === ".") return;
@@ -396,9 +397,25 @@ function matchKotlinConstants(tokens, constants) {
   return allowed;
 }
 
-function registrySubscriber(dep) {
-  return typeof dep?.version === "string" && !dep.path && !dep.git && !dep.package && !dep.registry &&
-    !dep.optional && Array.isArray(dep.features) && dep.features.includes("json");
+function registryDependency(files, manifests, directory, name) {
+  const dep = dependencySpec(manifests, directory, name, true)?.dependency;
+  if (typeof dep !== "string" && (typeof dep?.version !== "string" || dep.path || dep.git ||
+      dep.package || dep.registry)) return false;
+  const alias = name.replaceAll("-", "_");
+  for (let dir = directory; ; dir = posix.dirname(dir)) {
+    const manifest = manifests.get(dir);
+    if (files.has(posix.join(dir, ".cargo/config")) || files.has(posix.join(dir, ".cargo/config.toml")) ||
+        manifest?.patch || manifest?.replace || alias !== name && manifest?.dependencies?.[alias] ||
+        manifest?.target && Object.values(manifest.target).some(t =>
+          t.dependencies?.[name] || t.dependencies?.[alias])) return false;
+    if (dir === ".") return true;
+  }
+}
+
+function sourceDirectory(path) {
+  const src = path.lastIndexOf("src/");
+  if (src < 0 || src && path[src - 1] !== "/") return;
+  return posix.dirname(path.slice(0, src + 3));
 }
 
 export function generatedBindings(files, readText, cargo, lex) {
@@ -408,21 +425,30 @@ export function generatedBindings(files, readText, cargo, lex) {
   const kotlinConsts = new Map();
   return {
     tracingSubscriber(path) {
+      const directory = sourceDirectory(path);
+      if (!directory || !registryDependency(files, cargo(), directory, "tracing-subscriber")) return false;
+      const dep = dependencySpec(cargo(), directory, "tracing-subscriber")?.dependency;
+      return !dep?.optional && Array.isArray(dep?.features) && dep.features.includes("json");
+    },
+    serviceAdapter(path, tokens, index) {
+      const directory = sourceDirectory(path);
+      if (!directory) return false;
       const manifests = cargo();
-      const src = path.lastIndexOf("src/");
-      if (src < 0 || src && path[src - 1] !== "/") return false;
-      const directory = posix.dirname(path.slice(0, src + 3));
-      const spec = dependencySpec(manifests, directory, "tracing-subscriber");
-      if (!registrySubscriber(spec?.dependency)) return false;
-      for (let dir = directory; ; dir = posix.dirname(dir)) {
-        const manifest = manifests.get(dir);
-        if (files.has(posix.join(dir, ".cargo/config")) || files.has(posix.join(dir, ".cargo/config.toml")) ||
-            manifest?.patch || manifest?.replace || manifest?.dependencies?.tracing_subscriber ||
-            manifest?.target && Object.values(manifest.target).some(t =>
-              t.dependencies?.["tracing-subscriber"] || t.dependencies?.tracing_subscriber)) return false;
-        if (dir === ".") break;
-      }
-      return true;
+      return serviceImplementation(tokens, index, {
+        registry: name => registryDependency(files, manifests, directory, name),
+        generated(crate, service) {
+          const root = dependencyRoot(manifests, directory, crate.replaceAll("_", "-"));
+          if (!root) return false;
+          const prefix = posix.join(root, "src") + "/";
+          for (const file of outputs) {
+            if (!file.startsWith(prefix) || !file.endsWith(".__connect.rs")) continue;
+            const items = lex(file, readText(file), "rs");
+            if (items.some((t, i) => t.value === "trait" && items[i - 1]?.value === "pub" &&
+                items[i + 1]?.value === service)) return true;
+          }
+          return false;
+        },
+      });
     },
     constants: rustResolver(files, readText, lex, outputs, cargo),
     index(path, source) {

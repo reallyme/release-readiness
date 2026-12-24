@@ -9,8 +9,6 @@ import { tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve } from "node:path";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 
-export const STANDALONE_FAILURE = "standalone rustc could not compile the crate";
-
 /** @typedef {import("./rust-targets.mjs").Sources} Sources
  * @typedef {ReadonlyMap<string,string>} Files
  * @typedef {Record<string,unknown>} Entry
@@ -36,9 +34,9 @@ function cargo(dir, args) {
   const { PATH, HOME, RUSTUP_HOME, CARGO_HOME } = process.env;
   const result = spawnSync("cargo", args, {
     cwd: dir, encoding: "utf8", timeout: 180_000, maxBuffer: 32 * 1024 * 1024,
-    env: { PATH, HOME, RUSTUP_HOME, CARGO_HOME, CARGO_NET_OFFLINE: "true", CARGO_INCREMENTAL: "0" },
+    env: { PATH, HOME, LC_ALL: "C", RUSTUP_HOME, CARGO_HOME, CARGO_NET_OFFLINE: "true", CARGO_INCREMENTAL: "0" },
   });
-  return result.error || result.status === null ? null : { status: result.status, stdout: result.stdout };
+  return result.error || result.status === null ? null : { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
 /** @param {string} dir @param {Sources} sources */
@@ -46,7 +44,7 @@ function stage(dir, { trackedFiles, readText }) {
   let size = 0;
   for (const file of trackedFiles) {
     if (/(?:^|\/)\.cargo\/config(?:\.toml)?$/u.test(file)) return false;
-    if (!/(?:^|\/)Cargo\.(?:toml|lock)$|\.rs$/u.test(file)) continue;
+    if (!/(?:^|\/)Cargo\.(?:toml|lock)$|\.(?:rs|jsonc)$/u.test(file)) continue;
     if (!isSafeRepoPath(file)) return false;
     const source = readText(file);
     size += Buffer.byteLength(source);
@@ -93,8 +91,8 @@ function dependencies(graph, id) {
   return needed;
 }
 
-/** @param {string} output @param {string} root @param {string} id @param {string} workspace */
-function diagnostics(output, root, id, workspace) {
+/** @param {string} output @param {string} root @param {string} id @param {string} workspace @param {string} snapshot */
+function diagnostics(output, root, id, workspace, snapshot) {
   const lines = [];
   let missingInput = false;
   let artifact = false;
@@ -117,29 +115,51 @@ function diagnostics(output, root, id, workspace) {
     if (!record(message) || !Array.isArray(message.spans)) return null;
     for (const span of message.spans) {
       if (!record(span) || typeof span.file_name !== "string") return null;
-      span.file_name = relative(workspace, resolve(workspace, span.file_name));
+      span.file_name = relative(snapshot, resolve(workspace, span.file_name));
     }
     lines.push(JSON.stringify(message));
   }
   return { artifact, fresh, missingInput, stderr: lines.join("\n") };
 }
 
+// Only exact, local Cargo feature implications merge configurations.
+// Dependency features and weak activation stay in Cargo's own resolver.
+/** @param {string[]} names @param {Entry} [definitions] @returns {string[][] | null} */
+export function featureBuilds(names, definitions = {}) {
+  const limit = 512;
+  if (names.length >= limit) return null;
+  const local = new Set(names);
+  /** @type {Map<string, string[]>} */
+  const builds = new Map([["[]", []]]);
+  for (const name of names) {
+    const enabled = new Set([name]);
+    for (const feature of enabled) {
+      const edges = definitions[feature];
+      if (!Array.isArray(edges)) continue;
+      for (const edge of edges) if (local.has(edge)) enabled.add(edge);
+    }
+    for (const previous of [...builds.values()]) {
+      if (previous.includes(name)) continue;
+      const next = [...new Set([...previous, ...enabled])].sort();
+      builds.set(JSON.stringify(next), next);
+      if (builds.size > limit) return null;
+    }
+  }
+  return [...builds.values()];
+}
+
 // A single disposable target directory lets Cargo reuse dependencies only
 // within this verification. No artifact from a previous checkout is read.
 /** @param {Sources} sources
- * @param {(dir:string, files:Files, features:string[], compile:Compile, failure:string) => Result} verify
- * @param {number} limit */
-export function cargoVisibility(sources, verify, limit) {
+ * @param {(dir:string, files:Files, features:string[][] | null, compile:Compile, failure:string) => Result} verify */
+export function cargoVisibility(sources, verify) {
   /** @type {string | undefined} */
   let dir;
   let ready = false;
   return {
-    /** @param {string} root @param {Files} files @returns {Result} */
-    inspect(root, files) {
-      const manifest = posix.join(posix.dirname(posix.dirname(root)), "Cargo.toml");
-      if (!root.endsWith("src/lib.rs") || !sources.trackedFiles.has(manifest)) {
-        return unavailable(STANDALONE_FAILURE);
-      }
+    /** @param {string} root @param {Files} files @param {string} manifest
+     * @param {Set<string>} referenced @returns {Result} */
+    inspect(root, files, manifest, referenced) {
       try {
         if (!dir) {
           dir = realpathSync(mkdtempSync(join(tmpdir(), "cargo-visibility-")));
@@ -149,10 +169,12 @@ export function cargoVisibility(sources, verify, limit) {
         const inputs = resolvePackage(dir, sources, manifest);
         if ("reason" in inputs) return inputs;
         const { features, id, args, workspace } = inputs;
-        if (features.length > limit) return unavailable("Cargo feature verification limit reached");
+        if ([...referenced].some(name => !features.includes(name))) {
+          return unavailable("source references a feature missing from the Cargo package");
+        }
         const cwd = dir;
         let probeId = 0;
-        return verify(dir, files, features, (enabled, probe) => {
+        return verify(dir, files, featureBuilds(features, inputs.definitions), (enabled, probe) => {
           const output = cargo(cwd, ["rustc", ...args, "--locked", "--profile", "check", "--lib",
             "--message-format=json", "--no-default-features", ...enabled.flatMap(name => ["--features", name]),
             // An inactive module is absent from Cargo's dep-info. Give each
@@ -160,7 +182,7 @@ export function cargoVisibility(sources, verify, limit) {
             "--", ...(probe ? ["-Cmetadata=visibility_probe_" + ++probeId] : []),
             "--force-warn=unreachable-pub", "--force-warn=unnameable-types", "--allow=dead-code"]);
           if (!output) return null;
-          const report = diagnostics(output.stdout, join(cwd, root), id, workspace);
+          const report = diagnostics(output.stdout, join(cwd, root), id, workspace, cwd);
           // An inactive-item probe must have actually recompiled the changed file.
           if (!report || output.status === 0 && (!report.artifact || probe && report.fresh)) return null;
           return {
@@ -178,6 +200,17 @@ export function cargoVisibility(sources, verify, limit) {
   };
 }
 
+// Never include arbitrary dependency or checkout text in a finding.
+/** @param {string | undefined} stderr */
+function metadataFailure(stderr = "") {
+  if (/failed to (?:read|load manifest)|manifest path .* does not exist/u.test(stderr)) {
+    return "Cargo manifest missing or invalid in the tracked workspace";
+  }
+  if (/--locked|lock file needs to be updated/u.test(stderr)) return "Cargo.lock does not resolve the tracked workspace";
+  if (/--offline|offline mode/u.test(stderr)) return "required dependency unavailable in the offline Cargo cache";
+  return "offline Cargo metadata unavailable";
+}
+
 /** @param {Sources} sources @param {string} manifest */
 function workspaceLock(sources, manifest) {
   let owner = posix.dirname(manifest);
@@ -192,7 +225,7 @@ function resolvePackage(dir, sources, manifest) {
   const args = ["--offline", "--manifest-path", manifest];
   const { owner, lock, locked } = workspaceLock(sources, manifest);
   const data = cargo(dir, ["metadata", "--format-version=1", "--all-features", ...args, ...(locked ? ["--locked"] : [])]);
-  if (!data || data.status !== 0) return unavailable("offline Cargo metadata unavailable");
+  if (!data || data.status !== 0) return unavailable(metadataFailure(data?.stderr));
   /** @type {unknown} */
   const graph = JSON.parse(data.stdout);
   if (!record(graph) || typeof graph.workspace_root !== "string" || !Array.isArray(graph.packages) ||
@@ -204,7 +237,7 @@ function resolvePackage(dir, sources, manifest) {
   if (rejection) return rejection;
   if (typeof pkg.name !== "string") return unavailable("missing Cargo package name");
   args.push("--package", pkg.name);
-  return { args, features: Object.keys(pkg.features), id: pkg.id, workspace: graph.workspace_root };
+  return { args, definitions: pkg.features, features: Object.keys(pkg.features), id: pkg.id, workspace: graph.workspace_root };
 }
 
 /** @param {Entry} graph @param {unknown[]} packages @param {string} id
@@ -248,7 +281,7 @@ function libraryEdition(dir, manifests) {
 
 /** @param {Sources} sources */
 export function libraryRoots({ trackedFiles, cargo }) {
-  /** @type {Map<string, {edition: string | null, crateName: string}>} */
+  /** @type {Map<string, {edition: string | null, crateName: string, manifest?: string}>} */
   const roots = new Map();
   const manifests = cargo();
   for (const path of trackedFiles) {
@@ -265,7 +298,7 @@ export function libraryRoots({ trackedFiles, cargo }) {
     if (!trackedFiles.has(root)) continue;
     const name = record(manifest.package) ? manifest.package.name : null;
     const crateName = typeof name === "string" && /^[A-Za-z0-9_-]+$/u.test(name) ? name : root;
-    roots.set(root, { edition: libraryEdition(dir, manifests), crateName });
+    roots.set(root, { edition: libraryEdition(dir, manifests), crateName, manifest: posix.join(dir, "Cargo.toml") });
   }
   return roots;
 }

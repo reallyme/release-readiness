@@ -72,6 +72,7 @@ function attributes(tokens, index) {
   let unresolved = false;
   /** @type {string | undefined} */
   let path;
+  let pathIndex;
   while (cursor >= 0 && tokens[cursor]?.value === "]") {
     const end = cursor;
     while (cursor >= 0 && tokens[cursor]?.value !== "[") cursor--;
@@ -85,18 +86,21 @@ function attributes(tokens, index) {
     if (attr[0]?.value === "path" && attr[1]?.value === "=") {
       if (path !== undefined || !attr[2]?.literal) unresolved = true;
       path = attr[2]?.literal;
+      pathIndex = cursor + 1;
     }
     if (attr[0]?.value === "cfg_attr" && !conditionalPaths(attr, conditional)) unresolved = true;
     cursor -= 2;
   }
   // Escaped literals may designate a different file after Rust decodes them.
   const unsafe = [...conditional, path].some(p => p && (posix.isAbsolute(p) || /[\\:\x00-\x1f\x7f]/u.test(p)));
-  return { test, proof, path, conditional, attributed, unresolved: unresolved || unsafe };
+  return { test, proof, path, pathIndex, conditional, attributed, unresolved: unresolved || unsafe };
 }
 
 /** @param {Tokens} tokens @param {number} index */
-export function testModuleBody(tokens, index) {
-  return tokens[index]?.value === "mod" && tokens[index + 2]?.value === "{" && attributes(tokens, index).test;
+export function testModule(tokens, index) {
+  if (tokens[index]?.value !== "mod") return;
+  const attr = attributes(tokens, index);
+  if (attr.test && !attr.unresolved) return attr;
 }
 
 const CARGO_INCLUDE = ["concat", "!", "(", "env", "!", "(", "<literal>", ")", ","];

@@ -117,3 +117,15 @@ test("related locations are immutable, validated and included in deduplication",
   assert.equal(collector.toJsonReport().summary.errors, 2);
   assert.match(collector.formatHuman(), /src\/api\.rs:1:17/u);
 });
+
+test("policy domains stay distinct from severity and evidence in JSON and SARIF", () => {
+  const collector = createDiagnosticCollector();
+  for (const rule of ["SOURCE-001", "SAFETY-001", "CONTRACT-001", "EVIDENCE-004"]) {
+    collector.add({ rule, requirement: "override" });
+  }
+  const domains = ["maintainability", "security", "security", "verification"];
+  assert.deepEqual(collector.all().map(item => item.requirement), domains);
+  assert.deepEqual(collector.grouped().map(item => item.requirement).sort(), [...domains].sort());
+  assert(collector.all().every(item => item.severity === "error"));
+  assert.deepEqual(collector.toSarifReport().runs[0]?.results.map(r => r.properties.requirement), domains);
+});
