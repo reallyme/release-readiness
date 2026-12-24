@@ -57,13 +57,16 @@ function includedDerives(path, { generated, pending, readText, cache }) {
   if (!generated.has(path) && !pending.has(path)) return;
   if (cache.has(path)) return cache.get(path);
   const source = readText(path);
+  cache.set(path, undefined);
+  if (Buffer.byteLength(source) > MAX_SOURCE_BYTES) return;
+  let invalid = false;
+  const tokens = tokenize(source, "rs", () => { invalid = true; });
+  if (invalid || !resolvedIncludes(tokens, [])) return;
   const traits = new Set();
-  cache.set(path, traits);
-  if (Buffer.byteLength(source) > MAX_SOURCE_BYTES || !source.includes("derive")) return traits;
-  const tokens = tokenize(source, "rs", () => {});
   if (!topLevel(tokens, start => {
     for (const name of modelDerives(tokens, start)) traits.add(name);
-  })) traits.clear();
+  })) return;
+  cache.set(path, traits);
   return traits;
 }
 
@@ -157,26 +160,38 @@ export function serdeReport(tokens, report) {
   };
 }
 
-// A method named include is in the value namespace. A second macro call
-// or an import that could shadow the built-in macro makes the proof ambiguous.
-function singleInclude(tokens) {
+// Every macro call must correspond to a literal top-level inclusion.
+// A method named include occupies the separate value namespace.
+function resolvedIncludes(tokens, included) {
+  if (new Set(included).size !== included.length) return false;
   let calls = 0;
+  let importing = false;
   for (const [i, token] of tokens.entries()) {
     if (token.value === "macro_rules" || token.value === "macro_use") return false;
+    if (token.value === "use") importing = tokens[i + 1]?.value !== "<";
+    if (token.value === ";") importing = false;
+    if (importing && token.value === "*") return false;
     if (token.value !== "include") continue;
     const next = tokens[i + 1]?.value;
     if (next === "!") calls++;
     else if (next !== "(") return false;
   }
-  return calls === 1;
+  return calls === included.length;
 }
 
 // Exclude only the import tokens, never the rest of the host module.
 function modelImports(tokens, ranges, included, serde, rejectAt) {
-  if (included.length !== 1 || ranges.length !== 1 || !singleInclude(tokens)) return [];
-  const target = included[0];
-  const traits = includedDerives(target, serde);
-  if (!traits?.size) return [];
+  if (ranges.length !== 1 || !resolvedIncludes(tokens, included)) return [];
+  const traits = new Set();
+  for (const target of included) {
+    // A pending single model can supply a diagnostic location. Never
+    // combine unverified declarations with evidence from another file.
+    if (included.length > 1 && !serde.generated.has(target)) return [];
+    const derives = includedDerives(target, serde);
+    if (!derives) return [];
+    for (const name of derives) traits.add(name);
+  }
+  if (!traits.size) return [];
   const { start, end } = ranges[0];
   for (let i = 0; i < tokens.length; i++) {
     const value = tokens[i].value;
@@ -184,8 +199,8 @@ function modelImports(tokens, ranges, included, serde, rejectAt) {
     if (value !== "Serialize" && value !== "Deserialize") continue;
     if (i < start || i >= end || !traits.has(value)) return [];
   }
-  if (!serde.generated.has(target)) {
-    rejectAt(tokens[start].line, "handwritten JSON construction or codec", { derive: target });
+  if (!serde.generated.has(included[0])) {
+    rejectAt(tokens[start].line, "handwritten JSON construction or codec", { derive: included[0] });
   }
   return ranges;
 }

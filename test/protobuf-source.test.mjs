@@ -254,20 +254,43 @@ test("Serde imports require an unconditional include of the matching verified mo
   const include = 'include!("../bindings/model.rs");';
   const source = "use serde::{Deserialize, Serialize};\n" + include;
   const model = "#[derive(Debug, Deserialize, Serialize)]\n#[serde(deny_unknown_fields)]\npub struct Receipt {}";
-  function scan(text, generated, verified = true) {
+  function scan(text, generated, verified = true, extra) {
     const files = new Map([
       ["api.proto", "message Receipt {}"], ["buf.gen.yaml", "plugins:\n  - local: protoc-gen-models\n    out: src/bindings"],
       [host, text], [output, generated],
     ]);
+    const outputs = new Set([output]);
+    if (extra !== undefined) {
+      files.set("src/bindings/values.rs", extra);
+      outputs.add("src/bindings/values.rs");
+    }
     const collector = createDiagnosticCollector();
     const failures = [];
     const input = { trackedFiles: new Set(files.keys()), readText: p => files.get(p), collector, fail: m => failures.push(m) };
-    if (verified) analyzeProtobufBindings(input, new Set([output]));
+    if (verified) analyzeProtobufBindings(input, outputs);
     else assertProtobufSources(input);
     assert.equal(Boolean(failures.length), Boolean(collector.all().length));
     return collector.all();
   }
   assert.deepEqual(scan(source, model), []);
+  const values = 'include!("../bindings/values.rs");';
+  const pair = source.replace(include, values + "\n" + include);
+  const scalar = "#[derive(serde::Serialize)] pub struct Label(String);";
+  const encoder = "#[derive(Serialize)] pub struct Label(String);";
+  const decoder = model.replace(", Serialize", "");
+  assert.deepEqual(scan(pair, model, true, scalar), []);
+  assert.deepEqual(scan(pair, decoder, true, encoder), []);
+  assert.deepEqual(scan(pair + " fn addr(ptr: *const u8) {}", model, true, scalar), []);
+  for (const [text, first, second] of [
+    [pair, model, undefined], [pair, decoder, scalar], [pair, decoder, "#[cfg(test)] " + encoder],
+    [pair, model, "macro_rules! include { () => {} }"],
+    [pair, model, 'include!("more.rs");'], [pair, model, "use other::include;"],
+    ["use other::*; " + pair, model, scalar], [pair + values, model, scalar],
+    [pair.replace(values, "#[cfg(test)] " + values), model, scalar],
+    [pair.replace(values, "mod nested {" + values + "}"), model, scalar],
+    [pair + " impl<'de> Deserialize<'de> for Local {}", model, scalar],
+    [pair + " fn save() { item.serialize(out); }", model, scalar],
+  ]) assert.ok(scan(text, first, true, second).some(d => d.file === host && d.rule === "CONTRACT-003"), text);
   assert.deepEqual(scan("use serde::Deserialize;\n" + include, model), []);
   assert.deepEqual(scan(source + " impl History { fn include(&self) {} fn load(&self) { self.include(); } }", model), []);
   const pending = scan(source, banner + model, false);
