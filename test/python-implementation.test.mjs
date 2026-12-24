@@ -22,6 +22,24 @@ function pythonTool(source, extra = []) {
   return pythonFindings(source, extra).filter(d => d.file === "check.py").map(d => d.rule);
 }
 
+test("bounded decimal regexes require a direct standard-library pattern argument", () => {
+  const pattern = 'r"[1-9][0-9]{0,19}"';
+  const source = "import re\nvalid = re.fullmatch(" + pattern + ", str(seconds))\n";
+  assert.deepEqual(pythonTool(source), []);
+  assert.deepEqual(pythonTool('import re\ncompiled = re.compile(r"[0-9]{2,4}")'), []);
+  for (const bad of [
+    source.replace("re.fullmatch", "consume"),
+    source.replace("valid =", "re.fullmatch = consume\nvalid ="),
+    source.replace("valid =", "from other import *\nvalid ="),
+    source.replace(pattern, 'r"[1,2]"'),
+    source.replace(pattern + ", str(seconds)", '"prefix", ' + pattern),
+    source + "payload = json.dumps(seconds)",
+  ]) assert.ok(pythonTool(bad).includes("CONTRACT-003"), bad);
+  for (const shadow of ["re.py", "re/__init__.py"]) {
+    assert.ok(pythonTool(source, [[shadow, ""]]).includes("CONTRACT-003"), shadow);
+  }
+});
+
 test("missing Python analysis groups API candidates without concealing independent contract checks", () => {
   const previous = process.env.PATH;
   try {

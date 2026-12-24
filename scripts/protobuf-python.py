@@ -313,14 +313,15 @@ def source_quotes(tree, program, validators):
 def regex_positions(tree):
     # A raw counted range passed directly to the standard regex compiler
     # cannot be a JSON array. Do not infer this from the literal alone.
-    if not (unshadowed(tree, {"re"}) and any(isinstance(n, ast.Import) and any(
-            a.name == "re" and not a.asname for a in n.names) for n in tree.body)):
-        return []
     ranges = r"\[0-9[A-Za-z0-9-]*\](?:\{\d+\}|\+)"
     pattern = re.compile(ranges + r"(?:\\\." + ranges + r")*(?:\(\?:" + ranges + r"\)\?)?(?:\\Z)?")
+    # Decimal validators may prohibit a leading zero and bound the
+    # number of following digits. Both classes must be digit ranges.
+    decimal = re.compile(r"(?:\[1-9\])?\[0-9\]\{[0-9]+,[0-9]+\}")
     return [(arg.lineno, arg.col_offset + 1) for call in calls([tree])
             if dotted(call.func) in ("re.compile", "re.fullmatch") for arg in call.args[:1]
-            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and pattern.fullmatch(arg.value)]
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+            and (pattern.fullmatch(arg.value) or decimal.fullmatch(arg.value))]
 
 
 def ir_comparisons(tree):
@@ -339,6 +340,8 @@ def ir_comparisons(tree):
 
 def regex_callbacks(tree, modules):
     if any(p.name == "re.py" or "re" in p.parts for p in modules) or not unshadowed(tree, {"re"}):
+        return {}
+    if any(isinstance(n, ast.alias) and n.name == "*" for n in module_nodes(tree)):
         return {}
     if not any(isinstance(n, ast.Import) and any(a.name == "re" and not a.asname for a in n.names) for n in tree.body):
         return {}
@@ -400,7 +403,7 @@ def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes,
         if isinstance(node, ast.FunctionDef) and (node.lineno in private or (standalone and node in suite)):
             private.extend(n.lineno for n in function_body(node, declarations=True) if isinstance(n, ast.FunctionDef)
                            and not n.decorator_list and local_calls_only(node, n, patterns))
-    quotes = regex_positions(tree) if not any(p.name == "re.py" for p in modules) else []
+    quotes = regex_positions(tree) if "re" in patterns else []
     quotes.extend(ir_comparisons(tree))
     if plugin_role and not external:
         validators = string_validators(tree)
