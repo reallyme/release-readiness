@@ -6,23 +6,12 @@ import { parseFeatureGuard, topLevel } from "./rust-signatures.mjs";
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 import { posix } from "node:path";
 import {
-  validationSites,
-  guardedViewRefusal,
-  checkWireGuard,
-  secretBoxOwner,
-  secretVisitor,
-  coseAdmission,
-  cryptoBytesJsonPolicy,
-  cryptoTextJsonPolicy,
-  cryptoDeserializeSensitive,
-  cryptoJwkDeserialize,
+  validationSites, guardedViewRefusal, checkWireGuard, secretBoxOwner, secretVisitor,
+  coseAdmission, cryptoBytesJsonPolicy, cryptoTextJsonPolicy, cryptoDeserializeSensitive, cryptoJwkDeserialize,
 } from "./guarded-json.mjs";
 import { owners, matcher, storage, decodePath, messages, framing } from "./codec-framing.mjs";
 import {
-  jsonValueCleanup,
-  joseBoundedSerialize,
-  joseDuplicateMemberGuard,
-  verifiedProjectionJsonValue,
+  jsonValueCleanup, joseBoundedSerialize, joseDuplicateMemberGuard, verifiedProjectionJsonValue,
 } from "./jose-json.mjs";
 export { codecEvidence } from "./codec-framing.mjs";
 
@@ -30,30 +19,29 @@ export { codecEvidence } from "./codec-framing.mjs";
 // derives, conditional attributes and nested declarations cannot prove that.
 function modelDerives(tokens, start, found) {
   const at = offset => tokens[offset]?.value;
-  if (at(start) !== "#" || at(start + 1) !== "[" || at(start + 2) !== "derive" || at(start + 3) !== "(") return [];
+  if (at(start) !== "#" || at(start + 1) !== "[" || at(start + 2) !== "derive" || at(start + 3) !== "(") return;
   const indices = [];
   let i = start + 4;
   while (at(i) !== ")") {
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(at(i) ?? "")) return [];
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(at(i) ?? "")) return;
     if (["Deserialize", "Serialize"].includes(at(i))) indices.push(i);
     i++;
     if (at(i) === ",") i++;
-    else if (at(i) !== ")") return [];
+    else if (at(i) !== ")") return;
   }
-  if (at(i + 1) !== "]") return [];
+  if (at(i + 1) !== "]") return;
   const parsed = parseFeatureGuard(tokens, i + 2, { allowOtherAttributes: true });
-  if (!parsed.supported || parsed.guard) return [];
+  if (!parsed.supported || parsed.guard) return;
   i = parsed.item;
   if (at(i) === "pub") {
     i++;
     if (at(i) === "(" && ["crate", "super", "self"].includes(at(i + 1)) && at(i + 2) === ")") i += 3;
   }
-  if (!["struct", "enum"].includes(at(i))) return [];
-  for (const index of indices) found?.(index, i);
-  return indices.map(at);
+  if (!["struct", "enum"].includes(at(i))) return;
+  for (const index of indices) found(index, i);
 }
 
-function includedDerives(path, { generated, pending, readText, cache }) {
+function includedTraits(path, { generated, pending, readText, cache }) {
   if (!generated.has(path) && !pending.has(path)) return;
   if (cache.has(path)) return cache.get(path);
   const source = readText(path);
@@ -62,10 +50,25 @@ function includedDerives(path, { generated, pending, readText, cache }) {
   let invalid = false;
   const tokens = tokenize(source, "rs", () => { invalid = true; });
   if (invalid || !resolvedIncludes(tokens, [])) return;
-  const traits = new Set();
+  const traits = new Set(), models = new Set(), readers = new Set();
+  const readerSites = new Set();
   if (!topLevel(tokens, start => {
-    for (const name of modelDerives(tokens, start)) traits.add(name);
+    modelDerives(tokens, start, (index, item) => {
+      traits.add(tokens[index].value);
+      if (tokens[index].value === "Serialize") models.add(tokens[item + 1]?.value);
+    });
+    // Streaming readers implement the trait instead of deriving it. Bind
+    // only an unconditional impl on the same generated serializable model.
+    if (tokens[start].value !== "impl") return;
+    const head = tokens.slice(start, start + 26).map(t => t.value).join(" ");
+    const reader = /^impl < ' (\w+) > Deserialize < ' \1 > for (\w+) \{ fn deserialize < (\w+) : serde : : Deserializer < ' \1 >$/u.exec(head);
+    if (reader) {
+      readers.add(reader[2]);
+      readerSites.add(start + 5);
+    }
   })) return;
+  if ([...readers].some(name => models.has(name)) &&
+      tokens.every((token, i) => token.value !== "Deserialize" || readerSites.has(i))) traits.add("Deserialize");
   cache.set(path, traits);
   return traits;
 }
@@ -187,9 +190,9 @@ function modelImports(tokens, ranges, included, serde, rejectAt) {
     // A pending single model can supply a diagnostic location. Never
     // combine unverified declarations with evidence from another file.
     if (included.length > 1 && !serde.generated.has(target)) return [];
-    const derives = includedDerives(target, serde);
-    if (!derives) return [];
-    for (const name of derives) traits.add(name);
+    const supplied = includedTraits(target, serde);
+    if (!supplied) return [];
+    for (const name of supplied) traits.add(name);
   }
   if (!traits.size) return [];
   const { start, end } = ranges[0];

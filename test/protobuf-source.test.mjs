@@ -280,6 +280,18 @@ test("Serde imports require an unconditional include of the matching verified mo
   const decoder = model.replace(", Serialize", "");
   assert.deepEqual(scan(pair, model, true, scalar), []);
   assert.deepEqual(scan(pair, decoder, true, encoder), []);
+  const reader = "impl<'de> Deserialize<'de> for Label { " +
+    "fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> { read(d) } }";
+  assert.deepEqual(scan(pair, encoder + reader, true, scalar.replaceAll("Label", "Value")), []);
+  const streaming = encoder + reader;
+  assert.deepEqual(scan(source, streaming), []);
+  for (const altered of [
+    encoder + "#[cfg(test)] " + reader, encoder + "mod inner { " + reader + " }",
+    encoder + reader.replace("for Label", "for Other"), encoder + reader.replace("Deserialize<", "serde::Deserialize<"),
+    encoder + reader.replace("impl<'de>", "impl<'a>"), "use other::Deserialize; " + streaming,
+  ]) assert.ok(scan(source, altered).some(d => d.rule === "CONTRACT-003"), altered);
+  assert.ok(scan(source, streaming, false).some(d => d.rule === "CONTRACT-003" && d.file === host));
+  assert.ok(scan(source + " fn save() { item.serialize(out); }", streaming).some(d => d.rule === "CONTRACT-003"));
   assert.deepEqual(scan(pair + " fn addr(ptr: *const u8) {}", model, true, scalar), []);
   for (const [text, first, second] of [
     [pair, model, undefined], [pair, decoder, scalar], [pair, decoder, "#[cfg(test)] " + encoder],
