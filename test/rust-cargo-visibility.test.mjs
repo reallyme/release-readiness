@@ -741,4 +741,42 @@ test("a verified compiler may serialize only the closed native proof returned to
       ["let proof", "let stolen = serde_json::to_string(&payload); let proof"],
     ].map(([a, b]) => ({ code: source.replace(a, b) })),
   ]) assert.match(scan(change).join(" "), /JSON/u, JSON.stringify(change));
+  const other = "tools/src/output.rs", target = "gen/other.native-api.json";
+  const extraReceipt = proof.replace("api.proto", "other.proto").replace("src/lib.rs", "other/src/lib.rs");
+  const sibling = `pub(super) const SOURCE: &str = "other.proto";
+    pub(crate) fn emit(request: &CodeGeneratorRequest) -> Result<[File; 2], GeneratorError> {
+      let items = project(request)?;
+      Ok([limits(request)?, inventory(Surface::Other, items)?])
+    }`;
+  const shared = source.replace("let proof =", `inventory(Surface::Api, items)
+    }
+    #[path = "output.rs"] pub(super) mod output;
+    enum Surface { Api, Other, }
+    fn inventory(surface: Surface, items: Vec<Consumer>) -> Result<File, GeneratorError> {
+      let (name, root, source) = match surface {
+        Surface::Api => ("api.native-api.json", "src/lib.rs", SOURCE),
+        Surface::Other => ("other.native-api.json", "other/src/lib.rs", output::SOURCE,),
+      };
+      let proof =`).replace('root: "src/lib.rs"', "root").replace("{SOURCE}", "{source}")
+    .replace('Some("api.native-api.json".into())', "Some(name.into())");
+  function multi(code = shared, module = sibling, verified = true, otherProof = extraReceipt) {
+    const files = new Map([["contract/proto/api.proto", "message Entry {}"], ["tools/Cargo.toml", manifest],
+      [path, code], [other, module], [output, proof], [target, otherProof], ["contract/proto/other.proto", "message Data {}"]]);
+    const results = [];
+    analyzeProtobufBindings({ trackedFiles: new Set(files.keys()), readText: p => files.get(p), fail: m => results.push(m) },
+      new Set([output, target]), { generatorInputs: new Set(verified ? [path, other] : [path]) });
+    return results.filter(m => m.includes(path));
+  }
+  assert.deepEqual(multi(), []);
+  for (const invalid of [
+    multi(shared, sibling, false), multi(shared, sibling, true, proof), multi(shared, sibling, true, "{}"),
+    multi(shared, sibling.replace("other.proto", "wrong.proto")), multi(shared, sibling.replace("Other", "Api")),
+    multi(shared, `quote! { ${sibling} }`), multi(shared, sibling + " fn send() { inventory(Surface::Other, items); }"),
+    multi(shared, sibling.replace("inventory(", "unused(")), multi(shared, sibling.replace("fn emit", "fn helper")),
+    ...[["output.rs", "../output.rs"], ["other.native-api.json", "api.native-api.json"],
+      ["output::SOURCE", "SOURCE"], ["Surface::Other =>", "_ =>"], ["other/src/lib.rs", "src/lib.rs"],
+      ["Api, Other,", "Api, Other, New,"], ["let proof =", "send(items); let proof ="],
+      ["proof).map_err", "input).map_err"], ["name.into()", "path.into()"], ["items, root,", "items, root: other,"],
+    ].map(([a, b]) => multi(shared.replace(a, b))),
+  ]) assert.match(invalid.join(" "), /JSON/u);
 });

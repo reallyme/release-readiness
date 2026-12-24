@@ -221,7 +221,7 @@ const inventoryTypes = rustTokens(`
   #[derive(Serialize)]
   struct Consumer { declaration: String, guard: &'static str, probe: String, source: String, }
 `);
-const inventoryWriter = rustTokens(String.raw`
+const writerTemplate = String.raw`
   let proof = Inventory {
     items, root: "ROOT", schema: format!("contract/proto/{SOURCE}"), version: 1,
   };
@@ -229,7 +229,8 @@ const inventoryWriter = rustTokens(String.raw`
   content.push('\n');
   Ok(File { name: Some("OUTPUT".into()), content: Some(content), ..Default::default() })
   }
-`);
+`;
+const inventoryWriter = rustTokens(writerTemplate);
 
 /** @param {Tokens} tokens @param {Tokens} pattern @param {number} start */
 function matchesTokens(tokens, pattern, start) {
@@ -266,8 +267,105 @@ function pluginResponse(tokens, start) {
     (t.value === "proof" || t.value === "content" || t.value === "serde_json"));
 }
 
-/** @param {Tokens} tokens @param {ReadonlySet<string>} files @param {(path:string)=>string} readText */
-function inventorySites(tokens, files, readText) {
+const groupedEmitter = rustTokens("fn emit(request: &CodeGeneratorRequest) -> Result<[File; 2], GeneratorError> {");
+const armPrefix = rustTokens("Surface::Variant => (");
+/** @typedef {{path:string, inputs:ReadonlySet<string>, readText:(path:string)=>string}} Generator */
+const sharedHeader = rustTokens(`
+  fn inventory(surface: Surface, items: Vec<Consumer>) -> Result<File, GeneratorError> {
+    let (name, root, source) = match surface {
+`);
+const sharedWriter = rustTokens(writerTemplate.replace('root: "ROOT"', 'root')
+  .replace('{SOURCE}', '{source}').replace('Some("OUTPUT".into())', 'Some(name.into())'));
+
+/** @param {Tokens} tokens @param {string} module @param {Generator} generator */
+function reviewedModule(tokens, module, generator) {
+  const sites = tokens.flatMap((t, i) => t.value === "mod" && tokens[i + 1]?.value === module ? [i] : []);
+  if (sites.length !== 1) return;
+  const index = sites[0] ?? -1;
+  const attribute = tokens.slice(0, index).findLastIndex(t => t.value === "#");
+  const file = tokens[attribute + 4]?.literal;
+  if (attribute < 0 || !file || !/^[a-zA-Z_]\w*\.rs$/u.test(file)) return;
+  const declaration = rustTokens(`#[path = "${file}"] pub(super) mod ${module};`);
+  if (!matchesTokens(tokens, declaration, attribute)) return;
+  const path = posix.join(posix.dirname(generator.path), file);
+  if (generator.inputs.has(path)) return rustTokens(generator.readText(path));
+}
+
+/** @param {Tokens} owner @param {string} variant */
+function projectionSource(owner, variant) {
+  // Require the terminal call of a descriptor emitter. Quoted Rust or a
+  // separate helper mentioning the variant cannot establish its origin.
+  const fn = owner.findIndex((t, i) => t.value === "fn" && owner[i + 1]?.value === "emit");
+  const single = matchesTokens(owner, emitter, fn);
+  const header = single ? emitter : groupedEmitter;
+  if (!matchesTokens(owner, header, fn)) return;
+  const groups = rustTokenGroups(owner);
+  if (!groups) return;
+  for (const [start, end] of groups) if (start < fn && end > fn) return;
+  const close = groups.get(fn + header.length - 1);
+  const tail = single ? "}" : "?])}";
+  const caller = rustTokens(`inventory(Surface::${variant}, items)${tail}`);
+  if (!close || !matchesTokens(owner, caller, close + 1 - caller.length)) return;
+  const count = owner.filter((t, i) => t.value === "inventory" && owner[i + 1]?.value === "(" &&
+    owner[i - 1]?.value !== "fn").length;
+  if (count !== 1) return;
+  const sources = owner.flatMap((t, i) => t.value === "const" && owner[i + 1]?.value === "SOURCE" ? [i] : []);
+  const index = sources[0] ?? -1;
+  if (sources.length !== 1 || !matchesTokens(owner, rustTokens('const SOURCE: &str = "OUTPUT";'), index)) return;
+  return owner.slice(index).find(t => t.literal !== undefined)?.literal;
+}
+
+// The same private writer may serve several crate roots. Each match arm
+// must bind a filename, a root and its reviewed schema as one unit.
+/** @param {Tokens} tokens @param {Tokens} arm @param {Generator} generator @param {ReadonlySet<string>} files */
+function destinationArm(tokens, arm, generator, files) {
+  const [variant, module] = arm.filter(t => /^[A-Za-z_]\w*$/u.test(t.value)).slice(1).map(t => t.value);
+  const [filename, root] = arm.filter(t => t.literal !== undefined).map(t => t.literal);
+  const file = uniqueOutput(files, filename);
+  if (!variant || !module || !file?.endsWith(".native-api.json") || !root) return;
+  const local = module === "SOURCE";
+  const ref = local ? "SOURCE" : module + "::SOURCE";
+  const comma = arm.at(-2)?.value === "," ? "," : "";
+  const form = rustTokens(`Surface::${variant} => ("OUTPUT", "ROOT", ${ref}${comma})`);
+  if (arm.length !== form.length || !matchesTokens(arm, form, 0)) return;
+  const owner = local ? tokens : reviewedModule(tokens, module, generator);
+  const source = owner && projectionSource(owner, variant);
+  const receipt = nativeInventory(generator.readText(file));
+  if (source && receipt?.root === root && receipt.schema === "contract/proto/" + source) return { variant, file };
+}
+
+/** @param {Tokens} tokens @param {number} serializer @param {ReadonlySet<string>} files @param {Generator} generator */
+function sharedDestinations(tokens, serializer, files, generator) {
+  const start = serializer - sharedWriter.findIndex(t => t.value === "serde_json");
+  if (!matchesTokens(tokens, sharedWriter, start)) return false;
+  const fn = tokens.findIndex((t, i) => t.value === "fn" && tokens[i + 1]?.value === "inventory");
+  if (!matchesTokens(tokens, sharedHeader, fn)) return false;
+  const groups = rustTokenGroups(tokens);
+  const end = start + sharedWriter.length;
+  const match = fn + sharedHeader.length - 1;
+  if (!groups || groups.get(match) !== start - 2 || tokens[start - 1]?.value !== ";" ||
+      groups.get(fn + sharedHeader.findIndex(t => t.value === "{")) !== end - 1) return false;
+  if (tokens.some((t, j) => (j < start || j >= end) &&
+      ["proof", "content", "serde_json"].includes(t.value))) return false;
+  const variants = new Set();
+  const outputs = new Set();
+  let i = match + 1;
+  while (i < start - 2) {
+    const close = groups.get(i + armPrefix.length - 1);
+    if (!close || close >= start - 2 || tokens[close + 1]?.value !== ",") return false;
+    const arm = destinationArm(tokens, tokens.slice(i, close + 1), generator, files);
+    if (!arm || variants.has(arm.variant) || outputs.has(arm.file)) return false;
+    variants.add(arm.variant);
+    outputs.add(arm.file);
+    i = close + 2;
+  }
+  const surface = rustTokens(`enum Surface { ${[...variants].join(",")}, }`);
+  return variants.size > 0 && i === start - 2 && matchesTokens(tokens, surface, fn - surface.length) &&
+    tokens[fn - surface.length - 1]?.value !== "pub";
+}
+
+/** @param {Tokens} tokens @param {ReadonlySet<string>} files @param {Generator} generator */
+function inventorySites(tokens, files, generator) {
   const source = tokens.map(t => t.value).join(" ");
   if (!directImport(source, "serde", "Serialize") || !directImport(source, "buffa_codegen", "File") ||
       /\bmacro_(?:rules|use|export)\b/u.test(source)) return;
@@ -277,7 +375,8 @@ function inventorySites(tokens, files, readText) {
   if (tokens[first - 1]?.value === "]" || !matchesTokens(tokens, inventoryTypes, first)) return;
   const serializer = tokens.findIndex(t => t.value === "serde_json");
   const write = serializer - inventoryWriter.findIndex(t => t.value === "serde_json");
-  if (!pluginResponse(tokens, write) || !inventoryDestination(tokens, write, files, readText)) return;
+  if (!(pluginResponse(tokens, write) && inventoryDestination(tokens, write, files, generator.readText)) &&
+      !sharedDestinations(tokens, serializer, files, generator)) return;
   const derives = inventoryTypes.flatMap((t, i) => t.value === "Serialize" ? [first + i] : []);
   const sites = new Set([imported, serializer, ...derives]);
   if (tokens.some((t, i) => t.value === "Serialize" && !sites.has(i))) return;
@@ -285,13 +384,13 @@ function inventorySites(tokens, files, readText) {
 }
 
 /** @param {Tokens} tokens @param {Set<number>} bindings @param {ReadonlySet<string>} serializers
- * @param {(name:string)=>boolean} registry @param {ReadonlySet<string>} files @param {(path:string)=>string} readText */
-export function bindGeneratorOutput(tokens, bindings, serializers, registry, files, readText) {
+ * @param {(name:string)=>boolean} registry @param {ReadonlySet<string>} files @param {Generator} generator */
+export function bindGeneratorOutput(tokens, bindings, serializers, registry, files, generator) {
   const records = new Set();
   const codecs = new Set();
-  if (registry("quote")) bindQuotedOutput(tokens, bindings, serializers, records, codecs, files, readText);
+  if (registry("quote")) bindQuotedOutput(tokens, bindings, serializers, records, codecs, files, generator.readText);
   if (registry("serde") && registry("serde_json")) {
-    for (const index of inventorySites(tokens, files, readText) ?? []) codecs.add(index);
+    for (const index of inventorySites(tokens, files, generator) ?? []) codecs.add(index);
   }
   return { records, codecs };
 }

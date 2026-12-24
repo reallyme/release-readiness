@@ -434,7 +434,7 @@ export function generatedBindings(files, readText, cargo, lex, inputs, generated
       if (!inputs?.has(path)) return;
       const dir = sourceDirectory(path);
       const registry = name => registryDependency(files, cargo(), dir, name);
-      if (dir) return bindGeneratorOutput(tokens, bindings, serializers, registry, generated, readText);
+      if (dir) return bindGeneratorOutput(tokens, bindings, serializers, registry, generated, { path, inputs, readText });
     },
     hasSerde(path) {
       const directory = sourceDirectory(path);
