@@ -78,7 +78,7 @@ export const approvals = {
   platform: {
     wasmNative: { "kits/mcp/Cargo.toml": "native" },
     config: "scripts/generation/generate-rust-contracts.sh",
-    digest: "922af55e37e19659b4c4af331b919d87e103e0e6afcf8537914eaa3847d899c6",
+    digest: "0f304656be0ca8803a43e1b875f7f668bee0d51af3d9dab11e2c5762b5867817",
     generators: [
       "apps/example/contract/buf.gen.yaml",
       "apps/example/contract/buf.yaml",
