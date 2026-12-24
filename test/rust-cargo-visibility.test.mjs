@@ -234,6 +234,21 @@ impl NamedService {
   assert.throws(() => middleware(descriptor.replace("service_name:", "pub service_name:")), /contract type/u);
 });
 
+test("a private unit service marker is local to a guarded assertion-bearing test", () => {
+  const marker = `#[cfg(test)] mod tests {
+    struct GateService;
+    #[test] fn registers() { let gate = Arc::new(GateService); assert!(register(gate)); }
+  }`;
+  middleware(marker);
+  assert.throws(() => middleware(marker, undefined, "service GateService {}"), /contract type/u);
+  for (const body of [
+    marker.replace("#[cfg(test)]", ""), marker.replace("test)]", 'any(test, feature="other"))]'),
+    marker.replace("struct", "pub struct"), marker.replace("Service;", "Service(u8);"),
+    marker.replace("new(GateService)", "new(Other)"), marker.replace("assert!", "run!"),
+    "wrap! { " + marker + " }",
+  ]) assert.throws(() => middleware(body), /contract type/u);
+});
+
 test("a Connect trait requires an independently verified output from the imported dependency", () => {
   const adapter = "use contract::generated::connect::ledger::v1::PaymentService; " +
     "struct PaymentAdapterService(Context); impl PaymentService for PaymentAdapterService {}";

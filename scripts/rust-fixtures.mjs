@@ -75,12 +75,38 @@ function afterItem(tokens, start, limit) {
   return limit;
 }
 
+/** @param {Tokens} tokens @param {number} open @param {number} close
+ * @param {Set<number>} allowed @param {Set<string>} argumentsUsed */
+function inspectFixtureBody(tokens, open, close, allowed, argumentsUsed) {
+  let usesFixtures = false;
+  for (let j = open + 1; j < close; j++) {
+    const name = tokens[j]?.value;
+    if (name && tokens[j - 1]?.value === "(" && tokens[j + 1]?.value === ")") argumentsUsed.add(name);
+    if (fixtureCall(tokens, j)) {
+      usesFixtures = true;
+      allowed.add(j);
+    } else if (chainedJsonMethod(tokens, j)) allowed.add(j);
+  }
+  return usesFixtures;
+}
+
+// Only direct, private unit structs can serve as fieldless markers.
+// Attributes, visibility modifiers and payloads require separate proof.
+/** @param {Tokens} tokens @param {number} i */
+function unitFixture(tokens, i) {
+  if (tokens[i]?.value === "struct" && tokens[i + 2]?.value === ";") return tokens[i + 1]?.value;
+}
+
 // Only private, assertion-bearing unit tests may construct expected values
 // and decode actual results. A sibling helper keeps its own checks and
 // prevents the tests from authorizing imports shared across the module.
 /** @param {Tokens} tokens @param {number} start @param {number} end @param {Set<number>} allowed */
 function fixtureCalls(tokens, start, end, allowed) {
   const imports = [];
+  /** @type {Map<string, number>} */
+  const units = new Map();
+  /** @type {Set<string>} */
+  const argumentsUsed = new Set();
   let closed = true;
   let usesFixtures = false;
   let i = start;
@@ -94,19 +120,17 @@ function fixtureCalls(tokens, start, end, allowed) {
     const open = fixtureCase(tokens, i);
     const close = open === undefined ? undefined : fixtureBodyEnd(tokens, open, end);
     if (open === undefined || close === undefined) {
+      const name = unitFixture(tokens, i);
+      if (name) units.set(name, i);
       if (tokens[i]?.value !== "use") closed = false;
       else if (fixtureImport(tokens, i)) imports.push(i + 1);
       i = afterItem(tokens, i, end);
       continue;
     }
-    for (let j = open + 1; j < close; j++) {
-      if (fixtureCall(tokens, j)) {
-        usesFixtures = true;
-        allowed.add(j);
-      } else if (chainedJsonMethod(tokens, j)) allowed.add(j);
-    }
+    if (inspectFixtureBody(tokens, open, close, allowed, argumentsUsed)) usesFixtures = true;
     i = close + 1;
   }
+  for (const [name, index] of units) if (argumentsUsed.has(name)) allowed.add(index);
   if (closed && usesFixtures) {
     for (const index of imports) allowed.add(index);
   }

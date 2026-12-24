@@ -222,9 +222,9 @@ function inspectType(source, evidence, state, site) {
   const { tokens, language, rejectAt } = source;
   const { i, value, after, before, token } = site;
   if (site.authorized || !TYPE_KEYWORDS.has(value) || !after || before === "." || before === "import") return;
-  const suffix = tokens[i + 2]?.value;
-  if (value === "type" && evidence.javascript && suffix !== "=" && suffix !== "<") return;
+  if (value === "type" && evidence.javascript && !["=", "<"].includes(tokens[i + 2]?.value ?? "")) return;
   const match = contractMatch(source, state, i, after);
+  if (match === "service" && evidence.rust?.fixtures?.has(i)) return;
   const record = evidence.records.get(i);
   if (match === "schema" && language === "rs" && state.pending === "privateStruct" &&
       privateRuntimeState(tokens, i, record)) return;
