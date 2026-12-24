@@ -99,15 +99,17 @@ test("npm checks the actual packed manifest and detects Wasm even when source ra
   const source = { name: "@fixture/adapter", version: "1.0.0", dependencies: { "@fixture/crypto": "^0.5.3" } };
   write("package.json", source);
   write("dist/provider.wasm", "", false);
+  // npm writes its debug log during packing. Keep that changing file outside the package tree.
+  const runnerTemp = mkdtempSync(join(tmpdir(), "release-runner-stage-"));
+  t.after(() => rmSync(runnerTemp, { recursive: true, force: true }));
   const npm = (...args) => {
-    const result = spawnSync("npm", args, { cwd: root, encoding: "utf8", env: { ...process.env, npm_config_cache: join(root, "npm-cache") } });
+    const result = spawnSync("npm", args, { cwd: root, encoding: "utf8",
+      env: { ...process.env, npm_config_cache: join(runnerTemp, "npm-cache") } });
     assert.equal(result.status, 0, result.stderr);
   };
   npm("pack", "--offline", "--ignore-scripts", "--pack-destination", root);
   const archive = "fixture-adapter-1.0.0.tgz";
   assert.equal(check("npm", archive).native, true);
-  const runnerTemp = mkdtempSync(join(tmpdir(), "release-runner-stage-"));
-  t.after(() => rmSync(runnerTemp, { recursive: true, force: true }));
   const staged = join(runnerTemp, archive);
   copyFileSync(join(root, archive), staged);
   assert.throws(() => check("npm", staged), errorCode("DEPENDENCY_COMMAND_FAILED"));
