@@ -174,6 +174,23 @@ function probeFunction(tokens, item, attributes) {
   return links.length === 1 && ["unsafe ( no_mangle )", "no_mangle", "wasm_bindgen : : prelude : : wasm_bindgen"].includes(links[0]);
 }
 
+// A private foreign declaration imports a host function. Only skip a
+// complete block of bodyless imports. A Rust definition, public binding,
+// or additional linkage attribute still needs generated ownership.
+function privateWasmImports(tokens, item, rejectAt, maxDepth) {
+  if (tokens[item]?.value !== "extern" || tokens[item + 1]?.literal !== "C" ||
+      tokens[item + 2]?.value !== "{") return;
+  let cursor = item + 3;
+  while (tokens[cursor]?.value === "#") {
+    const member = rustAttributes(tokens, cursor, rejectAt, maxDepth);
+    if (member.attributes.length !== 1 || linkage(member.attributes)?.kind !== "wasm") return;
+    const entry = signature(tokens, member.item, "C", false);
+    if (!entry || tokens[entry.end]?.value !== ";") return;
+    cursor = entry.end + 1;
+  }
+  if (cursor > item + 3 && tokens[cursor]?.value === "}") return cursor;
+}
+
 export function nativeDeclarations(tokens, rejectAt, maxDepth, index, isolatedProbe = false) {
   const exports = new Set();
   for (let i = 0; i < tokens.length; i++) {
@@ -183,6 +200,13 @@ export function nativeDeclarations(tokens, rejectAt, maxDepth, index, isolatedPr
     i = item - 1;
     const link = linkage(attributes);
     if (!link) continue;
+    if (link.kind === "wasm" && attributes.length === 1) {
+      const end = privateWasmImports(tokens, item, rejectAt, maxDepth);
+      if (end !== undefined) {
+        i = end;
+        continue;
+      }
+    }
     if (isolatedProbe && probeFunction(tokens, item, attributes)) {
       exports.add(item);
       continue;

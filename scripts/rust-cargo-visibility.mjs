@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve } from "node:path";
 import { tokenize } from "./protobuf-lex.mjs";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
@@ -90,13 +90,62 @@ function stage(dir, { trackedFiles, readText, readBytes }) {
   return true;
 }
 
-/** @param {Entry} pkg @param {string} dir @param {boolean} locked @param {boolean} approved */
-function safePackage(pkg, dir, locked, approved) {
+// A digest for one workspace must never authorize another. The legacy
+// single digest remains available when no keyed approvals are supplied.
+/** @param {string} path @param {string} digest @param {NodeJS.ProcessEnv} env */
+export function approvedLock(path, digest, env) {
+  const raw = env.RELEASE_READINESS_CI_CARGO_LOCKS;
+  if (!isSafeRepoPath(path) || !/^[0-9a-f]{64}$/u.test(digest)) return false;
+  if (raw === undefined) return digest === env.RELEASE_READINESS_CI_CARGO_LOCK_SHA256;
+  if (env.RELEASE_READINESS_CI_CARGO_LOCK_SHA256 !== undefined) return false;
+  try {
+    /** @type {unknown} */
+    const pins = JSON.parse(raw);
+    return record(pins) && Object.hasOwn(pins, path) && pins[path] === digest;
+  } catch {
+    return false;
+  }
+}
+
+// Cargo's lock names a revision but the compiler consumes a checkout.
+// Verify both and reject edits, untracked build inputs and non-cache paths.
+/** @param {string} source @param {string} manifest @param {Map<string,boolean>} checked */
+export function pinnedCheckout(source, manifest, checked) {
+  const rev = /^git\+https:\/\/github\.com\/[\w.-]+\/[\w.-]+\?rev=([0-9a-f]{40})#\1$/u.exec(source)?.[1];
+  if (!rev) return false;
+  const cache = join(process.env.CARGO_HOME || join(homedir(), ".cargo"), "git/checkouts");
+  const [repo, short] = relative(cache, manifest).split("/");
+  if (!repo || repo === ".." || short !== rev.slice(0, 7)) return false;
+  const root = join(cache, repo, short);
+  const key = root + ":" + rev;
+  if (checked.has(key)) return checked.get(key) === true;
+  /** @param {string[]} args */
+  function git(args) {
+    const result = spawnSync("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", ...args], {
+      cwd: root, encoding: "utf8", timeout: 30000,
+      env: { PATH: process.env.PATH, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
+    });
+    return !result.error && result.status === 0 ? result.stdout : null;
+  }
+  const valid = realpathSync(manifest) === manifest &&
+    git(["rev-parse", "--show-toplevel", "HEAD"]) === root + "\n" + rev + "\n" &&
+    git(["status", "--porcelain", "--untracked-files=all", "--ignored"]) === "?? .cargo-ok\n";
+  checked.set(key, valid);
+  return valid;
+}
+
+/** @param {Entry} pkg @param {string} dir @param {boolean} locked @param {boolean} approved
+ * @param {Map<string,boolean>} checked */
+function safePackage(pkg, dir, locked, approved, checked) {
   if (typeof pkg.manifest_path !== "string" || !Array.isArray(pkg.targets)) return false;
   const local = pkg.source === null;
-  if (local ? !isSafeRepoPath(relative(dir, pkg.manifest_path)) :
-      !locked || pkg.source !== "registry+https://github.com/rust-lang/crates.io-index") return false;
-  if (!local && approved) return true;
+  if (local && !isSafeRepoPath(relative(dir, pkg.manifest_path))) return false;
+  if (!local) {
+    if (!locked || typeof pkg.source !== "string") return false;
+    if (pkg.source === "registry+https://github.com/rust-lang/crates.io-index") {
+      if (approved) return true;
+    } else if (!approved || !pinnedCheckout(pkg.source, pkg.manifest_path, checked)) return false;
+  }
   return pkg.targets.every((/** @type {unknown} */ target) => record(target) &&
     typeof target.src_path === "string" && (!local || isSafeRepoPath(relative(dir, target.src_path))) &&
     Array.isArray(target.kind) && !target.kind.includes("custom-build") && !target.kind.includes("proc-macro") &&
@@ -345,7 +394,7 @@ function resolvePackage(dir, sources, manifest, base) {
   const pkg = graph.packages.find((/** @type {unknown} */ entry) =>
     record(entry) && entry.manifest_path === join(dir, manifest));
   if (!record(pkg) || typeof pkg.id !== "string" || !record(pkg.features)) return unavailable("missing Cargo package");
-  const rejection = verifyDependencies(graph, graph.packages, pkg.id, base, locked, join(dir, lock));
+  const rejection = verifyDependencies(graph, graph.packages, pkg.id, base, locked, join(dir, lock), lock);
   if (rejection) return rejection;
   if (typeof pkg.name !== "string") return unavailable("missing Cargo package name");
   args.push("--package", pkg.name);
@@ -353,17 +402,17 @@ function resolvePackage(dir, sources, manifest, base) {
 }
 
 /** @param {Entry} graph @param {unknown[]} packages @param {string} id
- * @param {string} dir @param {boolean} locked @param {string} lock */
-function verifyDependencies(graph, packages, id, dir, locked, lock) {
+ * @param {string} dir @param {boolean} locked @param {string} lock @param {string} path */
+function verifyDependencies(graph, packages, id, dir, locked, lock, path) {
   const needed = dependencies(graph, id);
   if (!needed) return unavailable("missing Cargo dependency graph");
   // Only an operator's reviewed lock digest can authorize executable
   // registry dependencies. It never authorizes local build code or results.
-  const approved = locked && createHash("sha256").update(readFileSync(lock)).digest("hex") ===
-    process.env.RELEASE_READINESS_CI_CARGO_LOCK_SHA256;
+  const approved = locked && approvedLock(path, createHash("sha256").update(readFileSync(lock)).digest("hex"), process.env);
+  const checked = new Map();
   for (const entry of packages) {
     if (!record(entry) || typeof entry.id !== "string") return unavailable("invalid Cargo package");
-    if (needed.delete(entry.id) && !safePackage(entry, dir, locked, approved)) {
+    if (needed.delete(entry.id) && !safePackage(entry, dir, locked, approved, checked)) {
       return unavailable("Cargo dependency graph requires trusted build evidence");
     }
   }

@@ -9,7 +9,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { analyzeProtobufBindings } from "../scripts/protobuf-source.mjs";
-import { featureBuilds } from "../scripts/rust-cargo-visibility.mjs";
+import { approvedLock, featureBuilds, pinnedCheckout } from "../scripts/rust-cargo-visibility.mjs";
 import { check } from "./source-fixtures.mjs";
 
 const pkg = name => '[package]\nname="' + name + '"\nversion="0.1.0"\nedition="2021"\n';
@@ -386,4 +386,43 @@ test("a cross-crate literal include requires an independently verified generated
   assert.match(scan(false, ""), /insufficient compiler evidence/u);
   assert.equal(scan(true, ""), "");
   assert.match(scan(true, "pub use inner::helper;"), /public API/u);
+});
+
+test("trusted Cargo locks are specific to one workspace and one digest", () => {
+  const first = "1".repeat(64);
+  const second = "2".repeat(64);
+  const pins = { "Cargo.lock": first, "tools/Cargo.lock": second };
+  const env = { RELEASE_READINESS_CI_CARGO_LOCKS: JSON.stringify(pins) };
+  const legacy = { RELEASE_READINESS_CI_CARGO_LOCK_SHA256: first };
+  assert(approvedLock("Cargo.lock", first, legacy));
+  assert(approvedLock("Cargo.lock", first, env));
+  assert(approvedLock("tools/Cargo.lock", second, env));
+  assert(!approvedLock("tools/Cargo.lock", first, env));
+  assert(!approvedLock("unknown/Cargo.lock", first, env));
+  assert(!approvedLock("Cargo.lock", first, { ...env, ...legacy }));
+  for (const value of ["{", "null", "[]", "true"]) {
+    assert(!approvedLock("Cargo.lock", first, { RELEASE_READINESS_CI_CARGO_LOCKS: value }));
+  }
+});
+
+test("branch names, revision drift, and paths outside the trusted Git cache cannot authorize dependencies", () => {
+  const rev = "a".repeat(40);
+  for (const suffix of ["?branch=main#" + rev, "?rev=main#" + rev, "?rev=" + rev + "#" + "b".repeat(40),
+    "?rev=" + rev + "#" + rev]) {
+    assert.equal(pinnedCheckout("git+https://github.com/example/helper" + suffix,
+      join(tmpdir(), "aaaaaaa", "Cargo.toml"), new Map()), false);
+  }
+});
+
+test("private Wasm host imports never authorize exported Rust implementations", () => {
+  const member = "#[wasm_bindgen(catch, js_name = fetch)] fn fetch(input: &Request) -> Result<Promise, JsValue>;";
+  const block = body => '#[wasm_bindgen] extern "C" { ' + body + ' }';
+  const scan = code => check([["src/bridge.rs", code]]);
+  scan(block(member));
+  scan(block(member + " #[wasm_bindgen(js_name = clearTimeout)] fn clear(id: &JsValue);"));
+  for (const source of [block(member.replace("fn fetch", "pub fn fetch")), block(member.replace(";", " {}")),
+    block(member + " #[no_mangle] fn other();"), block(member) + " #[wasm_bindgen] fn export() {}",
+    block(member) + " pub fn adjacent() {}"]) {
+    assert.throws(() => scan(source), /handwritten public API/u);
+  }
 });
