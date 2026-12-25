@@ -5,26 +5,65 @@
 import { posix } from "node:path";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 import { hasRestrictedRustVisibility } from "./protobuf-runtime.mjs";
-import { cargoResource } from "./rust-cargo-visibility.mjs";
+import { tokenize } from "./protobuf-lex.mjs";
 import { metadataDepth } from "./rust-targets.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens */
+
+// Stage only literal embedded resources referenced from tracked Rust. A
+// binary resource must reach rustc byte-for-byte, without UTF-8 conversion.
+/** @param {string} file @param {string} source @param {Set<string>} resources */
+export function embeddedFiles(file, source, resources) {
+  if (!/include_(?:bytes|str)/u.test(source)) return;
+  const tokens = tokenize(source, "rs", () => {});
+  for (const [i, { value }] of tokens.entries()) {
+    if (value !== "include_bytes" && value !== "include_str") continue;
+    const literal = tokens[i + 3]?.literal;
+    if (!literal || /[\\:\x00-\x1f\x7f]/u.test(literal) || tokens[i + 1]?.value !== "!" || tokens[i + 2]?.value !== "(" ||
+        tokens[i + 4]?.value !== ")" || posix.isAbsolute(literal)) continue;
+    const target = posix.join(posix.dirname(file), literal);
+    if (isSafeRepoPath(target) && (cargoResource(target) ||
+        value === "include_bytes" && binaryInput(file, target))) resources.add(target);
+  }
+}
+
+// Stage only a referenced seed, never a corpus or a sibling checkout's data.
+/** @param {string} source @param {string} target */
+function binaryInput(source, target) {
+  return target.endsWith(".der") || source.startsWith("fuzz/src/") && /^fuzz\/seeds\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/u.test(target);
+}
+
+/** @param {string} path */
+export function cargoResource(path) {
+  return /\.(?:jsonc?|sql|tsv|binpb|pb|css|js)$/u.test(path);
+}
 
 // Only resolve parent segments when the literal is relative to a known
 // invocation site and the normalized target is part of the staged crate.
 /** @param {string | undefined} literal @param {string} path @param {ReadonlySet<string>} files @param {boolean} direct */
 function stagedPath(literal, path, files, direct, data = false) {
   if (!literal) return false;
-  if (!data && cargoResource(literal)) return false;
+  const target = posix.join(posix.dirname(path), literal);
+  if (target.startsWith("fuzz/seeds/") || !data && (cargoResource(literal) || target.endsWith(".der"))) return false;
   if (isSafeRepoPath(literal)) return true;
   if (!direct || posix.isAbsolute(literal) || /[\\:\x00-\x1f\x7f]/u.test(literal)) return false;
-  const target = posix.join(posix.dirname(path), literal);
   return isSafeRepoPath(target) && (files.has(target) || data && cargoResource(target));
 }
 
+/** @param {Tokens} tokens @param {number[]} stack @param {number} depth */
+function nestedVectorInput(tokens, stack, depth) {
+  // A direct vec![parse(include_bytes!(...))] keeps its source anchor.
+  // Never grant this treatment to macro definitions or forwarded tokens.
+  const start = stack.length - depth;
+  const open = stack[start];
+  return open !== undefined && tokens[open]?.value === "[" && tokens[open - 1]?.value === "!" &&
+    tokens[open - 2]?.value === "vec" && stack.slice(start + 1).every(index =>
+      tokens[index]?.value === "(" && tokens[index - 1]?.value !== "!");
+}
+
 /** @param {Tokens} tokens @param {number} i @param {string} path @param {ReadonlySet<string>} files
- * @param {number} depth @param {number} braces */
-function supportedPath(tokens, i, path, files, depth, braces) {
+ * @param {number} depth @param {number} braces @param {number[]} stack @param {ReadonlySet<string>} [tracked] */
+function supportedPath(tokens, i, path, files, depth, braces, stack, tracked) {
   if (tokens[i]?.value === "path") {
     // The lexer splits the fat arrow in a macro matcher like
     // `$source:path => $target:path`. It cannot assign a module path.
@@ -37,14 +76,22 @@ function supportedPath(tokens, i, path, files, depth, braces) {
       tokens[i - 1]?.value === "[" && tokens[i + 3]?.value === "]";
     return stagedPath(tokens[i + 2]?.literal, path, files, direct);
   }
-  return tokens[i + 2]?.value === "(" && tokens[i + 4]?.value === ")" &&
-    stagedPath(tokens[i + 3]?.literal, path, files, depth === 0, tokens[i]?.value !== "include");
+  if (tokens[i + 2]?.value !== "(" || tokens[i + 4]?.value !== ")") return false;
+  const literal = tokens[i + 3]?.literal;
+  if (!literal || posix.isAbsolute(literal) || /[\\:\x00-\x1f\x7f]/u.test(literal)) return false;
+  const target = posix.join(posix.dirname(path), literal);
+  if (binaryInput(path, target)) {
+    if (!isSafeRepoPath(target) || !tracked?.has(target) || tokens[i]?.value !== "include_bytes") return false;
+    if (depth === 0) return true;
+    return nestedVectorInput(tokens, stack, depth);
+  }
+  return stagedPath(literal, path, files, depth === 0, tokens[i]?.value !== "include");
 }
 
 // A successful host build cannot certify privacy under an unexamined
 // conditional compilation branch or through an unresolved inclusion.
 /** @param {Tokens} tokens @param {Set<string>} features @param {string} path @param {ReadonlySet<string>} files
- * @param {ReadonlySet<number>} tests @param {{wasm:boolean}} targets */
+ * @param {ReadonlySet<number>} tests @param {{wasm:boolean, tracked?: ReadonlySet<string> | undefined}} targets */
 export function unsupportedInput(tokens, features, path, files, tests, targets) {
   let depth = 0;
   let braces = 0;
@@ -59,7 +106,7 @@ export function unsupportedInput(tokens, features, path, files, tests, targets) 
     const next = tokens[i + 1]?.value;
     const include = ["include", "include_bytes", "include_str"].includes(token.value) && next === "!";
     const assignment = depth > 0 && next === "=" && tokens[i + 2]?.value !== "=";
-    if ((include || token.value === "path" && assignment) && !supportedPath(tokens, i, path, files, depth, braces)) {
+    if ((include || token.value === "path" && assignment) && !supportedPath(tokens, i, path, files, depth, braces, stack, targets.tracked)) {
       return "unresolved Rust include or module path";
     }
     if (token.value === "feature" && assignment) {
@@ -179,4 +226,21 @@ export function wasmConfigurations(features, manifest, raw) {
   } catch {
     return;
   }
+}
+
+// Recognize only an exact private module declaration with a tracked, exclusive
+// proof route. The source remains in scope for independent ownership checks.
+/** @param {Tokens} tokens @param {number} i @param {string} file
+ * @param {ReadonlySet<string>} proofs @param {Set<number>} indices */
+export function proofModule(tokens, i, file, proofs, indices) {
+  if (i < 13 || tokens[i + 2]?.value !== ";" ||
+      (i > 13 && ![";", "}"].includes(tokens[i - 14]?.value ?? ""))) return;
+  const attrs = tokens.slice(i - 13, i).map(token => token.value).join(" ");
+  if (attrs !== "# [ cfg ( kani ) ] # [ path = <literal> ]") return;
+  const literal = tokens[i - 2]?.literal;
+  if (!literal || !literal.endsWith(".rs") || posix.isAbsolute(literal) || literal.includes("\\")) return;
+  const child = posix.join(posix.dirname(file), literal);
+  if (!isSafeRepoPath(child) || !proofs.has(child)) return;
+  indices.add(i - 11);
+  indices.add(i - 4);
 }

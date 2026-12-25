@@ -561,3 +561,62 @@ test("shared test helpers need a whole-module guard and a verified proof child",
   assert.notEqual(check(guard, 'include!("queue.rs");').status, 0);
   assert.notEqual(check(guard, "", undefined, "#").status, 0);
 });
+
+test("qualified and shared libFuzzer targets require exclusive verification loads", () => {
+  const manifest = '[package]\nname="checks"\nversion="0.0.0"\npublish=false\n' +
+    '[package.metadata]\ncargo-fuzz=true\n[dependencies]\nlibfuzzer-sys="0.4"\n' +
+    '[[bin]]\nname="decode"\ntest=false\nbench=false\npath="checks/input.rs"';
+  const qualified = "#![no_main]\nlibfuzzer_sys::fuzz_target!(|data: &[u8]| { assert!(valid(data)); });";
+  const target = (source, extra = {}) => checkHarness({
+    "Cargo.toml": manifest, "checks/input.rs": source, ...extra,
+  });
+  assert.equal(target(qualified).status, 0);
+  for (const bad of [qualified.replace("libfuzzer_sys", "other"), qualified + " fn other() {}",
+    qualified.replace("no_main", "allow(dead_code)"), qualified.replace("u8", "i8")]) {
+    assert.match(target(bad).stderr, /forbidden production assert/u);
+  }
+  const module = '#[path = "../checks/model.rs"] mod model;';
+  const forward = "#![no_main]\nuse libfuzzer_sys::fuzz_target;\n" + module +
+    "\nfuzz_target!(|bytes: &[u8]| model::fuzz(bytes));";
+  const source = '#[path = "child.rs"] mod child;\npub fn fuzz(bytes: &[u8]) { assert!(child::valid(bytes)); }';
+  const child = "pub fn valid(bytes: &[u8]) -> bool { assert!(!bytes.is_empty()); true }";
+  const inputs = { "tests/unit.rs": module, "checks/model.rs": source, "checks/child.rs": child };
+  const valid = target(forward, inputs);
+  assert.equal(valid.status, 0, valid.stderr);
+  for (const extra of [
+    { "tests/unit.rs": "" }, { "src/lib.rs": module },
+    { "src/lib.rs": 'include!("../checks/child.rs");' },
+    { "checks/model.rs": source.replace("fn fuzz", "fn other") },
+    { "checks/model.rs": "#[cfg(unix)] " + source },
+    { "checks/model.rs": source.replace("mod child", "pub mod child") },
+  ]) assert.match(target(forward, { ...inputs, ...extra }).stderr, /forbidden production assert/u);
+  assert.match(target(forward.replace("fuzz(bytes)", "fuzz(extra)"), inputs).stderr, /forbidden production assert/u);
+  for (const statement of ["todo!()", "panic!()", "value.unwrap()", "value.expect(msg)"]) {
+    const code = "fn pending() { " + statement + "; }";
+    assert.match(target(forward, { ...inputs, "checks/child.rs": code }).stderr, /forbidden production/u);
+    assert.match(target(qualified.replace("assert!(valid(data))", statement)).stderr, /forbidden production/u);
+  }
+});
+
+test("a private fuzz assertion needs an exclusive module and the actual closure call", () => {
+  const manifest = '[package]\nname="isolated"\nversion="0.0.0"\npublish=false\n' +
+    '[package.metadata]\ncargo-fuzz=true\n[dependencies]\nlibfuzzer-sys="0.4"\n' +
+    '[[bin]]\nname="input"\ntest=false\nbench=false\npath="entries/input.rs"';
+  const entry = "#![no_main]\nuse libfuzzer_sys::fuzz_target; mod checks;\n" +
+    "fuzz_target!(|bytes: &[u8]| { if let Ok(text) = core::str::from_utf8(bytes) { checks::verify(text); } });";
+  const helper = "pub(super) fn verify(text: &str) { assert_eq!(text.len(), text.as_bytes().len()); }";
+  const run = (root, body, extra = {}) => checkHarness({
+    "Cargo.toml": manifest, "entries/input.rs": root, "entries/checks.rs": body, ...extra,
+  });
+  const good = run(entry, helper);
+  assert.equal(good.status, 0, good.stderr);
+  for (const [root, body, extra] of [
+    [entry.replace("checks::verify", "other::verify"), helper],
+    [entry.replace("mod checks;", "pub mod checks;"), helper],
+    [entry, helper.replace("verify", "other")],
+    [entry, helper.replace("pub(super)", "pub")],
+    [entry, helper + " fn other() {}"],
+    [entry, helper, { "src/lib.rs": '#[path = "../entries/checks.rs"] mod live;' }],
+    [entry, helper.replace("text.len()", "text.parse().unwrap()")],
+  ]) assert.match(run(root, body, extra).stderr, /forbidden production/u);
+});

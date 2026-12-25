@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { requiredFlags, mixedVerificationModule } from "./rust-verification-guards.mjs";
-import { OPEN, CLOSE, metadataDepth, proofOperations, detachedHarnesses, guardedHarnesses } from "./rust-fixtures.mjs";
+import { requiredFlags, mixedVerificationModule, fuzzEntry, verifyFuzzModels } from "./rust-verification-guards.mjs";
+import { metadataDepth, proofOperations, detachedHarnesses, guardedHarnesses } from "./rust-fixtures.mjs";
 export { metadataDepth, isolatedRustProbes } from "./rust-fixtures.mjs";
 import { posix } from "node:path";
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
@@ -247,7 +247,8 @@ export function rustSourceRoles(sources, reject) {
   const testHarnesses = new Set();
   /** @type {Set<string>} */
   const harnesses = new Set();
-  if (unverified || !proofs) return { tests, harnesses, testHarnesses };
+  const assertionFiles = new Set();
+  if (unverified || !proofs) return { tests, harnesses, testHarnesses, assertionFiles };
   detachedHarnesses(sources, graph, harnesses, testHarnesses, reject);
   // Require proof operations in addition to a guarded module edge.
   for (const file of proofs) {
@@ -269,8 +270,8 @@ export function rustSourceRoles(sources, reject) {
     harnesses.add(owner);
     testHarnesses.add(owner);
   }
-  addFuzzHarnesses(sources, inclusions, harnesses, reject);
-  return { tests, harnesses, testHarnesses };
+  addFuzzHarnesses(sources, inclusions, tests, harnesses, assertionFiles, reject);
+  return { tests, harnesses, testHarnesses, assertionFiles };
 }
 
 /** @param {unknown} runtime */
@@ -280,46 +281,35 @@ function libFuzzerRuntime(runtime) {
     !["package", "path", "git", "optional", "registry"].some(key => key in runtime);
 }
 
-/** @param {Sources} sources @param {Graph} inclusions @param {Set<string>} harnesses
+/** @param {unknown} pkg */
+function privateFuzzPackage(pkg) {
+  return record(pkg) && pkg.publish === false && record(pkg.metadata) && pkg.metadata["cargo-fuzz"] === true;
+}
+
+/** @param {Sources} sources @param {Graph} inclusions @param {ReadonlySet<string>} tests
+ * @param {Set<string>} harnesses @param {Set<string>} assertionFiles
  * @param {(path: string, reason: string) => void} reject */
-function addFuzzHarnesses(sources, inclusions, harnesses, reject) {
+function addFuzzHarnesses(sources, inclusions, tests, harnesses, assertionFiles, reject) {
   for (const [dir, manifest] of sources.cargo()) {
-    const pkg = manifest.package;
-    if (!record(pkg) || pkg.publish !== false || !record(pkg.metadata) || pkg.metadata["cargo-fuzz"] !== true ||
-        !record(manifest.dependencies) || !Array.isArray(manifest.bin)) continue;
+    if (!privateFuzzPackage(manifest.package) || !record(manifest.dependencies) || !Array.isArray(manifest.bin)) continue;
     if (!libFuzzerRuntime(manifest.dependencies["libfuzzer-sys"])) continue;
     for (const bin of manifest.bin) {
       if (!record(bin) || typeof bin.path !== "string" || bin.test !== false || bin.bench !== false) continue;
       const file = posix.join(dir, bin.path);
       const edges = inclusions.get(file);
       // A second crate root, include or path load can also use this code in
-      // production. The exception is local to the harness, never its imports.
+      // production. Imports need their own independent verification route.
       if (DEFAULT_TARGET.test(file)) continue;
       if (edges?.length !== 1 || edges[0]?.parent !== "" || edges[0]?.test) continue;
       const text = sources.readText(file);
       if (Buffer.byteLength(text) > MAX_SOURCE_BYTES) continue;
       const tokens = tokenize(text, "rs", (line, reason) => reject(file, reason));
-      if (fuzzEntry(tokens)) harnesses.add(file);
+      const entry = fuzzEntry(tokens);
+      if (entry === "imported") harnesses.add(file);
+      if (entry === "qualified") assertionFiles.add(file);
+      verifyFuzzModels(file, tokens, entry, { sources, inclusions, tests, assertionFiles });
     }
   }
-}
-
-/** @param {Tokens} tokens */
-function fuzzEntry(tokens) {
-  const values = tokens.map(token => token.value);
-  if (values.slice(0, 5).join(" ") !== "# ! [ no_main ]" ||
-      values.some(value => ["pub", "main", "macro_rules", "no_mangle", "export_name", "cfg", "cfg_attr"].includes(value))) return false;
-  let depth = 0;
-  let imported = false;
-  for (const [i, value] of values.entries()) {
-    if (!depth && value === "use" && values.slice(i, i + 6).join(" ") === "use libfuzzer_sys : : fuzz_target ;") imported = true;
-    if (!depth && imported && value === "fuzz_target" && values.slice(i + 1, i + 4).join(" ") === "! ( |" &&
-        /^[A-Za-z_]\w*$/u.test(values[i + 4] ?? "") && values.slice(i + 5, i + 12).join(" ") === ": & [ u8 ] | {" &&
-        values[i + 12] !== "}") return true;
-    if (OPEN.has(value)) depth++;
-    if (CLOSE.has(value)) depth--;
-  }
-  return false;
 }
 
 /** @param {Sources} sources @param {(path: string, reason: string) => void} reject */

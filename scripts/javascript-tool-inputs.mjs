@@ -454,3 +454,47 @@ function invalidFileMessage({ ts }, ref) {
   return text.templateSpans.length === 1 && !text.head.text && ts.isCallExpression(text.parent) &&
     text.parent.expression.getText() === "fail" && text.parent.arguments[0] === text;
 }
+
+// A search string is an observation only when it reaches the tracked-file
+// comparison directly. An identically named function can be an arbitrary sink.
+/** @param {Tool} tool */
+function assertionBindings(tool) {
+  const { ts, checker } = tool;
+  const declarations = tool.file.statements.flatMap(s => ts.isVariableStatement(s) && !s.modifiers?.length &&
+    (s.declarationList.flags & ts.NodeFlags.Const) ? [...s.declarationList.declarations] : []);
+  /** @param {string} name */
+  const local = name => declarations.find(d => ts.isIdentifier(d.name) && d.name.text === name);
+  const [read, root, fail] = ["readText", "root", "fail"].map(name => local(name)?.initializer);
+  if (read?.getText() !== '(path) => readFileSync(resolve(root, path), "utf8")' ||
+      root?.getText() !== 'resolve(fileURLToPath(new URL("..", import.meta.url)))' ||
+      fail?.getText() !== '(message) => {\n  console.error(`release readiness check failed: ${message}`);\n  process.exit(1);\n}') return;
+  const imports = new Map([["readFileSync", "node:fs"], ["resolve", "node:path"], ["fileURLToPath", "node:url"]]);
+  for (const [name, module] of imports) {
+    const scope = name === "readFileSync" ? read : root;
+    const id = tool.names.find(id => id.text === name && scope.pos <= id.pos && id.end <= scope.end);
+    if (!id || !importedFunction(tool, id, module, name)) return;
+  }
+  if (tool.names.some(id => ["console", "process", "URL"].includes(id.text) && checker.getSymbolAtLocation(id))) return;
+  return local;
+}
+/** @param {Tool} tool @param {Sources} sources @param {Set<number>} sites */
+export function localAssertions(tool, sources, sites) {
+  const { ts, checker } = tool;
+  const local = assertionBindings(tool);
+  if (!local) return;
+  const patterns = new Map([
+    ["assertContains", '(path, needle) => {\n  const text = readText(path);\n  if (!text.includes(needle)) {\n    fail(`${path} does not contain ${needle}`);\n  }\n}'],
+    ["assertNotContains", '(path, needle) => {\n  const text = readText(path);\n  if (text.includes(needle)) {\n    fail(`${path} must not contain ${needle}`);\n  }\n}'],
+  ]);
+  for (const statement of tool.file.statements) {
+    if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) continue;
+    const { expression: call } = statement, { expression: id } = call;
+    if (!ts.isIdentifier(id) || !patterns.has(id.text) || call.questionDotToken || call.arguments.length !== 2) continue;
+    const [path, pattern] = call.arguments;
+    const binding = local(id.text);
+    if (!binding || checker.getSymbolAtLocation(id)?.valueDeclaration !== binding ||
+        binding.initializer?.getText() !== patterns.get(id.text) || !path || !pattern ||
+        !ts.isStringLiteral(path) || !ts.isStringLiteral(pattern) || !sources.trackedFiles.has(path.text)) continue;
+    if (sources.readText(path.text).includes(pattern.text) === (id.text === "assertContains")) sites.add(pattern.getStart());
+  }
+}

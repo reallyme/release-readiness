@@ -7,7 +7,7 @@ import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
 import { constant, indexedParameters, optionQuotes, rustArrays } from "./javascript-source-slots.mjs";
 import { boundAssertions, contextBinding, destructured, exclusivePolicy, importedFrom, verifiedAssertion } from "./javascript-module-scope.mjs";
 import { boundConstant, cargoMetadataReads, invokesCheck, temporaryManifests, testFixtures, vectorAssertions } from "./javascript-fixtures.mjs";
-import { cargoPathQuotes } from "./javascript-tool-inputs.mjs";
+import { cargoPathQuotes, localAssertions } from "./javascript-tool-inputs.mjs";
 import { verificationSites } from "./javascript-verification.mjs";
 import { sourceQuotes } from "./javascript-projections.mjs";
 import { sourceOutputQuotes } from "./javascript-source-output.mjs";
@@ -341,6 +341,7 @@ function assertionCandidates(tool, sources, sites) {
 function directPolicies(tool, sources, sites, runner) {
   const { ts } = tool;
   if (!stableRunner(tool)) return;
+  if (runner) localAssertions(tool, sources, sites);
   const assertions = boundAssertions(tool);
   for (const statement of tool.file.statements) {
     if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) continue;

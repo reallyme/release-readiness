@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { nativeEvidence } from "./rust-native-evidence.mjs";
-import { unsupportedInput, wasmConfigurations } from "./rust-configuration.mjs";
+import { proofModule, unsupportedInput, wasmConfigurations } from "./rust-configuration.mjs";
 import { cargoVisibility, featureBuilds, libraryRoots } from "./rust-cargo-visibility.mjs";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 import { tokenize, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
-import { commandOptions, stagedInputs } from "./rust-fixtures.mjs";
+import { commandOptions, proofOperations, stagedInputs } from "./rust-fixtures.mjs";
 import { metadataDepth, testModule } from "./rust-targets.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
@@ -35,15 +35,17 @@ function record(value) {
 // A cfg(test) module is absent from every production build. Keep its tokens
 // for the independent contract and codec checks. A macro can consume a
 // module as data and re-emit its contents without the guard.
-/** @param {Tokens} tokens @param {string} [file] @param {ReadonlySet<string>} [tests] */
-export function testIndices(tokens, file, tests) {
+/** @param {Tokens} tokens @param {string} [file] @param {ReadonlySet<string>} [tests] @param {ReadonlySet<string>} [proofs] */
+export function testIndices(tokens, file, tests, proofs) {
   const indices = new Set();
   let depth = 0;
   let braces = 0;
   let test = false;
   for (const [i, token] of tokens.entries()) {
     depth = metadataDepth(tokens, i, depth);
-    const guarded = !depth && !braces && testModule(tokens, i);
+    const topLevel = !depth && !braces;
+    if (topLevel && file && proofs && token.value === "mod") proofModule(tokens, i, file, proofs, indices);
+    const guarded = topLevel && testModule(tokens, i);
     if (guarded && tokens[i + 2]?.value === "{") test = true;
     // A separate test file is absent from production inputs by design.
     // Require both the local guard and exclusive ownership in the graph.
@@ -255,13 +257,13 @@ function verifyConfigurations(dir, files, features, compile, failure, native, wa
 
 /** @param {string} root @param {Files} files @param {string} edition
  * @param {ReturnType<typeof cargoVisibility>} cargo @param {string | undefined} manifest
- * @param {ReadonlySet<string>} tests
+ * @param {ReadonlySet<string>} tests @param {ReadonlySet<string>} proofs @param {ReadonlySet<string>} tracked
  * @param {ReadonlySet<string> | undefined} generated @param {Native} native */
-function inspectCrate(root, files, edition, cargo, manifest, tests, generated, native) {
+function inspectCrate(root, files, edition, cargo, manifest, tests, proofs, tracked, generated, native) {
   const dir = mkdtempSync(join(tmpdir(), "rust-visibility-"));
   try {
     const features = new Set();
-    const targets = { wasm: false };
+    const targets = { wasm: false, tracked: manifest ? tracked : undefined };
     // Verified outputs can supply items across package boundaries. No
     // handwritten file outside the inspected crate inherits this role.
     const staged = new Set(files.keys());
@@ -275,7 +277,7 @@ function inspectCrate(root, files, edition, cargo, manifest, tests, generated, n
       }
       let valid = true;
       const tokens = tokenize(source, "rs", () => { valid = false; });
-      const reason = valid ? unsupportedInput(tokens, features, path, staged, testIndices(tokens, path, tests), targets) : "invalid Rust source";
+      const reason = valid ? unsupportedInput(tokens, features, path, staged, testIndices(tokens, path, tests, proofs), targets) : "invalid Rust source";
       if (reason) {
         // An isolated rustc invocation cannot inherit the owning workspace's
         // generated inputs, build script or features from a sibling checkout.
@@ -371,6 +373,12 @@ function locateStaging(unknown, scopes) {
  * @param {ReturnType<typeof import("./rust-build-evidence.mjs").compiledRoles>} [builds] */
 export function rustVisibility(sources, authored, graph, scopes, builds = []) {
   const { shared, tests, reachable, unverified } = graph;
+  const proofs = new Set([...(graph.proofs ?? [])].filter(file => {
+    if (unverified || tests.has(file) || !graph.inclusions.get(file)?.some(edge => edge.proof)) return false;
+    let valid = true;
+    const proof = tokenize(sources.readText(file), "rs", () => { valid = false; });
+    return valid && proofOperations(proof);
+  }));
   /** @type {Sites} */
   const internal = new Map();
   /** @type {Map<string, UnknownVisibility>} */
@@ -405,7 +413,7 @@ export function rustVisibility(sources, authored, graph, scopes, builds = []) {
       const files = crateSourceFiles(root, prefixes, snapshot, tests);
       if (!native.required(root) && !/\bmod\b/u.test(sources.readText(root)) ||
           ![...files].some(([path, text]) => authored.has(path) && /\bpub\b/u.test(text))) continue;
-      const { sites, reason } = edition ? inspectCrate(root, files, edition, cargoProof, manifest, tests, sources.generated, native)
+      const { sites, reason } = edition ? inspectCrate(root, files, edition, cargoProof, manifest, tests, proofs, sources.trackedFiles, sources.generated, native)
         : { sites: null, reason: "missing or invalid edition in Cargo.toml" };
       for (const path of files.keys()) {
         if (!authored.has(path)) continue;

@@ -121,3 +121,64 @@ test("a consuming cleanup pair cannot be reused as a JSON converter", () => {
     file + "fn decode() { serde_json::from_str(body); }", "#[cfg(test)] " + file,
   ]) assert.deepEqual(verified(bad, ""), []);
 });
+
+test("metadata comparisons release only borrowed uses and complete pattern arms", () => {
+  const text = `use serde_json::{Map as JsonMap, Value as JsonValue};
+    fn equal(expected: &JsonMap<String, JsonValue>, actual: &JsonMap<String, JsonValue>) -> bool {
+      let k = "item";
+      let (Some(left), Some(right)) = (expected.get(k), actual.get(k)) else { return false; };
+      match (left, right) {
+        (JsonValue::Null, JsonValue::Null) => {}
+        (JsonValue::String(a), JsonValue::String(b)) if a == b => {}
+        _ => return false,
+      }
+      expected.get(k).and_then(JsonValue::as_str).is_some()
+    }`;
+  assert.deepEqual(verified(text, ""), ["serde_json"]);
+  assert.deepEqual(verified(text, "", { pinned: false }), []);
+  for (const mutation of [
+    "pub " + text, text.replace("fn equal", "pub fn equal"),
+    text.replace("&JsonMap", "JsonMap"), text.replace("-> bool", "-> JsonValue"),
+    text.replace("as_str", "from_str"), text + "fn build() { let x = JsonValue::Array(items); }",
+    text + "fn make() { let v = (JsonValue::Null, JsonValue::Null); }",
+    text + "fn parse() { serde_json::from_slice(input); }",
+    text + "fn parse() { json!({}); }", text + "use other::*;",
+    text.replace("JsonValue::String(b)", "JsonValue::Number(b)"),
+  ]) assert.deepEqual(verified(mutation, ""), [], mutation);
+});
+
+test("opaque storage and erasure cannot certify construction or codec calls", () => {
+  const source = `use serde_json::Value;
+    use zeroize::{Zeroize, ZeroizeOnDrop};
+    pub struct Verified(Value);
+    impl Verified {
+      pub(crate) fn new(value: Value) -> Self { Self(value) }
+      pub const fn value(&self) -> &Value { &self.0 }
+    }
+    impl Drop for Verified {
+      fn drop(&mut self) { zeroize_json_strings(&mut self.0); }
+    }
+    pub(crate) fn zeroize_json_strings(value: &mut Value) {
+      match value.take() {
+        Value::String(mut text) => text.zeroize(),
+        Value::Array(mut values) => values.iter_mut().for_each(zeroize_json_strings),
+        Value::Object(values) => {
+          for (mut name, mut child) in values {
+            name.zeroize();
+            zeroize_json_strings(&mut child);
+          }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+      }
+    }`;
+  assert.deepEqual(verified(source, ""), ["serde_json"]);
+  assert.deepEqual(verified(source, "", { pinned: false }), []);
+  assert.deepEqual(verified(source + 'include!("other.rs");', ""), []);
+  for (const mutation of [
+    source.replace("Verified(Value)", "Verified(pub Value)"), source.replace("pub(crate) fn new", "pub fn new"),
+    source.replace("&Value", "Value"), source.replace("name.zeroize();", ""),
+    source.replace("impl Drop", "#[cfg(test)] impl Drop"), source.replace("self.0);", "self.1);"),
+    source + "fn emit() { Value::Object(fields); }", source + "fn emit() { use serde_json::to_vec; }",
+    source + "fn parse() { from_slice(data); }", source + "type Alias = Value;",
+  ]) assert.deepEqual(verified(mutation, ""), [], mutation);
+});

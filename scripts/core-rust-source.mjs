@@ -252,11 +252,14 @@ export function createRustSource({
       ["unimplemented macro", /\bunimplemented[ \t\n]*!/u],
       ["unreachable macro", /\bunreachable[ \t\n]*!/u],
     ];
-    const panickingProductionPatterns = [
+    const panickingPatterns = [
       ...incompletePatterns,
       ["unwrap", /\.unwrap[ \t\n]*\(/u],
       ["expect", /\.expect[ \t\n]*\(/u],
       ["panic macro", /\bpanic[ \t\n]*!/u],
+    ];
+    const panickingProductionPatterns = [
+      ...panickingPatterns,
       ["assert macro", /\b(?:debug_)?assert(?:_eq|_ne)?[ \t\n]*!/u],
     ];
     const dynamicErrorPatterns = [
@@ -316,7 +319,10 @@ export function createRustSource({
       }
       // Harness assertions are verification obligations. Keep the typed
       // error, facade, import and independent contract policies in force.
-      const forbidden = isHarness ? incompletePatterns : panickingProductionPatterns;
+      // Shared fuzz models may assert invariants. This does not grant the
+      // proof harness allowance for panic shortcuts or its larger size budget.
+      const production = !isFacade && assertionFiles.has(path) ? panickingPatterns : panickingProductionPatterns;
+      const forbidden = isHarness ? incompletePatterns : production;
       for (const [description, pattern] of forbidden) {
         if (pattern.test(executableSource)) {
           fail(`${path} contains forbidden ${isHarness ? "harness" : "production"} ${description}`);
@@ -350,7 +356,7 @@ export function createRustSource({
         fail(`${path} baseline is stale because the file is now within target ${target}`);
       }
     };
-    const { tests, harnesses, testHarnesses } = verifiedSourceRoles(generated);
+    const { tests, harnesses, testHarnesses, assertionFiles } = verifiedSourceRoles(generated);
     for (const path of [...sourceFiles].sort()) {
       const text = readText(path);
       const executableSource = scrubRustCommentsAndStrings(text);

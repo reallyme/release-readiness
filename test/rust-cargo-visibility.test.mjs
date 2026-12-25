@@ -343,33 +343,6 @@ test("a registry MIME subtype comparison grants no authority to a codec or subst
   ]) assert.throws(() => checkMedia(body), /JSON/u);
 });
 
-test("Cargo stages tracked SQL, TSV and exact binary protobuf bytes only as embedded data", () => {
-  const scan = (file, literal, macro) => {
-    const files = new Map([
-      ["api.proto", "message Entry {}"], ["Cargo.toml", pkg("resources")],
-      ["src/lib.rs", "mod internal;"],
-      ["src/internal.rs", 'pub fn run() { let _ = ' + macro + '!("' + literal + '"); }'],
-      [file, Buffer.from([255, 0, 128])],
-    ]);
-    if (file.endsWith(".sql")) files.set(file, "SELECT 1;");
-    if (file.endsWith(".tsv")) files.set(file, "region\tpolicy\n");
-    const errors = [];
-    analyzeProtobufBindings({
-      trackedFiles: new Set(files.keys()), readText: path => files.get(path).toString(),
-      readBytes: path => Buffer.from(files.get(path)), fail: message => errors.push(message),
-    }, new Set());
-    return errors.join("\n");
-  };
-  assert.equal(scan("config/test.binpb", "../config/test.binpb", "include_bytes"), "");
-  assert.equal(scan("requirements/profile.tsv", "../requirements/profile.tsv", "include_str"), "");
-  assert.equal(scan("migrations/create.sql", "../migrations/create.sql", "include_str"), "");
-  for (const [file, literal, macro] of [
-    ["profile.tsv", "../../profile.tsv", "include_str"], ["profile.tsv", "../profile.tsv", "include"],
-    ["data.pb", "../data.pb", "include_str"], ["data.pb", "../other.pb", "include_bytes"],
-    ["data.pb", "../../outside.pb", "include_bytes"], ["data.sql", "../data.sql", "include"],
-  ]) assert.match(scan(file, literal, macro), /insufficient compiler evidence/u);
-});
-
 test("the sibling snapshot uses only pinned Git objects and rejects build scripts, stale pins and escapes", t => {
   const root = mkdtempSync(join(tmpdir(), "sibling-"));
   const key = "RELEASE_READINESS_CI_CARGO_SIBLINGS";

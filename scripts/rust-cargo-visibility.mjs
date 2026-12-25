@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve } from "node:path";
-import { tokenize } from "./protobuf-lex.mjs";
+import { cargoResource, embeddedFiles } from "./rust-configuration.mjs";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 
 /** @typedef {import("./rust-targets.mjs").Sources} Sources
@@ -43,27 +43,6 @@ function cargo(dir, args) {
   return result.error || result.status === null ? null : { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
-// Stage only literal embedded resources referenced from tracked Rust. A
-// binary protobuf must reach rustc byte-for-byte, without UTF-8 conversion.
-/** @param {string} file @param {string} source @param {Set<string>} resources */
-function embeddedFiles(file, source, resources) {
-  if (!/include_(?:bytes|str)/u.test(source)) return;
-  const tokens = tokenize(source, "rs", () => {});
-  for (const [i, { value }] of tokens.entries()) {
-    if (value !== "include_bytes" && value !== "include_str") continue;
-    const literal = tokens[i + 3]?.literal;
-    if (!literal || tokens[i + 1]?.value !== "!" || tokens[i + 2]?.value !== "(" ||
-        tokens[i + 4]?.value !== ")" || posix.isAbsolute(literal)) continue;
-    const target = posix.join(posix.dirname(file), literal);
-    if (isSafeRepoPath(target) && cargoResource(target)) resources.add(target);
-  }
-}
-
-/** @param {string} path */
-export function cargoResource(path) {
-  return /\.(?:jsonc?|sql|tsv|binpb|pb|css|js)$/u.test(path);
-}
-
 /** @param {string} dir @param {Sources} sources */
 function stage(dir, { trackedFiles, readText, readBytes }) {
   let size = 0;
@@ -87,7 +66,7 @@ function stage(dir, { trackedFiles, readText, readBytes }) {
   }
   for (const target of resources) {
     if (!trackedFiles.has(target)) continue;
-    if (!readBytes && /\.(?:binpb|pb)$/u.test(target)) return false;
+    if (!readBytes && (!cargoResource(target) || /\.(?:binpb|pb)$/u.test(target))) return false;
     if (!copy(target, readBytes ? readBytes(target) : readText(target))) return false;
   }
   return true;

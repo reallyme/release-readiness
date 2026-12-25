@@ -360,3 +360,129 @@ export function eraseMap(tokens, lex) {
   }
   return ranges;
 }
+
+function retainedOwner(tokens, i, name, { find, body }, covered) {
+  const tuple = tokens[i+2]?.value === "(";
+  const definition = body(find("pub struct " + name + (tuple ? "(" : "{")));
+  const methods = body(find("impl " + name + " {"));
+  const drop = body(find("impl Drop for " + name + " {"));
+  if (!definition || !methods || !drop) return false;
+  const slot = tokens.findIndex((t, j) => j >= definition.start && j < definition.end && t.value === "Value");
+  if (slot < 0) return false;
+  const field = tuple ? "0" : tokens[slot-2]?.value;
+  if (tuple ? definition.end - definition.start !== 1 :
+      !/^[a-z_]\w*$/u.test(field) || !["{", ","].includes(tokens[slot-3]?.value) ||
+      tokens[slot-1]?.value !== ":" || tokens[slot+1]?.value !== ",") return false;
+  if (!find("fn drop(&mut self) { zeroize_json_strings(&mut self." + field + ");", drop)) return false;
+  const args = body(find("pub(crate) fn new(", methods));
+  if (!args) return false;
+  const arg = find((tuple ? "value" : field) + ": Value", args);
+  const getter = find("(&self) -> &Value { &self." + field + " }", methods);
+  if (!arg || !getter || ![",", ")"].includes(tokens[arg.end]?.value)) return false;
+  covered.add(slot);
+  covered.add(arg.end - 1);
+  covered.add(getter.start + 7);
+  return true;
+}
+
+// A retained tree is not a reader. Require a private storage slot, an
+// immutable getter and the corresponding erasure in Drop for each owner.
+// This proves only the import, never ownership of the declarations.
+function retainedTrees(tokens, range, lex) {
+  const { find, body } = matcher(tokens, lex);
+  const clear = find('pub(crate) fn zeroize_json_strings(value: &mut Value) {' +
+    'match value.take() { Value::String(mut text) => text.zeroize(),' +
+    'Value::Array(mut values) => values.iter_mut().for_each(zeroize_json_strings),' +
+    'Value::Object(values) => { for (mut name, mut child) in values {' +
+    'name.zeroize(); zeroize_json_strings(&mut child); } }' +
+    'Value::Null | Value::Bool(_) | Value::Number(_) => {} } }');
+  if (!clear || !find("use zeroize::{Zeroize, ZeroizeOnDrop};")) return [];
+  // Bound repeated whole-module searches even on adversarial declarations.
+  const ownerSearchLimit = 8;
+  if (tokens.filter(t => t.value === "struct").length > ownerSearchLimit || tokens.some(t => t.value === "cfg")) return [];
+  const covered = new Set([range.end - 2]);
+  let owners = 0;
+  for (const [i, token] of tokens.entries()) {
+    if (token.value !== "struct" || tokens[i-1]?.value !== "pub") continue;
+    const name = tokens[i+1]?.value;
+    if (!/^[A-Za-z_]\w*$/u.test(name)) continue;
+    if (retainedOwner(tokens, i, name, { find, body }, covered)) owners++;
+  }
+  if (!owners || tokens.some((t, i) => t.value === "Value" && !covered.has(i) &&
+      (i < clear.start || i >= clear.end))) return [];
+  return [range];
+}
+
+function borrowedValue(before, after) {
+  if (/[:(,] & (?:' \w+ )?$/u.test(before + " ") && /^JsonValue (?:,|\))/u.test(after) ||
+      /[:<] & (?:' \w+ )?\[$/u.test(before) && /^JsonValue \]/u.test(after)) return true;
+  if (/\. (?:and_then|map) \($/u.test(before) && /^JsonValue : : (?:as_str|as_array) \)/u.test(after)) return true;
+  if (/[{,}] Some \($/u.test(before) &&
+      /^JsonValue : : Array \( (\w+) \) \) if ! \1 \. is_empty \( \) = > \1 \. as_slice \( \) ,/u.test(after)) return true;
+  return false;
+}
+
+// Comparisons consume borrowed input. Variant patterns are permitted only
+// as complete match arms, so constructing a value in an expression cannot
+// inherit permission from a comparison elsewhere in the same function.
+function comparisonUses(tokens, range) {
+  const values = tokens.map(t => t.value);
+  const sites = [range];
+  let comparisons = 0;
+  let borrows = 0;
+  for (let i = 0; i < values.length; i++) {
+    if (i >= range.start && i < range.end) continue;
+    if (values[i] !== "JsonValue" && values[i] !== "JsonMap") continue;
+    const before = values.slice(Math.max(0, i - 7), i).join(" ");
+    const after = values.slice(i, i + 26).join(" ");
+    if (/[:(,] & (?:' \w+ )?$/u.test(before + " ") && /^JsonMap < String , JsonValue > (?:,|\))/u.test(after)) {
+      sites.push({ start: i, end: i + 1 }, { start: i + 4, end: i + 5 });
+      i += 4;
+      borrows++;
+      continue;
+    }
+    if (values[i] === "JsonMap") return [];
+    if (borrowedValue(before, after)) {
+      sites.push({ start: i, end: i + 1 });
+      continue;
+    }
+    if (!/[{}] \($/u.test(before)) return [];
+    const pair = /^JsonValue : : (Array|Object|Bool|Number|String) \( (\w+) \) , JsonValue : : \1 \( (\w+) \) \) (?:if \2 = = \3 )?= > \{/u.test(after);
+    if (!pair && !/^JsonValue : : Null , JsonValue : : Null \) = > \{ \}/u.test(after)) return [];
+    const second = i + (pair ? 8 : 5);
+    sites.push({ start: i, end: i + 1 }, { start: second, end: second + 1 });
+    i = second;
+    comparisons++;
+  }
+  return borrows && comparisons ? sites : [];
+}
+
+export function inspectedJson(tokens, scope, included, serde, lex) {
+  if (scope.ranges.length || included.some(file => !serde.generated.has(file))) return [];
+  const { find } = matcher(tokens, lex);
+  const range = scope.value ?? find("use serde_json::{Map as JsonMap, Value as JsonValue};");
+  if (!range || range.start && ![";", "}"].includes(tokens[range.start - 1]?.value)) return [];
+  const blocked = new Set(["serde", "Serialize", "Deserialize", "serialize", "deserialize", "json",
+    "from_slice", "from_str", "from_reader", "from_value", "to_value", "to_writer", "to_vec", "cfg_attr"]);
+  for (const [i, t] of tokens.entries()) {
+    if (t.value === "serde_json" && i !== range.start + 1) return [];
+    if (blocked.has(t.value) && !(t.value === "to_vec" && tokens[i-1]?.value === ".")) return [];
+  }
+  if (scope.value) return retainedTrees(tokens, range, lex);
+  if (included.length || tokens.some(t => ["struct", "enum", "trait", "type", "static", "insert"].includes(t.value))) return [];
+  return comparisonOnly(tokens) ? comparisonUses(tokens, range) : [];
+}
+
+function comparisonOnly(tokens) {
+  // Pure comparison helpers return decisions, a borrowed slice or unit.
+  // A public entry point, output document or nested macro needs its own proof.
+  for (const [i, t] of tokens.entries()) {
+    if (t.value === "pub" && tokens[i+1]?.value !== "(") return false;
+    if (t.value === "!" && tokens[i+1]?.value !== "=" && /^[a-zA-Z_]\w*$/u.test(tokens[i-1]?.value) && tokens[i-1]?.value !== "if") return false;
+    if (t.value === "-" && tokens[i+1]?.value === ">") {
+      const result = tokens.slice(i+2, i+21).map(part => part.value).join(" ");
+      if (!/^(?:bool|Result < (?:bool|\( \)|Option < & ' \w+ \[ JsonValue \] >) , \w+ >) \{/u.test(result)) return false;
+    }
+  }
+  return true;
+}
