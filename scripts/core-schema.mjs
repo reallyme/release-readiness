@@ -3,6 +3,94 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { scrubSlashCommentsPreservingStrings } from "./core-scrub.mjs";
+import { MAX_DEPTH, MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
+
+// A nested type owns its declarations and reservations. A oneof only groups
+// alternatives, so its fields share the containing message's tag namespace.
+function contractScopes(source, reject) {
+  if (Buffer.byteLength(source) > MAX_SOURCE_BYTES) reject("protobuf source exceeds size limit");
+  const tokens = tokenize(source, "proto", (line, reason) => reject("line " + line + " " + reason));
+  const blocks = [];
+  const stack = [{ owner: undefined, statement: [] }];
+  for (const token of tokens) {
+    const frame = stack.at(-1);
+    if (token.value === "{") {
+      if (stack.length > MAX_DEPTH) reject("protobuf nesting limit exceeded");
+      stack.push(openScope(frame, blocks, reject));
+    } else if (token.value === "}") {
+      if (stack.length === 1) reject("unbalanced braces");
+      stack.pop();
+    } else if (frame.opaque) {
+      continue;
+    } else if (token.value === ";") {
+      if (frame.owner) recordMember(frame.owner, frame.statement, reject);
+      frame.statement = [];
+    } else {
+      frame.statement.push(token);
+    }
+  }
+  if (stack.length !== 1) reject("unbalanced braces");
+  return blocks;
+}
+
+function openScope(frame, blocks, reject) {
+  if (frame.opaque) {
+    return { opaque: true };
+  }
+  const [head, name] = frame.statement;
+  let owner;
+  if (frame.statement.length === 2 && ["message", "enum"].includes(head.value)) {
+    const prefix = frame.owner ? frame.owner.name + "." : "";
+    owner = { kind: head.value, name: prefix + name.value, members: [], reservations: [] };
+    blocks.push(owner);
+  } else if (head?.value === "oneof" && frame.owner?.kind === "message") {
+    owner = frame.owner;
+  } else if (frame.owner && name?.value === "group" && ["optional", "required", "repeated"].includes(head.value)) {
+    const group = frame.statement[2]?.value;
+    if (!group) reject("missing protobuf group name");
+    recordMember(frame.owner, frame.statement, reject);
+    owner = { kind: "message", name: frame.owner.name + "." + group, members: [], reservations: [] };
+    blocks.push(owner);
+  } else if (frame.statement.some(t => t.value === "=")) {
+    // An aggregate option can contain arbitrary names, numbers and nested
+    // braces. Preserve the field before it, ignoring only the option body.
+    return { opaque: true };
+  }
+  frame.statement = [];
+  return { owner, statement: [] };
+}
+
+// Normalize only declaration numbers. A numeric option may be a float,
+// while a field number written as 020 aliases both 16 and 0x10.
+function declarationNumber(text, reject) {
+  if (/^0[0-7]+$/u.test(text)) return Number.parseInt(text, 8);
+  if (/^(?:0|[1-9]\d*|0[xX][\da-fA-F]+)$/u.test(text)) return Number(text);
+  reject("unsupported protobuf number");
+}
+
+function recordMember(owner, statement, reject) {
+  if (!statement.length || statement[0].value === "option") return;
+  if (statement[0].value === "reserved") {
+    const entries = statement.slice(1).map(t => {
+      if (t.literal === undefined) return /^\d/u.test(t.value) ? declarationNumber(t.value, reject) : t.value;
+      if (!/^[A-Za-z_]\w*$/u.test(t.literal)) reject("invalid reserved protobuf name");
+      return '"' + t.literal + '"';
+    });
+    owner.reservations.push(entries.join(" ").replaceAll("- ", "-"));
+    return;
+  }
+  const equal = statement.findIndex(t => t.value === "=");
+  if (equal < 1) return;
+  const name = statement[equal - 1].value;
+  const negative = statement[equal + 1]?.value === "-";
+  const index = equal + (negative ? 2 : 1);
+  const digits = statement[index]?.value;
+  if (!digits || (statement[index + 1] && statement[index + 1].value !== "[")) {
+    reject("unsupported protobuf number in " + owner.name + "." + name);
+  }
+  const field = statement[1]?.value === "group" && equal === 3 ? name.toLowerCase() : name;
+  owner.members.push({ name: field, number: declarationNumber(digits, reject) * (negative ? -1 : 1) });
+}
 
 export function createSchema({ fail, readText, assertContains, assertReallyMeBuffaPlugins, assertNotContains }) {
   const stripProtoLineComments = (text) =>
@@ -43,11 +131,11 @@ export function createSchema({ fail, readText, assertContains, assertReallyMeBuf
     return blocks;
   };
 
-  const parseProtoReservations = (path, ownerKind, ownerName, body) => {
+  const parseProtoReservations = (path, ownerKind, ownerName, declarations) => {
     const numberRanges = [];
     const names = new Set();
-    for (const declaration of body.matchAll(/\breserved\s+([^;]+);/gu)) {
-      for (const rawEntry of declaration[1].split(",")) {
+    for (const declaration of declarations) {
+      for (const rawEntry of declaration.split(",")) {
         const entry = rawEntry.trim();
         const nameMatch = /^"([A-Za-z_][A-Za-z0-9_]*)"$/u.exec(entry);
         if (nameMatch !== null) {
@@ -91,87 +179,76 @@ export function createSchema({ fail, readText, assertContains, assertReallyMeBuf
     reservations.numberRanges.some(([start, end]) => number >= start && number <= end);
 
   const assertProtoContract = (path) => {
-    const proto = scrubSlashCommentsPreservingStrings(readText(path));
-
-    for (const block of extractProtoBlocks(proto, "enum")) {
-      const reservations = parseProtoReservations(path, "enum", block.name, block.body);
-      const names = new Set();
-      const numbers = new Set();
-      const values = [
-        ...block.body.matchAll(
-          /^\s*([A-Z][A-Z0-9_]*)\s*=\s*(-?\d+)\s*(?:\[[^\]]*\])?\s*;/gmu,
-        ),
-      ].map((match) => ({
-        name: match[1],
-        number: Number.parseInt(match[2], 10),
-      }));
-      if (values.length === 0) {
-        fail(`${path} enum ${block.name} must define at least one value`);
-      }
-      if (values[0].number !== 0 || !values[0].name.endsWith("_UNSPECIFIED")) {
-        fail(`${path} enum ${block.name} must start with an UNSPECIFIED value at zero`);
-      }
-      for (const value of values) {
-        if (
-          !Number.isSafeInteger(value.number) ||
-          value.number < -2_147_483_648 ||
-          value.number > 2_147_483_647
-        ) {
-          fail(`${path} enum ${block.name} value ${value.name} is outside int32 range`);
-        }
-        if (names.has(value.name)) {
-          fail(`${path} enum ${block.name} defines name ${value.name} more than once`);
-        }
-        if (numbers.has(value.number)) {
-          fail(`${path} enum ${block.name} reuses number ${value.number}`);
-        }
-        if (reservations.names.has(value.name)) {
-          fail(`${path} enum ${block.name} reuses reserved name ${value.name}`);
-        }
-        if (isReservedProtoNumber(value.number, reservations)) {
-          fail(`${path} enum ${block.name} reuses reserved number ${value.number}`);
-        }
-        names.add(value.name);
-        numbers.add(value.number);
-      }
+    const blocks = contractScopes(readText(path), reason => fail(path + " " + reason));
+    for (const block of blocks) {
+      if (block.kind === "enum") assertEnumContract(path, block);
+      else assertMessageContract(path, block);
     }
+  };
 
-    for (const block of extractProtoBlocks(proto, "message")) {
-      const reservations = parseProtoReservations(path, "message", block.name, block.body);
-      const names = new Set();
-      const numbers = new Set();
-      const fields = [
-        ...block.body.matchAll(
-          /^\s*(?:optional\s+|repeated\s+)?(?:map\s*<[^>]+>|[A-Za-z_][A-Za-z0-9_.]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\d+)\s*(?:\[[^\]]*\])?\s*;/gmu,
-        ),
-      ].map((match) => ({
-        name: match[1],
-        number: Number.parseInt(match[2], 10),
-      }));
-      for (const field of fields) {
-        if (
-          !Number.isSafeInteger(field.number) ||
-          field.number < 1 ||
-          field.number > 536_870_911 ||
-          (field.number >= 19_000 && field.number <= 19_999)
-        ) {
-          fail(`${path} message ${block.name} field ${field.name} has invalid number ${field.number}`);
-        }
-        if (names.has(field.name)) {
-          fail(`${path} message ${block.name} defines field ${field.name} more than once`);
-        }
-        if (numbers.has(field.number)) {
-          fail(`${path} message ${block.name} reuses field number ${field.number}`);
-        }
-        if (reservations.names.has(field.name)) {
-          fail(`${path} message ${block.name} reuses reserved name ${field.name}`);
-        }
-        if (isReservedProtoNumber(field.number, reservations)) {
-          fail(`${path} message ${block.name} reuses reserved field number ${field.number}`);
-        }
-        names.add(field.name);
-        numbers.add(field.number);
+  const assertEnumContract = (path, block) => {
+    const reservations = parseProtoReservations(path, "enum", block.name, block.reservations);
+    const names = new Set();
+    const numbers = new Set();
+    const values = block.members;
+    if (values.length === 0) {
+      fail(`${path} enum ${block.name} must define at least one value`);
+    }
+    if (values[0].number !== 0 || !values[0].name.endsWith("_UNSPECIFIED")) {
+      fail(`${path} enum ${block.name} must start with an UNSPECIFIED value at zero`);
+    }
+    for (const value of values) {
+      if (
+        !Number.isSafeInteger(value.number) ||
+        value.number < -2_147_483_648 ||
+        value.number > 2_147_483_647
+      ) {
+        fail(`${path} enum ${block.name} value ${value.name} is outside int32 range`);
       }
+      if (names.has(value.name)) {
+        fail(`${path} enum ${block.name} defines name ${value.name} more than once`);
+      }
+      if (numbers.has(value.number)) {
+        fail(`${path} enum ${block.name} reuses number ${value.number}`);
+      }
+      if (reservations.names.has(value.name)) {
+        fail(`${path} enum ${block.name} reuses reserved name ${value.name}`);
+      }
+      if (isReservedProtoNumber(value.number, reservations)) {
+        fail(`${path} enum ${block.name} reuses reserved number ${value.number}`);
+      }
+      names.add(value.name);
+      numbers.add(value.number);
+    }
+  };
+
+  const assertMessageContract = (path, block) => {
+    const reservations = parseProtoReservations(path, "message", block.name, block.reservations);
+    const names = new Set();
+    const numbers = new Set();
+    for (const field of block.members) {
+      if (
+        !Number.isSafeInteger(field.number) ||
+        field.number < 1 ||
+        field.number > 536_870_911 ||
+        (field.number >= 19_000 && field.number <= 19_999)
+      ) {
+        fail(`${path} message ${block.name} field ${field.name} has invalid number ${field.number}`);
+      }
+      if (names.has(field.name)) {
+        fail(`${path} message ${block.name} defines field ${field.name} more than once`);
+      }
+      if (numbers.has(field.number)) {
+        fail(`${path} message ${block.name} reuses field number ${field.number}`);
+      }
+      if (reservations.names.has(field.name)) {
+        fail(`${path} message ${block.name} reuses reserved name ${field.name}`);
+      }
+      if (isReservedProtoNumber(field.number, reservations)) {
+        fail(`${path} message ${block.name} reuses reserved field number ${field.number}`);
+      }
+      names.add(field.name);
+      numbers.add(field.number);
     }
   };
 

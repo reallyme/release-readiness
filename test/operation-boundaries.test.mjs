@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import test from "node:test";
+import { createSchema } from "../scripts/core-schema.mjs";
 import {
   scrubCommentsForAssertion,
   scrubHtmlComments,
@@ -58,6 +59,63 @@ enum SignatureAlgorithm {
   assert.equal(result.status, 1);
   assert.match(result.stderr, /reuses reserved number 100/u);
 });
+
+test("contract checks isolate nested declarations and preserve the containing oneof namespace", () => {
+  const source = `
+    message Adapter {
+      reserved 2;
+      string handle = 1;
+      message Read {
+        reserved "old";
+        .sdk.Handle handle = 1;
+        message Metadata { required bytes handle = 1; }
+        oneof result { bytes ok = 2; string error = 3; }
+      }
+      message Write {
+        reserved 1;
+        option (label) = "message Pretend { reserved 2; }";
+        map<string, bytes> old = 2 [(limits) = { bound: { size: 1 } }];
+        enum Status { STATUS_UNSPECIFIED = 0; STATUS_READY = 0x10; reserved -3 to -1; }
+      }
+      string old = 3;
+    }`;
+  verifySchema(source);
+  for (const [needle, replacement, reason] of [
+    ["required bytes handle = 1;", "required bytes handle = 1; string handle = 2;", /Adapter\.Read\.Metadata defines field handle/u],
+    ["bytes ok = 2", "bytes ok = 1", /Adapter\.Read reuses field number 1/u],
+    ["bytes ok = 2", "bytes old = 2", /Adapter\.Read reuses reserved name old/u],
+    ["string error = 3", "string ok = 3", /defines field ok/u],
+    ["string old = 3", "string old = 2", /Adapter reuses reserved field number 2/u],
+    ["string old = 3", "string handle = 3", /Adapter defines field handle/u],
+    ["old = 2", "old = 1", /Adapter\.Write reuses reserved field number 1/u],
+    ["STATUS_READY = 0x10", "STATUS_READY = -2", /Adapter\.Write\.Status reuses reserved number -2/u],
+    ["STATUS_READY = 0x10", "STATUS_READY = 020; STATUS_BUSY = 16", /reuses number 16/u],
+    ["STATUS_UNSPECIFIED", "STATUS_READY", /must start with an UNSPECIFIED/u],
+  ]) assert.throws(() => verifySchema(source.replace(needle, replacement)), reason);
+});
+
+test("schema boundaries ignore literals and reject malformed and oversized scopes", () => {
+  verifySchema('message M { option (x) = { a: { b: "};" } }; string x = 1 [default="}"]; }');
+  verifySchema('message M { optional group Child = 1 { string parent = 1; } }');
+  for (const [source, reason] of [
+    ["message M { message Child {} ", /unbalanced braces/u],
+    ["message M {} }", /unbalanced braces/u],
+    ['message M { option (note) = "}', /unterminated literal/u],
+    ["message M { bytes x = 0x10; string y = 020; }", /reuses field number 16/u],
+    ["message M { reserved 0x10 to 020; bytes x = 16; }", /reuses reserved field number 16/u],
+    ["message M { bytes x = 0 /* gap */ x10; }", /unsupported protobuf number/u],
+    ["message M { bytes x = 09; }", /unsupported protobuf number/u],
+    ["message M { optional group Child = 1 { string x = 1; } string y = 1; }", /reuses field number 1/u],
+    ["message M { optional group Child = 1 { string x = 0; } }", /M\.Child field x has invalid number/u],
+    ["message M {".repeat(257) + "}".repeat(257), /nesting limit/u],
+    [" ".repeat(8 * 1024 * 1024 + 1), /size limit/u],
+  ]) assert.throws(() => verifySchema(source), reason);
+});
+
+function verifySchema(source) {
+  const { assertProtoContract } = createSchema({ readText: () => source, fail: assert.fail });
+  assertProtoContract("nested.proto");
+}
 
 test("ReallyMe operation boundary contract requires generated response outcomes", () => {
   const root = createFixture();

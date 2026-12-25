@@ -13,7 +13,7 @@ const MAX_SOURCE_BYTES = 8 * 1024 * 1024;
 const MAX_TOKENS = 500_000;
 const MAX_DEPTH = 256;
 const LINE_END = /[\r\n\u2028\u2029]/gu;
-const PROTO_INTEGER = /\d+/uy;
+const PROTO_INTEGER = /0[xX][\da-fA-F]+|\d+/uy;
 const WORD = /[\p{ID_Start}_$][\p{ID_Continue}$]*/uy;
 const TYPE_KEYWORDS = new Set([
   "class", "struct", "record", "interface", "type", "typealias", "enum", "union", "trait", "protocol", "object",

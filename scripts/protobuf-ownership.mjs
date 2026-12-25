@@ -269,7 +269,7 @@ export function addSchema(path, tokens, { names, operations, requests, rpcPairs,
       // Nested and extensible fields are not fully indexed by this pass.
       const owner = bodies.at(-1);
       if (owner?.kind === "message") owner.partial = true;
-    } else if (kind === "=" && /^\d+$/u.test(name)) {
+    } else if (kind === "=" && /^(?:0x[0-9a-f]+|\d+)$/u.test(name)) {
       const owner = bodies.at(-1);
       const field = tokens[i - 1]?.value;
       if (owner && field && /^[A-Za-z_]\w*$/u.test(field)) {
