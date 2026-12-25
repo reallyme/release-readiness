@@ -288,3 +288,109 @@ subprocess.run(["git","ls-files","-z","--cached","--others","--exclude-standard"
     assert.equal(scan(inventory, [[shadow, "pass"]]).size, 0);
   }
 });
+
+const argvCheck = `import sys
+
+def verify(argument):
+    return bool(argument)
+
+def main(arguments: list[str]) -> int:
+    if not verify(arguments):
+        return 64
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
+`;
+
+test("an interpreter argument vector belongs to a closed command with explicit status returns", () => {
+  assert.deepEqual(findings(tool, argvCheck), []);
+  for (const invalid of [
+    argvCheck.replace("import sys", "import other as sys"),
+    argvCheck.replace("sys.argv", "['input']"),
+    argvCheck.replace("sys.argv", "sys.argv[1:]"),
+    argvCheck.replace("list[str]", "list[bytes]"),
+    argvCheck.replace("return 64", "return arguments"),
+    argvCheck.replace("return 0", "return 256"),
+    argvCheck.replace("import sys", "import sys\nsys.argv = []"),
+    argvCheck.replace("import sys", "import sys\nlist = custom"),
+    argvCheck.replace("if not verify", "arguments = []\n    if not verify"),
+  ]) requireApi(tool, invalid);
+  for (const path of ["sys.py", "scripts/__init__.py", "pyproject.toml"]) {
+    requireApi(tool, argvCheck, [[path, ""]]);
+  }
+  requireApi(tool, argvCheck, [["consumer.py", "from scripts.check import verify"]]);
+  const codec = argvCheck.replace("import sys", "import sys, json").replace("bool(argument)", "json.loads(argument)");
+  assert.ok(findings(tool, codec).some(m => m.includes("codec")));
+});
+
+test("disabling bytecode before the entry guard does not authorize unrelated interpreter changes", () => {
+  const check = 'import sys\nsys.dont_write_bytecode = True\n' +
+    processMain.replace("    main()", "    sys.dont_write_bytecode = True\n    try:\n        main()\n    except ValueError:\n        sys.exit(1)");
+  assert.deepEqual(findings(tool, check), []);
+  requireApi(tool, check.replace("sys.dont_write_bytecode = True", "sys.exit = other"));
+  requireApi(tool, check.replaceAll("bytecode = True", "bytecode = False"));
+  requireApi(tool, check.replace("import sys", "import other as sys"));
+});
+
+const signals = `import signal
+
+def inspect_once():
+    pass
+
+def main() -> int:
+    state = State()
+    def cancel(signum, frame):
+        state.stopped = True
+    signal.signal(signal.SIGTERM, cancel)
+    signal.signal(signal.SIGINT, cancel)
+    while not state.stopped:
+        inspect_once()
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+`;
+
+test("process signal registrations must drive the same cancellation loop", () => {
+  assert.ok(!findings(tool, signals).some(m => m.includes(":3 ")));
+  for (const invalid of [
+    signals.replace("SIGINT", "SIGTERM"),
+    signals.replace("state.stopped:", "other.stopped:"),
+    signals.replace("signum", "state"),
+    signals.replace("import signal", "import other as signal"),
+    signals.replace("SIGINT, cancel", "SIGINT, other"),
+    signals.replace("return 0", "return state"),
+    signals.replace("signal.signal(signal.SIGTERM", "cancel = other\n    signal.signal(signal.SIGTERM"),
+  ]) assert.ok(findings(tool, invalid).some(m => m.includes(":3 ")), invalid);
+  requireApi(tool, signals, [["signal.py", ""]]);
+});
+
+test("only a test-owned mock and directly called fixture helpers prove an isolated command consumer", () => {
+  const path = "scripts/test_check.py";
+  const tests = `import unittest
+from unittest.mock import patch
+import check
+
+def sample():
+    return value()
+
+def value():
+    return "x"
+
+class Cases(unittest.TestCase):
+    def test_result(self):
+        with patch.object(check, "verify") as seen:
+            check.verify(sample())
+            seen.assert_called_once()
+`;
+  assert.deepEqual(findings(tool, argvCheck, [[path, tests]]), []);
+  for (const invalid of [
+    tests.replace("unittest.mock", "local"),
+    tests.replace("seen.assert", "unknown.assert"),
+    tests.replace("seen.assert", "seen = other\n            seen.assert"),
+    tests.replace("return value()", "return value"),
+    tests.replace("return value()", "return sample()"),
+  ]) requireApi(tool, argvCheck, [[path, invalid]]);
+  requireApi(tool, argvCheck, [[path, tests], ["api.py", "import test_check"]]);
+});

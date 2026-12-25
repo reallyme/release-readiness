@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 import { posix } from "node:path";
 import vm from "node:vm";
 import { branchConfiguration, loopbackRunner, nodeTypeTests } from "./javascript-test-programs.mjs";
+import { managedCommand } from "./javascript-verification.mjs";
 import { parseTool } from "./typescript-compiler.mjs";
 import { moduleTokens, hasExport } from "./javascript-fixtures.mjs";
 import { fixedUrlImports, runsWorkflowCheck, stableRunner } from "./javascript-evidence.mjs";
@@ -234,6 +235,7 @@ function invocationGraph(sources, paths, requests, closed) {
     const checks = hasExport(tokens) ? undefined : runsWorkflowCheck(path, source, commands, files);
     if (verificationTool(path) && (checks || commands.has(path) || boundary.command ||
         processEntry(tokens, imports, sources.generatorInputs?.has(path)))) tools.add(path);
+    if (managedCommand(sources, path, source, () => !hasExport(tokens) && runnerImport(path, source, true))) tools.add(path);
     if (checks) checks.forEach(child => children.add(child));
     // A closed private package can also have unregistered build callers.
     // Keep the caller in the graph so a production import invalidates both.
@@ -285,11 +287,11 @@ function localOptions(file, source, files, read) {
 // A trusted runner passes its own module URL. Account for every actual
 // loader in the syntax tree before excluding that one import from exposure.
 /** @param {string} path @param {string} source */
-function runnerImport(path, source) {
+function runnerImport(path, source, entry = false) {
   if (!verificationTool(path) || !source.includes("RELEASE_READINESS_CORE_URL")) return false;
   const tool = parseTool(source, MAX_DEPTH);
   if (!tool || !stableRunner(tool) || tool.names.some(id => ["require", "globalThis", "eval"].includes(id.text))) return false;
-  return managedRunnerImport(tool);
+  return managedRunnerImport(tool, entry);
 }
 
 // Positive edges require parser or literal call evidence. For exclusion,

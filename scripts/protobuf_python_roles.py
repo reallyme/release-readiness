@@ -8,6 +8,7 @@ import ast
 import re
 import tarfile
 
+from protobuf_python_process import mock_assertion, suite_helpers
 from protobuf_python_errors import exception_reasons, fixture_default, fixture_members
 from protobuf_python_entry import namespace_target, parent_imports, temporary_owner, unpacked_maps
 from protobuf_python_commands import clean_module, dotted, managed_calls, worker_inputs
@@ -61,7 +62,7 @@ def test_references(methods, tests, isolated):
     return called, reads
 
 
-def test_class(node, isolated, members):
+def test_class(node, isolated, members, mocks):
     if node.decorator_list or node.keywords or len(node.bases) != 1:
         return False
     base = node.bases[0]
@@ -75,7 +76,7 @@ def test_class(node, isolated, members):
     if not all(isinstance(m, functions) for m in methods):
         return False
     tests = [m for m in methods if m.name.startswith("test_")]
-    if not tests or not any(assertion(n) for n in ast.walk(node)):
+    if not tests or not (any(assertion(n) for n in ast.walk(node)) or mocks and any(mock_assertion(m) for m in tests)):
         return False
     calls, reads = test_references(methods, tests, isolated)
     names = [m.name for m in methods] + [n.targets[0].id for n in data]
@@ -111,6 +112,10 @@ def test_cases(tree, path, isolated, modules):
         or isinstance(n, ast.alias) and (n.asname or n.name) in ("unittest", "*")
     )]
     unit = len(bindings) == 1 and isinstance(bindings[0], ast.alias)
+    patches = [a for n in tree.body if isinstance(n, ast.ImportFrom) and n.module == "unittest.mock"
+               and not n.level for a in n.names if a.name == "patch" and not a.asname]
+    mocks = (isolated and len(patches) == 1 and not rebound(tree, "patch", original=patches[0])
+             and not any(p.stem == "unittest" or "unittest" in p.parts for p in modules))
     found = False
     tests = set()
     for node in tree.body:
@@ -121,7 +126,7 @@ def test_cases(tree, path, isolated, modules):
                     and any(isinstance(n, ast.Assert) for n in node.body)
                     and not returns_value(node)):
                 tests.add(node)
-        elif found and isinstance(node, ast.ClassDef) and test_class(node, isolated, members):
+        elif found and isinstance(node, ast.ClassDef) and test_class(node, isolated, members, mocks):
             tests.add(node)
     return tests
 
@@ -353,16 +358,6 @@ def local_inputs(tree, internal, guards, users, isolated):
         yield from calculation_inputs(tree, helpers)
     if helpers and users <= isolated:
         yield from worker_inputs(tree, next(iter(guards)), helpers, internal)
-
-
-def suite_helpers(path, cases, users, defs):
-    """A test imported from another module can expose its dependencies."""
-    if not cases or users[path.stem] - {path}:
-        return False
-    helpers = {n for n in defs.values() if isinstance(n, (ast.ClassDef, *functions))} - cases
-    calls = {n.func.id for case in cases for n in ast.walk(case) if isinstance(n, ast.Call)
-             and isinstance(n.func, ast.Name)}
-    return all(isinstance(n, ast.FunctionDef) and not n.decorator_list and n.name in calls for n in helpers)
 
 
 def command_bindings(modules, definitions, exposes, isolated, roots):

@@ -8,35 +8,7 @@ import ast
 
 from protobuf_python_calls import bound_pattern, function_body, functions, module_nodes, rebound
 from protobuf_python_commands import clean_module, dotted, statement_is
-
-
-def exit_call(guard):
-    # An error handler may translate local failures to another exit status.
-    # The successful path must terminate the process with the result of main.
-    if len(guard.body) != 1:
-        return None
-    statement = guard.body[0]
-    if isinstance(statement, ast.Try):
-        if len(statement.body) != 1 or statement.orelse or statement.finalbody:
-            return None
-        statement = statement.body[0]
-    if isinstance(statement, ast.Raise) and not statement.cause:
-        call = statement.exc
-        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "SystemExit":
-            return None
-    elif isinstance(statement, ast.Expr):
-        call = statement.value
-        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "exit"
-                and isinstance(call.func.value, ast.Name) and call.func.value.id == "sys"):
-            return None
-    else:
-        return None
-    if call.keywords or len(call.args) != 1 or not isinstance(call.args[0], ast.Call):
-        return None
-    result = call.args[0]
-    if not result.args and not result.keywords and isinstance(result.func, ast.Name) and result.func.id == "main":
-        return call
-    return None
+from protobuf_python_process import argv_status, exit_call, guarded_body, signal_loop
 
 
 def status_tail(node):
@@ -130,22 +102,23 @@ def literal_status(value):
     return isinstance(value, ast.Constant) and type(value.value) is int and 0 <= value.value <= 255
 
 
-def command_entry(node, roots, tree, invoked=False, process=False, stack=False):
+def command_entry(node, roots, tree, invoked=False, process=False, stack=False, system=False, argv=False):
     if node.name != "main" or len(roots) != 1:
         return False
-    if list(ast.iter_child_nodes(node.args)) or getattr(node, "type_params", ()):
+    if (not argv and list(ast.iter_child_nodes(node.args))) or getattr(node, "type_params", ()):
         return False
     guard = next(iter(roots))
     if any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(node)):
         return False
     statuses = [n.value for n in function_body(node) if isinstance(n, ast.Return)]
-    call = exit_call(guard)
+    call = exit_call(guard, argv)
     if not call:
-        if not process or any(v is not None for v in statuses) or len(guard.body) != 1:
+        body = guarded_body(tree, guard) if system else guard.body
+        if not process or any(v is not None for v in statuses) or len(body) != 1:
             return False
         if node.returns is not None and not (isinstance(node.returns, ast.Constant) and node.returns.value is None):
             return False
-        statement = guard.body[0]
+        statement = body[0]
         if isinstance(statement, ast.Try) and len(statement.body) == 1 and not statement.orelse and not statement.finalbody:
             statement = statement.body[0]
         return (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
@@ -185,6 +158,8 @@ def process_entry(tree, node, shadowed):
     calls = [n for n in function_body(node) if isinstance(n, ast.Call)]
     operations = {dotted(n.func) for n in calls}
     if operations & {"subprocess.run", "subprocess.check_output"} and available("subprocess"):
+        return True
+    if available("signal") and signal_loop(node):
         return True
     if "os.environ.get" in operations and available("os"):
         return True
@@ -395,8 +370,11 @@ def command_roots(modules, commands, entry, references, exposes_names):
             if not isinstance(main, ast.FunctionDef) or main.decorator_list:
                 continue
             process = process_entry(tree, main, shadowed) or writes_fixtures(path, tree, main, shadowed)
-            if (invoked or process) and command_entry(main, guards, tree, invoked=True, process=process,
-                                                      stack="contextlib" not in shadowed):
+            system = "sys" not in shadowed
+            argv = system and argv_status(tree, main, next(iter(guards)))
+            if (invoked or process or argv) and command_entry(
+                    main, guards, tree, invoked=True, process=process,
+                    stack="contextlib" not in shadowed, system=system, argv=argv):
                 roots[path] = guards
         elif "main" not in defs and not any(isinstance(n, ast.Name) and n.id in ("__name__", "SystemExit")
                                            and not isinstance(n.ctx, ast.Load) for n in module_nodes(tree)):

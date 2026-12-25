@@ -159,7 +159,7 @@ export function verificationSites(tool, path, generator, sites, sources, roles, 
     if (packageObservation(tool, path, sources, call)) sites.add(id.getStart());
     if (parse && privateInput(tool, sources, path, parse)) sites.add(id.getStart());
     if (independent) observation(tool, call, sites);
-    if (generator && (parse ? pluginInput(tool, parse) : pluginResponse(tool, call) || sourceLiteral(tool, call))) {
+    if (generator && generatorCall(tool, path, call, !!parse)) {
       sites.add(id.getStart());
     }
   }
@@ -395,4 +395,42 @@ function writesManifest(tool, template) {
       !importedFunction(tool, target.expression.expression, "node:path", "default") ||
       target.getText() !== 'path.join(consumerDirectory, "Cargo.toml")') return false;
   return true;
+}
+
+// The two private generation commands operate on Buf descriptors. Pin the
+// complete programs, including their guards and output destinations. The
+// observation still requires a regenerated driver and the exact Buf call.
+/** @param {string} path @param {string} source */
+export function descriptorCommand(path, source) {
+  if (path === "scripts/generate-release-manifest.mjs") {
+    return digest(source) === "731d5059661020f75c96b796dbd08e14af47cb171faf15dfe351db5fd95bd48f";
+  }
+  return path === "scripts/generate-consent-views.mjs" &&
+    digest(source) === "3ee6df2aaa682ce7151a7f9435376eb39a6ff4156cbf83fe5fed91876c69ffd8";
+}
+
+/** @param {Tool} tool @param {string} path @param {Call} call */
+function descriptorInput(tool, path, call) {
+  const { ts } = tool;
+  const arg = call.arguments[0];
+  if (!descriptorCommand(path, tool.file.text) || !arg || !ts.isIdentifier(arg) || call.arguments.length !== 1) return false;
+  const result = boundConstant(tool, arg)?.initializer;
+  if (!result || !ts.isCallExpression(result) || !importedFunction(tool, result.expression, "node:child_process", "execFileSync")) return false;
+  return ts.isCallExpression(call.parent) && call.parent.arguments[0] === call &&
+    ["manifestWriter", "renderConsent"].includes(call.parent.expression.getText()) &&
+    result.arguments[0]?.getText() === '"buf"' && result.arguments[1]?.getText().includes('"--as-file-descriptor-set"');
+}
+
+/** @param {Tool} tool @param {string} path @param {Call} call @param {boolean} parse */
+function generatorCall(tool, path, call, parse) {
+  return parse ? pluginInput(tool, call) || descriptorInput(tool, path, call) :
+    pluginResponse(tool, call) || sourceLiteral(tool, call);
+}
+
+/** @param {{generatorInputs?: ReadonlySet<string>, commands: ReadonlySet<string>}} sources
+ * @param {string} path @param {string} source @param {() => boolean} invokesRunner */
+export function managedCommand(sources, path, source, invokesRunner) {
+  if (sources.generatorInputs?.has(path) && descriptorCommand(path, source)) return true;
+  return path === "scripts/check_release_readiness.mjs" &&
+    sources.commands.has(".release-readiness/scripts/run-consumer-check.mjs") && invokesRunner();
 }

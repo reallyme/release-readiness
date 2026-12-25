@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { createHash } from "node:crypto";
+import { parseCargoDocuments } from "./cargo-manifests.mjs";
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
@@ -283,4 +285,38 @@ export function packagedJarTest({ files, read }, path) {
   if (gradle.some(t => t.literal?.includes("src/" + set))) return false;
   return gradle.some((t, i) => t.literal === set && matches(gradle, i - 7, "val " + set + " = sourceSets . create (")) &&
     verifiedExecution(gradle, pkg + "." + name + "Kt", set);
+}
+
+// These two JVM programs force exceptions to verify wiping after callbacks.
+// The reviewed runner compiles and executes a separate temporary JAR. This
+// evidence permits its assertions only, never a public API or an unsafe cast.
+/** @param {ReadonlySet<string>} files @param {(path: string) => string} read @param {() => ReadonlySet<string>} commands */
+export function nativeAssertions(files, read, commands) {
+  const base = "crates/mdoc-ffi/bindings/android/";
+  const batch = base + "src/test/kotlin/TestNativeBatch.kt";
+  const request = base + "src/test/kotlin/TestNativeRequest.kt";
+  const runner = "scripts/check_native_batch.py";
+  const manifest = "crates/mdoc-ffi/Cargo.toml";
+  const assertions = new Set();
+  if (![batch, request, runner, manifest].every(path => files.has(path))) return assertions;
+  for (const path of files) {
+    if (path === batch || path === request || path === base + "ReaderRequestEncoder.kt") continue;
+    if (/\.(?:kt|kts|java|jar|gradle|aar)$/iu.test(path)) return assertions;
+  }
+  const pkg = parseCargoDocuments([read(manifest)])?.[0]?.package;
+  if (!pkg || typeof pkg !== "object" || !("name" in pkg) || pkg.name !== "reallyme-mdoc-reader-ffi" ||
+      !("include" in pkg) || !Array.isArray(pkg.include)) return assertions;
+  const include = ["/src/**", "/include/**", "/bindings/android/ReaderRequestEncoder.kt", "/bindings/android/consumer-rules.pro",
+    "/bindings/swift/ReaderRequestEncoder.swift", "/bindings/swift/ReaderVerifier.swift", "/bindings/swift/VerifyBatch.swift",
+    "/Cargo.toml", "/LICENSE-MIT", "/LICENSE-APACHE", "/NOTICE"];
+  if (pkg.include.length !== include.length || !pkg.include.every((p,i) => p === include[i])) return assertions;
+  if (!commands().has(runner)) return assertions;
+  for (const [path, hash] of new Map([
+    [runner, "87f8bf7d0f7ac346139f08c5c64558b218cf8ff9d1092cce89b9da161b3c541f"],
+    [batch, "a12615b67d4094448518da21142aef144367aff5d16469365bda454846c5b3fa"],
+    [request, "b7483dbcc5b6d3c971fb0c9233598fdd3b3046784709167ee4884d6ee7a9ba5d"],
+  ])) {
+    if (createHash("sha256").update(read(path)).digest("hex") !== hash) return assertions;
+  }
+  return new Set([batch, request]);
 }

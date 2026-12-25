@@ -184,9 +184,9 @@ function failureStatements({ ts, checker }, statements) {
 }
 
 // Reading the core version alongside its factory does not add a module
-// dependency. Require the actual bindings, with no alias or initializer.
-/** @param {Tool} tool */
-export function managedRunnerImport(tool) {
+// dependency. Keep the factory unaliased and the version binding explicit.
+/** @param {Tool} tool @param {boolean} [entry] */
+export function managedRunnerImport(tool, entry = false) {
   const { ts, dynamicImports, file } = tool;
   const [call] = dynamicImports;
   if (!call || dynamicImports.length !== 1 || call.arguments.length !== 1 ||
@@ -198,8 +198,30 @@ export function managedRunnerImport(tool) {
       !ts.isVariableDeclarationList(declaration.parent) || !(declaration.parent.flags & ts.NodeFlags.Const) ||
       declaration.parent.parent.parent !== file || !ts.isObjectBindingPattern(declaration.name)) return false;
   const names = declaration.name.elements.map(item => item.getText());
-  return names[0] === "createReleaseReadinessContext" &&
-    (names.length === 1 || names.length === 2 && names[1] === "RELEASE_READINESS_VERSION");
+  if (names[0] !== "createReleaseReadinessContext" || !(names.length === 1 || names.length === 2 &&
+      (names[1] === "RELEASE_READINESS_VERSION" || names[1] === "RELEASE_READINESS_VERSION: runnerVersion"))) return false;
+  if (!entry) return true;
+  return trackedContext(tool, declaration, declaration.name.elements[0]?.name);
+}
+
+/** @param {Tool} tool @param {Variable} declaration @param {Node | undefined} factory */
+function trackedContext(tool, declaration, factory) {
+  const { ts, file } = tool;
+
+  // The shared command invokes one fixed consumer file. Only promote its
+  // private dependencies when that file actually constructs a tracked context
+  // at module scope. A nested or unused import cannot establish a command.
+  if (!factory || !ts.isIdentifier(factory)) return false;
+  const uses = tool.references(factory);
+  const caller = uses?.find(ref => ref !== factory);
+  if (!caller || uses?.length !== 2) return false;
+  const create = caller.parent;
+  if (!ts.isCallExpression(create) || create.expression !== caller || create.questionDotToken ||
+      create.arguments.length !== 1 || !trackedOptions(ts, create.arguments[0])) return false;
+  const binding = create.parent;
+  return ts.isVariableDeclaration(binding) && ts.isIdentifier(binding.name) && binding.initializer === create &&
+    ts.isVariableDeclarationList(binding.parent) && !!(binding.parent.flags & ts.NodeFlags.Const) &&
+    binding.parent.parent.parent === file && binding.pos > declaration.end;
 }
 
 /** @param {Tool} tool @param {Identifier} core @param {Sources} sources */

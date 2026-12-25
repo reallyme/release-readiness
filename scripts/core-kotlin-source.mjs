@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { kotlinTestEvidence, packagedJarTest } from "./protobuf-kotlin-tests.mjs";
+import { kotlinTestEvidence, packagedJarTest, nativeAssertions } from "./protobuf-kotlin-tests.mjs";
+import { workflowCommands } from "./core-workflow-steps.mjs";
 import { caretIncludes } from "./core-versions.mjs";
 import { posix, relative, resolve } from "node:path";
 import {
@@ -38,6 +39,12 @@ const KTLINT_GRADLE_PLUGIN_RANGE = "^15.0.1";
 const KTLINT_VERSION = "2.0.0";
 const KOTLIN_SUPPRESS_ANNOTATION =
   /@\s*(?:[A-Za-z]+\s*:\s*)?(?:\[\s*)?(?:kotlin\s*\.\s*)?Suppress\s*\(/u;
+
+/** @param {string} source @param {boolean} assertions */
+function forbiddenTermination(source, assertions) {
+  const terminatingOperation = /\b(?:error|TODO|check|checkNotNull|require|requireNotNull)[ \t\n]*\(/u;
+  return !assertions && terminatingOperation.test(source);
+}
 
 export function createKotlinSource({
   loadTrackedFiles,
@@ -225,6 +232,7 @@ export function createKotlinSource({
     assertLanguageConfigurationPolicy("Kotlin", configuration);
     const files = loadTrackedFiles();
     const testEvidence = kotlinTestEvidence(files, readText);
+    const assertions = nativeAssertions(files, readText, () => workflowCommands(files, readText));
     const isKotlinTest = (path) =>
       /(?:^|\/)src\/(?:test|androidTest|commonTest|[A-Za-z0-9_]+Test)\//u.test(path);
     const state = createSourcePolicyState({
@@ -241,11 +249,9 @@ export function createKotlinSource({
     }
     const wildcardImport = /(?:^|\n)[ \t]*import[ \t]+[^\n;]*\.\*[ \t]*(?:;|$)/mu;
     const inlineTest = /@(Test|ParameterizedTest|RepeatedTest|TestFactory)\b|\b(?:kotlin\.test|org\.junit)\b/u;
-    const unsafeOperation = /!!/u;
     const suppressionAnnotation = houseStyle === undefined
       ? /@Suppress[ \t\n]*\(/u
       : KOTLIN_SUPPRESS_ANNOTATION;
-    const terminatingOperation = /\b(?:error|TODO|check|checkNotNull|require|requireNotNull)[ \t\n]*\(/u;
     const genericError = /\b(?:Exception|RuntimeException|IllegalArgumentException|IllegalStateException)[ \t\n]*\(/u;
     const substantiveFacade = /(?:^|\n)[ \t]*(?:(?:public|internal|private|protected|expect|actual|final|open|abstract|sealed|data|value|inline|suspend|operator|infix|tailrec|external|const|lateinit)[ \t]+)*(?:fun|class|interface|object|enum[ \t]+class|typealias|val|var)\b/mu;
     for (const path of state.sourceFiles) {
@@ -263,7 +269,7 @@ export function createKotlinSource({
         fail(`${path} must keep test implementations in a separate test file`);
       }
       if (!isTest && forbidUnsafeOperations) {
-        if (unsafeOperation.test(source) || terminatingOperation.test(source)) {
+        if (/!!/u.test(source) || forbiddenTermination(source, assertions.has(path))) {
           fail(`${path} contains a forbidden unsafe or terminating Kotlin operation`);
         }
         for (const line of source.split("\n")) {
