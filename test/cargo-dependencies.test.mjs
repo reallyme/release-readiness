@@ -179,11 +179,50 @@ renamed = { package = "reallyme-openid4vp", path = ".." }
   }
 });
 
+test("Buffa requires the shared runtime range in inherited, aliased and standalone declarations", () => {
+  const path = "tools/Cargo.toml";
+  const manifest = version => ({
+    "Cargo.toml": '[workspace]\nmembers = ["client"]\n[workspace.dependencies]\nreallyme-buffa = "' + version + '"',
+    "client/Cargo.toml": '[package]\nname = "client"\n[dependencies]\nreallyme-buffa.workspace = true',
+    [path]: '[build-dependencies]\nwire = { package = "reallyme-buffa", version = "' + version + '" }',
+  });
+  assert.deepEqual(checkCargoCarets(manifest("^0.1.6")).violations, []);
+  for (const version of ["^0.1.3", "^0.1.5", "^0.1", "0.1.6", "=0.1.6", "^0.2.0"]) {
+    const result = checkCargoCarets(manifest(version));
+    assert.deepEqual(result.violations.map(v => v.path).sort(), ["Cargo.toml", path]);
+    assert.ok(result.violations.every(v => v.required === "^0.1.6"));
+  }
+  const exception = {
+    path, table: ["build-dependencies"], dependency: "wire", package: "reallyme-buffa", requirement: "=0.1.3",
+    reason: "A legacy tool still requests an obsolete runtime version.", expires: "2026-12-05",
+  };
+  const result = checkCargoCarets({ [path]: manifest("=0.1.3")[path] }, [exception]);
+  assert.equal(result.violations.length, 1);
+  assert.deepEqual(result.accepted, []);
+});
+
+test("an up-to-date direct runtime cannot mask a stale transitive or fuzz lock", () => {
+  const entry = version => '[[package]]\nname = "reallyme-buffa"\nversion = "' + version + '"\n';
+  const files = {
+    "Cargo.toml": '[dependencies]\nreallyme-buffa = "^0.1.6"',
+    "Cargo.lock": "version = 4\n" + entry("0.1.6") + entry("0.1.5"),
+    "fuzz/Cargo.lock": "version = 4\n" + entry("0.1.3"),
+    "tools/Cargo.lock": "version = 4\n" + entry("0.1.7"),
+  };
+  const { violations } = checkCargoCarets(files);
+  assert.deepEqual(violations.map(v => [v.path, v.locked]), [["Cargo.lock", "0.1.5"], ["fuzz/Cargo.lock", "0.1.3"]]);
+  assert.ok(violations.every(v => v.required === "^0.1.6"));
+  assert.throws(() => checkCargoCarets({ "Cargo.lock": "package = [1]" }), errorCode("INVALID_CARGO_LOCKFILE"));
+  for (const version of ["0.1.6-rc.1", "0.1.6+other", "0.2.0"]) {
+    assert.equal(checkCargoCarets({ "Cargo.lock": entry(version) }).violations.length, 1);
+  }
+});
+
 test("caret exceptions are exact, explicit, and expire", () => {
   const path = "tools/Cargo.toml";
-  const manifests = { [path]: '[build-dependencies]\nbuffa = { package = "reallyme-buffa", version = "=0.1.3" }\n' };
+  const manifests = { [path]: '[build-dependencies]\nhelper = { package = "reallyme-helper", version = "=0.1.3" }\n' };
   const exception = {
-    path, table: ["build-dependencies"], dependency: "buffa", package: "reallyme-buffa", requirement: "=0.1.3",
+    path, table: ["build-dependencies"], dependency: "helper", package: "reallyme-helper", requirement: "=0.1.3",
     reason: "The build couples this runtime to the reviewed generator release.", expires: "2026-12-05",
   };
   assert.deepEqual(checkCargoCarets(manifests, [exception]), { violations: [], accepted: [exception] });

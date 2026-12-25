@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { BUFFA_REQUIREMENT, supportedBuffaVersion } from "./protobuf-buffa.mjs";
 import {
   actionVersion,
   compareVersions,
@@ -174,12 +175,27 @@ export function cargoPublicationDeclarations(path, manifest, manifests) {
   });
 }
 
-export function checkReallyMeCargoCarets(context, trackedFiles, run, today = new Date().toISOString().slice(0, 10)) {
-  const paths = cargoManifestPaths(trackedFiles);
-  const manifests = paths.length === 0 ? new Map() : readCargoManifests(paths, context.readText, run);
-  const exceptions = readCargoCaretExceptions(context, trackedFiles, manifests, today);
+// An older transitive runtime may coexist with the direct one. Check all
+// tracked locks, including standalone tools and fuzz workspaces, offline.
+function buffaLockViolations(trackedFiles, readText, run) {
+  const paths = [...trackedFiles].filter(path => /(?:^|\/)Cargo\.lock$/u.test(path)).sort();
+  if (!paths.length) return [];
   const violations = [];
-  const accepted = [];
+  for (const [path, lock] of readCargoManifests(paths, readText, run)) {
+    if (!Object.hasOwn(lock, "package")) continue;
+    if (!Array.isArray(lock.package) || !lock.package.every(record)) reject("INVALID_CARGO_LOCKFILE", path);
+    for (const pkg of lock.package) {
+      if (pkg.name !== "reallyme-buffa") continue;
+      if (!supportedBuffaVersion(pkg.version)) {
+        violations.push({ path, package: pkg.name, required: BUFFA_REQUIREMENT,
+          locked: validStableVersion(pkg.version) ? pkg.version : null });
+      }
+    }
+  }
+  return violations;
+}
+
+function publishedCargoLocations(manifests) {
   const published = new Set();
   for (const [path, manifest] of manifests) {
     if (!isPublishedCargoPackage(path, manifest, manifests)) continue;
@@ -187,6 +203,16 @@ export function checkReallyMeCargoCarets(context, trackedFiles, run, today = new
       published.add(caretLocation({ path: origin, table: originTable, dependency }));
     }
   }
+  return published;
+}
+
+export function checkReallyMeCargoCarets(context, trackedFiles, run, today = new Date().toISOString().slice(0, 10)) {
+  const paths = cargoManifestPaths(trackedFiles);
+  const manifests = paths.length === 0 ? new Map() : readCargoManifests(paths, context.readText, run);
+  const exceptions = readCargoCaretExceptions(context, trackedFiles, manifests, today);
+  const violations = buffaLockViolations(trackedFiles, context.readText, run);
+  const accepted = [];
+  const published = publishedCargoLocations(manifests);
   for (const [path, manifest] of manifests) {
     for (const { table, dependency, fields } of cargoDeclarations(manifest, path)) {
       if (fields.workspace === true) {
@@ -200,6 +226,13 @@ export function checkReallyMeCargoCarets(context, trackedFiles, run, today = new
       }
       const name = fields.package ?? dependency;
       const requirement = fields.version ?? null;
+      // A locked build cannot protect downstream users from an older
+      // permitted runtime. Apply the shared requirement even to aliases,
+      // unpublished tools and dependencies with a generic caret exception.
+      if (name === "reallyme-buffa" && requirement?.trim() !== BUFFA_REQUIREMENT) {
+        violations.push({ path, table, dependency, package: name, requirement, required: BUFFA_REQUIREMENT });
+        continue;
+      }
       const publication = published.has(caretLocation({ path, table, dependency }));
       if (publication ? compatibleCargoRequirement(requirement) && fields.git === undefined
         : !reallyMePackage(name) || explicitCargoCaret(requirement)) continue;

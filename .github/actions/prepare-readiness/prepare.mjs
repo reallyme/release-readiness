@@ -194,7 +194,7 @@ export function prepare(root, tools, { project, approval, files, reviewed }) {
     root, outputDirectories: outputs, extraInputs,
     generators: [
       { id: "node", executablePath: process.execPath, version: process.versions.node, configPath },
-      ...plugins.map((id, index) => ({ id, executablePath: binaries[index], version: approval.buffa ?? "0.1.5", configPath })),
+      ...plugins.map((id, index) => ({ id, executablePath: binaries[index], version: approval.buffa ?? "0.1.6", configPath })),
     ],
     commands: [
       ...binaries.map(path => [path, ["--version"]]),

@@ -35,6 +35,13 @@ download() {
   printf '%s  %s\n' "$3" "$1" | shasum -a 256 --check
 }
 
+install_buffa_plugins() {
+  local plugin
+  for plugin in reallyme-protoc-gen-buffa reallyme-protoc-gen-buffa-packaging; do
+    cargo +1.100.1 install --root "$work" --locked --version "=0.1.6" "$plugin"
+  done
+}
+
 # Use the same pinned Buf release for the isolated contract workspaces.
 if [[ "$GITHUB_REPOSITORY" == reallyme/authn || "$GITHUB_REPOSITORY" == reallyme/authz || "$GITHUB_REPOSITORY" == reallyme/ssi ]]; then
   case "$buf" in
@@ -44,9 +51,7 @@ if [[ "$GITHUB_REPOSITORY" == reallyme/authn || "$GITHUB_REPOSITORY" == reallyme
   download bin/buf "https://github.com/bufbuild/buf/releases/download/v1.75.0/buf-$buf" "$buf_sha"
   chmod 755 bin/buf
   rustup toolchain install 1.100.1 --profile minimal --no-self-update
-  for plugin in reallyme-protoc-gen-buffa reallyme-protoc-gen-buffa-packaging; do
-    cargo +1.100.1 install --root "$work" --locked --version "=0.1.6" "$plugin"
-  done
+  install_buffa_plugins
   if [[ "$GITHUB_REPOSITORY" == reallyme/ssi ]]; then
     download crypto.crate "https://static.crates.io/crates/reallyme-crypto-proto/reallyme-crypto-proto-0.6.1.crate" \
       b1b1eb0b566090aea4569805337ffc47dae27df34731206c6c4da0783f381218
@@ -87,13 +92,7 @@ for tool in cargo cargo-fmt rustfmt rustc; do
   ln -s "$(rustup which --toolchain 1.100.1 "$tool")" "bin/$tool"
 done
 ln -s "$(node -p 'process.execPath')" bin/node
-buffa_version='=0.1.5'
-if [[ "$GITHUB_REPOSITORY" == reallyme/platform ]]; then
-  buffa_version='=0.1.6'
-fi
-for plugin in reallyme-protoc-gen-buffa reallyme-protoc-gen-buffa-packaging; do
-  cargo +1.100.1 install --root "$work" --locked --version "$buffa_version" "$plugin"
-done
+install_buffa_plugins
 if [[ "$GITHUB_REPOSITORY" == reallyme/platform ]]; then
   ln -s "$(command -v python3)" bin/python3
   ln -s "$(command -v jq)" bin/jq

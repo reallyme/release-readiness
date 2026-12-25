@@ -5,7 +5,7 @@
 import { requirementAccepts } from "./cargo-dependencies.mjs";
 import { validStableVersion } from "./dependency-versions.mjs";
 
-export const BUFFA_REQUIREMENT = "^0.1.4";
+export const BUFFA_REQUIREMENT = "^0.1.6";
 
 // The shared range permits patch upgrades. A workflow or generator header
 // always identifies one release, with no ranges or build labels.

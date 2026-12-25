@@ -318,9 +318,13 @@ function enforceCargoCarets() {
     console.log(`ReallyMe Cargo caret exception: ${JSON.stringify(exception)}`);
   }
   for (const declaration of result.violations) {
-    console.error(`Cargo dependency requires a compatible caret: ${JSON.stringify(declaration)}`);
+    const message = Object.hasOwn(declaration, "locked") ? "Incompatible locked runtime" : "Cargo dependency requires a compatible caret";
+    console.error(`${message}: ${JSON.stringify(declaration)}`);
   }
   if (result.violations.length !== 0) {
+    if (result.violations.some(item => item.required)) {
+      failure("use the required runtime range in the listed Buffa manifests and lockfiles");
+    }
     failure("use explicit caret requirements or declare a scoped cargoCaretExceptions entry in .github/dependency-maintenance.json");
   }
 }
