@@ -276,7 +276,14 @@ function inspectCrate(root, files, edition, cargo, manifest, tests, generated, n
       let valid = true;
       const tokens = tokenize(source, "rs", () => { valid = false; });
       const reason = valid ? unsupportedInput(tokens, features, path, staged, testIndices(tokens, path, tests), targets) : "invalid Rust source";
-      if (reason) return { sites: null, reason: reason + " in " + JSON.stringify(path) };
+      if (reason) {
+        // An isolated rustc invocation cannot inherit the owning workspace's
+        // generated inputs, build script or features from a sibling checkout.
+        const owner = !manifest && reason === "unresolved Rust include or module path"
+          ? ". No tracked Cargo target owns this root. Verify the owning manifest, lock and build inputs"
+          : "";
+        return { sites: null, reason: reason + " in " + JSON.stringify(path) + owner };
+      }
       if (manifest) continue;
       mkdirSync(join(dir, posix.dirname(path)), { recursive: true });
       writeFileSync(join(dir, path), source, { flag: "wx" });

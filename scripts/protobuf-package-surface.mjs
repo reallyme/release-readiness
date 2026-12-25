@@ -135,7 +135,7 @@ export function pythonScopes({ trackedFiles, readText }, shapes, commands, input
   const worker = fileURLToPath(new URL("./protobuf-python.py", import.meta.url));
   const result = spawnSync("python3", ["-I", "-S", "-B", worker], {
     input: JSON.stringify([files, closed, [...shapes], [...commands], [...inputs].filter(p => p.endsWith(".py")),
-      [...generated].filter(p => p.endsWith(".native-api.json"))]), encoding: "utf8", timeout: 10_000, maxBuffer: MAX_SOURCE_BYTES,
+      [...generated].filter(p => p.endsWith(".native-api.json") || /\/(?:binding_failure|challenge_rejection)\.rs$/u.test(p))]), encoding: "utf8", timeout: 10_000, maxBuffer: MAX_SOURCE_BYTES,
   });
   if (result.status !== 0 || result.error) {
     const code = result.error && "code" in result.error && result.error.code;

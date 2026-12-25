@@ -586,6 +586,13 @@ test("inline Rust unit tests may compare JSON fixtures without licensing a produ
   const unit = "#[test] fn checks_wire() { " + body + " }";
   const suite = "#[cfg(test)] mod cases { #![allow(dead_code)] use super::*; " + imports + unit + " }";
   verify(suite);
+  const absent = "assert_eq!(serde_json::to_value(absent).unwrap(), serde_json::Value::Null);";
+  verify(suite.replace(body, body + absent));
+  verify(suite.replace(body, body + absent.replace("Null)", "Null,)")));
+  for (const bad of [absent.replace("assert_eq!", "send"), absent.replace("Null", "Object(other)"),
+    absent.replace("Null", "Null.clone()"), absent.replace("Null", "Null, message")]) {
+    assert.throws(() => verify(suite.replace(body, body + bad)), /handwritten/u);
+  }
   verify("mod production {} " + suite.replace("cases", "contract_tests"));
   verify(suite.replace(imports, "").replaceAll("json!", "serde_json::json!"));
   const mixed = suite.replace(imports, "fn unrelated() {} ").replaceAll("json!", "serde_json::json!");

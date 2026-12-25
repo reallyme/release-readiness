@@ -412,12 +412,13 @@ test("the sibling snapshot uses only pinned Git objects and rejects build script
 
 test("a cross-crate literal include requires an independently verified generated artifact", () => {
   const output = "contract/generated/bindings.rs";
-  const scan = (generated, tail) => {
+  const scan = (generated, tail, standalone = false) => {
     const files = new Map([
       ["Cargo.toml", pkg("app")], ["api.proto", "message Entry {}"],
       ["src/lib.rs", "mod inner;" + tail], ["src/inner.rs", 'include!(\n "../contract/generated/bindings.rs"\n); pub fn helper() {}'],
       [output, "fn binding() {}"],
     ]);
+    if (standalone) files.delete("Cargo.toml");
     const messages = [];
     analyzeProtobufBindings({ trackedFiles: new Set(files.keys()), readText: p => files.get(p),
       fail: message => messages.push(message) }, new Set(generated ? [output] : []));
@@ -426,6 +427,8 @@ test("a cross-crate literal include requires an independently verified generated
   assert.match(scan(false, ""), /insufficient compiler evidence/u);
   assert.equal(scan(true, ""), "");
   assert.match(scan(true, "pub use inner::helper;"), /public API/u);
+  assert.match(scan(true, "", true), /No tracked Cargo target owns this root/u);
+  assert.doesNotMatch(scan(false, ""), /No tracked Cargo target/u);
 });
 
 test("trusted Cargo locks are specific to one workspace and one digest", () => {

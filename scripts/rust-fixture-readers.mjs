@@ -135,3 +135,24 @@ function testReaders(tokens, groups, { start, body, end }, records, allowed) {
     for (const index of sites) allowed.add(index);
   }
 }
+
+const MAX_ASSERTION_LOOKBACK = 128;
+
+// An independent expected null distinguishes an absent value from an empty
+// object. Do not extend this to a general Value constructor or a codec import.
+/** @param {Tokens} tokens @param {number} i */
+export function expectedNull(tokens, i) {
+  if (tokens[i]?.value !== "serde_json" || !matches(tokens, i - 1, ", serde_json : : Value : : Null")) return false;
+  const end = tokens[i + 7]?.value === "," ? i + 8 : i + 7;
+  if (tokens[end]?.value !== ")") return false;
+  let depth = 0;
+  for (let j = i - 2; j >= Math.max(0, i - MAX_ASSERTION_LOOKBACK); j--) {
+    const value = tokens[j]?.value;
+    if (value === ")" || value === "}" || value === "]") depth++;
+    else if (value === "(" || value === "{" || value === "[") {
+      if (!depth) return matches(tokens, j - 2, "assert_eq ! (") || matches(tokens, j - 2, "assert_ne ! (");
+      depth--;
+    } else if (!depth && (value === "," || value === ";")) return false;
+  }
+  return false;
+}

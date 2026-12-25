@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { rustItems, rustTokenGroups } from "./rust-native-declarations.mjs";
-import { fixtureReaders } from "./rust-fixture-readers.mjs";
+import { fixtureReaders, expectedNull } from "./rust-fixture-readers.mjs";
 import { tokenize, chainedJsonMethod } from "./protobuf-lex.mjs";
 import { createHash } from "node:crypto";
 
@@ -83,7 +83,7 @@ function inspectFixtureBody(tokens, open, close, allowed, argumentsUsed) {
   for (let j = open + 1; j < close; j++) {
     const name = tokens[j]?.value;
     if (name && tokens[j - 1]?.value === "(" && tokens[j + 1]?.value === ")") argumentsUsed.add(name);
-    if (fixtureCall(tokens, j)) {
+    if (fixtureCall(tokens, j) || expectedNull(tokens, j)) {
       usesFixtures = true;
       allowed.add(j);
     } else if (chainedJsonMethod(tokens, j)) allowed.add(j);

@@ -10,18 +10,7 @@ from pathlib import PurePosixPath
 from protobuf_python_calls import consumed_callback, joined_constants, module_nodes, rebound
 from protobuf_python_commands import clean_module, dotted
 from protobuf_python_probes import assignment, constant, option_assertions, repository_root
-
-
-def only_return(fn):
-    returns = [n for n in ast.walk(fn) if isinstance(n, (ast.Return, ast.Yield, ast.YieldFrom))]
-    return returns == [fn.body[-1]] and isinstance(returns[0], ast.Return)
-
-
-def literal_outputs(fn):
-    if not only_return(fn) or not isinstance(fn.body[-1].value, ast.Dict):
-        return None
-    keys = [constant(key) for key in fn.body[-1].value.keys]
-    return keys if all(keys) and len(set(keys)) == len(keys) else None
+from protobuf_python_templates import literal_outputs, only_return, response_sites, response_outputs
 
 
 def inventory_outputs(mapping, value, sibling, known):
@@ -55,7 +44,7 @@ def inventory_outputs(mapping, value, sibling, known):
         return None
     writes = {target.id: (target, stmt.value) for stmt in sibling.body if (target := assignment(stmt))}
     names = [constant(key) for key in result.value.keys]
-    outputs = []
+    outputs = response_outputs(sibling, names, keys)
     for i, (name, read) in enumerate(zip(names, result.value.values)):
         if (not name.endswith(".native-api.json") or names.count(name) != 1
                 or name in keys or not all(names[i + 1:]) or not isinstance(read, ast.Name) or read.id not in writes):
@@ -476,12 +465,14 @@ def inventory_sites(path, modules, approved, inventories, entry, outputs):
     tree = modules[path]
     if any(p.stem in {"json", "pathlib"} or {"json", "pathlib"}.intersection(p.parts) for p in modules):
         return []
+    templates = [site for fn in approved[path] for site in response_sites(fn, outputs.get(fn), inventories)]
     if not clean_module(tree, "json"):
-        return []
+        return templates
+    inventories = [p for p in inventories if p.endswith(".native-api.json")]
     if any(fn in outputs for fn in approved[path]):
         sites = [site for fn in approved[path] for output in outputs.get(fn) or ()
                  for site in plugin_inventory(fn, output, inventories, tree, approved[path])]
-        return sites + list(option_assertions(tree, approved[path])) if sites else []
+        return templates + sites + (list(option_assertions(tree, approved[path])) if sites else [])
     if not clean_module(tree, "sys") or not path_import(tree) or rebound(tree, "dict"):
         return []
     guards = [n for n in tree.body if entry(n)]

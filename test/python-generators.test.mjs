@@ -129,6 +129,14 @@ def handle(item):
   const sibling = helper.replace("return json.dumps", "proof = json.dumps")
     .replace("def unrelated", '    return {**sources(), "core.native-api.json": proof}\ndef unrelated');
   assert.deepEqual([...scan({ plugin, sibling }).quotes], [sibling.indexOf("dumps")]);
+  const local = sibling.replace("    items =", "    def budget():\n        return 12\n    items =")
+    .replace("**sources(),", '"limits.rs": budget(),');
+  assert.deepEqual([...scan({ plugin, sibling: local }).quotes], [local.indexOf("dumps")]);
+  for (const change of [
+    local.replace("    items =", "    if flag: return {}\n    items ="),
+    local.replace("budget():", "budget(limit=(yield 1)):"),
+    local.replace("    return {", "    yield 1\n    return {"),
+  ]) assert.equal(scan({ plugin, sibling: change }).quotes.size, 0);
   const multiple = plugin.replace("def generate", `second = runpy.run_path(str(Path(__file__).resolve().with_name("second.py")))
 def generate`).replace('native["SOURCE"])}', 'native["SOURCE"]), **second["generate_extra"](request)}');
   const second = 'def generate_extra(request):\n    return {"other.rs": request.name}';
@@ -288,4 +296,72 @@ def sources(request):
     ["b.native-api.json", "a.native-api.json"], ["second}", "second, **other()}"],
     ["second}", "first}"], ["b = [", "inspect(locals())\n    b = ["],
   ]) assert.deepEqual(recognized(helper.replace(from, to)), [false, false], to);
+});
+
+test("reviewed response templates must reach both generated Rust files unchanged", () => {
+  const plugin = `import runpy
+import sys
+from pathlib import Path
+from google.protobuf.compiler import plugin_pb2
+native = runpy.run_path(str(Path(__file__).resolve().with_name("native.py")))
+def generate(request):
+    return {**native["emit"](request.proto_file[0])}
+def compile_request(data):
+    response = plugin_pb2.CodeGeneratorResponse()
+    request = plugin_pb2.CodeGeneratorRequest.FromString(data)
+    for name, body in generate(request).items():
+        response.file.add(name=name, content=body + "\\n")
+    return response.SerializeToString()
+if __name__ == "__main__":
+    sys.stdout.buffer.write(compile_request(sys.stdin.buffer.read(4097)))
+`;
+  const source = String.raw`def emit(metadata):
+    code_key, = failure_keys(metadata, "BindingFailureBody", ("code",))
+    challenge_key, message_key = failure_keys(metadata, "ChallengeRejectionBody", ("code", "message"))
+    rejection = values.Extensions[extension]
+    lines = ["fn binding_failure_body(status: u16) -> &'static [u8] {", "    match status {"]
+    for status, name in sorted(codes[1:], key=lambda pair: pair[0] == 500):
+        pattern = "_" if status == 500 else str(status)
+        code = name.removeprefix("BINDING_FAILURE_").lower()
+        lines.append(f'        {pattern} => br#"{{"{code_key}":"{code}"}}"#,')
+    require(rejection.code == dict(codes)[400].removeprefix("BINDING_FAILURE_").lower())
+    require(rejection.message == "Invalid request")
+    payload = f'{{"{challenge_key}":"{rejection.code}","{message_key}":"{rejection.message}"}}'
+    return {
+        "binding_failure.rs": "\n".join([*lines, "    }", "}"]),
+        "challenge_rejection.rs": f'const INVALID_REQUEST_BODY: &[u8] = br#"{payload}"#;',
+    }
+`;
+  const paths = ["scripts/plugin.py", "scripts/native.py"];
+  const files = ["binding_failure.rs", "challenge_rejection.rs"].map(name => "contract/src/generated/transport/" + name);
+  function sites({ driver = plugin, emitter = source, reviewed = paths, generated = files } = {}) {
+    const texts = new Map([[paths[0], driver], [paths[1], emitter]]);
+    const result = pythonScopes({ trackedFiles: new Set(paths), readText: key => texts.get(key) },
+      new Set(), new Set(), new Set(reviewed), new Set(generated));
+    assert.equal(result.failure, undefined);
+    return [...result.scopes.get(paths[1]).quotes].sort((a, b) => a - b);
+  }
+  assert.deepEqual(sites(), [source.indexOf("append(f'") + 8, source.indexOf("payload = f'") + 11]);
+  const extended = source.replace("    return {", '    return {"other.rs": render(metadata),');
+  assert.deepEqual(sites({ emitter: extended }), sites());
+  for (const generated of [files.slice(1), files.slice(0, 1), ["out/binding_failure.rs", "out/challenge_rejection.rs"]]) {
+    assert.deepEqual(sites({ generated }), []);
+  }
+  assert.deepEqual(sites({ reviewed: paths.slice(0, 1) }), []);
+  assert.deepEqual(sites({ driver: plugin.replace("[0])}", "[0]), **other()}") }), []);
+  assert.deepEqual(sites({ driver: plugin.replace("content=body", "content=modified(body)") }), []);
+  for (const emitter of [
+    source.replace("    return {", '    return {**more(),'),
+    source.replace("    return {", '    return {"binding_failure.rs": "other",'),
+    source.replace("    return {", "    send(payload)\n    return {"),
+    source.replace("    for status", "    leak(lines)\n    for status"),
+    source.replace("lines = [", "lines = alias = ["),
+    source.replace("lines = [", "rejection = other\n    lines = ["),
+    source.replace("BindingFailureBody", "Other"),
+    source.replace("Invalid request", "diagnostic"),
+    source.replace("{rejection.code}", "{error}"),
+    source.replace("{code_key}", "code"),
+    source.replace("{payload}", "{payload!r}"),
+    source.replace("binding_failure.rs", "other.rs"),
+  ]) assert.deepEqual(sites({ emitter }), []);
 });
