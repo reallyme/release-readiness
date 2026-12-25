@@ -7,10 +7,10 @@ import {
   addition, collectedLabel, constant, joined, literalSlot, methodCall, projection, projectionInput, sameBinding, sourceLine, tableLabel, typeSlot,
 } from "./javascript-source-slots.mjs";
 
-/** @typedef {import("typescript").Node} Node
- * @typedef {import("typescript").Identifier} Identifier
- * @typedef {import("typescript").CallExpression} Call
- * @typedef {typeof import("typescript")} TS
+/** @typedef {import("typescript-compiler-api").Node} Node
+ * @typedef {import("typescript-compiler-api").Identifier} Identifier
+ * @typedef {import("typescript-compiler-api").CallExpression} Call
+ * @typedef {typeof import("typescript-compiler-api")} TS
  * @typedef {NonNullable<ReturnType<typeof import("./typescript-compiler.mjs").parseTool>>} Tool
  */
 
@@ -112,8 +112,8 @@ function enumLiteral(tool, name) {
   return quotePosition(ts, template, inner, call);
 }
 
-/** @param {TS} ts @param {import("typescript").TemplateExpression} template
- * @param {import("typescript").TemplateExpression} inner @param {Call} call */
+/** @param {TS} ts @param {import("typescript-compiler-api").TemplateExpression} template
+ * @param {import("typescript-compiler-api").TemplateExpression} inner @param {Call} call */
 function quotePosition(ts, template, inner, call) {
   const parent = inner.parent;
   // Distinguish the quoted field (#) from the other interpolations (@).
@@ -304,7 +304,7 @@ function mappedLine(tool, call) {
   return mappedSuffix(tool, call, line, label);
 }
 
-/** @param {Tool} tool @param {Call} call @param {import("typescript").BinaryExpression} line @param {string} label */
+/** @param {Tool} tool @param {Call} call @param {import("typescript-compiler-api").BinaryExpression} line @param {string} label */
 function mappedSuffix(tool, call, line, label) {
   const { ts } = tool;
   const suffix = line.right;
@@ -480,7 +480,7 @@ function literalArgument(tool, quote) {
   return !!receiver && invocationStart(tool, expression.left.left, receiver.name);
 }
 
-/** @param {Tool} tool @param {import("typescript").ArrowFunction} arrow */
+/** @param {Tool} tool @param {import("typescript-compiler-api").ArrowFunction} arrow */
 function literalCallers(tool, arrow) {
   const { ts } = tool;
   if (arrow.modifiers || arrow.parameters.length !== 2 ||

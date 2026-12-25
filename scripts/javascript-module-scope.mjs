@@ -108,10 +108,10 @@ export function aliasExposures(config, source, candidates) {
 }
 
 /** @typedef {NonNullable<ReturnType<typeof import("./typescript-compiler.mjs").parseTool>>} Tool
- * @typedef {typeof import("typescript")} TS
- * @typedef {import("typescript").Node} Node
- * @typedef {import("typescript").Identifier} Identifier
- * @typedef {import("typescript").VariableDeclaration} Variable
+ * @typedef {typeof import("typescript-compiler-api")} TS
+ * @typedef {import("typescript-compiler-api").Node} Node
+ * @typedef {import("typescript-compiler-api").Identifier} Identifier
+ * @typedef {import("typescript-compiler-api").VariableDeclaration} Variable
  * @typedef {{trackedFiles: ReadonlySet<string>, readText: (name: string) => string}} Sources
  */
 
@@ -261,7 +261,7 @@ export function verifiedAssertion(tool, variable, sources) {
   return !!source && ts.isIdentifier(source) && loadedCore(tool, source, sources);
 }
 
-/** @param {Tool} tool @param {import("typescript").PropertyAccessExpression} options */
+/** @param {Tool} tool @param {import("typescript-compiler-api").PropertyAccessExpression} options */
 export function exclusivePolicy(tool, options) {
   const { ts, checker } = tool;
   if (!ts.isIdentifier(options.expression) || options.questionDotToken) return false;
@@ -303,7 +303,7 @@ export function fixtureExportMap(tool, id) {
   return !!payload && fixtureField(tool, payload, receiver.text);
 }
 
-/** @param {Tool} tool @param {Identifier} receiver @param {import("typescript").BindingElement} declaration */
+/** @param {Tool} tool @param {Identifier} receiver @param {import("typescript-compiler-api").BindingElement} declaration */
 function fixtureCallback(tool, receiver, declaration) {
   const { ts } = tool;
   if (!destructured(ts, declaration.parent)) return;
@@ -318,7 +318,7 @@ function fixtureCallback(tool, receiver, declaration) {
   if (ts.isCallExpression(call) && call.arguments.length === 1) return call;
 }
 
-/** @param {Tool} tool @param {import("typescript").CallExpression} call */
+/** @param {Tool} tool @param {import("typescript-compiler-api").CallExpression} call */
 function boundHelper(tool, call) {
   const { ts, checker } = tool;
   if (!ts.isIdentifier(call.expression)) return;
@@ -331,7 +331,7 @@ function boundHelper(tool, call) {
 
 // The callback must have a single, statically known invocation. A second
 // invocation could supply an unrelated object to the same property write.
-/** @param {Tool} tool @param {import("typescript").FunctionDeclaration} helper */
+/** @param {Tool} tool @param {import("typescript-compiler-api").FunctionDeclaration} helper */
 function fixturePayload(tool, helper) {
   const { ts } = tool;
   const callback = helper.parameters[0];
@@ -384,7 +384,7 @@ export function cargoPathQuotes(tool, sites) {
   }
 }
 
-/** @param {TS} ts @param {import("typescript").TemplateExpression} template */
+/** @param {TS} ts @param {import("typescript-compiler-api").TemplateExpression} template */
 function cargoAssignment(ts, template) {
   const [key, path] = template.templateSpans;
   if (!key || !path || template.templateSpans.length !== 2 || template.head.text !== "patch.crates-io.'" ||
@@ -409,7 +409,7 @@ function joinedPath(tool, argument) {
       ts.isCallExpression(ref.parent.parent) && ref.parent.parent.expression === ref.parent);
 }
 
-/** @param {Tool} tool @param {import("typescript").TemplateExpression} template */
+/** @param {Tool} tool @param {import("typescript-compiler-api").TemplateExpression} template */
 function patchArguments(tool, template) {
   const { ts, checker } = tool;
   const push = template.parent;
@@ -426,7 +426,7 @@ function patchArguments(tool, template) {
 }
 
 // A private function may return its argv to a single, direct caller.
-/** @param {Tool} tool @param {import("typescript").ReturnStatement} use @returns {boolean} */
+/** @param {Tool} tool @param {import("typescript-compiler-api").ReturnStatement} use @returns {boolean} */
 function returnedPatch(tool, use) {
   const { ts } = tool;
   const fn = use.parent.parent;
@@ -456,7 +456,7 @@ function patchUses(tool, args, name, forward = true) {
   return used;
 }
 
-/** @param {Tool} tool @param {import("typescript").ArrayLiteralExpression} list */
+/** @param {Tool} tool @param {import("typescript-compiler-api").ArrayLiteralExpression} list */
 function cargoCommand(tool, list) {
   const { ts } = tool;
   if (ts.isCallExpression(list.parent)) return cargoInvocation(tool, list);
@@ -491,7 +491,7 @@ function cargoInvocation(tool, args) {
     spawn.arguments[1] === argv && importedFunction(tool, spawn.expression, "node:child_process", "spawnSync");
 }
 
-/** @param {Tool} tool @param {import("typescript").ParameterDeclaration | undefined} parameter */
+/** @param {Tool} tool @param {import("typescript-compiler-api").ParameterDeclaration | undefined} parameter */
 function forwardedParameter(tool, parameter) {
   if (!parameter || parameter.initializer || parameter.dotDotDotToken || !tool.ts.isIdentifier(parameter.name)) return;
   const uses = tool.references(parameter.name)?.filter(ref => ref !== parameter.name);

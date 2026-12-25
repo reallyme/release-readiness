@@ -6,10 +6,10 @@ import { posix } from "node:path";
 import { parseTool } from "./typescript-compiler.mjs";
 import { MAX_DEPTH } from "./protobuf-lex.mjs";
 
-/** @typedef {import("typescript").Node} Node
- * @typedef {import("typescript").Identifier} Identifier
- * @typedef {import("typescript").CallExpression} Call
- * @typedef {typeof import("typescript")} TS
+/** @typedef {import("typescript-compiler-api").Node} Node
+ * @typedef {import("typescript-compiler-api").Identifier} Identifier
+ * @typedef {import("typescript-compiler-api").CallExpression} Call
+ * @typedef {typeof import("typescript-compiler-api")} TS
  * @typedef {NonNullable<ReturnType<typeof import("./typescript-compiler.mjs").parseTool>>} Tool
  */
 
@@ -59,7 +59,7 @@ export function joined(ts, expression, separator) {
       join.arguments[0].text === separator) return join;
 }
 
-/** @param {TS} ts @param {Node} node @returns {node is import("typescript").BinaryExpression} */
+/** @param {TS} ts @param {Node} node @returns {node is import("typescript-compiler-api").BinaryExpression} */
 export function addition(ts, node) {
   return ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken;
 }
@@ -119,7 +119,7 @@ function normalizedKey(tool, key, value) {
   return sameBinding(tool, key, value);
 }
 
-/** @param {Tool} tool @param {Call} map @param {import("typescript").ArrowFunction} arrow
+/** @param {Tool} tool @param {Call} map @param {import("typescript-compiler-api").ArrowFunction} arrow
  * @param {Node} parameter @param {string} field */
 function switchArm(tool, map, arrow, parameter, field) {
   const { ts } = tool;
@@ -179,7 +179,7 @@ function tableConsumers(tool, name, field) {
   return union;
 }
 
-/** @param {TS} ts @param {import("typescript").ObjectLiteralExpression} record */
+/** @param {TS} ts @param {import("typescript-compiler-api").ObjectLiteralExpression} record */
 function plainRecord(ts, record) {
   const names = new Set();
   for (const prop of record.properties) {
@@ -285,7 +285,7 @@ function stringColumn({ ts, checker }, selector, field) {
   return stringField(ts, loop.expression, field);
 }
 
-/** @param {TS} ts @param {import("typescript").ArrayLiteralExpression} columns @param {string} field */
+/** @param {TS} ts @param {import("typescript-compiler-api").ArrayLiteralExpression} columns @param {string} field */
 function stringField(ts, columns, field) {
   const names = new Set();
   let found = false;
@@ -331,7 +331,7 @@ export function collectedLabel(tool, call) {
   return !!read && plainRecord(ts, field.parent) && swiftCases(tool, read, field.name.text);
 }
 
-/** @param {Tool} tool @param {Identifier} arg @param {import("typescript").Block} body */
+/** @param {Tool} tool @param {Identifier} arg @param {import("typescript-compiler-api").Block} body */
 function guardedOption(tool, arg, body) {
   const { ts, checker } = tool;
   const decl = checker.getSymbolAtLocation(arg)?.valueDeclaration;
@@ -349,7 +349,7 @@ function guardedOption(tool, arg, body) {
     ts.isStringLiteral(check.right) && check.right.text === "string";
 }
 
-/** @param {Tool} tool @param {import("typescript").FunctionDeclaration} fn */
+/** @param {Tool} tool @param {import("typescript-compiler-api").FunctionDeclaration} fn */
 function optionQuote(tool, fn) {
   const { ts } = tool;
   const body = fn.body;

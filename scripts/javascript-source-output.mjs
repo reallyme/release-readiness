@@ -10,10 +10,10 @@ import { parseTool } from "./typescript-compiler.mjs";
 import { rustPatternOutput } from "./javascript-rust-output.mjs";
 
 /** @typedef {NonNullable<ReturnType<typeof parseTool>>} Tool
- * @typedef {import("typescript").Node} Node
- * @typedef {import("typescript").Identifier} Identifier
- * @typedef {import("typescript").CallExpression} Call
- * @typedef {typeof import("typescript")} TS
+ * @typedef {import("typescript-compiler-api").Node} Node
+ * @typedef {import("typescript-compiler-api").Identifier} Identifier
+ * @typedef {import("typescript-compiler-api").CallExpression} Call
+ * @typedef {typeof import("typescript-compiler-api")} TS
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readText: (p:string) => string,
  *  generatorInputs?: ReadonlySet<string>, generated?: ReadonlySet<string>}>} Sources
  * @typedef {"quote" | "list" | "pair" | "table" | "line" | "lines" | "field" | "fields"} Kind

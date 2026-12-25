@@ -6,9 +6,9 @@ import { constant, methodCall } from "./javascript-source-slots.mjs";
 import { fixtureExportMap } from "./javascript-module-scope.mjs";
 import { importedFunction } from "./typescript-compiler.mjs";
 
-/** @typedef {import("typescript").Node} Node
- * @typedef {import("typescript").Identifier} Identifier
- * @typedef {import("typescript").CallExpression} Call
+/** @typedef {import("typescript-compiler-api").Node} Node
+ * @typedef {import("typescript-compiler-api").Identifier} Identifier
+ * @typedef {import("typescript-compiler-api").CallExpression} Call
  * @typedef {import("./protobuf-lex.mjs").Token} Token
  * @typedef {NonNullable<ReturnType<typeof import("./typescript-compiler.mjs").parseTool>>} Tool
  */

@@ -13,30 +13,32 @@ export function invalidInventory(message = "TypeScript inventory requires a reso
   throw new PolicyError(POLICY_ERROR_CODES.INVALID_COMPILER_INVENTORY, message);
 }
 
-// Digest of lib/typescript.js in the distribution pinned by package-lock.json.
+// The native CLI and the in-process compiler API have different interfaces.
+// Verify the JavaScript distribution before loading it from a consumer checkout.
+const COMPILER_VERSION = "6.0.3";
 const COMPILER_SHA256 = "569177652966bd528c319171c7dd22860dbf72bde116cbc4f644f1d02bb12e39";
 const MAX_COMPILER_BYTES = 16 * 1024 * 1024;
 
-/** @type {typeof import("typescript") | undefined} */
+/** @type {typeof import("typescript-compiler-api") | undefined} */
 let pinned;
-/** @returns {typeof import("typescript")} */
+/** @returns {typeof import("typescript-compiler-api")} */
 export function compiler() {
   if (pinned) return pinned;
   try {
     // A nested runner can resolve a hoisted compiler in the checkout. Verify
     // the locked distribution's entry point before executing any of its code.
     const require = createRequire(import.meta.url);
-    const path = require.resolve("typescript");
+    const path = require.resolve("typescript-compiler-api");
     const info = statSync(path);
     if (!info.isFile() || info.size > MAX_COMPILER_BYTES) return invalidInventory();
     const digest = createHash("sha256").update(readFileSync(path)).digest("hex");
     if (digest !== COMPILER_SHA256) return invalidInventory();
     const manifest = resolve(path, "../../package.json");
-    if (require.resolve("typescript/package.json") !== manifest || require(manifest).version !== "6.0.3") {
+    if (require.resolve("typescript-compiler-api/package.json") !== manifest || require(manifest).version !== COMPILER_VERSION) {
       return invalidInventory();
     }
     const ts = require(path);
-    if (ts.version !== "6.0.3") return invalidInventory();
+    if (ts.version !== COMPILER_VERSION || typeof ts.createProgram !== "function") return invalidInventory();
     pinned = ts;
     return ts;
   } catch {
@@ -44,10 +46,21 @@ export function compiler() {
   }
 }
 
+// A working tsc CLI alone cannot supply the JavaScript API used for source analysis.
+if (import.meta.main) {
+  try {
+    compiler();
+  } catch (error) {
+    if (!(error instanceof PolicyError) || error.code !== POLICY_ERROR_CODES.INVALID_COMPILER_INVENTORY) throw error;
+    process.stderr.write(`Source analysis requires the verified TypeScript ${COMPILER_VERSION} compiler API. Check the dependency pin and lockfile.\n`);
+    process.exitCode = 1;
+  }
+}
+
 /**
  * Limit resolution to the package under inspection. Compiler host defaults
  * would otherwise allow aliases to resolve into an unrelated installation.
- * @param {typeof import("typescript")} ts
+ * @param {typeof import("typescript-compiler-api")} ts
  * @param {(path: string) => string | undefined} readText
  * @param {string} packageDir
  * @param {ReadonlySet<string> | undefined} tracked
@@ -75,7 +88,7 @@ export function packageHost(ts, readText, packageDir, tracked, runtime) {
     sources.set(path, text);
     return text;
   }
-  /** @type {import("typescript").CompilerHost} */
+  /** @type {import("typescript-compiler-api").CompilerHost} */
   const host = {
     fileExists: file => read(file) !== undefined,
     readFile: read,
@@ -93,8 +106,8 @@ export function packageHost(ts, readText, packageDir, tracked, runtime) {
   return host;
 }
 
-/** @typedef {import("typescript").Node} Node
- * @typedef {import("typescript").Identifier} Identifier
+/** @typedef {import("typescript-compiler-api").Node} Node
+ * @typedef {import("typescript-compiler-api").Identifier} Identifier
  */
 
 // Use the compiler's bindings without loading imports, ambient declarations
@@ -111,13 +124,13 @@ export function parseTool(source, maxDepth, typed = false) {
   const file = program.getSourceFile(path);
   if (!file || program.getSyntacticDiagnostics().length) return;
   const checker = program.getTypeChecker();
-  /** @type {Map<import("typescript").Symbol, Identifier[]>} */
+  /** @type {Map<import("typescript-compiler-api").Symbol, Identifier[]>} */
   const uses = new Map();
-  /** @type {import("typescript").CallExpression[]} */
+  /** @type {import("typescript-compiler-api").CallExpression[]} */
   const dynamicImports = [];
   /** @type {Identifier[]} */
   const names = [];
-  /** @type {import("typescript").StringLiteral[]} */
+  /** @type {import("typescript-compiler-api").StringLiteral[]} */
   const strings = [];
   /** @param {Node} node @param {number} depth */
   function visit(node, depth) {
@@ -145,7 +158,7 @@ export function parseTool(source, maxDepth, typed = false) {
   return { ts, file, checker, names, strings, references, dynamicImports };
 }
 
-/** @param {NonNullable<ReturnType<typeof parseTool>>} tool @param {import("typescript").Node} node @param {string} module @param {string} name */
+/** @param {NonNullable<ReturnType<typeof parseTool>>} tool @param {import("typescript-compiler-api").Node} node @param {string} module @param {string} name */
 export function importedFunction({ ts, checker }, node, module, name) {
   if (!ts.isIdentifier(node)) return false;
   const declarations = checker.getSymbolAtLocation(node)?.declarations;

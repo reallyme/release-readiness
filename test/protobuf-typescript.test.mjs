@@ -3,10 +3,45 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { compiler } from "../scripts/typescript-compiler.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
 import { checkBindings } from "./source-fixtures.mjs";
+
+test("the native type checker and in-process analysis resolve their own locked versions", () => {
+  const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  const lock = JSON.parse(readFileSync(new URL("../package-lock.json", import.meta.url), "utf8"));
+  const ts = compiler();
+  const cli = spawnSync(process.execPath, ["node_modules/typescript/bin/tsc", "--version"], {
+    cwd: new URL("../", import.meta.url), encoding: "utf8",
+  });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.equal(cli.stdout.trim(), "Version " + manifest.devDependencies.typescript);
+  assert.equal(manifest.devDependencies["typescript-compiler-api"], "npm:typescript@" + ts.version);
+  assert.equal(lock.packages["node_modules/typescript"].version, manifest.devDependencies.typescript);
+  assert.equal(lock.packages["node_modules/typescript-compiler-api"].version, ts.version);
+  assert.equal(typeof ts.createProgram, "function");
+});
+
+test("the compiler preflight rejects a substituted entry point before executing it", t => {
+  const root = mkdtempSync(join(tmpdir(), "compiler-api-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const name of ["typescript-compiler.mjs", "diagnostics.mjs"]) {
+    copyFileSync(new URL("../scripts/" + name, import.meta.url), join(root, name));
+  }
+  const dir = join(root, "node_modules", "typescript-compiler-api");
+  mkdirSync(join(dir, "lib"), { recursive: true });
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ version: compiler().version, main: "lib/version.js" }));
+  writeFileSync(join(dir, "lib/version.js"), "process.exit(42);");
+  const result = spawnSync(process.execPath, ["typescript-compiler.mjs"], { cwd: root, encoding: "utf8" });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /requires the verified TypeScript .* compiler API/u);
+});
 
 const pkg = "packages/ts/";
 const src = pkg + "src/";

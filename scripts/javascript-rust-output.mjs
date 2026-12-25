@@ -8,10 +8,10 @@ import { importedFunction, parseTool } from "./typescript-compiler.mjs";
 import { addition, constant, joined, methodCall, projection, sameBinding } from "./javascript-source-slots.mjs";
 
 /** @typedef {NonNullable<ReturnType<typeof parseTool>>} Tool
- * @typedef {import("typescript").Node} Node
- * @typedef {import("typescript").Identifier} Identifier
- * @typedef {import("typescript").CallExpression} Call
- * @typedef {typeof import("typescript")} TS
+ * @typedef {import("typescript-compiler-api").Node} Node
+ * @typedef {import("typescript-compiler-api").Identifier} Identifier
+ * @typedef {import("typescript-compiler-api").CallExpression} Call
+ * @typedef {typeof import("typescript-compiler-api")} TS
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readText: (path:string) => string,
  *   generatorInputs?: ReadonlySet<string>}>} Sources
  * @typedef {Readonly<{tool: Tool, formatters: ReadonlySet<Node>, seen: Set<Node>, outputs?: Set<string>}>} Flow
@@ -85,7 +85,7 @@ function statusCheck(tool, result, condition) {
     sameBinding(tool, result, test.left.expression) && ts.isNumericLiteral(test.right) && test.right.text === "0";
 }
 
-/** @param {Tool} tool @param {import("typescript").FunctionDeclaration} fn */
+/** @param {Tool} tool @param {import("typescript-compiler-api").FunctionDeclaration} fn */
 function formatterParameter(tool, fn) {
   const { ts } = tool;
   const input = fn.parameters[0];
@@ -94,7 +94,7 @@ function formatterParameter(tool, fn) {
   return input.name;
 }
 
-/** @param {Tool} tool @param {import("typescript").FunctionDeclaration} fn */
+/** @param {Tool} tool @param {import("typescript-compiler-api").FunctionDeclaration} fn */
 function formatter(tool, fn) {
   const { ts } = tool;
   const input = formatterParameter(tool, fn);
@@ -114,7 +114,7 @@ function failure({ ts, checker }, expr) {
     expr.arguments?.length === 1 && !!expr.arguments[0] && ts.isStringLiteral(expr.arguments[0]);
 }
 
-/** @param {Tool} tool @param {Identifier} input @param {import("typescript").VariableStatement} start
+/** @param {Tool} tool @param {Identifier} input @param {import("typescript-compiler-api").VariableStatement} start
  * @param {Node} check @param {Node} result */
 function formatResult(tool, input, start, check, result) {
   const { ts } = tool;
@@ -124,7 +124,7 @@ function formatResult(tool, input, start, check, result) {
     ts.isPropertyAccessExpression(result) && result.name.text === "stdout" && sameBinding(tool, binding.name, result.expression);
 }
 
-/** @param {Tool} tool @param {import("typescript").FunctionDeclaration} fn */
+/** @param {Tool} tool @param {import("typescript-compiler-api").FunctionDeclaration} fn */
 function fixedFormatter(tool, fn) {
   const { ts } = tool;
   return !!fn.name && declaration(tool, fn.name) === fn && formatter(tool, fn) &&
@@ -214,7 +214,7 @@ function formattedModules(flow, table) {
   return mappedFile(flow, param, fn.body);
 }
 
-/** @param {Flow} flow @param {import("typescript").ArrayBindingPattern} param @param {Node} body */
+/** @param {Flow} flow @param {import("typescript-compiler-api").ArrayBindingPattern} param @param {Node} body */
 function mappedFile(flow, param, body) {
   const { tool } = flow;
   const { ts } = tool;

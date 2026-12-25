@@ -4,10 +4,10 @@
 
 import { addition, constant, joined, methodCall, projection, sameBinding } from "./javascript-source-slots.mjs";
 
-/** @typedef {import("typescript").Node} Node
- * @typedef {import("typescript").Identifier} Identifier
- * @typedef {import("typescript").CallExpression} Call
- * @typedef {typeof import("typescript")} TS
+/** @typedef {import("typescript-compiler-api").Node} Node
+ * @typedef {import("typescript-compiler-api").Identifier} Identifier
+ * @typedef {import("typescript-compiler-api").CallExpression} Call
+ * @typedef {typeof import("typescript-compiler-api")} TS
  * @typedef {NonNullable<ReturnType<typeof import("./typescript-compiler.mjs").parseTool>>} Tool
  */
 
@@ -20,7 +20,7 @@ export function projectedField({ ts, references }, parameter, value) {
 
 // The reverse lookup quotes the match pattern. The fallback arm and
 // result must belong to the same generated match as the quoted key.
-/** @param {Tool} tool @param {import("typescript").TemplateExpression} template @param {Call} call */
+/** @param {Tool} tool @param {import("typescript-compiler-api").TemplateExpression} template @param {Call} call */
 export function reverseArm(tool, template, call) {
   const { ts } = tool;
   const [key, result] = template.templateSpans;
@@ -82,7 +82,7 @@ function rowMember(tool, param, node) {
 
 // A Serde rename is Rust attribute syntax. The optional attribute must
 // decorate the same mapped variant and have no separate consumer.
-/** @param {Tool} tool @param {Call} call @param {import("typescript").TemplateExpression} template */
+/** @param {Tool} tool @param {Call} call @param {import("typescript-compiler-api").TemplateExpression} template */
 function variantRename(tool, call, template) {
   const { ts } = tool;
   const [slot] = template.templateSpans;
@@ -99,8 +99,8 @@ function variantRename(tool, call, template) {
   return mappedVariant(tool, span.parent, span, decl, call);
 }
 
-/** @param {Tool} tool @param {import("typescript").TemplateExpression} variant @param {import("typescript").TemplateSpan} span
- * @param {import("typescript").VariableDeclaration} decl @param {Call} call */
+/** @param {Tool} tool @param {import("typescript-compiler-api").TemplateExpression} variant @param {import("typescript-compiler-api").TemplateSpan} span
+ * @param {import("typescript-compiler-api").VariableDeclaration} decl @param {Call} call */
 function mappedVariant(tool, variant, span, decl, call) {
   const { ts } = tool;
   const last = variant.templateSpans.at(-1);
@@ -113,7 +113,7 @@ function mappedVariant(tool, variant, span, decl, call) {
     end.right.text.trim() === "}" && !!accumulator(ts, end);
 }
 
-/** @param {Tool} tool @param {Call} call @param {import("typescript").TemplateExpression} template */
+/** @param {Tool} tool @param {Call} call @param {import("typescript-compiler-api").TemplateExpression} template */
 function variantGuard(tool, call, template) {
   const { ts } = tool;
   const [kind, key, member, label] = template.templateSpans;
@@ -218,7 +218,7 @@ function constantBody(tool, ref, output) {
   return !!target && sameBinding(tool, output, target);
 }
 
-/** @param {Tool} tool @param {import("typescript").ArrowFunction} arrow @param {string} type */
+/** @param {Tool} tool @param {import("typescript-compiler-api").ArrowFunction} arrow @param {string} type */
 function stringMethod(tool, arrow, type) {
   const { ts } = tool;
   const call = arrow.parent;
@@ -240,7 +240,7 @@ function stringMethod(tool, arrow, type) {
     methodArm(tool, use.parent, values.rows, output));
 }
 
-/** @param {Tool} tool @param {Call} call @param {import("typescript").TemplateExpression} template */
+/** @param {Tool} tool @param {Call} call @param {import("typescript-compiler-api").TemplateExpression} template */
 function optionalMethod(tool, call, template) {
   const { ts } = tool;
   const choice = template.parent;
@@ -276,7 +276,7 @@ function descriptorName(tool, value) {
     base.arguments.length === 1 && !!base.arguments[0] && ts.isStringLiteral(base.arguments[0]);
 }
 
-/** @param {Tool} tool @param {Node} field @param {import("typescript").TemplateExpression} template */
+/** @param {Tool} tool @param {Node} field @param {import("typescript-compiler-api").TemplateExpression} template */
 function memberReference(tool, field, template) {
   const { ts } = tool;
   const row = projection(ts, template);
@@ -308,7 +308,7 @@ function upperField(tool, param, member) {
   return ts.isPropertyAccessExpression(key) && key.name.text === "name" && sameBinding(tool, param, key.expression);
 }
 
-/** @param {Tool} tool @param {Node} arg @param {import("typescript").TemplateSpan} slot */
+/** @param {Tool} tool @param {Node} arg @param {import("typescript-compiler-api").TemplateSpan} slot */
 function matchKey(tool, arg, slot) {
   const { ts } = tool;
   const template = slot.parent;
@@ -393,7 +393,7 @@ function columnProjection(tool, map) {
     columnRecord(tool, arrow.body.expression, first.name, second.name);
 }
 
-/** @param {Tool} tool @param {import("typescript").ObjectLiteralExpression} record
+/** @param {Tool} tool @param {import("typescript-compiler-api").ObjectLiteralExpression} record
  * @param {Node} first @param {Node} second */
 function columnRecord(tool, record, first, second) {
   const { ts } = tool;

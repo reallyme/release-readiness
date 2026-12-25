@@ -13,13 +13,13 @@ import { rustOutputQuotes } from "./javascript-rust-output.mjs";
 import { importedFunction, parseTool } from "./typescript-compiler.mjs";
 import { MAX_DEPTH } from "./protobuf-lex.mjs";
 
-/** @typedef {import("typescript").Node} Node
- * @typedef {import("typescript").Identifier} Identifier
- * @typedef {import("typescript").CallExpression} Call
+/** @typedef {import("typescript-compiler-api").Node} Node
+ * @typedef {import("typescript-compiler-api").Identifier} Identifier
+ * @typedef {import("typescript-compiler-api").CallExpression} Call
  * @typedef {import("./protobuf-lex.mjs").Token} Token
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readText: (p:string) => string,
  *   generatorInputs?: ReadonlySet<string>, generated?: ReadonlySet<string>}>} Sources
- * @typedef {typeof import("typescript")} TS
+ * @typedef {typeof import("typescript-compiler-api")} TS
  * @typedef {NonNullable<ReturnType<typeof parseTool>>} Tool
  */
 
@@ -110,7 +110,7 @@ function builtIn({ ts, names, checker }, name) {
 
 // A counted range can resemble the start of an array. Follow the exact
 // parameter to its sole use in a RegExp, including an untagged interpolation.
-/** @param {Tool} tool @param {import("typescript").StringLiteral} literal */
+/** @param {Tool} tool @param {import("typescript-compiler-api").StringLiteral} literal */
 function consumesPattern(tool, literal) {
   const { ts, references } = tool;
   if (!/^\[\d-\d[\w-]*\]\{\d+\}$/u.test(literal.text)) return false;
@@ -308,9 +308,9 @@ function assertionCandidates(tool, sources, sites) {
   const { ts } = tool;
   /** @type {Set<number>} */
   const matches = new Set();
-  /** @type {Map<import("typescript").VariableDeclaration,boolean>} */
+  /** @type {Map<import("typescript-compiler-api").VariableDeclaration,boolean>} */
   const cache = new Map();
-  /** @param {import("typescript").VariableDeclaration} binding */
+  /** @param {import("typescript-compiler-api").VariableDeclaration} binding */
   function checked(binding) {
     if (!cache.has(binding)) cache.set(binding, verifiedAssertion(tool, binding, sources));
     return cache.get(binding);

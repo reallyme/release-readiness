@@ -87,9 +87,9 @@ export function extractTypeScriptPublishedApi({ packageJson, readText, packageDi
 }
 
 /**
- * @param {typeof import("typescript")} ts
+ * @param {typeof import("typescript-compiler-api")} ts
  * @param {string[]} roots
- * @param {import("typescript").CompilerHost} host
+ * @param {import("typescript-compiler-api").CompilerHost} host
  * @param {string} packageDir
  * @param {Readonly<Record<string, unknown>>} dependencies
  */
@@ -146,13 +146,13 @@ function publishedSymbols(ts, roots, host, packageDir, dependencies) {
 // The compiler knows the exact public names in a named re-export even
 // when the external module is unavailable. Preserve those declarations as
 // unresolved evidence. A wildcard cannot provide a complete inventory.
-/** @param {typeof import("typescript")} ts
- * @param {import("typescript").Program} program
- * @param {import("typescript").TypeChecker} checker
+/** @param {typeof import("typescript-compiler-api")} ts
+ * @param {import("typescript-compiler-api").Program} program
+ * @param {import("typescript-compiler-api").TypeChecker} checker
  * @param {Readonly<Record<string, unknown>>} dependencies
  */
 function externalSpecifiers(ts, program, checker, dependencies) {
-  /** @type {Map<import("typescript").ExportSpecifier, string>} */
+  /** @type {Map<import("typescript-compiler-api").ExportSpecifier, string>} */
   const external = new Map();
   for (const source of program.getSourceFiles()) {
     for (const statement of source.statements) {
@@ -175,9 +175,9 @@ function externalSpecifiers(ts, program, checker, dependencies) {
  * Type aliases and inherited properties can expose the same contract under
  * unrelated names. Use the compiler's resolved type, excluding behavior and
  * private state from the shape compared with descriptor fields.
- * @param {typeof import("typescript")} ts
- * @param {import("typescript").TypeChecker} checker
- * @param {import("typescript").Symbol} symbol
+ * @param {typeof import("typescript-compiler-api")} ts
+ * @param {import("typescript-compiler-api").TypeChecker} checker
+ * @param {import("typescript-compiler-api").Symbol} symbol
  */
 function publicDataFields(ts, checker, symbol) {
   if (!(symbol.flags & (ts.SymbolFlags.Interface | ts.SymbolFlags.TypeAlias | ts.SymbolFlags.Class))) return [];
@@ -194,7 +194,7 @@ function publicDataFields(ts, checker, symbol) {
   return fields;
 }
 
-/** @param {typeof import("typescript")} ts @param {import("typescript").Expression} expression */
+/** @param {typeof import("typescript-compiler-api")} ts @param {import("typescript-compiler-api").Expression} expression */
 function unwrapped(ts, expression) {
   while (ts.isParenthesizedExpression(expression) || ts.isAsExpression(expression) ||
          ts.isTypeAssertionExpression(expression) || ts.isNonNullExpression(expression) ||
@@ -204,7 +204,7 @@ function unwrapped(ts, expression) {
   return expression;
 }
 
-/** @param {typeof import("typescript")} ts @param {import("typescript").ThrowStatement} statement */
+/** @param {typeof import("typescript-compiler-api")} ts @param {import("typescript-compiler-api").ThrowStatement} statement */
 function genericThrow(ts, statement) {
   const value = unwrapped(ts, statement.expression);
   if (ts.isStringLiteralLike(value) || ts.isTemplateExpression(value)) return true;
@@ -218,7 +218,7 @@ function genericThrow(ts, statement) {
   return ts.isStringLiteralLike(target.argumentExpression) && generic.has(target.argumentExpression.text);
 }
 
-/** @param {typeof import("typescript")} ts @param {import("typescript").SourceFile} source */
+/** @param {typeof import("typescript-compiler-api")} ts @param {import("typescript-compiler-api").SourceFile} source */
 function moduleFacts(ts, source) {
   let publicSymbols = 0;
   let responsibilities = 0;
@@ -280,7 +280,7 @@ export function inspectJavaScript(path, text) {
   const imports = new Set();
   /** @type {Array<Readonly<{name: string, complexity: number, nesting: number, lines: number}>>} */
   const functions = [];
-  /** @param {import("typescript").Node} node */
+  /** @param {import("typescript-compiler-api").Node} node */
   function inspect(node) {
     if (ts.isThrowStatement(node) && genericThrow(ts, node)) throwsGenericError = true;
     if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier &&
@@ -292,7 +292,7 @@ export function inspectJavaScript(path, text) {
         (ts.isVariableDeclaration(node.parent) ? node.parent.name.getText(source) : "<callback>");
       let complexity = 1;
       let nesting = 0;
-      /** @param {import("typescript").Node} part @param {number} depth */
+      /** @param {import("typescript-compiler-api").Node} part @param {number} depth */
       function measure(part, depth) {
         if (ts.isFunctionLike(part)) return;
         if (ts.isIfStatement(part) || ts.isIterationStatement(part, false) ||
@@ -338,7 +338,7 @@ export function constantInitializer(path, text, name) {
 
 // Accept only direct, unconditional writes to the declared owner. A nearby
 // buffer, nested callback, or zero-length range proves nothing about it.
-/** @param {typeof import("typescript")} ts @param {import("typescript").Statement} statement
+/** @param {typeof import("typescript-compiler-api")} ts @param {import("typescript-compiler-api").Statement} statement
  * @param {string | null} binding */
 function filledMember(ts, statement, binding) {
   if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) return null;
@@ -357,7 +357,7 @@ function filledMember(ts, statement, binding) {
   return owned ? buffer.name.text : null;
 }
 
-/** @param {typeof import("typescript")} ts @param {import("typescript").Node} member */
+/** @param {typeof import("typescript-compiler-api")} ts @param {import("typescript-compiler-api").Node} member */
 function byteField(ts, member) {
   if (!ts.isPropertyDeclaration(member) && !ts.isPropertySignature(member) && !ts.isParameter(member)) return null;
   if (ts.isParameter(member) && !ts.isParameterPropertyDeclaration(member, member.parent)) return null;
@@ -370,7 +370,7 @@ function byteField(ts, member) {
   return null;
 }
 
-/** @param {typeof import("typescript")} ts @param {import("typescript").SourceFile} source @param {string} type */
+/** @param {typeof import("typescript-compiler-api")} ts @param {import("typescript-compiler-api").SourceFile} source @param {string} type */
 function declaredBuffers(ts, source, type) {
   /** @type {Set<string>} */
   const buffers = new Set();
@@ -395,7 +395,7 @@ export function hasTypedBufferWipe(path, text, type) {
   const ts = compiler();
   const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
   const buffers = declaredBuffers(ts, source, type);
-  /** @param {import("typescript").Block} body @param {string | null} binding */
+  /** @param {import("typescript-compiler-api").Block} body @param {string | null} binding */
   function covers(body, binding) {
     const fills = new Set(body.statements.map(statement => filledMember(ts, statement, binding)));
     return fills.size > 0 && !fills.has(null) && [...buffers].every(name => fills.has(name));
