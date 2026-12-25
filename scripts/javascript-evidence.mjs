@@ -5,8 +5,10 @@
 import { posix } from "node:path";
 import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
 import { constant, indexedParameters, optionQuotes, rustArrays } from "./javascript-source-slots.mjs";
-import { boundAssertions, cargoPathQuotes, contextBinding, destructured, exclusivePolicy, importedFrom, verifiedAssertion } from "./javascript-module-scope.mjs";
+import { boundAssertions, contextBinding, destructured, exclusivePolicy, importedFrom, verifiedAssertion } from "./javascript-module-scope.mjs";
 import { boundConstant, cargoMetadataReads, invokesCheck, temporaryManifests, testFixtures, vectorAssertions } from "./javascript-fixtures.mjs";
+import { cargoPathQuotes } from "./javascript-tool-inputs.mjs";
+import { verificationSites } from "./javascript-verification.mjs";
 import { sourceQuotes } from "./javascript-projections.mjs";
 import { sourceOutputQuotes } from "./javascript-source-output.mjs";
 import { rustOutputQuotes } from "./javascript-rust-output.mjs";
@@ -426,6 +428,7 @@ export function toolEvidence(sources, roles, edges) {
     if (!builtIn(tool, "JSON")) return;
     const role = roles.get(path);
     if (role) cargoMetadataReads(tool, sites);
+    if (role) verificationSites(tool, path, generator, sites, sources, roles, edges);
     if (role === "tool") {
       cargoPathQuotes(tool, sites);
       vectorAssertions(tool, sites);
@@ -442,7 +445,7 @@ export function toolEvidence(sources, roles, edges) {
     const pattern = tokens.some(t => /^\[\d-\d/u.test(t.literal ?? "") && t.literal?.includes("]{"));
     const config = tokens.some(t => configurationKeys.has(t.value) || t.value === "assertContains");
     const temporary = tokens.some(t => t.literal === "package.json");
-    const json = tokens.some(t => roles.get(path) === "test" && (t.value === "exports" || t.value === "json") ||
+    const json = tokens.some(t => t.value === "JsonObject" || t.value === "JsonValue" || roles.get(path) === "test" && (t.value === "exports" || t.value === "json") ||
       t.value === "JSON" || (t.quote === "`" && t.literal?.includes("JSON.stringify")));
     const generator = !!sources.generatorInputs?.has(path);
     const arrays = generator && tokens.some(t => t.literal?.startsWith("["));

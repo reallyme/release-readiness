@@ -16,7 +16,7 @@ import sys
 # Only the installed policy package supplies the role classifier.
 sys.path.append(str(Path(__file__).resolve().parent))
 from protobuf_python_entry import command_entry, command_roots
-from protobuf_python_commands import dotted, json_consumers, resource_managers, stderr_paths
+from protobuf_python_commands import command_metadata, dotted, json_consumers, resource_managers, stderr_paths
 from protobuf_python_calls import bound_pattern, function_body, functions, local_calls_only, module_nodes, rebound
 from protobuf_python_errors import local_error
 from protobuf_python_probes import probe_sources, static_text_sites
@@ -437,7 +437,6 @@ def utf16_sites(source, positions):
         cursor = end
     return offsets
 
-
 def main():
     sources, closed, shapes, commands, reviewed, inventories = json.load(sys.stdin)
     modules = {}
@@ -480,6 +479,7 @@ def main():
         probes = probe_sources(path, modules, internal.get(path, ()), quotes, copies) if path in eligible else []
         if path in eligible:
             quotes.extend(stderr_paths(modules[path], modules))
+            quotes.extend(command_metadata(path, modules, internal, tests, source))
         quotes.extend(static_text_sites(tree))
         consumers = json_consumers(tree, quotes)
         lines = source.split("\n")

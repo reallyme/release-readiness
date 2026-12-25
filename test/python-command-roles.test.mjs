@@ -188,3 +188,28 @@ if __name__ == "__main__":
   requireApi(tool, source, [["tempfile/__init__.py", ""]]);
   requireApi(tool, source, [["runtime.py", "from scripts.check import workspace"]]);
 });
+
+test("only the bounded stderr privacy diagnostic with its CI redaction is local", () => {
+  const script = "scripts/check_repository_privacy.py";
+  const program = `import json
+import sys
+import hashlib
+import os
+def run(excluded):
+    for origin, name in excluded[:100]:
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            entry = {"source": origin, "path_sha256": hashlib.sha256(name.encode()).hexdigest()}
+        else:
+            entry = {"source": origin, "path": name}
+        print(json.dumps(entry, ensure_ascii=True), file=sys.stderr)
+` + processMain.replace("if validate(args):", "run(args.excluded)\n    if validate(args):");
+  assert.deepEqual(findings(script, program), []);
+  for (const invalid of [
+    program.replace('== "true"', '!= "true"'),
+    program.replace("[:100]", ""),
+    program.replace("sys.stderr", "sys.stdout"),
+    program.replace("sha256(name.encode()).hexdigest()", "value"),
+    program.replace("import sys", "import sys\njson.dumps = send"),
+  ]) assert.ok(findings(script, invalid).length, invalid);
+  assert.ok(findings(tool, program).length);
+});

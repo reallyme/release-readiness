@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { tokenize } from "./protobuf-lex.mjs";
 import { constant, methodCall } from "./javascript-source-slots.mjs";
 import { fixtureExportMap } from "./javascript-module-scope.mjs";
 import { importedFunction } from "./typescript-compiler.mjs";
@@ -229,11 +230,11 @@ function digestInput(tool, value) {
 // top-level invocation of a second, independently established CI command
 // with inherited stdio and a working directory anchored at this checkout.
 /** @param {Tool} tool @param {Node} directory */
-function checkoutRoot(tool, directory) {
+export function checkoutRoot(tool, directory, local = false) {
   const { ts } = tool;
   const root = boundConstant(tool, directory);
   if (!root || !ts.isVariableStatement(root.parent.parent) ||
-      root.parent.parent.parent !== tool.file || root.parent.parent.modifiers?.length) return false;
+      (!local && root.parent.parent.parent !== tool.file) || root.parent.parent.modifiers?.length) return false;
   const resolve = root.initializer;
   if (!builtinCall(tool, resolve, "path", "resolve", 2)) return false;
   const [dirname, up] = resolve.arguments;
@@ -271,12 +272,13 @@ function nodeScript(tool, call) {
 
 /** @param {Tool} tool @param {ReadonlySet<string>} commands @param {ReadonlySet<string>} files */
 export function invokesCheck(tool, commands, files) {
+  const children = new Set();
   for (const statement of tool.file.statements) {
     if (!tool.ts.isExpressionStatement(statement) || !builtinCall(tool, statement.expression, "child_process", "execFileSync", 3)) continue;
     const script = nodeScript(tool, statement.expression);
-    if (script && commands.has(script) && files.has(script)) return true;
+    if (script && files.has(script)) children.add(script);
   }
-  return false;
+  if ([...children].some(path => commands.has(path))) return children;
 }
 
 /** @param {Tool} tool @param {string} key @param {Node} value */
@@ -286,14 +288,14 @@ function metadataOption(tool, key, value) {
     case "encoding":
       return ts.isStringLiteral(value) && value.text === "utf8";
     case "cwd":
-      return checkoutRoot(tool, value);
+      return checkoutRoot(tool, value, true);
     case "stdio":
       return ts.isArrayLiteralExpression(value) && value.elements.length === 3 &&
         value.elements.every((item, i) => ts.isStringLiteral(item) &&
-          item.text === ["ignore", "pipe", "inherit"][i]);
+          (i === 2 ? ["inherit", "pipe"].includes(item.text) : item.text === ["ignore", "pipe"][i]));
     case "maxBuffer":
     case "timeout":
-      return ts.isNumericLiteral(value) || /^\d+(?:\s*\*\s*\d+){1,2}$/u.test(value.getText());
+      return ts.isNumericLiteral(boundConstant(tool, value)?.initializer ?? value) || /^\d+(?:\s*\*\s*\d+){1,2}$/u.test(value.getText());
     default:
       return false;
   }
@@ -336,4 +338,20 @@ export function cargoMetadataReads(tool, sites) {
     if (binary && ts.isStringLiteral(binary) && binary.text === "cargo" && metadataCommand(tool, args) &&
         metadataOptions(tool, options)) sites.add(id.getStart());
   }
+}
+
+// A method such as key.export() cannot declare a module export. Require
+// both the member access and the call so ambiguous uses stay blocking.
+/** @param {readonly Token[]} tokens */
+export function hasExport(tokens) {
+  return tokens.some((token, i) => token.value === "export" &&
+    (tokens[i - 1]?.value !== "." || tokens[i + 1]?.value !== "("));
+}
+
+/** @param {string} source @param {{ scope: string | undefined, command: boolean }} boundary */
+export function moduleTokens(source, boundary) {
+  let valid = true;
+  const tokens = tokenize(source, "mjs", () => { valid = false; });
+  if (!valid || (boundary.scope === "command" && (!boundary.command || hasExport(tokens)))) return;
+  return tokens;
 }

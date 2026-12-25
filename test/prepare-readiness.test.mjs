@@ -179,6 +179,9 @@ test("SSI requires every reviewed schema family and rejects unbound modules", ()
     "crates/proto/tools/inspection/ssi/inspection/v1/syntax.proto",
   ];
   verifySsiSchemas(new Set(files));
+  const evidence = "crates/proto/tools/release/ssi/release/v1/evidence.proto";
+  verifySsiSchemas(new Set([...files, evidence]));
+  assert.throws(() => verifySsiSchemas(new Set([...files, evidence + ".proto"])), PolicyError);
   for (const omitted of files) {
     assert.throws(() => verifySsiSchemas(new Set(files.filter(file => file !== omitted))), PolicyError);
   }

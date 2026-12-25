@@ -4,8 +4,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { posix } from "node:path";
-import { constant, methodCall } from "./javascript-source-slots.mjs";
-import { importedFunction } from "./typescript-compiler.mjs";
 
 /** @param {unknown} value @returns {value is Readonly<Record<string, unknown>>} */
 function record(value) {
@@ -319,7 +317,7 @@ function fixtureCallback(tool, receiver, declaration) {
 }
 
 /** @param {Tool} tool @param {import("typescript-compiler-api").CallExpression} call */
-function boundHelper(tool, call) {
+export function boundHelper(tool, call) {
   const { ts, checker } = tool;
   if (!ts.isIdentifier(call.expression)) return;
   const helper = checker.getSymbolAtLocation(call.expression)?.valueDeclaration;
@@ -364,136 +362,4 @@ function ownsExportMap(ts, declaration) {
     !!(declaration.parent.flags & ts.NodeFlags.Const) && !!value && ts.isObjectLiteralExpression(value) &&
     value.properties.every(prop => ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name)) &&
     value.properties.some(field => ts.isPropertyAssignment(field) && ts.isIdentifier(field.name) && field.name.text === "exports" && ts.isObjectLiteralExpression(field.initializer));
-}
-
-// Cargo accepts TOML assignments after --config. Quoting the result of
-// node:path.join here encodes one filesystem path, never a message. Since the
-// lexer reports a template as one site, account for every interpolation.
-/** @param {Tool} tool @param {Set<number>} sites */
-export function cargoPathQuotes(tool, sites) {
-  const { ts } = tool;
-  if (tool.strings.filter(s => /^(?:node:)?path(?:\/(?:posix|win32))?$/u.test(s.text)).length !== 1 ||
-      tool.names.some(id => ["getBuiltinModule", "arguments", "require"].includes(id.text))) return;
-  for (const id of tool.names) {
-    if (id.text !== "JSON") continue;
-    const quote = methodCall(ts, id.parent, "stringify");
-    if (!quote || quote.arguments.length !== 1 || !ts.isTemplateSpan(quote.parent)) continue;
-    const template = quote.parent.parent;
-    if (ts.isTemplateExpression(template) && cargoAssignment(ts, template) &&
-        joinedPath(tool, quote.arguments[0]) && patchArguments(tool, template)) sites.add(template.getStart());
-  }
-}
-
-/** @param {TS} ts @param {import("typescript-compiler-api").TemplateExpression} template */
-function cargoAssignment(ts, template) {
-  const [key, path] = template.templateSpans;
-  if (!key || !path || template.templateSpans.length !== 2 || template.head.text !== "patch.crates-io.'" ||
-      key.literal.text !== "'.path=" || path.literal.text !== "") return false;
-  const name = key.expression;
-  return ts.isPropertyAccessExpression(name) && ts.isIdentifier(name.expression) &&
-    name.expression.text !== "JSON" && name.name.text === "name" && !name.questionDotToken;
-}
-
-/** @param {Tool} tool @param {Node | undefined} argument */
-function joinedPath(tool, argument) {
-  const { ts, checker } = tool;
-  if (!argument || !ts.isIdentifier(argument)) return false;
-  const declaration = checker.getSymbolAtLocation(argument)?.valueDeclaration;
-  const init = declaration && constant(ts, declaration)?.initializer;
-  if (!init || !ts.isCallExpression(init) || !ts.isPropertyAccessExpression(init.expression) ||
-      methodCall(ts, init.expression, "join") !== init) return false;
-  const path = init.expression.expression;
-  return ts.isIdentifier(path) && importedFunction(tool, path, "node:path", "default") &&
-    tool.references(path)?.every(ref => ts.isImportClause(ref.parent) ||
-      ts.isPropertyAccessExpression(ref.parent) && ref.parent.expression === ref &&
-      ts.isCallExpression(ref.parent.parent) && ref.parent.parent.expression === ref.parent);
-}
-
-/** @param {Tool} tool @param {import("typescript-compiler-api").TemplateExpression} template */
-function patchArguments(tool, template) {
-  const { ts, checker } = tool;
-  const push = template.parent;
-  if (!ts.isCallExpression(push) || !ts.isPropertyAccessExpression(push.expression) ||
-      methodCall(ts, push.expression, "push") !== push || push.arguments.length !== 2 || push.arguments[1] !== template) return false;
-  const flag = push.arguments[0];
-  const args = push.expression.expression;
-  if (!flag || !ts.isStringLiteral(flag) || flag.text !== "--config" || !ts.isIdentifier(args)) return false;
-  const binding = checker.getSymbolAtLocation(args)?.valueDeclaration;
-  const declaration = binding && constant(ts, binding);
-  const init = declaration?.initializer;
-  return !!init && ts.isArrayLiteralExpression(init) && !init.elements.length &&
-    patchUses(tool, args, declaration.name);
-}
-
-// A private function may return its argv to a single, direct caller.
-/** @param {Tool} tool @param {import("typescript-compiler-api").ReturnStatement} use @returns {boolean} */
-function returnedPatch(tool, use) {
-  const { ts } = tool;
-  const fn = use.parent.parent;
-  if (!ts.isFunctionDeclaration(fn) || !fn.name || fn.modifiers?.length || fn.asteriskToken) return false;
-  const refs = tool.references(fn.name)?.filter(id => id !== fn.name);
-  const call = refs?.[0]?.parent;
-  if (refs?.length !== 1 || !call || !ts.isCallExpression(call) || boundHelper(tool, call) !== fn) return false;
-  const result = constant(ts, call.parent);
-  return !!result && ts.isIdentifier(result.name) && patchUses(tool, result.name, result.name, false);
-}
-
-/** @param {Tool} tool @param {Identifier} args @param {Node} name @returns {boolean} */
-function patchUses(tool, args, name, forward = true) {
-  const { ts } = tool;
-  let used = false;
-  for (const ref of tool.references(args) ?? []) {
-    if (ref === name || ref === args) continue;
-    const use = ref.parent;
-    if (ts.isPropertyAccessExpression(use) && use.name.text === "length") continue;
-    if (forward && ts.isReturnStatement(use) && returnedPatch(tool, use)) { used = true; continue; }
-    if (!ts.isSpreadElement(use) || !ts.isArrayLiteralExpression(use.parent)) return false;
-    const command = use.parent.elements[0];
-    if (!command || !ts.isStringLiteral(command) || !["fetch", "check"].includes(command.text)) return false;
-    if (!cargoCommand(tool, use.parent)) return false;
-    used = true;
-  }
-  return used;
-}
-
-/** @param {Tool} tool @param {import("typescript-compiler-api").ArrayLiteralExpression} list */
-function cargoCommand(tool, list) {
-  const { ts } = tool;
-  if (ts.isCallExpression(list.parent)) return cargoInvocation(tool, list);
-  const binding = constant(ts, list.parent);
-  if (!binding || !ts.isIdentifier(binding.name)) return false;
-  let invoked = false;
-  for (const ref of tool.references(binding.name) ?? []) {
-    if (ref === binding.name) continue;
-    const push = methodCall(ts, ref.parent, "push");
-    const flag = push?.arguments[0];
-    if (push?.arguments.length === 1 && flag && ts.isStringLiteral(flag) && flag.text === "--locked") continue;
-    if (!cargoInvocation(tool, ref)) return false;
-    invoked = true;
-  }
-  return invoked;
-}
-
-/** @param {Tool} tool @param {Node} args */
-function cargoInvocation(tool, args) {
-  const { ts } = tool;
-  const call = args.parent;
-  if (!ts.isCallExpression(call) || call.arguments[1] !== args || !ts.isIdentifier(call.expression)) return false;
-  const command = call.arguments[0];
-  if (!command || !ts.isStringLiteral(command) || command.text !== "cargo") return false;
-  if (importedFunction(tool, call.expression, "node:child_process", "spawnSync")) return true;
-  const wrapper = boundHelper(tool, call);
-  if (!wrapper) return false;
-  const executable = forwardedParameter(tool, wrapper.parameters[0]);
-  const argv = forwardedParameter(tool, wrapper.parameters[1]);
-  const spawn = executable?.parent;
-  return !!spawn && ts.isCallExpression(spawn) && spawn.arguments[0] === executable && !!argv &&
-    spawn.arguments[1] === argv && importedFunction(tool, spawn.expression, "node:child_process", "spawnSync");
-}
-
-/** @param {Tool} tool @param {import("typescript-compiler-api").ParameterDeclaration | undefined} parameter */
-function forwardedParameter(tool, parameter) {
-  if (!parameter || parameter.initializer || parameter.dotDotDotToken || !tool.ts.isIdentifier(parameter.name)) return;
-  const uses = tool.references(parameter.name)?.filter(ref => ref !== parameter.name);
-  if (uses?.length === 1) return uses[0];
 }

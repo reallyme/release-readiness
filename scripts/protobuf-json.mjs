@@ -12,7 +12,7 @@ import {
 } from "./guarded-json.mjs";
 import { owners, matcher, storage, decodePath, messages, framing } from "./codec-framing.mjs";
 import {
-  jsonValueCleanup, joseBoundedSerialize, joseDuplicateMemberGuard, verifiedProjectionJsonValue,
+  jsonValueCleanup, signatureImports, recordValueFields, joseBoundedSerialize, joseDuplicateMemberGuard, verifiedProjectionJsonValue,
 } from "./jose-json.mjs";
 export { codecEvidence } from "./codec-framing.mjs";
 
@@ -97,28 +97,20 @@ function serdeScope(tokens, lex, derives) {
   return { ranges, included, value: value && starts.has(value.start) ? value : undefined };
 }
 
-function serdeImports(path, tokens, { projections, serde }, lex, rejectAt) {
-  if (!tokens.some(t => t.value === "include") || !tokens.some(t => t.value === "serde")) return [];
+function serdeImports(path, tokens, { projections, serde, visibility, references }, lex, rejectAt) {
+  if (!tokens.some(t => t.value === "include") || !tokens.some(t => t.value === "serde" || t.value === "serde_json")) return [];
   const scope = serdeScope(tokens, lex);
-  if (!scope?.ranges.length || !scope.included.length) return [];
+  if (!scope?.included.length) return [];
   const { ranges } = scope;
   const included = scope.included.map(file => posix.join(posix.dirname(path), file));
   if (included.some(file => file.endsWith(".reader.rs") && projections.has(file))) return ranges;
-  return modelImports(tokens, ranges, included, serde, rejectAt);
-}
-
-// A Value import belongs to a reported model only when it supplies a
-// field type on that model. An unrelated derive is insufficient.
-function recordValueFields(tokens, item, fields) {
-  if (tokens[item].value !== "struct" || tokens[item + 2]?.value !== "{") return;
-  for (let i = item + 3; i < tokens.length; i++) {
-    if (["{", "}"].includes(tokens[i].value)) return;
-    if (tokens[i].value !== ":" || tokens[i - 1]?.value === ":") continue;
-    const optional = tokens[i + 1]?.value === "Option" && tokens[i + 2]?.value === "<";
-    const index = i + (optional ? 3 : 1);
-    if (tokens[index]?.value !== "Value" || (optional && tokens[index + 1]?.value !== ">")) continue;
-    if ([",", "}"].includes(tokens[index + (optional ? 2 : 1)]?.value)) fields.add(index);
+  const bindings = visibility.native.bindings.get(path);
+  if (bindings?.size && included.every(file => serde.generated.has(file)) && references.hasSerde(path) &&
+      resolvedIncludes(tokens, included)) {
+    const bound = signatureImports(tokens, scope, bindings, included, serde);
+    if (bound.length) return bound;
   }
+  return modelImports(tokens, ranges, included, serde, rejectAt);
 }
 
 // Coalesce a private import only with a blocking violation on the actual

@@ -67,8 +67,10 @@ export function verifySsiSchemas(files) {
   const schemas = [...files].filter(file => file.endsWith(".proto"));
   const roots = ["crates/proto/proto/identity/", "crates/proto/proto/reallyme/", "crates/proto/native/identity/"];
   const fixed = ["crates/proto/tools/plugin/transport.proto", "crates/proto/tools/inspection/ssi/inspection/v1/syntax.proto"];
+  // The release tool loads its private descriptor directly, independent of the Rust plugin.
+  const evidence = "crates/proto/tools/release/ssi/release/v1/evidence.proto";
   requireInput(fixed.every(file => files.has(file)) && roots.every(root => schemas.some(file => file.startsWith(root))) &&
-    schemas.every(file => isSafeRepoPath(file) && (fixed.includes(file) || roots.some(root => file.startsWith(root)))),
+    schemas.every(file => isSafeRepoPath(file) && (file === evidence || fixed.includes(file) || roots.some(root => file.startsWith(root)))),
     "missing or unsupported SSI schema root");
 }
 

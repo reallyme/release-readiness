@@ -7,8 +7,9 @@ import { readFileSync } from "node:fs";
 import { posix } from "node:path";
 import vm from "node:vm";
 import { parseTool } from "./typescript-compiler.mjs";
+import { moduleTokens, hasExport } from "./javascript-fixtures.mjs";
 import { fixedUrlImports, runsWorkflowCheck, stableRunner } from "./javascript-evidence.mjs";
-import { MAX_DEPTH, CONTRACT_SUFFIX, MAX_SOURCE_BYTES, nameKey, tokenize } from "./protobuf-lex.mjs";
+import { MAX_DEPTH, CONTRACT_SUFFIX, MAX_SOURCE_BYTES, nameKey } from "./protobuf-lex.mjs";
 import { scrubJavaScriptCommentsAndStrings } from "./core-scrub.mjs";
 import { dedicatedTest, verificationTool } from "./protobuf-package-surface.mjs";
 import { managedUrl, aliasExposures, generatedPackageExports, privateLocalImports } from "./javascript-module-scope.mjs";
@@ -133,14 +134,6 @@ function eligible(path) {
   return helperPath(path) && (verificationTool(path) || testPath(path));
 }
 
-// A method such as key.export() cannot declare a module export. Require
-// both the member access and the call so ambiguous uses stay blocking.
-/** @param {readonly Token[]} tokens */
-function hasExport(tokens) {
-  return tokens.some((token, i) => token.value === "export" &&
-    (tokens[i - 1]?.value !== "." || tokens[i + 1]?.value !== "("));
-}
-
 /** @param {readonly Token[]} tokens @param {readonly string[]} requests @param {string} code */
 function bufDriver(tokens, requests, code) {
   return requests.includes("node:child_process") &&
@@ -234,15 +227,15 @@ function invocationGraph(sources, paths, requests, closed) {
     const boundary = packageBoundary(path, sources);
     if (!boundary || !imports) continue;
     const source = readText(path);
-    let valid = true;
-    const tokens = tokenize(source, "mjs", () => { valid = false; });
-    if (!valid || (boundary.scope === "command" && (!boundary.command || hasExport(tokens)))) continue;
+    const tokens = moduleTokens(source, boundary);
+    if (!tokens) continue;
     if (testEntry(path, source, imports, tokens)) tests.add(path);
-    if (verificationTool(path) && (commands.has(path) || boundary.command || processEntry(tokens, imports, sources.generatorInputs?.has(path)) ||
-        !hasExport(tokens) && runsWorkflowCheck(path, source, commands, files))) {
-      tools.add(path);
-    }
     const children = childModules(path, tokens, imports, files);
+    const checks = hasExport(tokens) ? undefined : runsWorkflowCheck(path, source, commands, files);
+    if (verificationTool(path) && (checks || commands.has(path) || boundary.command ||
+        processEntry(tokens, imports, sources.generatorInputs?.has(path)))) tools.add(path);
+    // A production caller invalidates its subprocesses too.
+    if (checks) checks.forEach(child => children.add(child));
     // A closed private package can also have unregistered build callers.
     // Keep the caller in the graph so a production import invalidates both.
     if (eligible(path) && children.size && [...children].every(child => closed.has(child)) &&

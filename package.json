@@ -73,6 +73,8 @@
     "scripts/javascript-rust-output.mjs",
     "scripts/javascript-source-output.mjs",
     "scripts/javascript-source-slots.mjs",
+    "scripts/javascript-tool-inputs.mjs",
+    "scripts/javascript-verification.mjs",
     "scripts/protobuf-kotlin-tests.mjs",
     "scripts/protobuf-lex.mjs",
     "scripts/protobuf-ownership.mjs",

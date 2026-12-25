@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
+import { topLevel } from "./rust-signatures.mjs";
 import { matcher } from "./codec-framing.mjs";
 
 function jsonValueCleanup(tokens, lex) {
@@ -176,3 +178,78 @@ export {
   joseDuplicateMemberGuard,
   verifiedProjectionJsonValue,
 };
+
+// A proof of the public signature establishes the type of a parameter or
+// result. It must never authorize a trait implementation or conversion.
+function checkedSignatures(tokens, bindings) {
+  const bounds = [];
+  let borrowed = false;
+  for (const start of bindings) {
+    if (tokens[start]?.value !== "pub" || tokens[start + 1]?.value !== "fn") continue;
+    let i = start + 2;
+    while (i < tokens.length && !["{", ";", "}"].includes(tokens[i].value)) i++;
+    if (tokens[i]?.value !== "{") continue;
+    const signature = tokens.slice(start, i).map(t => t.value).join(" ");
+    if (/^pub fn \w+ \( \w+ : & Value (?:,|\))/u.test(signature)) borrowed = true;
+    if (/\) - > impl Serialize$/u.test(signature)) bounds.push(i - 1);
+    if (/\) - > Result < impl Serialize , \w+ >$/u.test(signature)) bounds.push(i - 4);
+  }
+  return { borrowed, bounds };
+}
+
+// Values may be borrowed for validation, inspected in match arms or
+// consumed for cleanup. A variant constructor is not a match pattern.
+function valueRead(tokens, i) {
+  const prev = tokens[i - 1]?.value;
+  const next = tokens[i + 1]?.value;
+  if (prev === ":" && tokens[i - 2]?.value !== ":") return [",", ")", "="].includes(next);
+  if (prev === "&" && [",", ")", ">"].includes(next)) return [":", "<"].includes(tokens[i - 2]?.value);
+  if (prev === "<" && next === ">") return tokens[i - 2]?.value === "Vec";
+  if (next !== ":" || tokens[i + 2]?.value !== ":") return false;
+  const suffix = tokens.slice(i + 3, i + 18).map(t => t.value).join(" ");
+  if (suffix.startsWith("as_str )")) return prev === "(" && tokens[i - 2]?.value === "and_then";
+  if (!["{", ",", "|", "}"].includes(prev)) return false;
+  return /^(?:Null|(?:String|Array|Object|Bool|Number) \( (?:mut )?\w+ \)) (?:\||= >|if ! \w+ \. is_empty \( \) = >)/u.test(suffix);
+}
+
+export function signatureImports(tokens, scope, bindings, included, serde) {
+  const models = new Set();
+  for (const file of included) {
+    const source = serde.readText(file);
+    if (Buffer.byteLength(source) > MAX_SOURCE_BYTES) return [];
+    let invalid = false;
+    const parts = tokenize(source, "rs", () => { invalid = true; });
+    if (invalid || !topLevel(parts, i => {
+      const head = parts.slice(i, i + 12).map(t => t.value).join(" ");
+      if (/^struct \w+ \( Value \) ;/u.test(head)) models.add("Value");
+      if (/^# \[ derive \( serde : : Serialize \) \] struct \w+$/u.test(head)) models.add("Serialize");
+    })) return [];
+  }
+
+  const { bounds, borrowed } = checkedSignatures(tokens, bindings);
+  if (tokens.some(t => ["serialize", "deserialize", "json", "macro_rules", "macro_use"].includes(t.value))) return [];
+  if (scope.value && borrowed && models.has("Value") && !scope.ranges.length &&
+      tokens.every((t, i) => t.value !== "Value" || i === scope.value.end - 2 || valueRead(tokens, i))) {
+    return [scope.value];
+  }
+  const range = scope.ranges[0];
+  if (!range || scope.ranges.length !== 1 || !bounds.length || !models.has("Serialize") ||
+      tokens.slice(range.start, range.end).map(t => t.value).join(" ") !== "use serde : : Serialize ;") return [];
+  const selected = new Set([range.end - 2, ...bounds]);
+  if (tokens.some((t, i) => t.value === "Serialize" && !selected.has(i))) return [];
+  return [range, ...bounds.map(start => ({ start, end: start + 1 }))];
+}
+
+// A Value import belongs to a reported model only when it supplies a
+// field type on that model. An unrelated derive is insufficient.
+export function recordValueFields(tokens, item, fields) {
+  if (tokens[item].value !== "struct" || tokens[item + 2]?.value !== "{") return;
+  for (let i = item + 3; i < tokens.length; i++) {
+    if (["{", "}"].includes(tokens[i].value)) return;
+    if (tokens[i].value !== ":" || tokens[i - 1]?.value === ":") continue;
+    const optional = tokens[i + 1]?.value === "Option" && tokens[i + 2]?.value === "<";
+    const index = i + (optional ? 3 : 1);
+    if (tokens[index]?.value !== "Value" || (optional && tokens[index + 1]?.value !== ">")) continue;
+    if ([",", "}"].includes(tokens[index + (optional ? 2 : 1)]?.value)) fields.add(index);
+  }
+}

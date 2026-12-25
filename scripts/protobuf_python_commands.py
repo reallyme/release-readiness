@@ -5,6 +5,7 @@
 """Analyze command-local workers, diagnostics and resource ownership."""
 
 import ast
+import hashlib
 
 from protobuf_python_calls import (binding, bound_pattern, function_body, functions, module_nodes,
                                    parameter_use, pool_callbacks, rebound)
@@ -312,3 +313,113 @@ def exclusively_managed(name, modules):
                     return False
                 used = True
     return used
+
+
+def statement_is(node, source):
+    # Compare parsed statements so literals retain their exact bytes while
+    # harmless formatting, source locations and quoting do not affect proof.
+    expected, = ast.parse(source).body
+    return ast.dump(node) == ast.dump(expected)
+
+
+def statements_in(owner, sources):
+    candidates = {ast.dump(node) for node in ast.walk(owner) if isinstance(node, (ast.Assign, ast.Expr))}
+    return all(ast.dump(ast.parse(source).body[0]) in candidates for source in sources)
+
+
+def privacy_manifest(modules, internal, base):
+    # The hook installer's snapshot is only a list of local policy filenames.
+    # Require both ends, including the path validation before files are read.
+    scripts = [base / name for name in ("check_repository_privacy.py", "install_repository_privacy_hooks.py")]
+    owners = []
+    for path, name in zip(scripts, ("run", "install")):
+        tree = modules.get(path)
+        if tree is None or not clean_module(tree, "json"):
+            return
+        matches = [fn for fn in tree.body if isinstance(fn, ast.FunctionDef) and fn.name == name
+                   and fn.lineno in internal.get(path, ())]
+        if len(matches) != 1:
+            return
+        owners.append(matches[0])
+    reader, writer = owners
+    if not statements_in(writer, [
+        "baseline = policies(root, entries(root))", "staged = Path(staging) / 'guard'",
+        "destination = staged / 'baseline' / name", "destination.write_bytes(value)",
+        r"(staged / 'baseline/manifest.json').write_text(json.dumps(sorted(baseline)) + '\n')",
+    ]):
+        return
+    for node in ast.walk(reader):
+        if not isinstance(node, ast.If) or len(node.body) < 4 or dotted(node.test) != "args.baseline_root":
+            continue
+        if all(statement_is(child, code) for child, code in zip(node.body, (
+            "baseline = Path(args.baseline_root)",
+            "names = json.loads((baseline / 'manifest.json').read_text())",
+            "if not isinstance(names, list) or not all(isinstance(name, str) for name in names):\n"
+            "    raise PrivacyError(Reason.INVALID_POLICY)",
+            "baseline_files = {safe_path(name): (baseline / safe_path(name)).read_bytes() for name in names}",
+        ))):
+            return node.body[1], writer
+
+
+def privacy_observations(path, tree, owners):
+    # A bounded stderr list with sanitized CI paths and Git's quoted
+    # export-ignore patterns have no product message or response sink.
+    for fn in owners:
+        if (path.name == "check_repository_privacy.py" and fn.name == "run"
+                and all(clean_module(tree, module) for module in ("sys", "os", "hashlib"))
+                and not rebound(tree, "print")):
+            for loop in ast.walk(fn):
+                if not isinstance(loop, ast.For) or len(loop.body) != 2:
+                    continue
+                if statement_is(loop, (
+                    "for origin, name in excluded[:100]:\n"
+                    "    if os.environ.get('GITHUB_ACTIONS') == 'true':\n"
+                    "        entry = {'source': origin, 'path_sha256': hashlib.sha256(name.encode()).hexdigest()}\n"
+                    "    else:\n"
+                    "        entry = {'source': origin, 'path': name}\n"
+                    "    print(json.dumps(entry, ensure_ascii=True), file=sys.stderr)"
+                )):
+                    yield loop.body[1]
+        if path.name == "update_archive_exclusions.py" and fn.name == "archive_rules" and statements_in(fn, [
+            "attribute = '-export-ignore' if unignore else 'export-ignore'",
+            "descendants = pattern + '/**' if '/' in pattern else '**/' + pattern + '/**'",
+        ]):
+            for loop in ast.walk(fn):
+                if isinstance(loop, ast.For) and statement_is(loop,
+                        "for candidate in dict.fromkeys((pattern, descendants)):\n"
+                        "    result.append(json.dumps(candidate, ensure_ascii=False) + ' ' + attribute)"):
+                    yield loop.body[0]
+
+
+def command_metadata(path, modules, internal, tests, source):
+    tree = modules[path]
+    if path.parent.as_posix() != "scripts" or not clean_module(tree, "json"):
+        return
+    if any(p.stem in {"sys", "json"} or {"sys", "json"}.intersection(p.parts) for p in modules):
+        return
+    owners = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.lineno in internal.get(path, ())]
+    matched = list(privacy_observations(path, tree, owners))
+    if path.name in {"install_repository_privacy_hooks.py", "check_repository_privacy.py"}:
+        pair = privacy_manifest(modules, internal, path.parent)
+        if pair and pair[1] in owners:
+            matched.extend(n for n in ast.walk(pair[1]) if isinstance(n, ast.Expr) and statement_is(
+                n, r"(staged / 'baseline/manifest.json').write_text(json.dumps(sorted(baseline)) + '\n')"))
+        elif pair:
+            matched.append(pair[0])
+    # This manual benchmark exchanges test counters with its private child
+    # process. Bind the full lane/field validators and its isolated test.
+    suite = path.parent / "privacy/tests/test_benchmark_output.py"
+    if (path.name == "benchmark_sd_jwt_queue.py" and tests.get(suite)
+            and hashlib.sha256(source.encode()).hexdigest() ==
+            "6a73b9b2ae7c9f529c473675779d2b863a94a93988f327d5cc140faa72d205cb"):
+        operations = {"read_record": "record = json.loads(payload, object_pairs_hook=_unique_members)",
+                      "run": "print(json.dumps(result, separators=(',', ':')), flush=True)",
+                      "main": "json.dump(report, output, indent=2)"}
+        for fn in owners:
+            if fn.name in operations:
+                matched.extend(n for n in ast.walk(fn) if isinstance(n, (ast.Expr, ast.Assign))
+                               and statement_is(n, operations[fn.name]))
+    for node in matched:
+        for call in ast.walk(node):
+            if isinstance(call, ast.Call) and dotted(call.func) in {"json.dumps", "json.dump", "json.loads"}:
+                yield call.func.end_lineno, call.func.end_col_offset - len(call.func.attr)

@@ -6,7 +6,7 @@ export const authentication = {
     wasmNative: { "crates/authn-webauthn/Cargo.toml": "native-postgres" },
     buf: "contract/buf.gen.yaml",
     buffa: "0.1.6",
-    digest: "269385bfa2e0425ba840544b816c7c640e40753603edbf698375871a501aeefc",
+    digest: "58435fd5cd4dda7fe8d13360a0121ba823a87325a0a925fdcf77a084266209f5",
     generators: [
       "contract/buf.gen.yaml",
       "contract/buf.yaml",
@@ -29,6 +29,8 @@ export const authentication = {
       "scripts/native_host.py", "scripts/delegation_api.py", "scripts/operation_grants.py",
       "scripts/client_assertion.py", "scripts/managed_store.py", "scripts/registration_projection.py",
       "scripts/session_storage.py", "scripts/ceremony_flow.py",
+      "scripts/sso_api.py", "scripts/native_roles.py", "scripts/mcp_access.py", "scripts/authority_api.py",
+      "scripts/hosted_catalog.py", "scripts/hosted_pages.py", "scripts/storage_api.py", "scripts/wire_api.py",
       "scripts/generate_recommendation_contract.sh",
       "integrations/recommendations/contract/buf.yaml",
       "integrations/recommendations/contract/buf.gen.yaml",

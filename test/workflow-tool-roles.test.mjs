@@ -170,3 +170,71 @@ inspect(workspace.packages);`;
   ]) assert.ok(codecFindings(invalid).length > 0, invalid);
   assert.ok(codecFindings(program, [["src/server.mjs", 'import "../scripts/check.mjs";']]).length > 0);
 });
+
+test("inherited sibling commands have the same exposure boundary as the workflow driver", () => {
+  const sibling = "scripts/sibling.mjs";
+  const program = commandRoot + ';\nexecFileSync("node", ["scripts/check.mjs"], { cwd: root, stdio: "inherit" });\n' +
+    'execFileSync("node", ["scripts/sibling.mjs"], { cwd: root, stdio: "inherit" });';
+  function roles(body, extra = []) {
+    return roleMap(new Map([...files, [runner, body], [sibling, "inspect();"], ...extra]));
+  }
+  assert.equal(roles(program)?.get(sibling), "tool");
+  assert.equal(roles(program.replace('sibling.mjs"], { cwd: root', 'sibling.mjs"], { cwd: outside'))?.has(sibling), false);
+  assert.equal(roles(program.replace("scripts/check.mjs", "scripts/sibling.mjs"))?.has(sibling), false);
+  assert.equal(roles(program, [["src/use.mjs", 'import "../scripts/inspect.mjs";']])?.has(sibling), false);
+  assert.equal(roles(program, [["src/use.mjs", 'import "../scripts/sibling.mjs";']])?.has(sibling), false);
+});
+
+test("metadata capture accepts literal limits through immutable bindings only", () => {
+  const program = commandRoot.replace("const root", "const limit = 100_000;\nfunction check() {\nconst root") +
+    'return JSON.parse(execFileSync("cargo", ["metadata", "--locked", "--format-version", "1"], ' +
+    '{cwd: root, encoding: "utf8", stdio: ["ignore","pipe","pipe"], maxBuffer: limit})); }\ncheck();';
+  assert.deepEqual(codecFindings(program), []);
+  for (const invalid of [
+    program.replace("const limit", "let limit"), program.replace("100_000", "fromCaller()"),
+    program.replace("check() {", "check(limit) {"), program.replace('"pipe","pipe"', '"inherit","pipe"'),
+  ]) assert.ok(codecFindings(invalid).length, invalid);
+});
+
+test("all calls must constrain a private inventory reader to tracked command inputs", () => {
+  const file = "conformance/upstream/tests.json";
+  const tracked = [[file, "{}"]];
+  const program = commandRoot + `
+import { readFileSync } from "node:fs";
+const read = (name) => JSON.parse(readFileSync(resolve(root, name), "utf8"));
+inspect(read("${file}"));`;
+  assert.deepEqual(codecFindings(program, tracked), []);
+  assert.ok(codecFindings(program).length);
+  for (const bad of [
+    program + "\ninspect(read(untrusted));",
+    program + "\nregister(read);",
+    program.replace("const read", "export const read"),
+    program.replace("name) => JSON", "name) => { name = input; return JSON").replace(";\ninspect", "; };\ninspect"),
+    program.replace("node:fs", "fs-reader"),
+    program.replace(' "utf8"))', ' "utf8"), transform)'),
+    program.replace("root, name", "root, name, secret"),
+  ]) assert.ok(codecFindings(bad, tracked).length, bad);
+  assert.ok(codecFindings(program, [...tracked, ["src/index.mjs", 'import "../scripts/check.mjs";']]).length);
+});
+
+test("source diagnostic quoting can only feed the private console failure list", () => {
+  const program = [
+    "const failures = [];",
+    "function check(path, needle) {",
+    "  failures.push(`${path}: missing ${JSON.stringify(needle)}`);",
+    "}",
+    "if (failures.length > 0) {",
+    "  for (const failure of failures) { console.error(`check failed: ${failure}`); }",
+    "  process.exit(1);",
+    "}",
+  ].join("\n");
+  assert.deepEqual(codecFindings(program), []);
+  for (const bad of [
+    program + "\nsend(failures);",
+    program + "\nfailures.push = send;",
+    program.replace("console.error", "send"),
+    program.replace("needle)}", "needle)}${JSON.stringify(data)}"),
+    program.replace("JSON.stringify", "foreign.JSON.stringify"),
+    'import { createHash } from "node:crypto"; createHash("sha256").update(JSON.stringify(payload)).digest("hex");',
+  ]) assert.ok(codecFindings(bad).length, bad);
+});
