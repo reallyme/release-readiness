@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { connectExports, connectSurface } from "../scripts/javascript-connect.mjs";
+import { connectExports, connectSurface, storeExportSites } from "../scripts/javascript-connect.mjs";
 import { independentSites, loopbackRunner } from "../scripts/javascript-test-programs.mjs";
 
 const root = "integrations/passkey/";
@@ -102,4 +102,36 @@ test("unreviewed test preimages, storage endpoints and listeners stay in scope",
   assert.equal(independentSites(sources, graph, base + "inspect_storage.mjs", tokens), undefined);
   assert.equal(loopbackRunner("integrations/workers/auth-webauthn/tests/vault_session_host.mjs",
     'server.listen(port,"0.0.0.0")'), false);
+});
+
+test("Worker exports require an exact ordered match to both regenerated entry lists", () => {
+  const output = "contract/src/generated/transport/worker_exports.tsv";
+  const schema = "contract/proto/reallyme/auth/native/v1/worker_exports.proto";
+  const driver = "scripts/worker_exports.py";
+  const rows = "device.mjs\tDeviceStore\nworker.mjs\tUserStore\nworker.mjs\tSessionStore\n";
+  const device = root + "device.mjs", worker = root + "worker.mjs";
+  const clause = 'export {UserStore, SessionStore} from "./index.js";';
+  function evidence(body = clause, inventory = rows, omit = "") {
+    const sources = setup();
+    sources.generated.add(output);
+    sources.generatorInputs.add(driver);
+    sources.trackedFiles.add(schema);
+    sources.trackedFiles.add(output);
+    sources.files.set(output, inventory);
+    sources.files.set(device, 'export {DeviceStore} from "./index.js";');
+    sources.files.set(worker, "\n" + body);
+    for (const group of [sources.generated, sources.generatorInputs, sources.trackedFiles]) group.delete(omit);
+    return storeExportSites(sources);
+  }
+  assert.deepEqual(evidence(), new Map([[device, 0], [worker, 1]]));
+  for (const missing of [device, worker, output, schema, driver]) assert.equal(evidence(clause, rows, missing), undefined);
+  for (const bad of [
+    clause.replace("{UserStore, SessionStore}", "*"), clause.replace("index", "other"),
+    clause.replace("UserStore", "Alias as UserStore"), clause.replace("UserStore", "type UserStore"),
+    clause.replace("UserStore", "SessionStore"), clause.replace("UserStore", "Helper"),
+    clause.replace("UserStore, SessionStore", "SessionStore, UserStore"), clause + clause,
+  ]) assert.equal(evidence(bad), undefined, bad);
+  for (const bad of [rows.slice(0, -1), rows.replace("device", "worker"), rows + "worker.mjs\tSecretStore\n"]) {
+    assert.equal(evidence(clause, bad), undefined);
+  }
 });

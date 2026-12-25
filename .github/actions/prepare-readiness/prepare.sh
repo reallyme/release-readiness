@@ -87,8 +87,12 @@ for tool in cargo cargo-fmt rustfmt rustc; do
   ln -s "$(rustup which --toolchain 1.100.1 "$tool")" "bin/$tool"
 done
 ln -s "$(node -p 'process.execPath')" bin/node
+buffa_version='=0.1.5'
+if [[ "$GITHUB_REPOSITORY" == reallyme/platform ]]; then
+  buffa_version='=0.1.6'
+fi
 for plugin in reallyme-protoc-gen-buffa reallyme-protoc-gen-buffa-packaging; do
-  cargo +1.100.1 install --root "$work" --locked --version '=0.1.5' "$plugin"
+  cargo +1.100.1 install --root "$work" --locked --version "$buffa_version" "$plugin"
 done
 if [[ "$GITHUB_REPOSITORY" == reallyme/platform ]]; then
   ln -s "$(command -v python3)" bin/python3

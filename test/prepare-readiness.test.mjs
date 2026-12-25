@@ -25,7 +25,7 @@ test("the action accepts only supported repositories and disjoint generator and 
     assert.throws(() => review(name, "."), PolicyError);
   }
   assert.deepEqual(Object.keys(approvals).sort(), ["authn", "authz", "cose", "crypto", "jose", "platform", "ssi"]);
-  for (const key of ["authn", "authz", "ssi"]) assert.equal(approvals[key].buffa, "0.1.6");
+  for (const key of ["authn", "authz", "ssi", "platform"]) assert.equal(approvals[key].buffa, "0.1.6");
   for (const { outputs, generators, data, driver, digest, buf, config } of Object.values(approvals)) {
     assert.match(digest, /^[a-f0-9]{64}$/u);
     assert(generators.includes(config ?? buf ?? "buf.gen.yaml"));

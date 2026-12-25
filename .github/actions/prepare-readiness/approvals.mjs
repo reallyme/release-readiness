@@ -9,9 +9,10 @@ export const approvals = {
   ssi,
   ...authentication,
   platform: {
+    buffa: "0.1.6",
     wasmNative: { "kits/mcp/Cargo.toml": "native" },
     config: "scripts/generation/generate-rust-contracts.sh",
-    digest: "691faf96386f13960055e13d3d80653b682d52f7b6a2fbdf59a4ef4b73b05ebd",
+    digest: "fe9d220e83a72d47e872167c420f6654bfc6b6738cdbb5658459b9633f327b96",
     generators: [
       "apps/example/contract/buf.gen.yaml",
       "apps/example/contract/buf.yaml",

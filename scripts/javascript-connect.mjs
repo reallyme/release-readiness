@@ -129,8 +129,8 @@ function parse(sources, name) {
 const bindings = new Map([
   ["client", "6e1b8bff5f95bb2f5a78bcf7903e0d7045b2530898131929b27fde7d7919a0b5"],
   ["service", "2942ae4319ee26fc348ce2105aee39e230dd359bf41d47e263b62b028b65de03"],
-  ["device", "920c4794d1b39e976af73ebbbc89e06621fddaca7cf0233c8bb4f812b4f649bf"],
-  ["worker", "cf95d5617a10da8b923e7d4e8c4241fec12e65434222f5eaf6a7600e22c36d08"],
+  ["device", "400484dd59faec9433b54cf652646d7f171cf799497748b38362bf63e43894de"],
+  ["worker", "8bb0b6280364c3132613b681860b3705ac20138b405eb374cd8a2f8ba86c4c30"],
 ]);
 
 /** @param {Sources} sources */
@@ -145,6 +145,47 @@ export function connectSurface(sources) {
     dispatch(sources, worker, "credential_authority", "CredentialAuthorityService", "CredentialAuthorityFailure") &&
     dispatch(sources, worker, "vault_session", "VaultSessionService", "VaultSessionFailure") &&
     calls(worker, "./service.mjs", "passkeyHandler").length === 1;
+}
+
+/** @param {Tool} tool */
+function externalStoreList(tool) {
+  const { ts } = tool;
+  const [list, other] = tool.file.statements.filter(ts.isExportDeclaration);
+  if (!list || other || list.isTypeOnly || list.attributes || !list.moduleSpecifier ||
+      !ts.isStringLiteral(list.moduleSpecifier) || list.moduleSpecifier.text !== "./index.js" ||
+      !list.exportClause || !ts.isNamedExports(list.exportClause) || !list.exportClause.elements.length) return;
+  return { offset: list.getStart(), elements: list.exportClause.elements };
+}
+
+// The linker resolves these names against the external Worker build. Only
+// the declared JS surface is established here. The target still needs its
+// own compiler evidence, independently of the bundle and its export list.
+/** @param {Sources} sources */
+export function storeExportSites(sources) {
+  const inventory = "contract/src/generated/transport/worker_exports.tsv";
+  if (!sources.generated.has(inventory) || !sources.trackedFiles.has(inventory) ||
+      !sources.generatorInputs?.has("scripts/worker_exports.py") ||
+      !sources.trackedFiles.has("contract/proto/reallyme/auth/native/v1/worker_exports.proto")) return;
+  const rows = [];
+  const sites = new Map();
+  for (const entry of ["device", "worker"]) {
+    const file = root + entry + ".mjs";
+    if (!sources.trackedFiles.has(file)) return;
+    const tool = parse(sources, entry);
+    if (!tool) return;
+    const { ts } = tool;
+    const list = externalStoreList(tool);
+    if (!list) return;
+    const names = new Set();
+    for (const item of list.elements) {
+      if (item.isTypeOnly || item.propertyName || !ts.isIdentifier(item.name) ||
+          !/^[A-Z][A-Za-z0-9]+Store$/u.test(item.name.text) || names.has(item.name.text)) return;
+      names.add(item.name.text);
+      rows.push(entry + ".mjs\t" + item.name.text + "\n");
+    }
+    sites.set(file, list.offset);
+  }
+  if (rows.join("") === sources.readText(inventory)) return sites;
 }
 
 // Bundle-internal bindings and the runtime's fetch hook implement generated
@@ -162,6 +203,7 @@ export function connectExports(sources) {
       const text = sources.readText(file);
       return Buffer.byteLength(text) <= MAX_SOURCE_BYTES && createHash("sha256").update(text).digest("hex") === digest;
     }) && connectSurface(sources);
+  const stores = valid ? storeExportSites(sources) : undefined;
   /** @param {string} path @param {readonly import("./protobuf-lex.mjs").Token[]} tokens */
   return (path, tokens) => {
     if (!valid || !path.startsWith(root)) return;
@@ -173,7 +215,7 @@ export function connectExports(sources) {
       if (token.value !== "export" || token.offset === undefined) continue;
       const kind = tokens[i+1]?.value;
       const name = kind === "function" ? tokens[i+2]?.value : kind;
-      if (name && selected.includes(name)) sites.add(token.offset);
+      if ((name && selected.includes(name)) || stores?.get(path) === token.offset) sites.add(token.offset);
     }
     return sites;
   };
