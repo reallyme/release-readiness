@@ -7,6 +7,31 @@ import test from "node:test";
 import { pythonScopes } from "../scripts/protobuf-package-surface.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 
+test("large Python suites retain every out-of-suite reference, including late callbacks", () => {
+  const path = "test_adapter.py";
+  const count = 1152;
+  const helpers = Array.from({ length: count }, (_, i) => `def fixture_${i}(): return ${i}`);
+  const other = helpers.map((_, i) => `def operation_${i}(request): return check(request, ${i})`);
+  const calls = helpers.map((_, i) => `    assert fixture_${i}() == ${i}`);
+  const source = [
+    ...helpers, ...other, "def test_suite():", ...calls,
+    "alias = fixture_0",
+    "def call(callback=fixture_1): return callback()",
+    "def register():",
+    "    return lambda: fixture_2",
+    "@fixture_3",
+    "def decorated(): pass",
+    `if enabled: publish(fixture_${count - 1})`,
+  ].join("\n");
+  const result = pythonScopes({ trackedFiles: new Set([path]), readText: () => source }, new Set(), new Set());
+  assert.equal(result.failure, undefined);
+  const approved = result.scopes.get(path).implementation;
+  const expected = new Set();
+  for (let i = 4; i < count - 1; i++) expected.add(i + 1);
+  expected.add(helpers.length + other.length + 1);
+  assert.deepEqual(approved, expected);
+});
+
 function findings(path, source, extra = []) {
   const files = new Map([["api.proto", "message Operation {}"], [path, source], ...extra]);
   const errors = [];

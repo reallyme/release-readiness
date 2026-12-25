@@ -360,9 +360,7 @@ def regex_callbacks(tree, modules):
 def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes, closed, internal):
     tree = modules[path]
     cases = tests[path]
-    ignored = set()
-    for node in cases:
-        ignored.update(range(node.lineno, node.end_lineno + 1))
+    ignored = {line for node in cases for line in range(node.lineno, node.end_lineno + 1)}
     if cases and not any("json" in names(n) for n in tree.body if n not in cases):
         for node in tree.body:
             if isinstance(node, ast.Import) and len(node.names) == 1 and node.names[0].name == "json":
@@ -384,6 +382,9 @@ def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes,
     isolated = not dependents_by_name["*"] and all(
         tests[user] and not (dependents_by_name[user.stem] - {user}) for user in users)
     standalone = isolated and not any(parent / "__init__.py" in modules for parent in path.parents)
+    scope = program if plugin_role or path in drivers else suite
+    # Each outside read vetoes the same name for every helper. Walk each statement only once.
+    outside = {name for n in tree.body if n not in scope for name in names(n)} if scope and not external else set()
     private = list(internal.get(path, ()))
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and private_record(node, path, modules, users, shapes):
@@ -397,8 +398,7 @@ def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes,
         if standalone and node in program and command_entry(node, roots, tree):
             private.append(node.lineno)
             continue
-        scope = program if plugin_role or path in drivers else suite
-        if node in scope and not any(node.name in names(other) for other in tree.body if other not in scope):
+        if node in scope and node.name not in outside:
             private.append(node.lineno)
     patterns = regex_callbacks(tree, modules)
     for node in module_nodes(tree):
