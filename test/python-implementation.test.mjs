@@ -663,6 +663,10 @@ if __name__ == "__main__":
     return [...result.scopes.get("generate.py").quotes];
   }
   assert.deepEqual(sites(), [writer.indexOf("dumps")]);
+  const reordered = writer.replace("version=1, schema=name", "schema=name, version=1");
+  assert.deepEqual(sites({ source: reordered }), [reordered.indexOf("dumps")]);
+  assert.deepEqual(sites({ source: reordered.replace("version=1", "version=True") }), []);
+  assert.deepEqual(sites({ source: reordered.replace("schema=name", "**other") }), []);
   assert.deepEqual(sites({ source: writer + "payload = json.dumps(request)\n" }), [writer.indexOf("dumps")]);
   for (const changed of [
     { inputs: ["generate.py"] }, { inputs: ["reader.py"] }, { artifacts: [] },

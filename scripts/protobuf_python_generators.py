@@ -351,6 +351,15 @@ def inventory_path(node, inventories):
     return False
 
 
+def inventory_items(entries):
+    # Check cardinality before collapsing duplicate keys. Field order has no meaning.
+    if len(entries) != 4:
+        return None
+    fields = dict(entries)
+    if fields.keys() == {"version", "schema", "root", "items"} and ast.unparse(fields["version"]) == "1":
+        return fields["items"]
+
+
 def inventory_assignment(stmt, name):
     if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
         return None
@@ -359,9 +368,7 @@ def inventory_assignment(stmt, name):
         return None
     if not isinstance(data, ast.Call) or dotted(data.func) != "dict" or data.args:
         return None
-    if [k.arg for k in data.keywords] != ["version", "schema", "root", "items"]:
-        return None
-    return dest if ast.unparse(data.keywords[0].value) == "1" else None
+    return dest if inventory_items([(k.arg, k.value) for k in data.keywords]) is not None else None
 
 
 def inventory_builder(fn, inventories):
@@ -443,22 +450,17 @@ def consumer_list(call, tree, approved):
 
 
 def plugin_inventory(fn, output, inventories, tree, approved):
-    if not output:
+    if not output or not only_return(fn):
         return []
     name, call = output
     if sum(PurePosixPath(p).name == name for p in inventories) != 1:
         return []
-    if not only_return(fn):
-        return []
     if not (isinstance(call, ast.Call) and dotted(call.func) == "json.dumps" and len(call.args) == 1
             and len(call.keywords) == 1 and call.keywords[0].arg == "indent"
-            and ast.unparse(call.keywords[0].value) == "2"):
+            and ast.unparse(call.keywords[0].value) == "2" and isinstance(call.args[0], ast.Dict)):
         return []
     data = call.args[0]
-    if not (isinstance(data, ast.Dict) and [constant(k) for k in data.keys] == ["version", "schema", "root", "items"]
-            and ast.unparse(data.values[0]) == "1"):
-        return []
-    items = data.values[3]
+    items = inventory_items([(constant(k), v) for k, v in zip(data.keys, data.values)])
     if isinstance(items, ast.Name):
         builds = [stmt for stmt in fn.body if assignment(stmt) and assignment(stmt).id == items.id]
         if (len(builds) != 1 or not isinstance(builds[0].value, ast.ListComp)

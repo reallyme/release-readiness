@@ -264,6 +264,16 @@ def sources(request):
     return [...source.matchAll(/json\.(dumps)/gu)].map(m => sites.has(m.index + 5));
   }
   assert.deepEqual(recognized(helper), [true, true]);
+  const original = '"version": 1, "schema": "api.proto", "root": "a/lib.rs", "items": a';
+  const reordered = '"items": a, "root": "a/lib.rs", "version": 1, "schema": "api.proto"';
+  assert.deepEqual(recognized(helper.replace(original, reordered)), [true, true]);
+  for (const fields of [
+    reordered.replace('"version": 1', '"version": 2'),
+    reordered.replace('"items": a', '"items": request'),
+    reordered.replace('"schema":', 'key:'),
+    reordered.replace('"schema":', '"root":'),
+    reordered + ', "items": a', reordered + ", **more",
+  ]) assert.deepEqual(recognized(helper.replace(original, fields)), [false, true], fields);
   assert.deepEqual(recognized(helper, paths.slice(1)), [false, true]);
   assert.deepEqual(recognized(helper, paths.slice(0, 1)), [true, false]);
   assert.deepEqual(recognized(helper, [...paths, "elsewhere/a.native-api.json"]), [false, true]);
