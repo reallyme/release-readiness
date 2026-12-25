@@ -363,11 +363,11 @@ export function javascriptRoles(sources) {
 
 /** @typedef {Readonly<{names: ReadonlyMap<string, unknown>, operations: ReadonlySet<string>}>} Schema */
 
-/** @param {string | undefined} name @param {Schema} schema */
-function helperName(name, schema) {
+/** @param {string | undefined} name @param {Schema} schema @param {boolean} testLiteral */
+function helperName(name, schema, testLiteral = false) {
   if (!name || !/^[\w$]+$/u.test(name)) return false;
   const key = nameKey(name);
-  return !schema.names.has(key) && !schema.operations.has(key) &&
+  return !schema.names.has(key) && (testLiteral || !schema.operations.has(key)) &&
     !(/^[A-Z]/u.test(name) && CONTRACT_SUFFIX.test(name));
 }
 
@@ -416,6 +416,15 @@ function toolDefaultExport(tokens, i, role, schema) {
     tokens[i + 3]?.value === ";" && localConstantObject(tokens, name);
 }
 
+// A test vector may identify the operation it exercises. Only a complete
+// string literal rules out an implementation, alias or computed initializer.
+/** @param {readonly Token[]} tokens @param {number} i */
+function stringConstant(tokens, i) {
+  const quote = tokens[i + 4]?.quote;
+  return tokens[i + 1]?.value === "const" && tokens[i + 3]?.value === "=" &&
+    (quote === '"' || quote === "'") && tokens[i + 5]?.value === ";";
+}
+
 // This decision applies only to an export token. A local helper can still
 // duplicate a contract, provide an RPC or construct a prohibited wire format.
 /** @param {readonly Token[]} tokens @param {number} i @param {"test" | "tool" | undefined} role
@@ -435,7 +444,7 @@ export function roleExport(tokens, i, role, schema) {
     return !!name && (/^[a-z]/u.test(name) ? !schema.operations.has(nameKey(name)) : helperName(name, schema));
   }
   const name = tokens[index + 1]?.value;
-  if (!helperName(name, schema)) return false;
+  if (!helperName(name, schema, role === "test" && stringConstant(tokens, i))) return false;
   if (kind === "class") return name?.endsWith("Error") && tokens[i + 3]?.value === "extends" &&
     tokens[i + 4]?.value === "Error" && tokens[i + 5]?.value === "{";
   return kind === "const" && singleConstant(tokens, i + 3);

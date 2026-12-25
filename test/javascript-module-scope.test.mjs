@@ -56,6 +56,43 @@ test("only a closed test can consume an awaited JSON response directly in a stri
   assert.equal(scan(body).length, 1);
 });
 
+test("an isolated test vector can be named for its RPC without declaring that RPC", () => {
+  const path = "vectors/account.mjs";
+  const entry = "tests/roundtrip.mjs";
+  const files = new Map([
+    ["package.json", '{"private":true,"exports":{}}'],
+    [entry, 'import assert from "node:assert/strict"; import { READ_ACCOUNT } from "../vectors/account.mjs"; assert.ok(READ_ACCOUNT);'],
+    [path, ""],
+    ["service.proto", "message Item {} service Accounts { rpc ReadAccount (Item) returns (Item); }"],
+  ]);
+  const vector = 'export const READ_ACCOUNT = "CgFh";';
+  function scan(source) {
+    files.set(path, source);
+    const found = [];
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: p => files.get(p), fail: m => found.push(m) });
+    return found.filter(m => m.includes(path)).join("\n");
+  }
+  assert.equal(scan(vector), "");
+  assert.equal(scan("export const READ_ACCOUNT = 'CgFh';"), "");
+  assert.match(scan(vector + " JSON.parse(input);"), /handwritten JSON/u);
+  assert.match(scan(`export const READ_ACCOUNT = '{"id":1}';`), /handwritten JSON/u);
+  for (const changed of [
+    'export function READ_ACCOUNT() {}', 'export const READ_ACCOUNT = () => "CgFh";',
+    'export const READ_ACCOUNT = handler;', 'export const READ_ACCOUNT = `value`;',
+    'export const READ_ACCOUNT = "CgFh" && handler;', 'export const READ_ACCOUNT = "CgFh", expose = handler;',
+    'export const ITEM = "CgFh";',
+  ]) assert.match(scan(changed), /handwritten public API/u, changed);
+  files.set("app.js", 'import { READ_ACCOUNT } from "./vectors/account.mjs";');
+  assert.match(scan(vector), /handwritten public API/u);
+  files.delete("app.js");
+  files.set("package.json", '{"private":true,"exports":{"./account":"./vectors/account.mjs"}}');
+  assert.match(scan(vector), /handwritten public API/u);
+  files.set("package.json", '{"private":true,"exports":{}}');
+  files.delete(entry);
+  files.set("scripts/build.mjs", 'import { READ_ACCOUNT } from "../vectors/account.mjs"; process.stdout.write(READ_ACCOUNT);');
+  assert.match(scan(vector), /handwritten public API/u);
+});
+
 test("private package conditions require tracked and package-local branches", () => {
   const files = new Set(["examples/cli/platform/node.mjs", "examples/cli/platform/web.mjs"]);
   const safe = { "#platform": { default: "./platform/node.mjs", browser: "./platform/web.mjs" } };
