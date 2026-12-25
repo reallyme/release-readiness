@@ -182,3 +182,105 @@ test("opaque storage and erasure cannot certify construction or codec calls", ()
     source + "fn parse() { from_slice(data); }", source + "type Alias = Value;",
   ]) assert.deepEqual(verified(mutation, ""), [], mutation);
 });
+
+test("role checks cover only the borrowed JSON parameter and the read-only method pointer", () => {
+  const text = "use serde_json::{Map as JsonMap, Value as JsonValue}; " +
+    "fn validate(meta: &JsonMap<String, JsonValue>) -> bool { meta.get(key).and_then(JsonValue::as_str).is_some() }";
+  assert.deepEqual(verified(text, ""), ["serde_json"]);
+  assert.deepEqual(verified(text, "", { pinned: false }), []);
+  const copy = "fn ids() { matches.map(<[QueryId]>::to_vec); }";
+  assert.deepEqual(verified(text + copy, ""), ["serde_json"]);
+  for (const mutation of [
+    text + copy.replace("<[QueryId]>::", "serde_json::"),
+    text + "fn encode() { to_vec(value); }",
+    "pub " + text, "#[cfg(test)] " + text,
+    text.replace("&JsonMap", "JsonMap"),
+    text.replace("JsonValue::as_str", "JsonValue::from"),
+    text.replace("JsonValue::as_str", "JsonValue::String"),
+    text.replace("bool", "JsonValue"),
+    text + "fn write() { serde_json::to_writer(out, obj); }",
+    text + "fn make() { let value = JsonValue::String(s); }",
+    text + "fn make() { let value = JsonValue::Object(map); }",
+    text + "fn call() { emit!(JsonValue::Null); }",
+    text + "fn call() { serde_json::from_slice(data); }",
+    text + "fn call() { json!({}); }",
+    text + "fn call() { let x = JsonMap::new(); }",
+    text + "type Alias = JsonValue;",
+    text + 'include!("other.rs");',
+    text + "use crate::*;",
+  ]) assert.deepEqual(verified(mutation, ""), [], mutation);
+});
+
+test("fully qualified inspection requires registry references and leaves all codec calls blocking", () => {
+  const text = "fn check(meta: &serde_json::Map<String, serde_json::Value>) -> bool { " +
+    "meta.get(key).and_then(serde_json::Value::as_str).is_some() }";
+  assert.equal(verified(text, "").length, 3);
+  assert.deepEqual(verified(text, "", { pinned: false }), []);
+  for (const mutation of [
+    text.replace("&serde_json", "serde_json"),
+    text.replace("::as_str", "::String"),
+    text.replace("::as_str", "::from"),
+    "use proxy as serde_json; " + text,
+    text + "fn change() { let x = serde_json::Value::Object(values); }",
+    "macro_rules! proxy { () => {" + text + "} }",
+  ]) assert.deepEqual(verified(mutation, ""), [], mutation);
+});
+
+test("destructuring claims is not permission to construct new values", () => {
+  const text = "use serde_json::Value as JsonValue; fn valid(input: &JsonValue) -> bool { " +
+    "let JsonValue::Array(values) = input else { return false; }; !values.is_empty() }";
+  assert.deepEqual(verified(text, ""), ["serde_json"]);
+  for (const mutation of [
+    text.replace("let JsonValue", "let value = JsonValue"),
+    text.replace("input: &", "input: "),
+    text.replace("let JsonValue", "let mapped = wrap!(JsonValue"),
+    text.replace("values) = input else", "values); if false"),
+    text + "impl From<Foo> for JsonValue {}",
+  ]) assert.deepEqual(verified(mutation, ""), [], mutation);
+});
+
+test("the iterative cleanup role requires both key and value clearing and forbids extra codecs", () => {
+  const text = `use serde_json::Value as JsonValue;
+    use zeroize::Zeroize;
+    enum Children { Array(std::vec::IntoIter<JsonValue>), Object(serde_json::map::IntoIter), }
+    impl Children {
+      fn next_value(&mut self) -> Option<JsonValue> {
+        match self {
+          Self::Array(values) => values.next(),
+          Self::Object(entries) => {
+            let (mut key, item) = entries.next()?;
+            zeroize_sensitive_string(&mut key);
+            Some(item)
+          }
+        }
+      }
+    }
+    fn zeroize_sensitive_string(value: &mut String) { value.zeroize(); }
+    pub(crate) fn zeroize_json_value(value: &mut JsonValue) {
+      let mut current = value.take();
+      let mut pending = Vec::new();
+      loop {
+        match current {
+          JsonValue::Array(items) => pending.push(Children::Array(items.into_iter())),
+          JsonValue::Object(map) => pending.push(Children::Object(map.into_iter())),
+          JsonValue::String(mut text) => zeroize_sensitive_string(&mut text),
+          JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => {}
+        }
+        while let Some(children) = pending.last_mut() {
+          if let Some(item) = children.next_value() { current = item; break; }
+          pending.pop();
+        }
+        if pending.is_empty() { return; }
+      }
+    }`;
+  assert.equal(verified(text, "").length, 2);
+  for (const changed of [
+    text.replace("value.zeroize();", ""),
+    text.replace("zeroize_sensitive_string(&mut key);", ""),
+    text.replace("value.take()", "value.clone()"),
+    text.replace("pending.pop();", "pending.pop(); JsonValue::Null;"),
+    text.replace("pending.pop();", "pending.pop(); serde_json::to_vec(value);"),
+    text.replace("impl Children", "#[cfg(test)] impl Children"),
+    text + "fn extra() { serde_json::from_slice(input); }",
+  ]) assert.deepEqual(verified(changed, ""), [], changed);
+});

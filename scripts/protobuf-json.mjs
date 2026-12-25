@@ -106,7 +106,7 @@ function serdeImports(path, tokens, { projections, serde, visibility, references
   const included = scope.included.map(file => posix.join(posix.dirname(path), file));
   if (included.some(file => file.endsWith(".reader.rs") && projections.has(file))) return ranges;
   const bindings = visibility?.native?.bindings?.get(path);
-  if ((scope.value || tokens.some(t => t.value === "JsonMap")) && references.hasSerde(path) && resolvedIncludes(tokens, included)) {
+  if (references.hasSerde(path) && resolvedIncludes(tokens, included)) {
     const inspected = inspectedJson(tokens, scope, included, serde, lex);
     if (inspected.length) return inspected;
     const reads = borrowedAccess(tokens, scope, bindings, included, serde);

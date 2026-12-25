@@ -10,26 +10,18 @@ import { codecEvidence, generatedJsonSymbols, serdeReport } from "./protobuf-jso
 import { dependencyRoot, generatedBindings, projectionInventory, verifiedProjections } from "./protobuf-bindings.mjs";
 import {
   reject, MAX_SOURCE_BYTES, tokenize, hasNativeChecks, hasGeneratorHeader,
-  bufPluginOutputs,
-  sourceRule,
-  MAX_DEPTH,
+  bufPluginOutputs, sourceRule, MAX_DEPTH,
 } from "./protobuf-lex.mjs";
 import { regenerationInputs, regeneratedPaths, recheckProvenance, verifyProvenanceManifest } from "./provenance.mjs";
 import { coseInventory, coseProjections, coseRustBindings } from "./protobuf-cose.mjs";
 export { coseInventory, projectionInventory };
 import { requiresGeneration, generatorPolicy } from "./isolated-regeneration.mjs";
 export { requiresGeneration, generatorPolicy };
-import { coseSdkBindings } from "./protobuf-cose-sdk.mjs";
-import { joseSdkBindings } from "./protobuf-jose-sdk.mjs";
+import { sdkBindings } from "./protobuf-sdk-bindings.mjs";
 import {
   checkedFunctions, compiledRoles, stagedTestBuilds,
-  createUnknownVisibilityTracker,
-  indexFunctionChecks,
-  indexGeneratedRust,
-  joseRustBindings,
-  schemaNativeChecks,
-  rustVisibility,
-  rustStringData,
+  createUnknownVisibilityTracker, indexFunctionChecks, indexGeneratedRust,
+  joseRustBindings, schemaNativeChecks, rustVisibility, rustStringData,
 } from "./protobuf-rust.mjs";
 import { posix } from "node:path";
 import { smokeRoot, joseFixture } from "./protobuf-runtime.mjs";
@@ -290,12 +282,8 @@ function indexNativeProjections({ trackedFiles, readText, contract, generated, f
   const abiInventory = trackedFiles.has(coseInventory) ? coseInventory : "gen/projections/jose.json";
   /** @param {string} reason */
   const abiError = reason => reject(fail, abiInventory, 1, reason, collector, "CONTRACT-005");
-  contract.sdkBindings = coseSdkBindings(trackedFiles, generated, readText,
-    (code, language) => tokenize(code, language, (_line, reason) => abiError(reason)), abiError);
-  for (const [path, indices] of joseSdkBindings(trackedFiles, generated, readText,
-    (code, language) => tokenize(code, language, (_line, reason) => abiError(reason)))) {
-    contract.sdkBindings.set(path, indices);
-  }
+  contract.sdkBindings = sdkBindings(trackedFiles, generated, readText, abiError,
+    file => reject(fail, file, 1, "native reader declaration drift", collector, "CONTRACT-005"));
   contract.schemaNative = schemaNativeChecks(trackedFiles, generated, readText,
     code => tokenize(code, "rs", (_line, reason) => abiError(reason)), abiError);
   contract.rustProjections = joseRustBindings(trackedFiles, generated, contract.schemaNative, readText,

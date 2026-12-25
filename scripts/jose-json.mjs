@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { inspectedBorrows } from "./borrowed-json.mjs";
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 import { topLevel } from "./rust-signatures.mjs";
 import { matcher } from "./codec-framing.mjs";
@@ -458,7 +459,10 @@ function comparisonUses(tokens, range) {
 }
 
 export function inspectedJson(tokens, scope, included, serde, lex) {
-  if (scope.ranges.length || included.some(file => !serde.generated.has(file))) return [];
+  if (scope.ranges.length) return [];
+  const borrowed = inspectedBorrows(tokens, scope, included, serde, lex);
+  if (borrowed.length) return borrowed;
+  if (included.some(file => !serde.generated.has(file))) return [];
   const { find } = matcher(tokens, lex);
   const range = scope.value ?? find("use serde_json::{Map as JsonMap, Value as JsonValue};");
   if (!range || range.start && ![";", "}"].includes(tokens[range.start - 1]?.value)) return [];

@@ -2,14 +2,14 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { requiredFlags, mixedVerificationModule, fuzzEntry, verifyFuzzModels } from "./rust-verification-guards.mjs";
+import { includedModuleRoutes, requiredFlags, mixedVerificationModule, fuzzEntry, verifyFuzzModels } from "./rust-verification-guards.mjs";
 import { metadataDepth, proofOperations, detachedHarnesses, guardedHarnesses } from "./rust-fixtures.mjs";
 export { metadataDepth, isolatedRustProbes } from "./rust-fixtures.mjs";
 import { posix } from "node:path";
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
- * @typedef {Readonly<{parent: string, test: boolean, module?: string, proof?: boolean}>} Edge
+ * @typedef {Readonly<{parent: string, test: boolean, module?: string, proof?: boolean, included?: boolean}>} Edge
  * @typedef {Map<string, Edge[]>} Graph
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readText: (path:string) => string,
  * readBytes?: import("./provenance.mjs").ReadBytes, staged?: import("./rust-fixtures.mjs").Tests, scopes?: import("./protobuf-package-surface.mjs").PythonAnalysis["scopes"],
@@ -123,9 +123,9 @@ function includeTarget(tokens, index) {
 }
 
 /** @param {Graph} graph @param {string} file @param {boolean} test
- * @param {NonNullable<ReturnType<typeof includeTarget>>} target */
-function connectInclude(graph, file, test, target) {
-  if (target.kind === "repo") connect(graph, posix.join(posix.dirname(file), target.path), file, test);
+ * @param {NonNullable<ReturnType<typeof includeTarget>>} target @param {boolean} included */
+function connectInclude(graph, file, test, target, included) {
+  if (target.kind === "repo") graph.get(posix.join(posix.dirname(file), target.path))?.push({ parent: file, test, included });
   if (target.kind !== "manifest") return;
   // A source can be included by multiple crates. A matching suffix can
   // veto a test classification but cannot prove one on its own.
@@ -168,6 +168,7 @@ function collectEdges(graph, file, tokens, root) {
   for (const [i, token] of tokens.entries()) {
     metadata = metadataDepth(tokens, i, metadata);
     const scope = scopes.at(-1) ?? outer;
+    const direct = scopes.length === 1 && !metadata;
     if (token.value === "{") {
       scopes.push(child ?? scope);
       child = undefined;
@@ -177,7 +178,7 @@ function collectEdges(graph, file, tokens, root) {
       const resolved = includeTarget(tokens, i);
       // Later literal inclusions still establish production use even when
       // an earlier dynamic expression leaves other paths unresolved.
-      if (resolved) connectInclude(graph, file, scope.test, resolved);
+      if (resolved) connectInclude(graph, file, scope.test, resolved, direct);
       else if (!scope.test) unresolved ??= token.line;
     }
     if (token.value !== "mod") continue;
@@ -192,7 +193,7 @@ function collectEdges(graph, file, tokens, root) {
       if (attr.conditional.length) unresolved ??= token.line;
       const location = attr.path ? posix.join(scope.dir, attr.path) : posix.join(scope.base, name);
       child = { base: location, dir: location, test: guarded };
-    } else connectModule(graph, file, scope, name, attr, guarded, scopes.length === 1 && !metadata);
+    } else connectModule(graph, file, scope, name, attr, guarded, direct);
   }
   return unresolved;
 }
@@ -352,6 +353,7 @@ export function rustSourceGraph(sources, reject) {
     };
     index(tokenize(text, "rs", (_line, reason) => reject(path, reason), sources.generated?.has(path) ? index : undefined));
   }
+  includedModuleRoutes(graph, resolveTests(graph, true), sources.readText, reject);
   const tests = resolveTests(graph);
   // Ignore only the guarded route. Its imported source retains production policy.
   const guarded = guardedHarnesses(sources, graph, reject);

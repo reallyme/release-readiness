@@ -111,3 +111,46 @@ test("src/build.rs is a module unless another Cargo target also selects it", () 
   assert.equal(graph({}, [[root + "/src/Cargo.toml", ""]]).shared.has(file), true);
   assert.equal(graph({}, [], ' #[path="build.rs"] mod duplicate;').shared.has(file), true);
 });
+
+test("a literal crate include resolves unguarded sibling modules in either file order", () => {
+  const root = '#[cfg(all(feature="sdk", any(feature="native", feature="wasm")))] include!("api.rs");';
+  const paths = ["src/alpha.rs", "src/beta/mod.rs"];
+  function inspectRoutes(entry, body, reverse = false, extra = []) {
+    const files = new Map([
+      ["Cargo.toml", ""], ["src/lib.rs", entry], ["src/api.rs", body],
+      ...paths.map(path => [path, "pub fn call() {}"]), ...extra,
+    ]);
+    const keys = [...files.keys()];
+    return rustSourceGraph({
+      trackedFiles: new Set(reverse ? keys.reverse() : keys), readText: name => files.get(name),
+      cargo: () => new Map([[".", { package: {} }]]),
+    }, () => assert.fail("invalid source fixture"));
+  }
+  const body = "mod alpha; mod beta; pub use alpha::call;";
+  for (const reverse of [true, false]) {
+    const graph = inspectRoutes(root, body, reverse);
+    for (const path of paths) {
+      assert.ok(graph.reachable.has(path));
+      assert.ok(!graph.shared.has(path));
+      assert.ok(!graph.tests.has(path));
+      assert.deepEqual(graph.inclusions.get(path), [{ parent: "src/api.rs", test: false }]);
+      assert.ok(inspectRoutes(root + root, body, reverse).shared.has(path));
+    }
+  }
+  for (const [entry, source] of [
+    ["mod api;", body], ["tokens!(" + root + ");", body],
+    ['mod tests { include!("api.rs"); }', body],
+    [root, "#[cfg(test)] mod alpha;"], [root, '#[path="elsewhere.rs"] mod alpha;'],
+    [root, "mod nested { mod alpha; }"], [root, "tokens! { mod alpha; }"],
+    [root, "mod alpha; #![cfg(test)] mod beta;"],
+  ]) {
+    const graph = inspectRoutes(entry, source);
+    assert.ok(!graph.reachable.has(paths[0]), entry + source);
+    assert.ok(!graph.tests.has(paths[0]));
+  }
+  const conflict = inspectRoutes(root, body, false, [["src/alpha/mod.rs", ""]]);
+  assert.ok(!conflict.reachable.has(paths[0]));
+  const onlyTest = inspectRoutes("", body, false, [["tests/check.rs", 'include!("../src/api.rs");']]);
+  assert.ok(onlyTest.tests.has("src/api.rs"));
+  assert.ok(!onlyTest.tests.has(paths[0]));
+});

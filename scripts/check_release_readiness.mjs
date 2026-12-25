@@ -16,13 +16,10 @@ assertDependencyUpdates(context, new Set([...context.loadTrackedFiles(), ...cont
 const {
   assertContains, assertNotContains,
   assertFormalVerificationWorkflow,
-  assertNodeWorkflowJobsPinNode,
-  assertRepositoryShapePolicy,
+  assertNodeWorkflowJobsPinNode, assertRepositoryShapePolicy,
   assertSelfCompliancePolicy,
   assertSpdxHeaders,
-  assertWorkflowActionsPinned,
-  assertWorkflowRunStep,
-  assertWorkflowUsesStepPinnedTo,
+  assertWorkflowActionsPinned, assertWorkflowRunStep, assertWorkflowUsesStepPinnedTo,
   fail, readJson, readText,
 } = context;
 
@@ -115,6 +112,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/guarded-json.mjs",
     "scripts/isolated-regeneration.mjs",
     "scripts/npm-declarations.mjs",
+    "scripts/borrowed-json.mjs",
     "scripts/jose-json.mjs",
     "scripts/jose-views.mjs",
     "scripts/protobuf-declarations.mjs",
@@ -190,6 +188,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/ecosystem-regression.mjs",
     "scripts/self-compliance.mjs",
     "scripts/protobuf-buffa.mjs",
+    "scripts/protobuf-sdk-bindings.mjs",
     "scripts/protobuf-source.mjs",
     "scripts/protobuf-cose.mjs",
     "scripts/protobuf-cose-sdk.mjs",

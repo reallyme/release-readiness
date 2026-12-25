@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { posix } from "node:path";
-import { MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
+import { tokenize, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
 import { OPEN, CLOSE } from "./rust-fixtures.mjs";
-import { rustTokens, rustTokenGroups } from "./rust-native-declarations.mjs";
+import { rustItems, rustTokens, rustTokenGroups } from "./rust-native-declarations.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens */
 
@@ -193,5 +193,33 @@ export function verifyFuzzModels(file, tokens, entry, { sources, inclusions, tes
     const helper = posix.join(posix.dirname(model), child);
     const edges = inclusions.get(helper);
     if (edges?.length === 1 && edges[0]?.parent === model && !sources.generated?.has(helper)) assertionFiles.add(helper);
+  }
+}
+
+// In an include! expansion rustc resolves a direct mod declaration relative
+// to the included file's directory, without adding its stem. Revisit literal
+// inclusions after indexing so file order cannot affect the route. These are
+// production edges only. A conditional item needs separate guard evidence.
+/** @param {import("./rust-targets.mjs").Graph} graph @param {ReadonlySet<string>} guarded
+ * @param {(path:string)=>string} readText @param {(path:string, reason:string)=>void} reject */
+export function includedModuleRoutes(graph, guarded, readText, reject) {
+  for (const [file, parents] of graph) {
+    if (guarded.has(file)) continue;
+    if (!parents.some(edge => edge.included && !edge.test) || /(?:^|\/)(?:lib|main|mod)\.rs$/u.test(file)) continue;
+    const source = readText(file);
+    if (!/\bmod\b/u.test(source) || Buffer.byteLength(source) > MAX_SOURCE_BYTES) continue;
+    const tokens = tokenize(source, "rs", (_line, reason) => reject(file, reason));
+    const groups = rustTokenGroups(tokens);
+    if (!groups) continue;
+    const items = [...rustItems(tokens, groups, 0, tokens.length)];
+    if (items.at(-1)?.end !== tokens.length) continue;
+    for (const { start, end } of items) {
+      if (end !== start + 3 || tokens[start]?.value !== "mod" || tokens[start + 2]?.value !== ";") continue;
+      const name = tokens[start + 1]?.value;
+      if (!name || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(name)) continue;
+      const paths = [name + ".rs", name + "/mod.rs"].map(suffix => posix.join(posix.dirname(file), suffix));
+      const matches = paths.filter(path => graph.has(path));
+      if (matches.length === 1 && matches[0]) graph.get(matches[0])?.push({ parent: file, test: false });
+    }
   }
 }
