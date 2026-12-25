@@ -129,9 +129,18 @@ function updateScope(stack, value, i) {
 /** @param {Tokens} tokens @param {number} i @param {number[]} stack @param {{wasm:boolean}} targets */
 function verifiedCondition(tokens, i, stack, targets) {
   if (knownConfiguration(tokens, i + 1)) return true;
-  if (tokens[i]?.value !== "cfg" || tokens[i - 1]?.value !== "[") return false;
+  if (tokens[i - 1]?.value !== "[" || tokens[i - 2]?.value !== "#") return false;
+  // A proof-only comparison derive on a private enum changes neither its
+  // visibility nor its fields. Still check the enum and every field normally.
+  if (tokens[i]?.value === "cfg_attr") {
+    return stack.length === 1 && tokens.slice(i, i + 15).map(t => t.value).join(" ") ===
+      "cfg_attr ( kani , derive ( Debug , PartialEq , Eq ) ) ] enum";
+  }
+  if (tokens[i]?.value !== "cfg") return false;
   const clause = tokens.slice(i, i + 24).map(t => t.literal === undefined ? t.value : JSON.stringify(t.literal)).join(" ");
-  if (/^cfg \( all \( feature = "[A-Za-z0-9_+.-]+" , target_arch = "wasm32" \) \) \]/u.test(clause) ||
+  if (/^cfg \( all \( feature = "native-transport" , not \( target_family = "wasm" \) \) \) \]/u.test(clause) ||
+      /^cfg \( all \( feature = "native" , not \( target_arch = "wasm32" \) \) \) \]/u.test(clause) ||
+      /^cfg \( all \( feature = "[A-Za-z0-9_+.-]+" , target_arch = "wasm32" \) \) \]/u.test(clause) ||
       /^cfg \( (?:not \( )?all \( target_arch = "wasm32" , target_os = "unknown" \) (?:\) )?\) \]/u.test(clause)) {
     targets.wasm = true;
     return true;
@@ -233,14 +242,25 @@ export function wasmConfigurations(features, manifest, raw) {
 /** @param {Tokens} tokens @param {number} i @param {string} file
  * @param {ReadonlySet<string>} proofs @param {Set<number>} indices */
 export function proofModule(tokens, i, file, proofs, indices) {
-  if (i < 13 || tokens[i + 2]?.value !== ";" ||
-      (i > 13 && ![";", "}"].includes(tokens[i - 14]?.value ?? ""))) return;
-  const attrs = tokens.slice(i - 13, i).map(token => token.value).join(" ");
-  if (attrs !== "# [ cfg ( kani ) ] # [ path = <literal> ]") return;
-  const literal = tokens[i - 2]?.literal;
+  if (tokens[i + 2]?.value !== ";") return;
+  // Crate-visible proof modules can share harnesses, but an exported
+  // module must never gain private evidence through its module guard.
+  const end = tokens.slice(Math.max(0, i - 4), i).map(t => t.value).join(" ") === "pub ( crate )" ? i - 4 : i;
+  const path = end - 6;
+  if (path < 7 || tokens.slice(path, end).map(t => t.value).join(" ") !== "# [ path = <literal> ]") return;
+  // A conjunctive feature narrows the proof route. Disjunction or negation
+  // could expose the very same file to a regular Cargo build.
+  const plain = "# [ cfg ( kani ) ]";
+  const gated = "# [ cfg ( all ( kani , feature = <literal> ) ) ]";
+  const expected = tokens[path - 3]?.value === "kani" ? plain : gated;
+  const start = path - expected.split(" ").length;
+  if (start < 0 || (start > 0 && ![";", "}"].includes(tokens[start - 1]?.value ?? ""))) return;
+  const guard = tokens.slice(start, path).map(t => t.value).join(" ");
+  if (guard !== expected) return;
+  const literal = tokens[end - 2]?.literal;
   if (!literal || !literal.endsWith(".rs") || posix.isAbsolute(literal) || literal.includes("\\")) return;
   const child = posix.join(posix.dirname(file), literal);
   if (!isSafeRepoPath(child) || !proofs.has(child)) return;
-  indices.add(i - 11);
-  indices.add(i - 4);
+  indices.add(start + 2);
+  indices.add(path + 2);
 }

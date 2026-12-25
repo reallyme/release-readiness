@@ -50,7 +50,8 @@ test("the shared runner reaches a tracked context and its private policy modules
 
 test("unreviewed generator code cannot borrow a descriptor reader's ownership", () => {
   const source = 'import { execFileSync } from "node:child_process"; const raw = execFileSync("buf", ["build", "--as-file-descriptor-set"]); manifestWriter(JSON.parse(raw));';
-  for (const path of ["scripts/generate-release-manifest.mjs", "scripts/generate-consent-views.mjs"]) {
+  for (const path of ["scripts/generate-release-manifest.mjs", "scripts/generate-consent-views.mjs",
+    "scripts/generate-oidf-json-profile.mjs"]) {
     assert.equal(descriptorCommand(path, source), false);
     assert.equal(descriptorCommand(path, source + "export const encode = JSON.stringify;"), false);
   }

@@ -24,6 +24,18 @@ function connect(graph, path, parent, test, module, proof) {
 
 const DEFAULT_TARGET = /(?:^|\/)(?:src\/(?:lib|main|bin\/[^/]+(?:\/main)?)|build|(?:examples|benches)\/[^/]+(?:\/main)?)\.rs$/u;
 
+// A module named build in src/ is not Cargo's implicit package build
+// script. Explicit [package].build and other manifest targets already have
+// edges. Keep the conservative default for detached or nested packages.
+/** @param {string} path @param {ReadonlySet<string>} files */
+function defaultTarget(path, files) {
+  if (!DEFAULT_TARGET.test(path)) return false;
+  if (!/(?:^|\/)src\/build\.rs$/u.test(path)) return true;
+  const source = posix.dirname(path);
+  return files.has(posix.join(source, "Cargo.toml")) ||
+    !files.has(posix.join(source, "..", "Cargo.toml"));
+}
+
 /** @param {Tokens} attr @param {string[]} conditional */
 function conditionalPaths(attr, conditional) {
   for (const [i, part] of attr.entries()) {
@@ -321,7 +333,7 @@ export function rustSourceGraph(sources, reject) {
   /** @type {Map<string, number>} */
   const dynamic = new Map();
   for (const path of graph.keys()) {
-    if (DEFAULT_TARGET.test(path)) {
+    if (defaultTarget(path, sources.trackedFiles)) {
       // An explicit [[test]] may reuse the default library or binary root.
       // It cannot remove the production target or protect its descendants.
       if (!graph.get(path)?.some(edge => !edge.parent && !edge.test)) connect(graph, path, "", false);

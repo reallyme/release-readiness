@@ -12,7 +12,7 @@ import { importedFunction } from "./typescript-compiler.mjs";
  * @typedef {import("typescript-compiler-api").Identifier} Identifier
  * @typedef {import("typescript-compiler-api").CallExpression} Call
  * @typedef {NonNullable<ReturnType<typeof import("./typescript-compiler.mjs").parseTool>>} Tool
- * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readText: (path:string) => string}>} Sources
+ * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, generatorInputs?: ReadonlySet<string>, readText: (path:string) => string}>} Sources
  * @typedef {ReadonlyMap<string,ReadonlySet<string>>} Edges
  */
 
@@ -159,7 +159,7 @@ export function verificationSites(tool, path, generator, sites, sources, roles, 
     if (packageObservation(tool, path, sources, call)) sites.add(id.getStart());
     if (parse && privateInput(tool, sources, path, parse)) sites.add(id.getStart());
     if (independent) observation(tool, call, sites);
-    if (generator && generatorCall(tool, path, call, !!parse)) {
+    if (generator && generatorCall(tool, path, call, !!parse, sources)) {
       sites.add(id.getStart());
     }
   }
@@ -397,7 +397,7 @@ function writesManifest(tool, template) {
   return true;
 }
 
-// The two private generation commands operate on Buf descriptors. Pin the
+// The private generation commands operate on Buf descriptors. Pin the
 // complete programs, including their guards and output destinations. The
 // observation still requires a regenerated driver and the exact Buf call.
 /** @param {string} path @param {string} source */
@@ -405,8 +405,13 @@ export function descriptorCommand(path, source) {
   if (path === "scripts/generate-release-manifest.mjs") {
     return digest(source) === "731d5059661020f75c96b796dbd08e14af47cb171faf15dfe351db5fd95bd48f";
   }
-  return path === "scripts/generate-consent-views.mjs" &&
-    digest(source) === "3ee6df2aaa682ce7151a7f9435376eb39a6ff4156cbf83fe5fed91876c69ffd8";
+  if (path === "scripts/generate-oidf-json-profile.mjs") {
+    return digest(source) === "6a39d2775ada2f188ee80ef7dbb9bb7972c7d3b5013b6e92bd258da4b701e8bd";
+  }
+  return path === "scripts/generate-consent-views.mjs" && [
+    "3ee6df2aaa682ce7151a7f9435376eb39a6ff4156cbf83fe5fed91876c69ffd8",
+    "3ae76b3c8806a429875219138fe82c5b4e74ce9c3eb310d0a081a65212fd9551",
+  ].includes(digest(source));
 }
 
 /** @param {Tool} tool @param {string} path @param {Call} call */
@@ -416,13 +421,44 @@ function descriptorInput(tool, path, call) {
   if (!descriptorCommand(path, tool.file.text) || !arg || !ts.isIdentifier(arg) || call.arguments.length !== 1) return false;
   const result = boundConstant(tool, arg)?.initializer;
   if (!result || !ts.isCallExpression(result) || !importedFunction(tool, result.expression, "node:child_process", "execFileSync")) return false;
+  if (result.arguments[0]?.getText() !== '"buf"' || !result.arguments[1]?.getText().includes('"--as-file-descriptor-set"')) return false;
+  if (ts.isVariableDeclaration(call.parent)) return projectionUses(tool, call);
   return ts.isCallExpression(call.parent) && call.parent.arguments[0] === call &&
-    ["manifestWriter", "renderConsent"].includes(call.parent.expression.getText()) &&
-    result.arguments[0]?.getText() === '"buf"' && result.arguments[1]?.getText().includes('"--as-file-descriptor-set"');
+    ["manifestWriter", "renderConsent"].includes(call.parent.expression.getText());
 }
 
-/** @param {Tool} tool @param {string} path @param {Call} call @param {boolean} parse */
-function generatorCall(tool, path, call, parse) {
+// A shared descriptor must be confined to the three projection builders.
+// Reject aliases, additional observers and even a repeated builder call.
+/** @param {Tool} tool @param {Call} call */
+function projectionUses(tool, call) {
+  const { ts } = tool;
+  const decl = call.parent;
+  if (!ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) || decl.initializer !== call ||
+      boundConstant(tool, decl.name) !== decl) return false;
+  const expected = new Set(["domainEnums", "domainRecords", "renderConsent"]);
+  for (const ref of tool.references(decl.name) ?? []) {
+    if (ref === decl.name) continue;
+    const use = ref.parent;
+    if (!ts.isCallExpression(use) || use.arguments.length !== 1 || use.arguments[0] !== ref ||
+        !ts.isIdentifier(use.expression) || !expected.delete(use.expression.text)) return false;
+  }
+  return !expected.size;
+}
+
+// Only the reviewed shell pipeline supplies the descriptor on stdin. The
+// writer quotes restricted Rust source literals, never application objects.
+/** @param {Tool} tool @param {Call} call @param {Sources} sources */
+function profileDescriptor(tool, call, sources) {
+  const launcher = "scripts/generate-oidf-wallet-descriptor.sh";
+  return sources.generatorInputs?.has(launcher) && sources.trackedFiles.has(launcher) &&
+    digest(sources.readText(launcher)) === "0aa0175434bf0c065385a19d6ac5375eae6dacba7d1e14b42f46f41ba4c61a0e" &&
+    descriptorCommand("scripts/generate-oidf-json-profile.mjs", tool.file.text) &&
+    ['JSON.parse(readFileSync(0, "utf8"))', "JSON.stringify(value)"].includes(call.getText());
+}
+
+/** @param {Tool} tool @param {string} path @param {Call} call @param {boolean} parse @param {Sources} sources */
+function generatorCall(tool, path, call, parse, sources) {
+  if (path === "scripts/generate-oidf-json-profile.mjs") return profileDescriptor(tool, call, sources);
   return parse ? pluginInput(tool, call) || descriptorInput(tool, path, call) :
     pluginResponse(tool, call) || sourceLiteral(tool, call);
 }
