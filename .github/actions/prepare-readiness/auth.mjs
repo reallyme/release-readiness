@@ -67,7 +67,7 @@ export const authentication = {
   authz: {
     buf: "contract/buf.gen.yaml",
     buffa: "0.1.6",
-    digest: "b382020c2b1a0b0e7e005c91aa00a2342d6c1b1dd512b31e33a088de95a2bf10",
+    digest: "da44f812aeec5d752f285b6be9b952108a37b369ad80aeb1ed31b23f0655db00",
     generators: ["contract/buf.gen.yaml", "contract/buf.yaml"],
     driver: [
       "tools/connect-owned-codegen/Cargo.toml",
