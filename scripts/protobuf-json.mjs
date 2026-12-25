@@ -109,7 +109,9 @@ function serdeImports(path, tokens, { projections, serde, visibility, references
   const resolved = resolvedIncludes(tokens, included);
   const serdePair = resolved && references.hasSerde(path);
   if (serdePair || (resolved && references.hasJsonRuntime?.(path))) {
-    const sites = verifiedInspection(tokens, scope, included, serde, lex, { serdePair, bindings });
+    const sites = verifiedInspection(tokens, scope, included, serde, lex, {
+      serdePair, bindings, hasZeroize: () => references.hasZeroize?.(path) === true,
+    });
     if (sites.length) return sites;
   }
   if (!included.length) return [];

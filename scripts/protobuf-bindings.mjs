@@ -433,13 +433,13 @@ export function generatedBindings(files, readText, cargo, lex, inputs, generated
       return files.has(parent) ? lex(parent, readText(parent), "rs") : [];
     },
     generatorOutput(path, tokens, bindings) {
-      if (!inputs?.has(path)) return;
-      const dir = sourceDirectory(path);
-      const registry = name => registryDependency(files, cargo(), dir, name);
-      if (dir) return bindGeneratorOutput(tokens, bindings, serializers, registry, generated, { path, inputs, readText });
+      if (!inputs?.has(path) || !sourceDirectory(path)) return;
+      const registry = name => registryAt(path, name);
+      return bindGeneratorOutput(tokens, bindings, serializers, registry, generated, { path, inputs, readText });
     },
     hasSerde: path => registryAt(path, "serde") && registryAt(path, "serde_json"),
     hasJsonRuntime: path => registryAt(path, "serde_json"),
+    hasZeroize: path => registryAt(path, "zeroize"),
     hasMime: path => registryAt(path, "mime"),
     pinProject: path => registryAt(path, "pin-project-lite"),
     tracingSubscriber(path) {

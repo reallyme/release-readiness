@@ -286,6 +286,62 @@ test("the iterative cleanup role requires both key and value clearing and forbid
   ]) assert.deepEqual(verified(changed, ""), [], changed);
 });
 
+test("a self-contained iterator can wipe keys and strings directly without authorizing a codec", () => {
+  const text = `use serde_json::Value as JsonValue;
+    use zeroize::Zeroize;
+    enum Children { Array(std::vec::IntoIter<JsonValue>), Object(serde_json::map::IntoIter), }
+    impl Children {
+      fn next_value(&mut self) -> Option<JsonValue> {
+        match self {
+          Self::Array(items) => items.next(),
+          Self::Object(entries) => {
+            let (mut key, item) = entries.next()?;
+            key.zeroize();
+            Some(item)
+          }
+        }
+      }
+    }
+    pub(crate) fn zeroize_json_value(value: &mut JsonValue) {
+      let mut pending = Vec::new();
+      let mut current = value.take();
+      loop {
+        match current {
+          JsonValue::String(mut text) => text.zeroize(),
+          JsonValue::Array(items) => pending.push(Children::Array(items.into_iter())),
+          JsonValue::Object(map) => pending.push(Children::Object(map.into_iter())),
+          JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => {}
+        }
+        current = loop {
+          let Some(children) = pending.last_mut() else { return; };
+          if let Some(child) = children.next_value() { break child; }
+          pending.pop();
+        };
+      }
+    }`;
+  function evidence(source, zeroize, serde_json = "1") {
+    const cargo = () => new Map([[".", { package: {}, dependencies: { serde_json, zeroize } }]]);
+    const references = generatedBindings(new Set(), assert.fail, cargo, assert.fail);
+    return verified(source, "", { references });
+  }
+  assert.deepEqual(evidence(text, "1"), ["serde_json", "serde_json"]);
+  for (const dependency of [undefined, { path: "other", version: "1" }, { package: "other", version: "1" }]) {
+    assert.deepEqual(evidence(text, dependency), []);
+    assert.deepEqual(evidence(text, "1", dependency ?? null), []);
+  }
+  for (const altered of [
+    text.replace("key.zeroize();", "if false { key.zeroize(); }"),
+    text.replace("text.zeroize()", "text.clear()"),
+    text.replace("value.take()", "value.clone()"),
+    text.replace("break child;", "send(child);"),
+    text.replace("pending.pop();", "return;"),
+    text.replace("impl Children", "#[cfg(test)] impl Children"),
+    text.replace("pub(crate)", "pub"),
+    text + "fn encode(v: JsonValue) { serde_json::to_vec(&v); }",
+    "mod zeroize { pub trait Zeroize {} }" + text,
+  ]) assert.deepEqual(evidence(altered, "1"), []);
+});
+
 test("an inspection-only crate needs registry serde_json without an unused serde dependency", () => {
   const text = "use serde_json::Value as JsonValue; fn check(value: &JsonValue) -> bool {" +
     " value.get(key).and_then(JsonValue::as_str).is_some() }";

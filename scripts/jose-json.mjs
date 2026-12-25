@@ -460,9 +460,9 @@ function comparisonUses(tokens, range) {
 
 // Borrowed serde_json values need only their defining runtime. Never use
 // that narrower dependency proof for a Serde trait or generated model.
-export function verifiedInspection(tokens, scope, included, serde, lex, { serdePair, bindings }) {
+export function verifiedInspection(tokens, scope, included, serde, lex, { serdePair, bindings, hasZeroize }) {
   if (scope.ranges.length) return [];
-  const borrowed = inspectedBorrows(tokens, scope, included, serde, lex);
+  const borrowed = inspectedBorrows(tokens, scope, included, serde, lex, hasZeroize);
   if (borrowed.length || !serdePair) return borrowed;
   if (included.some(file => !serde.generated.has(file))) return [];
   const inspected = inspectedJson(tokens, scope, included, lex);
