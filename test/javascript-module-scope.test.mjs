@@ -28,6 +28,14 @@ test("only a closed test can consume an awaited JSON response directly in a stri
     return found.filter(m => m.includes(helper) && m.includes("handwritten JSON"));
   }
   assert.deepEqual(scan(body), []);
+  const observation = body.replace("assert.deepEqual(await response.json()", "const record = await response.json(); assert.deepEqual(record");
+  assert.deepEqual(scan(observation), []);
+  for (const change of [
+    observation.replace("const record", "let record"),
+    observation.replace("assert.deepEqual", "save(record); assert.deepEqual"),
+    observation.replace("assert.deepEqual", "retain({record}); assert.deepEqual"),
+    observation.replace("assert.deepEqual", "const writer = () => record; assert.deepEqual"),
+  ]) assert.equal(scan(change).length, 1);
   assert.deepEqual(scan(body.replace("deepEqual(await response.json()", "equal((await response.json()).ok")), []);
   assert.deepEqual(scan(body.replace("response.json()", "(await fetch(url)).json()")), []);
   const presence = body.replace("await response.json()", 'Object.hasOwn(await response.json(), "ok")');

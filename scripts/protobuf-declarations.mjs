@@ -38,7 +38,7 @@ import { privateCryptoHelperExport } from "./protobuf-typescript.mjs";
  *   cryptoHelpers?: ReadonlyMap<string, unknown>,
  *   primitiveSites: FileIndices, scriptHelpers?: Readonly<{
  *     roles: ReadonlyMap<string, "test" | "tool">,
- *     assertions: (path: string, tokens: Tokens) => {sites: Indices, uncertain: Indices, assertions?: Indices, compilerUnavailable?: boolean} | undefined
+ *     assertions: (path: string, tokens: Tokens) => {sites: Indices, uncertain: Indices, independent?: Indices, assertions?: Indices, compilerUnavailable?: boolean} | undefined
  *   }>, proofs?: ReadonlySet<string>,
  *   stringData: ReturnType<typeof import("./rust-string-data.mjs").rustStringData>,
  *   visibility: {internal: FileIndices, native: import("./rust-native-evidence.mjs").NativeBindings,
@@ -282,7 +282,8 @@ function approvedExport(source, { nextFile, staticRoute }, state, i) {
 
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {number} i @param {Token} token */
 function unverifiedExport(source, evidence, state, i, token) {
-  if (approvedExport(source, evidence, state, i)) return false;
+  const offset = source.tokens[i]?.offset;
+  if (offset !== undefined && evidence.assertions?.independent?.has(offset) || approvedExport(source, evidence, state, i)) return false;
   const { path, contract, tokens } = source;
   const binding = directReExport(source, i) ||
     (!state.scopes.length && contract.typescript.helper(path, tokens, i, evidence.writer, contract.operations));
@@ -291,12 +292,10 @@ function unverifiedExport(source, evidence, state, i, token) {
   source.rejectAt(token.line, PUBLIC_API, binding);
   return false;
 }
-
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
 function javascriptApi(source, evidence, state, { i, token, before, after, value, authorized }) {
   if (source.contract.typescript.fixture(source.path, source.tokens, i)) return false;
   if (value === "export" && before !== "." && !authorized) {
-    // An empty module marker exports no declarations.
     if (after === "{" && source.tokens[i + 2]?.value === "}" && source.tokens[i + 3]?.value !== "from") return false;
     return unverifiedExport(source, evidence, state, i, token);
   }

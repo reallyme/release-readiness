@@ -428,7 +428,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readBytes, rea
     lex: (text) => tokenize(text, "ts", () => {}),
   });
   const commands = workflowCommands(trackedFiles, readText);
-  contract.scriptHelpers = privateScriptHelpers({ trackedFiles, generated, generatorInputs, readText, commands });
+  contract.scriptHelpers = privateScriptHelpers({ trackedFiles, generated, generatorInputs, readText, commands, rustTests: contract.rustTests });
   for (const path of schemas) {
     const source = readText(path);
     const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);

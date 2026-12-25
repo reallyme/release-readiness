@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { posix } from "node:path";
 import vm from "node:vm";
+import { branchConfiguration, loopbackRunner, nodeTypeTests } from "./javascript-test-programs.mjs";
 import { parseTool } from "./typescript-compiler.mjs";
 import { moduleTokens, hasExport } from "./javascript-fixtures.mjs";
 import { fixedUrlImports, runsWorkflowCheck, stableRunner } from "./javascript-evidence.mjs";
@@ -17,7 +18,7 @@ import { managedUrl, aliasExposures, generatedPackageExports, privateLocalImport
 /** @typedef {import("./protobuf-lex.mjs").Token} Token
  * @typedef {Readonly<Record<string, unknown>>} Manifest
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, generated: ReadonlySet<string>,
- *   generatorInputs?: ReadonlySet<string>, commands: ReadonlySet<string>, readText: (path:string) => string,
+ *   rustTests?: ReadonlySet<string>, generatorInputs?: ReadonlySet<string>, commands: ReadonlySet<string>, readText: (path:string) => string,
  *   decode: (source:string) => string}>} Sources
  * @typedef {ReadonlyMap<string, ReadonlySet<string>>} Graph
  */
@@ -188,7 +189,7 @@ function reachable(roots, edges) {
 /** @param {string} path @param {string} source @param {string[]} imports @param {readonly Token[]} tokens */
 function testEntry(path, source, imports, tokens) {
   if (!testPath(path)) return false;
-  if (imports.includes("node:test") && dedicatedTest(path, source)) return true;
+  if (loopbackRunner(path, source) || (imports.includes("node:test") && dedicatedTest(path, source))) return true;
   // Some conformance executables use assertions directly. Keep checking the
   // entire body, including any codecs, even when tracing their imports.
   if (!imports.includes("node:assert/strict") || hasExport(tokens)) return false;
@@ -218,8 +219,7 @@ function childModules(path, tokens, imports, files) {
 function invocationGraph(sources, paths, requests, closed) {
   const { commands, readText } = sources;
   const edges = new Map();
-  const tests = new Set();
-  const tools = new Set();
+  const tests = new Set(), tools = new Set();
   const files = new Set([...paths, ...closed]);
   if (new Set([...files].map(path => path.toLowerCase())).size !== files.size) return;
   for (const [index, path] of paths.entries()) {
@@ -234,13 +234,17 @@ function invocationGraph(sources, paths, requests, closed) {
     const checks = hasExport(tokens) ? undefined : runsWorkflowCheck(path, source, commands, files);
     if (verificationTool(path) && (checks || commands.has(path) || boundary.command ||
         processEntry(tokens, imports, sources.generatorInputs?.has(path)))) tools.add(path);
-    // A production caller invalidates its subprocesses too.
     if (checks) checks.forEach(child => children.add(child));
     // A closed private package can also have unregistered build callers.
     // Keep the caller in the graph so a production import invalidates both.
     if (eligible(path) && children.size && [...children].every(child => closed.has(child)) &&
         !hasExport(tokens)) tools.add(path);
     edges.set(path, children);
+  }
+  nodeTypeTests(sources, tests, edges, file => packageBoundary(file, sources)?.scope === "private");
+  if (branchConfiguration(sources)) {
+    edges.set("neon.ts", new Set());
+    tools.add("neon.ts");
   }
   return classifyModules(tests, tools, edges, closed);
 }
@@ -297,8 +301,8 @@ function runnerImport(path, source) {
 // Positive edges require parser or literal call evidence. For exclusion,
 // consider even ambiguous references from outside the closed graph. A
 // production caller of a wrapper also disqualifies every transitive helper.
-/** @param {Sources} sources @param {ReadonlySet<string>} roles @param {Graph} edges */
-export function exposedModules({ trackedFiles, readText, decode }, roles, edges) {
+/** @param {Sources} sources @param {ReadonlySet<string>} roles @param {Graph} edges @param {ReadonlySet<string>} [noEmit] */
+export function exposedModules({ trackedFiles, readText, decode }, roles, edges, noEmit = new Set()) {
   const exposed = new Set([...trackedFiles].filter(path => !roles.has(path)));
   const byName = new Map();
   for (const path of roles) {
@@ -326,8 +330,11 @@ export function exposedModules({ trackedFiles, readText, decode }, roles, edges)
       if (!targets) return roles;
       for (const key of targets) for (const file of byName.get(key) ?? []) exposed.add(file);
     }
-    for (const [, key] of decoded.matchAll(/(?:["'`/])([\w.-]+?)(?:\.[cm]?[jt]s)?(?=["'`?#])/gu)) {
-      for (const file of byName.get(key?.toLowerCase()) ?? []) exposed.add(file);
+    for (const [, key, extension] of decoded.matchAll(/(?:["'`/])([\w.-]+?)(\.[cm]?[jt]s)?(?=["'`?#])/gu)) {
+      for (const file of byName.get(key?.toLowerCase()) ?? []) {
+        // An explicit ES module specifier cannot select a no-emit .ts entry.
+        if (extension !== ".mjs" || !noEmit.has(file)) exposed.add(file);
+      }
     }
   }
   return exposed;
@@ -335,8 +342,7 @@ export function exposedModules({ trackedFiles, readText, decode }, roles, edges)
 
 /** @param {Sources} sources @returns {{roles: ReadonlyMap<string, "test" | "tool">, edges: Graph} | undefined} */
 export function javascriptRoles(sources) {
-  const paths = [];
-  const closed = new Set();
+  const paths = [], closed = new Set();
   let bytes = 0;
   for (const path of sources.trackedFiles) {
     if (sources.generated.has(path)) continue;
@@ -351,12 +357,13 @@ export function javascriptRoles(sources) {
     if (size > MAX_SOURCE_BYTES || bytes > MAX_SOURCE_BYTES * 4) return;
     paths.push(path);
   }
-  if (!paths.length && !closed.size) return;
+  if (!paths.length && !closed.size && ![...sources.trackedFiles].some(file => file.endsWith("tsconfig.json") || file === "neon.ts")) return;
   const requests = paths.length ? moduleRequests(paths.map(path => sources.readText(path))) : [];
   if (!requests) return;
   const graph = invocationGraph(sources, paths, requests, closed);
   if (!graph) return;
-  const exposed = exposedModules(sources, graph.roles, graph.edges);
+  const noEmit = new Set([...graph.testOnly].filter(file => file.endsWith(".ts") && graph.edges.has(file)));
+  const exposed = exposedModules(sources, graph.roles, graph.edges, noEmit);
   const selected = new Map();
   for (const path of graph.roles) {
     if (!exposed.has(path)) selected.set(path, graph.testOnly.has(path) ? "test" : "tool");

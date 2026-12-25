@@ -253,3 +253,110 @@ export function recordValueFields(tokens, item, fields) {
     if ([",", "}"].includes(tokens[index + (optional ? 2 : 1)]?.value)) fields.add(index);
   }
 }
+
+// Redaction can coexist with generated derives. Require the complete macro
+// body and a single list of concrete type names. The expansion cannot bind
+// names, pull in a second model or refer to the imported Serde traits.
+export function redactionMacro(tokens, lex) {
+  if (!tokens.some(t => t.value === "macro_rules")) return;
+  const { find } = matcher(tokens, lex);
+  const definition = find(`macro_rules! impl_redacted_debug {
+    ($($type_name:ty),+ $(,)?) => {
+      $(impl core::fmt::Debug for $type_name {
+        fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>,) -> core::fmt::Result {
+          formatter.write_str(concat!(stringify!($type_name), "([REDACTED])"))
+        }
+      })+
+    };
+  }`);
+  if (!definition) return;
+  const names = tokens.flatMap((t, i) => t.value === "impl_redacted_debug" ? [i] : []);
+  if (names.length !== 2 || names[1] !== definition.end) return;
+  const values = tokens.slice(definition.end, definition.end + 256).map(t => t.value).join(" ");
+  if (/^impl_redacted_debug ! \( (?:[A-Z]\w* , )+[A-Z]\w* (?:, )?\) ;(?: |$)/u.test(values)) return definition.start;
+}
+
+// A private borrowed read cannot justify exposing an owned JSON value,
+// producing a new object or decoding bytes. Only release the import site.
+export function borrowedAccess(tokens, scope, bindings, included, serde) {
+  const range = scope?.value;
+  if (!range || scope.ranges.length || included.some(file => !serde.generated.has(file))) return [];
+  const access = inspectedValues(tokens, range);
+  if (!access) return [];
+  if (access.views && bindings?.size && !included.length) return [range];
+  if (access.borrows && included.length && privateOwner(included, serde)) return [range];
+  return [];
+}
+
+function inspectedValues(tokens, range) {
+  let views = 0;
+  let borrows = 0;
+  for (const [i, token] of tokens.entries()) {
+    if (["serde", "serialize", "deserialize", "json", "macro_use", "macro_rules"].includes(token.value)) return;
+    if (token.value === "serde_json" && i !== range.start + 1) return;
+    if (token.value !== "Value" || i === range.end - 2) continue;
+    const param = tokens.slice(Math.max(0, i - 2), i + 2).map(t => t.value).join(" ");
+    if ((param === ": & Value ," || param === ": & Value )") &&
+        tokens[i-4]?.value === "(" && tokens[i-6]?.value === "fn") { borrows++; continue; }
+    const access = tokens.slice(Math.max(0, i - 3), i + 5).map(t => t.value).join(" ");
+    if (!/^\. and_then \( Value : : (?:as_str|as_bool) \)$/u.test(access)) return;
+    views++;
+  }
+  return { views, borrows };
+}
+
+function privateOwner(included, serde) {
+  // The private generated owner supplies the type to the validation logic.
+  for (const file of included) {
+    const source = serde.readText(file);
+    if (Buffer.byteLength(source) > MAX_SOURCE_BYTES) return false;
+    let invalid = false;
+    const parts = tokenize(source, "rs", () => { invalid = true; });
+    if (invalid) return false;
+    let owner = false;
+    if (!topLevel(parts, start => {
+      const head = parts.slice(start, start + 14).map(t => t.value).join(" ");
+      if (/^pub \( super \) struct \w+ \( pub \( super \) Value \) ;$/u.test(head)) owner = true;
+    })) return false;
+    if (owner) return true;
+  }
+  return false;
+}
+
+// This pair consumes keys and strings from an already parsed value. Match
+// both bodies, not just the cleanup names or a subset of the match arms.
+export function eraseMap(tokens, lex) {
+  if (!tokens.some(t => t.value === "JsonMap")) return [];
+  const { find } = matcher(tokens, lex);
+  const types = find("use serde_json::{Map as JsonMap, Value as JsonValue};");
+  if (!types || !find("use secrecy::zeroize::{Zeroize, Zeroizing};")) return [];
+  const map = find(`pub(super) fn zeroize_json_map(map: &mut JsonMap<String, JsonValue>) {
+    let old = core::mem::take(map);
+    for (mut key, mut value) in old {
+      key.zeroize();
+      zeroize_json_value(&mut value);
+    }
+  }`);
+  const value = find(`fn zeroize_json_value(value: &mut JsonValue) {
+    match value {
+      JsonValue::String(text) => text.zeroize(),
+      JsonValue::Array(values) => {
+        for item in values.iter_mut() { zeroize_json_value(item); }
+        values.clear();
+      }
+      JsonValue::Object(map) => zeroize_json_map(map),
+      JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => {
+        *value = JsonValue::Null;
+      }
+    }
+  }`);
+  if (!map || !value) return [];
+  const ranges = [types, map, value];
+  for (const [i, t] of tokens.entries()) {
+    if (["macro_rules", "macro_use", "include", "serde", "serialize", "deserialize"].includes(t.value)) return [];
+    if (["JsonValue", "JsonMap", "serde_json"].includes(t.value) &&
+        !ranges.some(r => r.start <= i && i < r.end)) return [];
+    if (t.value === "#" && i < value.start && ["cfg", "cfg_attr"].includes(tokens[i + 2]?.value)) return [];
+  }
+  return ranges;
+}

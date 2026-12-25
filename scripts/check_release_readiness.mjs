@@ -132,7 +132,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/javascript-output-probe.mjs",
     "scripts/javascript-projections.mjs",
     "scripts/javascript-module-scope.mjs",
-    "scripts/javascript-roles.mjs",
+    "scripts/javascript-roles.mjs", "scripts/javascript-test-programs.mjs", "scripts/javascript-connect.mjs",
     "scripts/javascript-rust-literals.mjs", "scripts/javascript-rust-output.mjs",
     "scripts/javascript-source-output.mjs",
     "scripts/javascript-source-slots.mjs",

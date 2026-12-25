@@ -74,6 +74,20 @@ function assertedResponse(tool, actual) {
   if (branches.every(node => awaitedCall(ts, node))) return member.name.getStart();
 }
 
+// A named observation is equivalent to the inline expression only when
+// the assertion consumes the entire live range. No capture or secondary use.
+/** @param {Tool} tool @param {Node} actual */
+function assertionInput(tool, actual) {
+  if (!tool.ts.isIdentifier(actual)) return actual;
+  const binding = boundConstant(tool, actual);
+  const refs = tool.references(actual);
+  if (binding && refs?.length === 2 && refs[0] === binding.name && refs[1] === actual &&
+      tool.ts.isVariableStatement(binding.parent.parent) && !binding.parent.parent.modifiers?.length) {
+    return binding.initializer;
+  }
+  return actual;
+}
+
 // A conformance helper can observe a response without making the decoded
 // value available to its caller. Never authorize the rest of the function.
 /** @param {Tool} tool @param {Set<number>} sites @param {boolean} nativeObject */
@@ -91,7 +105,8 @@ function responseAssertions(tool, sites, nativeObject) {
   for (const id of uses) {
     const call = methodCall(ts, id.parent, "deepEqual") ?? methodCall(ts, id.parent, "equal");
     if (!call || !ts.isExpressionStatement(call.parent) || call.arguments.length !== 2 || !call.arguments[0]) continue;
-    const offset = assertedResponse(tool, observation(ts, call.arguments[0], nativeObject));
+    const actual = observation(ts, call.arguments[0], nativeObject);
+    const offset = assertedResponse(tool, actual && assertionInput(tool, actual));
     if (offset !== undefined) sites.add(offset);
   }
 }

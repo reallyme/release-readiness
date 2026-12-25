@@ -12,6 +12,7 @@ import {
 } from "./guarded-json.mjs";
 import { owners, matcher, storage, decodePath, messages, framing } from "./codec-framing.mjs";
 import {
+  redactionMacro, eraseMap, borrowedAccess,
   jsonValueCleanup, signatureImports, recordValueFields, joseBoundedSerialize, joseDuplicateMemberGuard, verifiedProjectionJsonValue,
 } from "./jose-json.mjs";
 export { codecEvidence } from "./codec-framing.mjs";
@@ -98,19 +99,24 @@ function serdeScope(tokens, lex, derives) {
 }
 
 function serdeImports(path, tokens, { projections, serde, visibility, references }, lex, rejectAt) {
-  if (!tokens.some(t => t.value === "include") || !tokens.some(t => t.value === "serde" || t.value === "serde_json")) return [];
+  if (!tokens.some(t => t.value === "serde" || t.value === "serde_json")) return [];
   const scope = serdeScope(tokens, lex);
-  if (!scope?.included.length) return [];
+  if (!scope) return [];
   const { ranges } = scope;
   const included = scope.included.map(file => posix.join(posix.dirname(path), file));
   if (included.some(file => file.endsWith(".reader.rs") && projections.has(file))) return ranges;
-  const bindings = visibility.native.bindings.get(path);
+  const bindings = visibility?.native?.bindings?.get(path);
+  if (scope.value && references.hasSerde(path) && resolvedIncludes(tokens, included)) {
+    const reads = borrowedAccess(tokens, scope, bindings, included, serde);
+    if (reads.length) return reads;
+  }
+  if (!included.length) return [];
   if (bindings?.size && included.every(file => serde.generated.has(file)) && references.hasSerde(path) &&
       resolvedIncludes(tokens, included)) {
     const bound = signatureImports(tokens, scope, bindings, included, serde);
     if (bound.length) return bound;
   }
-  return modelImports(tokens, ranges, included, serde, rejectAt);
+  return modelImports(tokens, ranges, included, serde, rejectAt, lex);
 }
 
 // Coalesce a private import only with a blocking violation on the actual
@@ -158,12 +164,12 @@ export function serdeReport(tokens, report) {
 
 // Every macro call must correspond to a literal top-level inclusion.
 // A method named include occupies the separate value namespace.
-function resolvedIncludes(tokens, included) {
+function resolvedIncludes(tokens, included, redaction) {
   if (new Set(included).size !== included.length) return false;
   let calls = 0;
   let importing = false;
   for (const [i, token] of tokens.entries()) {
-    if (token.value === "macro_rules" || token.value === "macro_use") return false;
+    if ((token.value === "macro_rules" && i !== redaction) || token.value === "macro_use") return false;
     if (token.value === "use") importing = tokens[i + 1]?.value !== "<";
     if (token.value === ";") importing = false;
     if (importing && token.value === "*") return false;
@@ -176,8 +182,8 @@ function resolvedIncludes(tokens, included) {
 }
 
 // Exclude only the import tokens, never the rest of the host module.
-function modelImports(tokens, ranges, included, serde, rejectAt) {
-  if (ranges.length !== 1 || !resolvedIncludes(tokens, included)) return [];
+function modelImports(tokens, ranges, included, serde, rejectAt, lex) {
+  if (ranges.length !== 1 || !resolvedIncludes(tokens, included, redactionMacro(tokens, lex))) return [];
   const traits = new Set();
   for (const target of included) {
     // A pending single model can supply a diagnostic location. Never
@@ -272,7 +278,7 @@ function verifiedSites(path, tokens, contract, lex, rejectAt) {
       const imports = serdeImports(path, tokens, contract, lex, rejectAt);
       const validation = tokens.some(t => t.value === "serde_json") && contract.references.hasSerde(path)
         ? validationSites(tokens, lex, path, contract.serde) : [];
-      ranges = [...imports, ...validation, ...contract.serde.symbols(path, tokens),
+      ranges = [...imports, ...validation, ...eraseMap(tokens, lex), ...contract.serde.symbols(path, tokens),
         ...verifiedProjectionJsonValue(tokens, contract.projections)];
       if (ranges.length === 0) return;
     }

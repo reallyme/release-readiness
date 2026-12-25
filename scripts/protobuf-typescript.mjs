@@ -16,6 +16,8 @@ import {
   symbol,
   referencesWriter,
 } from "./typescript-entrypoints.mjs";
+import { connectExports } from "./javascript-connect.mjs";
+import { independentSites } from "./javascript-test-programs.mjs";
 import { toolEvidence } from "./javascript-evidence.mjs";
 import { dedicatedTest } from "./protobuf-package-surface.mjs";
 import { exposedModules, javascriptRoles } from "./javascript-roles.mjs";
@@ -288,10 +290,17 @@ export function privateScriptHelpers(sources) {
   const graph = javascriptRoles({ ...sources, decode: decodeReference });
   const roles = graph?.roles ?? new Map();
   const evidence = toolEvidence(sources, roles, graph?.edges);
+  const connect = connectExports(sources);
   return {
     roles,
     assertions(path, tokens) {
-      if (roles.has(path)) return evidence(path, tokens);
+      const adapter = connect(path, tokens);
+      if (adapter) return { sites: new Set(), uncertain: new Set(), independent: adapter };
+      if (!graph || !roles.has(path)) return;
+      const result = evidence(path, tokens);
+      const independent = independentSites(sources, graph, path, tokens);
+      if (!independent) return result;
+      return { ...result, uncertain: result?.uncertain ?? new Set(), sites: new Set([...result?.sites ?? [], ...independent]), independent };
     },
   };
 }
