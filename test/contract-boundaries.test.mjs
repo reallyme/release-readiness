@@ -692,21 +692,24 @@ if __name__ == "__main__":
 });
 
 test("unverified options identify the blocking crate without granting schema duplicates a visibility exception", () => {
-  const check = name => {
+  const check = (name, arch) => {
     const files = new Map([
       ["service.proto", "message NetworkOptions { string address = 1; }"],
       ["tool/Cargo.toml", '[package]\nname="tool"\nversion="0.1.0"\nedition="2024"\n'],
-      ["tool/src/lib.rs", '#[cfg(not(target_arch = "wasm32"))] mod args;'],
+      ["tool/src/lib.rs", `#[cfg(not(target_arch = "${arch}"))] mod args;`],
       ["tool/src/args.rs", "pub(super) struct " + name + " { path: std::path::PathBuf }"],
     ]);
     const collector = createDiagnosticCollector();
     assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: p => files.get(p), collector, fail: () => {} });
     return collector.all().find(d => d.rule === "CONTRACT-001");
   };
-  const pending = check("LocalOptions");
-  assert.equal(pending.rootCause, "unverified-options-role");
-  assert.match(pending.message, /tool\/src\/lib.rs.*cfg/u);
-  assert.equal(check("NetworkOptions").classification, "policy-violation");
+  // Proving target coverage alone does not establish the options' role.
+  for (const arch of ["wasm32", "wasm64"]) {
+    const pending = check("LocalOptions", arch);
+    assert.equal(pending.rootCause, "unverified-options-role");
+    if (arch === "wasm64") assert.match(pending.message, /tool\/src\/lib.rs.*cfg/u);
+    assert.equal(check("NetworkOptions", arch).classification, "policy-violation");
+  }
 });
 
 test("matching RPC type paths require evidence and cannot authorize a handwritten API", () => {

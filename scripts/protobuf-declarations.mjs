@@ -8,10 +8,10 @@ import {
 import { localModuleNames, roleExport } from "./javascript-roles.mjs";
 import { checkRecordShapes, distinctRequestInputs, runtimeEnum, rustStructRole, pythonCodecSites, rpcBindingCandidate } from "./protobuf-ownership.mjs";
 export { addSchema, ownershipEvidence, outputEvidence } from "./protobuf-ownership.mjs";
-import { nextApplicationFile, nextStaticRoute, nextFrameworkExport, workerRequestContext } from "./protobuf-framework.mjs";
+import { nextApplicationFile, nextStaticRoute, nextFrameworkExport, workerRequestContext, runtimeNamespace } from "./protobuf-framework.mjs";
 import {
   kotlinJoseExceptions, kotlinBase64Calls, fuzzJsonUse, fixtureJson,
-  hasRestrictedRustVisibility, internalPolicyObject, isPrivateRustStructField,
+  hasRestrictedRustVisibility, isPrivateRustStructField,
   privateRuntimeState, tracingFormat,
   smokePath, launcher, joseActivity,
 } from "./protobuf-runtime.mjs";
@@ -80,7 +80,7 @@ function contractMatch({ contract, tokens, language, path }, state, i, name) {
     });
   }
   if (language === "py" && name.endsWith("Policy") && contract.python.scopes.get(path)?.managed.has(tokens[i]?.line ?? 0)) return;
-  if (language === "kt" && state.scopes.length === 0 && internalPolicyObject(tokens, i)) return;
+  if (!state.scopes.length && runtimeNamespace(language, tokens, i)) return;
   return "suffix";
 }
 /** @param {Source} source */

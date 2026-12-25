@@ -50,6 +50,36 @@ test("Kani comparison derives cannot authorize a public type, another derive or 
   ]) assert.ok(inspect(altered).failure, altered);
 });
 
+test("proof input generation leaves public Wallet enums and their variants in scope", () => {
+  const item = "#[cfg_attr(kani, derive(kani::Arbitrary))] #[derive(Debug, Clone, Copy, PartialEq, Eq, Zeroize)] " +
+    'pub enum State { #[cfg(feature="ready")] Ready, Waiting }';
+  const expected = { failure: undefined, features: ["ready"], wasm: false };
+  assert.deepEqual(inspect(item), expected);
+  assert.deepEqual(inspect(item.replace(", Zeroize", "")), expected);
+  for (const altered of [
+    item.replace("kani::Arbitrary", "other::Arbitrary"),
+    item.replace("kani::Arbitrary", "kani::Arbitrary, Serialize"),
+    item.replace("kani,", "not(kani),"),
+    item.replace("pub enum", "pub struct"),
+    item.replace('feature="ready"', 'target_os="other"'),
+    "capture! { " + item + " }",
+  ]) assert.ok(inspect(altered).failure, altered);
+});
+
+test("reversed and negated Wasm predicates still require compiler evidence for both targets", () => {
+  const target = 'target_arch = "wasm32"';
+  const attr = 'feature = "test-harness"';
+  const check = condition => inspect("#[cfg(" + condition + ")] pub mod service;");
+  const expected = { failure: undefined, features: ["test-harness"], wasm: true };
+  assert.deepEqual(check(`all(${target}, ${attr})`), expected);
+  assert.deepEqual(check(`all(not(${target}), ${attr})`), expected);
+  assert.deepEqual(check(`not(${target})`), { ...expected, features: [] });
+  assert.ok(check(`any(${target}, ${attr})`).failure);
+  assert.ok(check(`all(not(${target}), ${attr}, not(target_os="none"))`).failure);
+  assert.ok(check(`all(${target}, feature="../bad")`).failure);
+  assert.ok(check('not(target_arch="wasm64")').failure);
+});
+
 test("a native-only target predicate schedules both target checks and keeps the feature", () => {
   const item = '#[cfg(all(feature = "native", not(target_arch = "wasm32")))] pub use sdk::native;';
   assert.deepEqual(inspect(item), { failure: undefined, features: ["native"], wasm: true });

@@ -130,16 +130,22 @@ function updateScope(stack, value, i) {
 function verifiedCondition(tokens, i, stack, targets) {
   if (knownConfiguration(tokens, i + 1)) return true;
   if (tokens[i - 1]?.value !== "[" || tokens[i - 2]?.value !== "#") return false;
-  // A proof-only comparison derive on a private enum changes neither its
-  // visibility nor its fields. Still check the enum and every field normally.
+  // These proof-only derives leave the declaration in every release build.
+  // Do not skip the item's fields, visibility checks or other attributes.
   if (tokens[i]?.value === "cfg_attr") {
-    return stack.length === 1 && tokens.slice(i, i + 15).map(t => t.value).join(" ") ===
-      "cfg_attr ( kani , derive ( Debug , PartialEq , Eq ) ) ] enum";
+    if (stack.length !== 1) return false;
+    const arbitrary = "cfg_attr ( kani , derive ( kani : : Arbitrary ) ) ] # [ derive ( Debug , Clone , Copy , PartialEq , Eq ";
+    const prefix = tokens.slice(i, i + 36).map(t => t.value).join(" ");
+    return prefix.startsWith("cfg_attr ( kani , derive ( Debug , PartialEq , Eq ) ) ] enum ") ||
+      prefix.startsWith(arbitrary + ") ] pub enum ") || prefix.startsWith(arbitrary + ", Zeroize ) ] pub enum ");
   }
   if (tokens[i]?.value !== "cfg") return false;
   const clause = tokens.slice(i, i + 24).map(t => t.literal === undefined ? t.value : JSON.stringify(t.literal)).join(" ");
   if (/^cfg \( all \( feature = "native-transport" , not \( target_family = "wasm" \) \) \) \]/u.test(clause) ||
       /^cfg \( all \( feature = "native" , not \( target_arch = "wasm32" \) \) \) \]/u.test(clause) ||
+      /^cfg \( not \( target_arch = "wasm32" \) \) \]/u.test(clause) ||
+      /^cfg \( all \( not \( target_arch = "wasm32" \) , feature = "[A-Za-z0-9_+.-]+" \) \) \]/u.test(clause) ||
+      /^cfg \( all \( target_arch = "wasm32" , feature = "[A-Za-z0-9_+.-]+" \) \) \]/u.test(clause) ||
       /^cfg \( all \( feature = "[A-Za-z0-9_+.-]+" , target_arch = "wasm32" \) \) \]/u.test(clause) ||
       /^cfg \( (?:not \( )?all \( target_arch = "wasm32" , target_os = "unknown" \) (?:\) )?\) \]/u.test(clause)) {
     targets.wasm = true;

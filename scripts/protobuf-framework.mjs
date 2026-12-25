@@ -3,8 +3,45 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { posix } from "node:path";
-import { runtimeImport } from "./protobuf-runtime.mjs";
+import { internalPolicyObject, runtimeImport } from "./protobuf-runtime.mjs";
 import { rustItems, rustTokenGroups } from "./rust-native-declarations.mjs";
+
+// An FFI read callback borrows a buffer until the native handle is released.
+// Only classify the enclosing namespace. Cases, stored data or extra operations
+// change its role, and all method bodies still go through the codec checks.
+/** @param {string} language @param {import("./protobuf-lex.mjs").Tokens} tokens @param {number} start */
+export function runtimeNamespace(language, tokens, start) {
+  const kotlin = language === "kt";
+  if (!kotlin && language !== "swift") return false;
+  if (kotlin && internalPolicyObject(tokens, start)) return true;
+  if (!tokens[start + 1]?.value.endsWith("Response")) return false;
+  if (tokens[start]?.value !== (kotlin ? "object" : "enum") || tokens[start + 2]?.value !== "{") return false;
+  if (kotlin && tokens[start - 1]?.value !== "private") return false;
+  const first = kotlin ? start - 1 : start;
+  if (first && tokens[first - 1]?.value !== "}") return false;
+  const surface = namespaceMembers(tokens, start + 3);
+  if (!surface) return false;
+  if (!kotlin) return /^static func read < T > \( _ \w+ : Int64 , using read : \( UnsafeBufferPointer < UInt8 > \) - > T \) throws \( \w+ \) - > T \{ \}$/u.test(surface);
+  return surface === "private val available : Boolean by lazy { } " +
+    "fun < T > read ( start : ( ) - > Long , read : ( ByteArray ) - > T , ) : T { } " +
+    "private fun release ( handle : Long ) { } private fun native ( call : ( ) - > Long ) : Long = " +
+    "try { } catch ( _ : UnsatisfiedLinkError ) { }";
+}
+
+// Retain the complete member list, collapsing only balanced function and
+// initializer bodies. Do not mistake local buffer variables for fields.
+/** @param {import("./protobuf-lex.mjs").Tokens} tokens @param {number} start */
+function namespaceMembers(tokens, start) {
+  const members = [];
+  let depth = 1;
+  for (let j = start; j < tokens.length; j++) {
+    const word = tokens[j]?.value;
+    if (!word || word === "#" || word === "@") return;
+    if (word === "}" && --depth === 0) return members.join(" ");
+    if (depth === 1) members.push(word);
+    if (word === "{") depth++;
+  }
+}
 
 const nextPageFile = /^(?:src\/)?app\/(?:[^/]+\/)*(page|layout|template|loading|error|global-error|not-found|global-not-found|default)\.[jt]sx?$/u;
 const nextRouteFile = /^(?:src\/)?app\/(?:[^/]+\/)*route\.[jt]s$/u;

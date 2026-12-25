@@ -562,6 +562,7 @@ test("a detached proof does not create a second production route or exempt its i
 
 test("Wasm-only re-exports cannot inherit privacy from a native Cargo build", () => {
   const guarded = '#[cfg(all(feature="export", target_arch="wasm32"))] ';
+  const reversed = '#[cfg(all(target_arch="wasm32", feature="export"))] ';
   const bare = '#[cfg(all(target_arch="wasm32", target_os="unknown"))] ';
   const libdir = execFileSync("rustc", ["--print", "target-libdir", "--target=wasm32-unknown-unknown"], { encoding: "utf8" }).trim();
   if (!existsSync(libdir)) {
@@ -569,7 +570,7 @@ test("Wasm-only re-exports cannot inherit privacy from a native Cargo build", ()
     return;
   }
   verify(bare + "fn read() -> u8 { private::help() }");
-  for (const cfg of [guarded, bare]) {
+  for (const cfg of [guarded, reversed, bare]) {
     assert.throws(() => verify(cfg + "pub use private::help;"), /private.rs.*handwritten public API/u);
   }
 });
