@@ -12,6 +12,50 @@ import { exposedModules, javascriptRoles, localModuleNames, roleExport } from ".
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 import { tokenize } from "../scripts/protobuf-lex.mjs";
 
+test("only a closed test can consume an awaited JSON response directly in a strict assertion", () => {
+  const helper = "support/observe.mjs";
+  const files = new Map([
+    ["api.proto", "message Item {}"],
+    ["package.json", '{"private":true,"exports":{}}'],
+    ["tests/items.mjs", 'import assert from "node:assert/strict"; import { observe } from "../support/observe.mjs"; assert.ok(await observe());'],
+  ]);
+  const body = 'import assert from "node:assert/strict"; export async function observe() { ' +
+    'const response = await fetch(url); assert.deepEqual(await response.json(), {ok: true}); }';
+  function scan(text) {
+    files.set(helper, text);
+    const found = [];
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: p => files.get(p), fail: m => found.push(m) });
+    return found.filter(m => m.includes(helper) && m.includes("handwritten JSON"));
+  }
+  assert.deepEqual(scan(body), []);
+  assert.deepEqual(scan(body.replace("deepEqual(await response.json()", "equal((await response.json()).ok")), []);
+  assert.deepEqual(scan(body.replace("response.json()", "(await fetch(url)).json()")), []);
+  const presence = body.replace("await response.json()", 'Object.hasOwn(await response.json(), "ok")');
+  assert.deepEqual(scan(presence), []);
+  assert.deepEqual(scan(body.replace("await fetch(url)", "flag ? await fetch(url) : await other()")), []);
+  for (const change of [
+    presence.replace("observe()", "observe(Object)"),
+    presence.replace("const response", "Object.hasOwn = consume; const response"),
+    body.replace("await fetch(url)", "flag ? await fetch(url) : other"),
+    body.replace("node:assert/strict", "./fake.mjs"),
+    body.replace("observe()", "observe(assert)"),
+    body.replace("const response", "assert.deepEqual = consume; const response"),
+    body.replace("const response", "let response"),
+    body.replace("await fetch(url)", "codec"),
+    body.replace("response.json()", "response.json(payload)"),
+    body.replace("await response.json()", "decode(await response.json())"),
+    body.replace("await response.json()", "JSON.parse(input)"),
+    body.replace("await response.json()", "JSON.stringify(payload)"),
+    body.replace("assert.deepEqual", "return assert.deepEqual"),
+    body.replace("assert.deepEqual", "return await response.json(); assert.deepEqual"),
+  ]) assert.equal(scan(change).length, 1, change);
+  files.set("src/app.ts", 'import { observe } from "../support/observe.mjs";');
+  assert.equal(scan(body).length, 1);
+  files.delete("src/app.ts");
+  files.delete("tests/items.mjs");
+  assert.equal(scan(body).length, 1);
+});
+
 test("private package conditions require tracked and package-local branches", () => {
   const files = new Set(["examples/cli/platform/node.mjs", "examples/cli/platform/web.mjs"]);
   const safe = { "#platform": { default: "./platform/node.mjs", browser: "./platform/web.mjs" } };

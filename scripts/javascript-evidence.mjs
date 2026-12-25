@@ -429,7 +429,7 @@ export function toolEvidence(sources, roles, edges) {
       cargoPathQuotes(tool, sites);
       vectorAssertions(tool, sites);
     }
-    if (role === "test") testFixtures(tool, sites, path, tokens);
+    if (role === "test") testFixtures(tool, sites, path, tokens, builtIn(tool, "Object"));
     if (role === "tool" || generator) sourceQuotes(tool, sites, generator, builtIn(tool, "Buffer"), uncertain);
     if (generator && uncertain.size) rustOutputQuotes(tool, sources, path, sites, uncertain);
     if (generator && uncertain.size) sourceOutputQuotes(tool, sources, path, sites, uncertain);
@@ -441,7 +441,7 @@ export function toolEvidence(sources, roles, edges) {
     const pattern = tokens.some(t => /^\[\d-\d/u.test(t.literal ?? "") && t.literal?.includes("]{"));
     const config = tokens.some(t => configurationKeys.has(t.value) || t.value === "assertContains");
     const temporary = tokens.some(t => t.literal === "package.json");
-    const json = tokens.some(t => roles.get(path) === "test" && t.value === "exports" ||
+    const json = tokens.some(t => roles.get(path) === "test" && (t.value === "exports" || t.value === "json") ||
       t.value === "JSON" || (t.quote === "`" && t.literal?.includes("JSON.stringify")));
     const generator = !!sources.generatorInputs?.has(path);
     const arrays = generator && tokens.some(t => t.literal?.startsWith("["));

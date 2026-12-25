@@ -41,11 +41,67 @@ function nodeSuite(tool) {
   });
 }
 
+/** @param {Tool["ts"]} ts @param {Node} node */
+function awaitedCall(ts, node) {
+  return ts.isAwaitExpression(node) && ts.isCallExpression(node.expression);
+}
+
+/** @param {Tool["ts"]} ts @param {Node} actual @param {boolean} nativeObject */
+function observation(ts, actual, nativeObject) {
+  if (ts.isPropertyAccessExpression(actual) && !actual.questionDotToken &&
+      ts.isParenthesizedExpression(actual.expression)) return actual.expression.expression;
+  if (nativeObject && ts.isCallExpression(actual) && ts.isPropertyAccessExpression(actual.expression) &&
+      methodCall(ts, actual.expression, "hasOwn") && actual.expression.expression.getText() === "Object") {
+    const [value, key] = actual.arguments;
+    if (!value || !key || actual.arguments.length !== 2 || !ts.isStringLiteral(key)) return;
+    return value;
+  }
+  return actual;
+}
+
+/** @param {Tool} tool @param {Node | undefined} actual */
+function assertedResponse(tool, actual) {
+  const { ts } = tool;
+  if (!actual || !ts.isAwaitExpression(actual) || !ts.isCallExpression(actual.expression)) return;
+  const read = actual.expression;
+  const member = read.expression;
+  if (!ts.isPropertyAccessExpression(member) || !methodCall(ts, member, "json") || read.arguments.length) return;
+  const receiver = member.expression;
+  const source = ts.isParenthesizedExpression(receiver) ? receiver.expression : boundConstant(tool, receiver)?.initializer;
+  if (!source) return;
+  const branches = ts.isConditionalExpression(source) ? [source.whenTrue, source.whenFalse] : [source];
+  if (branches.every(node => awaitedCall(ts, node))) return member.name.getStart();
+}
+
+// A conformance helper can observe a response without making the decoded
+// value available to its caller. Never authorize the rest of the function.
+/** @param {Tool} tool @param {Set<number>} sites @param {boolean} nativeObject */
+function responseAssertions(tool, sites, nativeObject) {
+  const { ts, file } = tool;
+  const imports = file.statements.filter(s => ts.isImportDeclaration(s) && ts.isStringLiteral(s.moduleSpecifier) &&
+    s.moduleSpecifier.text.startsWith("node:assert"));
+  const statement = imports[0];
+  if (imports.length !== 1 || !statement || !ts.isImportDeclaration(statement)) return;
+  const binding = statement.importClause?.name;
+  if (!binding || statement.importClause?.namedBindings || !importedFunction(tool, binding, "node:assert/strict", "default")) return;
+  const uses = tool.references(binding);
+  if (!uses?.every(id => id === binding || (ts.isPropertyAccessExpression(id.parent) &&
+      id.parent.expression === id && methodCall(ts, id.parent, id.parent.name.text)))) return;
+  for (const id of uses) {
+    const call = methodCall(ts, id.parent, "deepEqual") ?? methodCall(ts, id.parent, "equal");
+    if (!call || !ts.isExpressionStatement(call.parent) || call.arguments.length !== 2 || !call.arguments[0]) continue;
+    const offset = assertedResponse(tool, observation(ts, call.arguments[0], nativeObject));
+    if (offset !== undefined) sites.add(offset);
+  }
+}
+
 // A local map named exports and a package manifest's exports property are
 // not CommonJS exports. Verify the test runner and limit the evidence to
 // file and subprocess fixtures. Keep other codecs and contracts in scope.
-/** @param {Tool} tool @param {Set<number>} sites @param {string} path @param {readonly Token[]} tokens */
-export function testFixtures(tool, sites, path, tokens) {
+/** @param {Tool} tool @param {Set<number>} sites @param {string} path @param {readonly Token[]} tokens
+ * @param {boolean} nativeObject */
+export function testFixtures(tool, sites, path, tokens, nativeObject) {
+  responseAssertions(tool, sites, nativeObject);
   if (!/\.(?:spec|test)\.mjs$/u.test(path) || !nodeSuite(tool)) return;
   if (tokens.some((t, i) => t.value === "export" || t.value === "module" && tokens[i + 1]?.value === "[")) return;
   const closed = !tool.names.some(id => ["module", "arguments", "eval"].includes(id.text));
