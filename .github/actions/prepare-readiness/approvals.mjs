@@ -12,7 +12,7 @@ export const approvals = {
     buffa: "0.1.6",
     wasmNative: { "kits/mcp/Cargo.toml": "native" },
     config: "scripts/generation/generate-rust-contracts.sh",
-    digest: "fe9d220e83a72d47e872167c420f6654bfc6b6738cdbb5658459b9633f327b96",
+    digest: "0bf8c21bfde2b69eea8c8aa1162a9725ea82c8c564eab82c0a4c4e36c5771bb8",
     generators: [
       "apps/example/contract/buf.gen.yaml",
       "apps/example/contract/buf.yaml",
