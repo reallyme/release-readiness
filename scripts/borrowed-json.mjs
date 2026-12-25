@@ -64,12 +64,12 @@ export function inspectedBorrows(tokens, scope, included, serde, lex, hasZeroize
   if (scope.value || unsupported(tokens)) return [];
   if (!tokens.some(t => t.value === "JsonValue")) return qualifiedReads(tokens);
   if (included.some(file => !serde.generated.has(file))) return [];
-  const { find, body, ordered } = matcher(tokens, lex);
+  const { find } = matcher(tokens, lex);
   const range = find("use serde_json::Value as JsonValue;") ??
     find("use serde_json::{Map as JsonMap, Value as JsonValue};");
   if (!range || range.start && ![";", "}"].includes(tokens[range.start - 1]?.value)) return [];
   if (tokens.some((t, i) => t.value === "serde_json" && i !== range.start + 1)) {
-    return included.length ? [] : drainingValues(tokens, range, find, body, ordered, hasZeroize);
+    return included.length ? [] : drainingValues(tokens, range, find, hasZeroize);
   }
   return viewSites(tokens, range, included.length > 0);
 }
@@ -98,57 +98,42 @@ function qualifiedReads(tokens) {
   return borrows && reads ? sites : [];
 }
 
-// A cleanup routine may move children out of the current value so that
-// Drop never needs recursion. Grant only the typed iterator, the drain
-// parameter and the variant patterns, with key and string erasure intact.
-function drainingValues(tokens, range, find, body, ordered, hasZeroize) {
-  const iter = body(find("impl Children {"));
-  const header = find("pub(crate) fn zeroize_json_value(value: &mut JsonValue) {");
-  const take = body(header);
-  const erase = body(find("fn zeroize_sensitive_string(value: &mut String) {"));
-  const trait = find("use zeroize::Zeroize;");
-  const children = find("enum Children { Array(std::vec::IntoIter<JsonValue>), Object(serde_json::map::IntoIter), }");
-  if (!iter || !header || !take || !trait || !children) return [];
-  if (!erase) {
-    if (!hasZeroize()) return [];
-    return directDrain(tokens, find, range, trait, children);
+// The helper may observe a wipe in tests, but neither the observation nor
+// any other control flow may decide whether the string is actually erased.
+function observedWipe(tokens, find) {
+  const helper = find(`fn zeroize_sensitive_string(value: &mut String) {
+    let observe_test_zeroization = cfg!(test) && value == TEST_ZEROIZE_SENTINEL;
+    value.zeroize();
+    if observe_test_zeroization {
+      ZEROIZE_OBSERVATION.with(|observation| {
+        let (observed, cleared) = observation.get();
+        observation.set((
+          observed.saturating_add(1),
+          cleared + usize::from(value.is_empty()),
+        ));
+      });
+    }
   }
-  if (!find("value.zeroize();", erase) ||
-      !ordered(iter, "let (mut key, item) = entries.next()?;", "zeroize_sensitive_string(&mut key);", "Some(item)") ||
-      !ordered(take, "let mut current = value.take();", "match current {",
-        "pending.last_mut()", "children.next_value()", "pending.pop();")) return [];
-  return eraseSites(tokens, [
-    range, header, children,
-    find("fn next_value(&mut self) -> Option<JsonValue> {", iter),
-    find("JsonValue::String(mut text) => zeroize_sensitive_string(&mut text),", take, false),
-    find("JsonValue::Array(items) => pending.push(Children::Array(items.into_iter())),", take, false),
-    find("JsonValue::Object(map) => pending.push(Children::Object(map.into_iter())),", take, false),
-    find("JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => {}", take, false),
-  ]);
+  pub(crate) const TEST_ZEROIZE_SENTINEL: &str =`);
+  if (!helper || tokens[helper.end]?.quote !== '"') return;
+  const observation = find(`;
+    std::thread_local! {
+      pub(crate) static ZEROIZE_OBSERVATION: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+    }`);
+  if (observation?.start === helper.end + 1) return { start: helper.start, end: observation.end };
 }
 
-// A direct drain has no separate erasure helper to resolve. Match the whole
-// iterator and loop so an early return or an intervening copy invalidates the
-// evidence. Extra module items could shadow the trait or reuse the alias.
-function directDrain(tokens, find, range, trait, children) {
-  const iter = find(`impl Children {
-    fn next_value(&mut self) -> Option<JsonValue> {
-      match self {
-        Self::Array(items) => items.next(),
-        Self::Object(entries) => {
-          let (mut key, item) = entries.next()?;
-          key.zeroize();
-          Some(item)
-        }
-      }
-    }
-  }`);
+// Both traversals move one child at a time into the loop. Checking only the
+// order of calls would also match an early return, a copy or a skipped child.
+function traversal(find, indirect) {
+  const strings = indirect ? "zeroize_sensitive_string(&mut text)" : "text.zeroize()";
   const drain = find(`pub(crate) fn zeroize_json_value(value: &mut JsonValue) {
     let mut pending = Vec::new();
     let mut current = value.take();
     loop {
       match current {
-        JsonValue::String(mut text) => text.zeroize(),
+        JsonValue::String(mut text) => ${strings},
         JsonValue::Array(items) => pending.push(Children::Array(items.into_iter())),
         JsonValue::Object(map) => pending.push(Children::Object(map.into_iter())),
         JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => {}
@@ -160,9 +145,59 @@ function directDrain(tokens, find, range, trait, children) {
       };
     }
   }`);
-  if (!iter || !drain || range.start !== 0 || range.end !== trait.start || trait.end !== children.start ||
-      children.end !== iter.start || iter.end !== drain.start || drain.end !== tokens.length) return [];
-  return eraseSites(tokens, [range, children, iter, drain]);
+  if (drain || !indirect) return drain;
+  return find(`pub(crate) fn zeroize_json_value(value: &mut JsonValue) {
+    let mut current = value.take();
+    let mut pending = Vec::new();
+    loop {
+      match current {
+        JsonValue::Array(items) => pending.push(Children::Array(items.into_iter())),
+        JsonValue::Object(map) => pending.push(Children::Object(map.into_iter())),
+        JsonValue::String(mut text) => zeroize_sensitive_string(&mut text),
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => {}
+      }
+      while let Some(children) = pending.last_mut() {
+        if let Some(item) = children.next_value() { current = item; break; }
+        pending.pop();
+      }
+      if pending.is_empty() { return; }
+    }
+  }`);
+}
+
+// Require a closed module. An additional item could shadow Zeroize or
+// introduce a second use of a type alias outside the reviewed traversal.
+function drainingValues(tokens, range, find, hasZeroize) {
+  if (range.start !== 0 || !hasZeroize()) return [];
+  const prelude = find(`use zeroize::Zeroize;
+    enum Children { Array(std::vec::IntoIter<JsonValue>), Object(serde_json::map::IntoIter), }`);
+  if (prelude?.start !== range.end) return [];
+  const helper = find("fn zeroize_sensitive_string(value: &mut String) { value.zeroize(); }") ??
+    observedWipe(tokens, find);
+  const wipe = helper ? "zeroize_sensitive_string(&mut key);" : "key.zeroize();";
+  const iterator = name => find(`impl Children {
+    fn next_value(&mut self) -> Option<JsonValue> {
+      match self {
+        Self::Array(${name}) => ${name}.next(),
+        Self::Object(entries) => {
+          let (mut key, item) = entries.next()?;
+          ${wipe}
+          Some(item)
+        }
+      }
+    }
+  }`);
+  const iter = iterator("items") ?? (helper && iterator("values"));
+  if (iter?.start !== prelude.end) return [];
+  const drain = traversal(find, !!helper);
+  if (!drain) return [];
+  const tail = helper ? [helper, drain].sort((a, b) => a.start - b.start) : [drain];
+  let cursor = iter.end;
+  for (const part of tail) {
+    if (part.start !== cursor) return [];
+    cursor = part.end;
+  }
+  return cursor === tokens.length ? eraseSites(tokens, [range, prelude, iter, drain]) : [];
 }
 
 function eraseSites(tokens, ranges) {

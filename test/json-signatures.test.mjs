@@ -240,6 +240,12 @@ test("destructuring claims is not permission to construct new values", () => {
   ]) assert.deepEqual(verified(mutation, ""), [], mutation);
 });
 
+function cleanupEvidence(source, zeroize, serde_json = "1") {
+  const cargo = () => new Map([[".", { package: {}, dependencies: { serde_json, zeroize } }]]);
+  const references = generatedBindings(new Set(), assert.fail, cargo, assert.fail);
+  return verified(source, "", { references });
+}
+
 test("the iterative cleanup role requires both key and value clearing and forbids extra codecs", () => {
   const text = `use serde_json::Value as JsonValue;
     use zeroize::Zeroize;
@@ -274,16 +280,23 @@ test("the iterative cleanup role requires both key and value clearing and forbid
         if pending.is_empty() { return; }
       }
     }`;
-  assert.equal(verified(text, "").length, 2);
+  assert.equal(cleanupEvidence(text, "1").length, 2);
+  assert.deepEqual(cleanupEvidence(text), []);
   for (const changed of [
     text.replace("value.zeroize();", ""),
+    text.replace("value.zeroize();", "return; value.zeroize();"),
+    text.replace("value.zeroize();", "let copy = value.clone(); value.zeroize();"),
+    text.replace("zeroize_sensitive_string(&mut key);", "if false { zeroize_sensitive_string(&mut key); }"),
+    text.replace("let mut current", "if value.is_array() { return; } let mut current"),
+    text.replace("pending.pop();", "return; pending.pop();"),
+    text + "mod zeroize { pub trait Zeroize {} }",
     text.replace("zeroize_sensitive_string(&mut key);", ""),
     text.replace("value.take()", "value.clone()"),
     text.replace("pending.pop();", "pending.pop(); JsonValue::Null;"),
     text.replace("pending.pop();", "pending.pop(); serde_json::to_vec(value);"),
     text.replace("impl Children", "#[cfg(test)] impl Children"),
     text + "fn extra() { serde_json::from_slice(input); }",
-  ]) assert.deepEqual(verified(changed, ""), [], changed);
+  ]) assert.deepEqual(cleanupEvidence(changed, "1"), [], changed);
 });
 
 test("a self-contained iterator can wipe keys and strings directly without authorizing a codec", () => {
@@ -319,15 +332,38 @@ test("a self-contained iterator can wipe keys and strings directly without autho
         };
       }
     }`;
-  function evidence(source, zeroize, serde_json = "1") {
-    const cargo = () => new Map([[".", { package: {}, dependencies: { serde_json, zeroize } }]]);
-    const references = generatedBindings(new Set(), assert.fail, cargo, assert.fail);
-    return verified(source, "", { references });
-  }
-  assert.deepEqual(evidence(text, "1"), ["serde_json", "serde_json"]);
+  const observed = text.replace("key.zeroize()", "zeroize_sensitive_string(&mut key)")
+    .replace("text.zeroize()", "zeroize_sensitive_string(&mut text)") + `
+    fn zeroize_sensitive_string(value: &mut String) {
+      let observe_test_zeroization = cfg!(test) && value == TEST_ZEROIZE_SENTINEL;
+      value.zeroize();
+      if observe_test_zeroization {
+        ZEROIZE_OBSERVATION.with(|observation| {
+          let (observed, cleared) = observation.get();
+          observation.set((observed.saturating_add(1), cleared + usize::from(value.is_empty()),));
+        });
+      }
+    }
+    pub(crate) const TEST_ZEROIZE_SENTINEL: &str = "cleanup-test";
+    std::thread_local! {
+      pub(crate) static ZEROIZE_OBSERVATION: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+    }`;
+  assert.deepEqual(cleanupEvidence(observed, "1"), ["serde_json", "serde_json"]);
+  assert.deepEqual(cleanupEvidence(observed, { path: "replacement" }), []);
+  for (const changed of [
+    observed.replace("value.zeroize();", "if observe_test_zeroization { value.zeroize(); }"),
+    observed.replace("value.zeroize();", "if !value.is_empty() { return; } value.zeroize();"),
+    observed.replace("value.is_empty()", "capture(value)"),
+    observed.replace('"cleanup-test"', 'lookup()'),
+    observed.replace("let (mut key, item)", "if false { return None; } let (mut key, item)"),
+    observed.replace("pending.pop();", "pending.clear();"),
+    observed + "trait Extra {}",
+  ]) assert.deepEqual(cleanupEvidence(changed, "1"), []);
+  assert.deepEqual(cleanupEvidence(text, "1"), ["serde_json", "serde_json"]);
   for (const dependency of [undefined, { path: "other", version: "1" }, { package: "other", version: "1" }]) {
-    assert.deepEqual(evidence(text, dependency), []);
-    assert.deepEqual(evidence(text, "1", dependency ?? null), []);
+    assert.deepEqual(cleanupEvidence(text, dependency), []);
+    assert.deepEqual(cleanupEvidence(text, "1", dependency ?? null), []);
   }
   for (const altered of [
     text.replace("key.zeroize();", "if false { key.zeroize(); }"),
@@ -339,7 +375,7 @@ test("a self-contained iterator can wipe keys and strings directly without autho
     text.replace("pub(crate)", "pub"),
     text + "fn encode(v: JsonValue) { serde_json::to_vec(&v); }",
     "mod zeroize { pub trait Zeroize {} }" + text,
-  ]) assert.deepEqual(evidence(altered, "1"), []);
+  ]) assert.deepEqual(cleanupEvidence(altered, "1"), []);
 });
 
 test("an inspection-only crate needs registry serde_json without an unused serde dependency", () => {
