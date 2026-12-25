@@ -228,6 +228,12 @@ test("role checks cover only the borrowed JSON parameter and the read-only metho
     "fn validate(meta: &JsonMap<String, JsonValue>) -> bool { meta.get(key).and_then(JsonValue::as_str).is_some() }";
   assert.deepEqual(verified(text, ""), ["serde_json"]);
   assert.deepEqual(verified(text, "", { pinned: false }), []);
+  const lookup = text.slice(0, text.indexOf("fn validate")) +
+    'fn validate(meta: &JsonValue) -> Result<(), Fault> { let map = meta.get("options")' +
+    '.and_then(JsonValue::as_object).ok_or_else(fault)?; check(map) }';
+  assert.deepEqual(verified(lookup, ""), ["serde_json"]);
+  assert.deepEqual(verified(lookup.replace("as_object", "Object"), ""), []);
+  assert.deepEqual(verified(lookup.replace(".ok_or_else", ".cloned().ok_or_else"), ""), []);
   const copy = "fn ids() { matches.map(<[QueryId]>::to_vec); }";
   assert.deepEqual(verified(text + copy, ""), ["serde_json"]);
   for (const mutation of [
@@ -264,6 +270,53 @@ test("fully qualified inspection requires registry references and leaves all cod
     text + "fn change() { let x = serde_json::Value::Object(values); }",
     "macro_rules! proxy { () => {" + text + "} }",
   ]) assert.deepEqual(verified(mutation, ""), [], mutation);
+});
+
+test("private Value imports cover only borrowed map parameters and string lookups", () => {
+  const text = `use serde_json::Value;
+    include!("model.rs");
+    fn field<'a>(map: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
+      map.get(key).and_then(Value::as_str)
+    }
+    fn lookup(map: &serde_json::Map<String, Value>) -> Option<&str> { field(map, "id") }
+    fn label(value: &Value) -> Option<&str> { value.get("label").and_then(Value::as_str) }`;
+  const modelSource = "struct Model { id: u64 }";
+  assert.deepEqual(verified(text, modelSource), ["serde_json", "serde_json", "serde_json"]);
+  const projected = text.slice(0, text.indexOf("fn label")) + `fn label(value: &Value) -> Result<Option<&str>, ()> {
+    let value = value.as_object().ok_or(())?;
+    Ok(value.get("label").and_then(Value::as_str))
+  }`;
+  assert.deepEqual(verified(projected, modelSource), ["serde_json", "serde_json", "serde_json"]);
+  assert.deepEqual(verified(text, modelSource, { pinned: false }), []);
+  assert.deepEqual(verified(text, modelSource, { generated: false }), []);
+  for (const altered of [
+    text.replace("use serde_json", "pub use serde_json"),
+    "use other as serde_json; " + text,
+    text.replace("map: &serde_json", "map: serde_json"),
+    text.replace("&'a serde_json", "&'a mut serde_json"),
+    text.replace("String, Value>", "String, Other>"),
+    text.replace("value: &Value", "value: Value"),
+    text.replace("Value::as_str", "Value::String"),
+    text.replaceAll("Value::as_str", "other"),
+    text.replace("map.get(key)", "serde_json::from_str(key)"),
+    text.replace("map.get(key)", "let copy = map.clone(); map.get(key)"),
+    text.replace("field(map,", "other::field(map,"),
+    text.replace("field(map,", "forward(map,"),
+    text.replace("field(map,", "let field = capture; field(map,"),
+    text.replace("field(map,", "let copy = map.to_owned(); field(map,"),
+    projected.replace("value.get", "value.clone().get"),
+    text.replace("fn field", "pub fn field"),
+    text.replace("fn field", "unsafe fn field"),
+    text.replace("value.get", "capture(value); value.get"),
+    text + "fn create() -> Value { Value::Null }",
+    text + "use Value as Json;",
+    text + "use serde_json::from_slice as decode;",
+    text + "struct Stored<'a> { map: &'a serde_json::Map<String, Value> }",
+    text + "mod inner { fn next(v: &Value) {} }",
+  ]) {
+    assert.notEqual(altered, text);
+    assert.deepEqual(verified(altered, modelSource), [], altered);
+  }
 });
 
 test("destructuring claims is not permission to construct new values", () => {
@@ -399,22 +452,25 @@ test("a self-contained iterator can wipe keys and strings directly without autho
     observed.replace("pending.pop();", "pending.clear();"),
     observed + "trait Extra {}",
   ]) assert.deepEqual(cleanupEvidence(changed, "1"), []);
-  assert.deepEqual(cleanupEvidence(text, "1"), ["serde_json", "serde_json"]);
-  for (const dependency of [undefined, { path: "other", version: "1" }, { package: "other", version: "1" }]) {
-    assert.deepEqual(cleanupEvidence(text, dependency), []);
-    assert.deepEqual(cleanupEvidence(text, "1", dependency ?? null), []);
+  for (const name of ["zeroize_json_value", "zeroize_json_strings"]) {
+    const direct = text.replace("zeroize_json_value", name);
+    assert.deepEqual(cleanupEvidence(direct, "1"), ["serde_json", "serde_json"]);
+    for (const dependency of [undefined, { path: "other", version: "1" }, { package: "other", version: "1" }]) {
+      assert.deepEqual(cleanupEvidence(direct, dependency), []);
+      assert.deepEqual(cleanupEvidence(direct, "1", dependency ?? null), []);
+    }
+    for (const altered of [
+      direct.replace("key.zeroize();", "if false { key.zeroize(); }"),
+      direct.replace("text.zeroize()", "text.clear()"),
+      direct.replace("value.take()", "value.clone()"),
+      direct.replace("break child;", "send(child);"),
+      direct.replace("pending.pop();", "return;"),
+      direct.replace("impl Children", "#[cfg(test)] impl Children"),
+      direct.replace("pub(crate)", "pub"),
+      direct + "fn encode(v: JsonValue) { serde_json::to_vec(&v); }",
+      "mod zeroize { pub trait Zeroize {} }" + direct,
+    ]) assert.deepEqual(cleanupEvidence(altered, "1"), []);
   }
-  for (const altered of [
-    text.replace("key.zeroize();", "if false { key.zeroize(); }"),
-    text.replace("text.zeroize()", "text.clear()"),
-    text.replace("value.take()", "value.clone()"),
-    text.replace("break child;", "send(child);"),
-    text.replace("pending.pop();", "return;"),
-    text.replace("impl Children", "#[cfg(test)] impl Children"),
-    text.replace("pub(crate)", "pub"),
-    text + "fn encode(v: JsonValue) { serde_json::to_vec(&v); }",
-    "mod zeroize { pub trait Zeroize {} }" + text,
-  ]) assert.deepEqual(cleanupEvidence(altered, "1"), []);
 });
 
 test("an inspection-only crate needs registry serde_json without an unused serde dependency", () => {

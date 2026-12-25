@@ -15,6 +15,8 @@ function readKind(before, after) {
   if (/- > & \[ & ' \w+$/u.test(before) && /^JsonValue \] \{/u.test(after)) return "view";
   if (/- > & ' \w+$/u.test(before) && /^JsonValue \{ &? ?self \. \w+ \}/u.test(after)) return "view";
   if (/\. and_then \($/u.test(before) && /^JsonValue : : (?:as_str|as_array|as_bool) \)/u.test(after)) return "inspect";
+  if (before.endsWith(". get ( <literal> ) . and_then (") &&
+      /^JsonValue : : as_object \) \. ok_or_else \( \w+ \) \? ;/u.test(after)) return "inspect";
   if (/let$/u.test(before) && /^JsonValue : : (?:Object|Array) \( \w+ \) = \w+ else \{/u.test(after)) return "destructure";
 }
 
@@ -61,7 +63,11 @@ function unsupported(tokens) {
 }
 
 export function inspectedBorrows(tokens, scope, included, serde, lex, hasZeroize) {
-  if (scope.value || unsupported(tokens)) return [];
+  if (unsupported(tokens)) return [];
+  if (scope.value) {
+    if (included.some(file => !serde.generated.has(file))) return [];
+    return borrowedMembers(tokens, scope.value, matcher(tokens, lex));
+  }
   if (!tokens.some(t => t.value === "JsonValue")) return qualifiedReads(tokens);
   if (included.some(file => !serde.generated.has(file))) return [];
   const { find } = matcher(tokens, lex);
@@ -98,6 +104,94 @@ function depthValidator(tokens, range, find) {
       Ok(())
     }`);
   if (body?.start === range.end && body.end === tokens.length) return body;
+}
+
+// A bare Value import can also supply constructors. Accept only private
+// functions whose first argument is a shared reference. Resolve forwarding
+// within this group before granting evidence to any import or type site.
+function borrowedMembers(tokens, range, syntax) {
+  if (range.start && ![";", "}"].includes(tokens[range.start - 1]?.value)) return [];
+  const words = tokens.map(token => token.value);
+  const sites = [range];
+  const helpers = new Map();
+  const reads = new Set([range.end - 2]);
+  for (let i = 0; i < words.length; i++) {
+    if (i >= range.start && i < range.end) continue;
+    if (words[i] !== "serde_json" && words[i] !== "Value") continue;
+    const before = words.slice(Math.max(0, i - 12), i).join(" ");
+    const after = words.slice(i, i + 10).join(" ");
+    if (before.endsWith(". and_then (") && /^Value : : as_str \)/u.test(after)) continue;
+    const helper = memberSignature(words, i, before, after, syntax);
+    if (!helper || helpers.has(helper.name)) return [];
+    helpers.set(helper.name, helper);
+    reads.add(helper.valueIndex);
+    if (helper.map) {
+      sites.push({ start: i, end: i + 1 });
+      i = helper.valueIndex + 1;
+    }
+  }
+  if (sites.length === 1 || !directCallsOnly(words, helpers)) return [];
+  const typeCount = reads.size;
+  for (const helper of helpers.values()) {
+    if (!memberReads(words, helper, helpers, reads)) return [];
+  }
+  if (reads.size === typeCount) return [];
+  return words.every((word, i) => word !== "Value" || reads.has(i)) ? sites : [];
+}
+
+// A local binding or nested function could redirect a call through a
+// checked name. Require one declaration and direct call syntax elsewhere.
+function directCallsOnly(words, helpers) {
+  for (const [i, word] of words.entries()) {
+    const helper = helpers.get(word);
+    if (!helper || helper.nameIndex === i) continue;
+    if (words[i + 1] !== "(" || [".", ":", "fn"].includes(words[i - 1])) return false;
+  }
+  return true;
+}
+
+// Match a shared Value or Map<String, Value> at the start of the parameter
+// list. A lifetime on the borrow must not shift the recorded type site.
+function memberSignature(words, index, before, after, syntax) {
+  const head = /(?:^| )fn (\w+) (?:< ' \w+ > )?\( (\w+) : & (?:' \w+ )?$/u.exec(before + " ");
+  if (!head) return;
+  const start = index - head[0].trim().split(" ").length;
+  if (!syntax.atRoot(start) || (start && ![";", "}"].includes(words[start - 1]))) return;
+  const map = /^serde_json : : Map < String , Value > (?:,|\))/u.test(after);
+  if (!map && !/^Value (?:,|\))/u.test(after)) return;
+  const valueIndex = map ? index + 7 : index;
+  let open = valueIndex;
+  while (open < words.length && words[open] !== "{") {
+    if (words[open] === ";" || words[open] === "fn") return;
+    open++;
+  }
+  if (open === words.length || !syntax.atRoot(open)) return;
+  const body = syntax.body({ end: open + 1 });
+  if (body) return { name: head[1], arg: head[2], body, map, nameIndex: start + 1, valueIndex };
+}
+
+// Only string lookups and direct calls to another checked map reader may
+// consume the borrow. Converting the value to an object preserves the borrow.
+function memberReads(words, { arg, body, map }, helpers, reads) {
+  let used = false;
+  for (let i = body.start; i < body.end; i++) {
+    if (words[i] !== arg) continue;
+    const next = words.slice(i, i + 13).join(" ");
+    if (!map && words[i - 1] === "let" && words[i + 1] === "=" && words[i + 2] === arg &&
+        words.slice(i + 3, i + 9).join(" ") === ". as_object ( ) . ok_or") {
+      map = true;
+      i += 2;
+      continue;
+    }
+    if (/^\w+ \. get \( \S+ \) \. and_then \( Value : : as_str$/u.test(next) && words[i + 13] === ")") {
+      reads.add(i + 9);
+    } else if (words[i - 1] !== "(" || !helpers.get(words[i - 2])?.map ||
+               [".", ":"].includes(words[i - 3]) || ![",", ")"].includes(words[i + 1])) {
+      return false;
+    }
+    used = true;
+  }
+  return used;
 }
 
 // Fully qualified type references and method pointers have no imported alias
@@ -152,9 +246,9 @@ function observedWipe(tokens, find) {
 
 // Both traversals move one child at a time into the loop. Checking only the
 // order of calls would also match an early return, a copy or a skipped child.
-function traversal(find, indirect) {
+function traversal(find, indirect, name) {
   const strings = indirect ? "zeroize_sensitive_string(&mut text)" : "text.zeroize()";
-  const drain = find(`pub(crate) fn zeroize_json_value(value: &mut JsonValue) {
+  const drain = find(`pub(crate) fn ${name}(value: &mut JsonValue) {
     let mut pending = Vec::new();
     let mut current = value.take();
     loop {
@@ -215,7 +309,8 @@ function drainingValues(tokens, range, find, hasZeroize) {
   }`);
   const iter = iterator("items") ?? (helper && iterator("values"));
   if (iter?.start !== prelude.end) return [];
-  const drain = traversal(find, !!helper);
+  const drain = traversal(find, !!helper, "zeroize_json_value") ??
+    (!helper && traversal(find, false, "zeroize_json_strings"));
   if (!drain) return [];
   const tail = helper ? [helper, drain].sort((a, b) => a.start - b.start) : [drain];
   let cursor = iter.end;
