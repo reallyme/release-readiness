@@ -9,7 +9,8 @@ import { generatedBindings } from "../scripts/protobuf-bindings.mjs";
 import { codecPrimitives } from "../scripts/protobuf-json.mjs";
 
 const owner = "src/lib.rs", model = "src/model.rs";
-function verified(text, source, { references, pinned = true, bound = true, generated = true } = {}) {
+function verified(text, source, { references, pinned = true, bound = true, generated = true,
+  names = ["Serialize", "serde_json"] } = {}) {
   const lex = value => tokenize(value, "rs", assert.fail);
   const tokens = lex(text);
   const sites = new Set();
@@ -21,8 +22,46 @@ function verified(text, source, { references, pinned = true, bound = true, gener
       generated: new Set(generated ? [model] : []) },
   };
   const result = codecPrimitives(owner, tokens, scope, lex, assert.fail);
-  return [...(result.verified ?? [])].map(i => tokens[i].value).filter(value => ["Serialize", "serde_json"].includes(value));
+  return [...(result.verified ?? [])].map(i => tokens[i].value).filter(value => names.includes(value));
 }
+
+test("borrowed depth validation spends one unit for every array and object", () => {
+  const source = `use serde_json::Value as JsonValue;
+    use crate::{ModelError, ModelErrorReason};
+    pub(crate) fn validate_json_depth(value: &JsonValue, remaining: usize,) -> Result<(), ModelError> {
+      if !value.is_array() && !value.is_object() { return Ok(()); }
+      let remaining = remaining.checked_sub(1)
+        .ok_or_else(|| ModelError::new(ModelErrorReason::JsonDepthExceeded))?;
+      match value {
+        JsonValue::Array(values) => { for child in values { validate_json_depth(child, remaining)?; } }
+        JsonValue::Object(map) => { for child in map.values() { validate_json_depth(child, remaining)?; } }
+        _ => {}
+      }
+      Ok(())
+    }`;
+  const names = ["serde_json", "JsonValue"];
+  const expected = ["serde_json", "JsonValue", "JsonValue", "JsonValue", "JsonValue"];
+  assert.deepEqual(verified(source, "", { names }), expected);
+  assert.deepEqual(verified(source.replaceAll("ModelError", "InputError"), "", { names }), expected);
+  assert.deepEqual(verified(source, "", { names, pinned: false }), []);
+  for (const change of [
+    ["pub(crate)", "pub"], ["use serde_json", "pub use serde_json"],
+    ["&JsonValue", "&mut JsonValue"], ["&&", "||"], ["checked_sub(1)", "checked_sub(0)"],
+    ["checked_sub", "saturating_sub"], ["ModelError::new", "OtherError::new"],
+    ["map.values()", "map.values().skip(1)"], ["in values", "in values.iter().take(1)"],
+    ["validate_json_depth(child", "process(child"], ["remaining)?;", "remaining);"],
+    ["_ => {}", "_ => { let copy = JsonValue::Array(Vec::new()); }"],
+    ["match value", "let copy = value.clone(); match value"],
+    ["use crate", "#[cfg(test)] use crate"], ["fn validate", "unsafe fn validate"],
+    ["use crate", "use crate::hooks::*; use crate"],
+    ["Ok(())\n    }", "Ok(())\n    } fn parse(v: &str) { serde_json::from_str(v); }"],
+    ["Ok(())\n    }", "Ok(())\n    } struct Extra;"],
+  ]) {
+    const altered = source.replace(...change);
+    assert.notEqual(altered, source);
+    assert.deepEqual(verified(altered, "", { names }), [], change[1]);
+  }
+});
 
 test("only proven return bounds can consume a private trait import alongside a generated model", () => {
   const source = "#[derive(serde::Serialize)] struct Document { value: u32 }";

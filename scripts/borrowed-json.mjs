@@ -71,7 +71,33 @@ export function inspectedBorrows(tokens, scope, included, serde, lex, hasZeroize
   if (tokens.some((t, i) => t.value === "serde_json" && i !== range.start + 1)) {
     return included.length ? [] : drainingValues(tokens, range, find, hasZeroize);
   }
+  if (!included.length && range.start === 0) {
+    const depth = depthValidator(tokens, range, find);
+    if (depth) return closedValueSites(tokens, [range, depth]);
+  }
   return viewSites(tokens, range, included.length > 0);
+}
+
+// Array and Object are also constructors. Only treat them as patterns when
+// the whole module proves a borrowed walk with the same reduced budget on
+// both branches. The caller chooses the initial budget.
+function depthValidator(tokens, range, find) {
+  const prelude = tokens.slice(range.end, range.end + 10).map(t => t.value).join(" ");
+  const error = /^use crate : : \{ ([A-Z]\w*Error) , \1Reason \} ;$/u.exec(prelude)?.[1];
+  if (!error) return;
+  const body = find(`use crate::{${error}, ${error}Reason};
+    pub(crate) fn validate_json_depth(value: &JsonValue, remaining: usize,) -> Result<(), ${error}> {
+      if !value.is_array() && !value.is_object() { return Ok(()); }
+      let remaining = remaining.checked_sub(1)
+        .ok_or_else(|| ${error}::new(${error}Reason::JsonDepthExceeded))?;
+      match value {
+        JsonValue::Array(values) => { for child in values { validate_json_depth(child, remaining)?; } }
+        JsonValue::Object(map) => { for child in map.values() { validate_json_depth(child, remaining)?; } }
+        _ => {}
+      }
+      Ok(())
+    }`);
+  if (body?.start === range.end && body.end === tokens.length) return body;
 }
 
 // Fully qualified type references and method pointers have no imported alias
@@ -197,10 +223,10 @@ function drainingValues(tokens, range, find, hasZeroize) {
     if (part.start !== cursor) return [];
     cursor = part.end;
   }
-  return cursor === tokens.length ? eraseSites(tokens, [range, prelude, iter, drain]) : [];
+  return cursor === tokens.length ? closedValueSites(tokens, [range, prelude, iter, drain]) : [];
 }
 
-function eraseSites(tokens, ranges) {
+function closedValueSites(tokens, ranges) {
   if (ranges.some(range => !range)) return [];
   const sites = [];
   for (const [i, token] of tokens.entries()) {
