@@ -5,17 +5,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { tokenize } from "../scripts/protobuf-lex.mjs";
+import { generatedBindings } from "../scripts/protobuf-bindings.mjs";
 import { codecPrimitives } from "../scripts/protobuf-json.mjs";
 
 const owner = "src/lib.rs", model = "src/model.rs";
-function verified(text, source, { pinned = true, bound = true, generated = true } = {}) {
+function verified(text, source, { references, pinned = true, bound = true, generated = true } = {}) {
   const lex = value => tokenize(value, "rs", assert.fail);
   const tokens = lex(text);
   const sites = new Set();
   if (bound) tokens.forEach((t, i) => { if (t.value === "pub") sites.add(i); });
   const scope = {
     visibility: { native: { bindings: new Map([[owner, sites]]) } },
-    references: { hasSerde: () => pinned }, projections: new Set(),
+    references: references ?? { hasSerde: () => pinned }, projections: new Set(),
     serde: { readText: () => source, cache: new Map(), symbols: () => [], pending: new Set(),
       generated: new Set(generated ? [model] : []) },
   };
@@ -283,4 +284,31 @@ test("the iterative cleanup role requires both key and value clearing and forbid
     text.replace("impl Children", "#[cfg(test)] impl Children"),
     text + "fn extra() { serde_json::from_slice(input); }",
   ]) assert.deepEqual(verified(changed, ""), [], changed);
+});
+
+test("an inspection-only crate needs registry serde_json without an unused serde dependency", () => {
+  const text = "use serde_json::Value as JsonValue; fn check(value: &JsonValue) -> bool {" +
+    " value.get(key).and_then(JsonValue::as_str).is_some() }";
+  function runtime(dep, manifest = {}, files = [], workspace = {}) {
+    const cargo = () => new Map([[".", { package: {}, workspace, dependencies: { serde_json: dep }, ...manifest }]]);
+    return generatedBindings(new Set(files), assert.fail, cargo, assert.fail);
+  }
+  const references = runtime("1");
+  assert.deepEqual(verified(text, "", { references }), ["serde_json"]);
+  assert.deepEqual(verified(text, "", {
+    references: runtime({ workspace: true }, {}, [], { dependencies: { serde_json: "1" } }),
+  }), ["serde_json"]);
+  assert.ok(!references.hasSerde(owner));
+  assert.ok(!references.hasJsonRuntime("detached.rs"));
+  for (const candidate of [
+    runtime({ workspace: true }), runtime({ version: "1", git: "remote" }),
+    runtime(undefined), runtime({ version: "1", package: "other" }), runtime({ version: "1", path: "../proxy" }),
+    runtime({ version: "1", registry: "other" }), runtime("1", { patch: {} }),
+    runtime("1", {}, [".cargo/config.toml"]), runtime("1", { lib: { path: "main.rs" } }),
+    runtime("1", { target: { other: { dependencies: { serde_json: "1" } } } }),
+  ]) assert.deepEqual(verified(text, "", { references: candidate }), []);
+  for (const mutation of [
+    text + " fn decode() { serde_json::from_str(input); }", text + " use serde::Serialize;",
+    text + " fn emit() { let _ = JsonValue::String(item); }", text + " fn encode() { send!(value); }",
+  ]) assert.deepEqual(verified(mutation, "", { references }), []);
 });

@@ -398,6 +398,7 @@ function matchKotlinConstants(tokens, constants) {
 }
 
 function registryDependency(files, manifests, directory, name) {
+  if (!directory) return false;
   const dep = dependencySpec(manifests, directory, name, true)?.dependency;
   if (typeof dep !== "string" && (typeof dep?.version !== "string" || dep.path || dep.git ||
       dep.package || dep.registry)) return false;
@@ -424,6 +425,7 @@ export function generatedBindings(files, readText, cargo, lex, inputs, generated
   const swiftConsts = new Map();
   const kotlinConsts = new Map();
   const serializers = new Set();
+  const registryAt = (path, name) => registryDependency(files, cargo(), sourceDirectory(path), name);
   return {
     runtimeScope: (path, tokens) => runtimeScope(path, tokens, outputs, readText),
     parentTokens(path) {
@@ -436,12 +438,10 @@ export function generatedBindings(files, readText, cargo, lex, inputs, generated
       const registry = name => registryDependency(files, cargo(), dir, name);
       if (dir) return bindGeneratorOutput(tokens, bindings, serializers, registry, generated, { path, inputs, readText });
     },
-    hasSerde(path) {
-      const directory = sourceDirectory(path);
-      return !!directory && ["serde", "serde_json"].every(name => registryDependency(files, cargo(), directory, name));
-    },
-    hasMime: path => registryDependency(files, cargo(), sourceDirectory(path), "mime"),
-    pinProject: path => registryDependency(files, cargo(), sourceDirectory(path), "pin-project-lite"),
+    hasSerde: path => registryAt(path, "serde") && registryAt(path, "serde_json"),
+    hasJsonRuntime: path => registryAt(path, "serde_json"),
+    hasMime: path => registryAt(path, "mime"),
+    pinProject: path => registryAt(path, "pin-project-lite"),
     tracingSubscriber(path) {
       const directory = sourceDirectory(path);
       if (!directory || !registryDependency(files, cargo(), directory, "tracing-subscriber")) return false;

@@ -12,7 +12,7 @@ import {
 } from "./guarded-json.mjs";
 import { owners, matcher, storage, decodePath, messages, framing } from "./codec-framing.mjs";
 import {
-  redactionMacro, eraseMap, borrowedAccess, inspectedJson,
+  redactionMacro, eraseMap, verifiedInspection,
   jsonValueCleanup, signatureImports, recordValueFields, joseBoundedSerialize, joseDuplicateMemberGuard, verifiedProjectionJsonValue,
 } from "./jose-json.mjs";
 export { codecEvidence } from "./codec-framing.mjs";
@@ -106,15 +106,14 @@ function serdeImports(path, tokens, { projections, serde, visibility, references
   const included = scope.included.map(file => posix.join(posix.dirname(path), file));
   if (included.some(file => file.endsWith(".reader.rs") && projections.has(file))) return ranges;
   const bindings = visibility?.native?.bindings?.get(path);
-  if (references.hasSerde(path) && resolvedIncludes(tokens, included)) {
-    const inspected = inspectedJson(tokens, scope, included, serde, lex);
-    if (inspected.length) return inspected;
-    const reads = borrowedAccess(tokens, scope, bindings, included, serde);
-    if (reads.length) return reads;
+  const resolved = resolvedIncludes(tokens, included);
+  const serdePair = resolved && references.hasSerde(path);
+  if (serdePair || (resolved && references.hasJsonRuntime?.(path))) {
+    const sites = verifiedInspection(tokens, scope, included, serde, lex, { serdePair, bindings });
+    if (sites.length) return sites;
   }
   if (!included.length) return [];
-  if (bindings?.size && included.every(file => serde.generated.has(file)) && references.hasSerde(path) &&
-      resolvedIncludes(tokens, included)) {
+  if (serdePair && bindings?.size && included.every(file => serde.generated.has(file))) {
     const bound = signatureImports(tokens, scope, bindings, included, serde);
     if (bound.length) return bound;
   }

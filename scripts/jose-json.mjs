@@ -279,7 +279,7 @@ export function redactionMacro(tokens, lex) {
 
 // A private borrowed read cannot justify exposing an owned JSON value,
 // producing a new object or decoding bytes. Only release the import site.
-export function borrowedAccess(tokens, scope, bindings, included, serde) {
+function borrowedAccess(tokens, scope, bindings, included, serde) {
   const range = scope?.value;
   if (!range || scope.ranges.length || included.some(file => !serde.generated.has(file))) return [];
   const access = inspectedValues(tokens, range);
@@ -458,11 +458,18 @@ function comparisonUses(tokens, range) {
   return borrows && comparisons ? sites : [];
 }
 
-export function inspectedJson(tokens, scope, included, serde, lex) {
+// Borrowed serde_json values need only their defining runtime. Never use
+// that narrower dependency proof for a Serde trait or generated model.
+export function verifiedInspection(tokens, scope, included, serde, lex, { serdePair, bindings }) {
   if (scope.ranges.length) return [];
   const borrowed = inspectedBorrows(tokens, scope, included, serde, lex);
-  if (borrowed.length) return borrowed;
+  if (borrowed.length || !serdePair) return borrowed;
   if (included.some(file => !serde.generated.has(file))) return [];
+  const inspected = inspectedJson(tokens, scope, included, lex);
+  return inspected.length ? inspected : borrowedAccess(tokens, scope, bindings, included, serde);
+}
+
+function inspectedJson(tokens, scope, included, lex) {
   const { find } = matcher(tokens, lex);
   const range = scope.value ?? find("use serde_json::{Map as JsonMap, Value as JsonValue};");
   if (!range || range.start && ![";", "}"].includes(tokens[range.start - 1]?.value)) return [];
