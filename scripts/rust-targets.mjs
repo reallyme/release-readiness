@@ -57,7 +57,7 @@ function requiredFlags(tokens) {
 // Only an unconditional test guard proves that this edge is absent in
 // production. cfg(any(test, feature = ...)) and cfg_attr cannot do so.
 /** @param {Tokens} tokens @param {number} index */
-function attributes(tokens, index) {
+export function rustItemAttributes(tokens, index) {
   let cursor = index - 1;
   if (tokens[cursor]?.value === ")") {
     while (cursor >= 0 && tokens[cursor]?.value !== "(") cursor--;
@@ -99,7 +99,7 @@ function attributes(tokens, index) {
 /** @param {Tokens} tokens @param {number} index */
 export function testModule(tokens, index) {
   if (tokens[index]?.value !== "mod") return;
-  const attr = attributes(tokens, index);
+  const attr = rustItemAttributes(tokens, index);
   if (attr.test && !attr.unresolved) return attr;
 }
 
@@ -144,7 +144,7 @@ function connectInclude(graph, file, test, target) {
 /** @typedef {{base: string, dir: string, test: boolean}} ModuleScope */
 
 /** @param {Graph} graph @param {string} file @param {ModuleScope} scope @param {string} name
- * @param {ReturnType<typeof attributes>} attr @param {boolean} guarded @param {boolean} direct */
+ * @param {ReturnType<typeof rustItemAttributes>} attr @param {boolean} guarded @param {boolean} direct */
 function connectModule(graph, file, scope, name, attr, guarded, direct) {
   for (const path of attr.conditional) connect(graph, posix.join(scope.dir, path), file, guarded);
   const proof = direct && attr.proof && !attr.conditional.length && !attr.unresolved;
@@ -191,7 +191,7 @@ function collectEdges(graph, file, tokens, root) {
     const name = tokens[i + 1]?.value ?? "";
     const delimiter = tokens[i + 2]?.value;
     if (![";", "{"].includes(delimiter ?? "")) continue;
-    const attr = attributes(tokens, i);
+    const attr = rustItemAttributes(tokens, i);
     // A macro can emit a different guard or discard it entirely.
     const guarded = scope.test || (!metadata && attr.test);
     if (!guarded && attr.unresolved) unresolved ??= token.line;

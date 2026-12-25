@@ -61,7 +61,7 @@ function embeddedFiles(file, source, resources) {
 
 /** @param {string} path */
 export function cargoResource(path) {
-  return /\.(?:jsonc?|sql|binpb|pb|css|js)$/u.test(path);
+  return /\.(?:jsonc?|sql|tsv|binpb|pb|css|js)$/u.test(path);
 }
 
 /** @param {string} dir @param {Sources} sources */

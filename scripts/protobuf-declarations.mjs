@@ -227,7 +227,7 @@ function inspectType(source, evidence, state, site) {
   if (match === "service" && (evidence.rust?.fixtures?.has(i) || source.contract.references.serviceAdapter(source.path, runtime, i))) return;
   const record = evidence.records.get(i);
   if (match === "schema" && language === "rs" && state.pending === "privateStruct" &&
-      privateRuntimeState(runtime, i, record)) return;
+      privateRuntimeState(runtime, i, record, source.contract.proofs?.has(source.path))) return;
   if (match) reportContract(match, record, rejectAt, token.line);
   if (language === "kt" || language === "swift") state.pending = state.restricted ? "private" : "type";
 }

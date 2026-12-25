@@ -2,10 +2,10 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { rustItems, rustTokenGroups } from "./rust-native-declarations.mjs";
 import { fixtureReaders } from "./rust-fixture-readers.mjs";
-import { tokenize } from "./protobuf-lex.mjs";
+import { tokenize, chainedJsonMethod } from "./protobuf-lex.mjs";
 import { createHash } from "node:crypto";
-import { chainedJsonMethod } from "./protobuf-lex.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
  * @typedef {(index: number, parts: readonly string[]) => boolean} Matches
@@ -411,4 +411,88 @@ export function proofOperations(tokens) {
     if (["assert", "assert_eq", "assert_ne"].includes(value) && values[i + 1] === "!") assertion = true;
   }
   return symbolic && assertion;
+}
+
+// Counter tags have no payload or discriminant. Every use must belong to
+// the observer signature, a direct notification, or a mutable counter arm.
+/** @param {Tokens} tokens @param {number} index @param {ReadonlySet<string>} variants */
+export function counterTags(tokens, index, variants) {
+  const name = tokens[index + 1]?.value;
+  const v = tokens.map(t => t.value);
+  if (!name || v[index - 1] !== "]" || v[index + 2] !== "{") return false;
+  let start = index - 2;
+  while (start > 0 && v[start] !== "[") start--;
+  if (v[start + 1] !== "cfg" || ![undefined, ";", "}"].includes(v[start - 2])) return false;
+  const uses = v.flatMap((token, i) => token === name && i !== index + 1 ? [i] : []);
+  const callbacks = uses.filter(i => v.slice(i - 4, i).join(" ") === ": impl FnMut (" && v[i + 1] === ")");
+  const [signature] = callbacks;
+  if (signature === undefined || callbacks.length !== 1 || !v[signature - 5]) return false;
+  return counterUses(v, uses, variants, signature, tokens);
+}
+
+/** @param {string[]} v @param {number[]} uses @param {ReadonlySet<string>} variants
+ * @param {number} signature @param {Tokens} tokens */
+function counterUses(v, uses, variants, signature, tokens) {
+  const callback = v[signature - 5];
+  const sent = new Set();
+  const counted = new Set();
+  /** @type {string | undefined} */
+  let parameter;
+  for (const i of uses) {
+    if (i === signature) continue;
+    if (v[i - 1] === ":" && v[i - 2] !== ":" && v[i + 1] === ")" && !parameter) {
+      parameter = v[i - 2];
+      continue;
+    }
+    const variant = v[i + 3];
+    if (!variant || !variants.has(variant) || v[i + 1] !== ":" || v[i + 2] !== ":") return false;
+    if (v[i - 2] === callback && v[i - 1] === "(" && v[i + 4] === ")" && v[i + 5] === ";") {
+      sent.add(variant);
+    } else if (v.slice(i + 4, i + 10).join(" ") === "= > & mut self ." && v[i + 11] === ",") {
+      counted.add(variant);
+    } else return false;
+  }
+  if (!parameter || counted.size !== variants.size || sent.size !== variants.size) return false;
+  return incrementsCounter(tokens, v, parameter, v[signature]);
+}
+
+/** @param {Tokens} tokens @param {string[]} v @param {string} parameter @param {string | undefined} name */
+function incrementsCounter(tokens, v, parameter, name) {
+  const match = v.findIndex((value, i) => value === "match" && v[i + 1] === parameter && v[i + 3] === name);
+  if (match < 3 || v[match - 3] !== "let" || v[match - 1] !== "=") return false;
+  const end = rustTokenGroups(tokens)?.get(match + 2);
+  const count = v[match - 2];
+  return end !== undefined && v.slice(end + 1, end + 9).join(" ") === `; * ${count} = ${count} . checked_add (`;
+}
+
+// A proof spy records a call in local mutable state. Require the transition
+// in its own trait implementation and observation by the harness.
+/** @param {Tokens} tokens @param {number} index */
+export function proofSpy(tokens, index) {
+  const pairs = rustTokenGroups(tokens);
+  if (!pairs || !proofOperations(tokens) || tokens.some(t =>
+    /^(?:serde.*|Serialize|Deserialize|repr|prost|encode|decode)$/u.test(t.value))) return false;
+  const items = [...rustItems(tokens, pairs, 0, tokens.length)];
+  const owner = items.find(item => item.start === index && item.item === index);
+  const name = tokens[index + 1]?.value;
+  if (!owner || !name) return false;
+  const fields = tokens.slice(owner.body + 1, owner.end - 1);
+  if (fields.some(t => ["pub", "#", "!", "{"].includes(t.value))) return false;
+  const flag = fields.find((_, i) => [":", "Cell", "<", "bool", ">"].every((v, n) => fields[i + 1 + n]?.value === v))?.value;
+  if (!flag) return false;
+  let observed = false;
+  let initialized = false;
+  let checked = false;
+  const lifetime = tokens.slice(index + 2, owner.body).map(t => t.value).join(" ");
+  const inherent = lifetime ? "impl " + lifetime + " " + name + " " + lifetime : "impl " + name;
+  for (const { start, item, body, end } of items) {
+    const header = tokens.slice(item, body).map(t => t.value).join(" ");
+    const code = tokens.slice(body, end).map(t => t.value).join(" ");
+    if (tokens.slice(start, start + 6).map(t => t.value).join("") === "#[kani::proof" &&
+        code.includes(" " + name + " : : new (") && code.includes(" . " + flag + " . get ( )")) observed = true;
+    if (header === inherent) initialized ||= code.includes(" " + flag + " : Cell : : new ( false )");
+    if (header.startsWith("impl ") && header.split(" for ")[1]?.split(" ")[0] === name &&
+        code.includes(" assert ! ( ! self . " + flag + " . replace ( true ) )")) checked = true;
+  }
+  return initialized && observed && checked;
 }

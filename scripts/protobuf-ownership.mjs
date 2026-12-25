@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { counterTags } from "./rust-fixtures.mjs";
+import { rustItemAttributes } from "./rust-targets.mjs";
 import { fileSelectors } from "./rust-native-evidence.mjs";
 import { hasRestrictedRustVisibility } from "./protobuf-runtime.mjs";
 import { MAX_DEPTH, TYPE_KEYWORDS, nameKey } from "./protobuf-lex.mjs";
@@ -444,28 +446,31 @@ export function rustStructRole(name, { internal, options, bound }) {
   return name.endsWith("Service") ? "service" : "suffix";
 }
 
-// A suffix is ambiguous for process-local decisions and channel signals.
-// Require data-carrying alternatives and their actual consumption. The
-// independent schema-name, record-shape and codec checks still take priority.
+// Schema names, record shapes and codecs take priority over observed local use.
 /** @param {string} language @param {Tokens} tokens @param {number} i @param {Ownership["names"]} names @param {() => Tokens} parent */
 export function runtimeEnum(language, tokens, i, names, parent) {
   if (language !== "rs" || tokens[i]?.value !== "enum" || !hasRestrictedRustVisibility(tokens, i)) return false;
   const name = tokens[i + 1]?.value;
   if (!name || !/(?:Event|Policy)$/u.test(name)) return false;
-  const variants = runtimeVariants(tokens, i + 2);
-  if (!variants || variants.size < 2) return false;
+  const shape = runtimeVariants(tokens, i + 2);
+  if (!shape || shape.variants.size < 2) return false;
   for (const owners of names.values()) {
     for (const owner of owners) {
       if (owner.kind !== "enum") continue;
       const values = [...owner.fields.keys()].map(key => key.startsWith(owner.name) ? key.slice(owner.name.length) : key);
-      if ([...variants].every(key => values.includes(nameKey(key)))) return false;
+      if ([...shape.variants].every(key => values.includes(nameKey(key)))) return false;
     }
   }
-  const uses = [...tokens];
-  if (tokens[i - 1]?.value === ")" && tokens[i - 2]?.value === "super") {
-    for (const token of parent()) uses.push(token);
-  }
+  return localSignal(tokens, i, parent, name, shape.variants, shape.payload);
+}
+
+/** @param {Tokens} tokens @param {number} i @param {() => Tokens} parent
+ * @param {string} name @param {ReadonlySet<string>} variants @param {boolean} payload */
+function localSignal(tokens, i, parent, name, variants, payload) {
+  const inherited = tokens[i - 1]?.value === ")" && tokens[i - 2]?.value === "super";
+  const uses = inherited ? [...tokens, ...parent()] : tokens;
   if (uses.some(t => /^(?:serde.*|Serialize|Deserialize|repr|prost|encode|decode)$/u.test(t.value))) return false;
+  if (!payload) return name.endsWith("Event") && rustItemAttributes(tokens, i).test && counterTags(tokens, i, variants);
   const source = " " + uses.map(t => t.value).join(" ") + " ";
   if (!source.includes(" match ") || ![...variants].every(v => source.includes(" " + name + " : : " + v + " "))) return false;
   if (name.endsWith("Policy")) return true;
@@ -477,12 +482,11 @@ function runtimeVariants(tokens, cursor) {
   if (tokens[cursor]?.value === "<" && tokens[cursor + 2]?.value === ">") cursor += 3;
   if (tokens[cursor]?.value !== "{") return;
   const variants = new Set();
-  let depth = 0;
-  let payload = false;
+  let depth = 0, payload = false;
   for (let i = cursor + 1; i < tokens.length; i++) {
     const value = tokens[i]?.value;
     if (!value || ["#", "=", "!", ";"].includes(value)) return;
-    if (!depth && value === "}") return payload ? variants : undefined;
+    if (!depth && value === "}") return { variants, payload };
     if (!depth && ["{", ","].includes(tokens[i - 1]?.value ?? "")) {
       if (!/^[A-Z]\w*$/u.test(value)) return;
       variants.add(value);

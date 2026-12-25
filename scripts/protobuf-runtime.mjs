@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { proofSpy } from "./rust-fixtures.mjs";
 import { CONTRACT_SUFFIX, MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
@@ -456,10 +457,16 @@ function synchronizationField(tokens, index) {
 
 /** @param {Tokens} tokens @param {number} index
  * @param {import("./protobuf-ownership.mjs").RecordEvidence | undefined} record */
-export function privateRuntimeState(tokens, index, record) {
+export function privateRuntimeState(tokens, index, record, proof = false) {
   const name = tokens[index + 1]?.value;
   if (!name || CONTRACT_SUFFIX.test(name) || !record || record === "shape" ||
       record.length !== 1 || record[0]?.partial || tokens[index]?.value !== "struct") return false;
+  if (proof && runtimeImport(tokens, "core", "Cell", "cell") && proofSpy(tokens, index)) return true;
+  return initializedLock(tokens, index, name);
+}
+
+/** @param {Tokens} tokens @param {number} index @param {string} name */
+function initializedLock(tokens, index, name) {
   const state = synchronizationField(tokens, index);
   if (!state) return false;
   const { field, lock } = state;
