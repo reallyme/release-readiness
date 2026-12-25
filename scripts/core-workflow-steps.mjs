@@ -19,11 +19,12 @@ export function hasRequiredRunStep(path, source, name, command, allowArguments =
     (name === null || step.name === name) && requiredCommandMatches(step.run, command, allowArguments)).length === 1;
 }
 
-function requiredSteps(path, source) {
+function requiredSteps(path, source, repositoryFiles) {
   const fail = () => { throw new PolicyError(POLICY_ERROR_CODES.INVALID_POLICY_CONFIG, "invalid workflow evidence"); };
   const scalars = createWorkflowScalars({ fail });
   const jobs = createWorkflowJobs({ ...scalars, readText: () => source, fail });
   const required = [];
+  const { readWorkflowStepInputs } = createWorkflowSteps({ ...scalars, ...jobs, fail });
   try {
     const workflow = jobs.readPublicWorkflow(path);
     for (const [job, fields] of workflow.jobs) {
@@ -31,10 +32,16 @@ function requiredSteps(path, source) {
       const steps = fields.get("steps");
       if (steps?.value !== "") continue;
       const entries = jobs.extractWorkflowStepsFromLines(path, workflow.lines, steps.index + 1, steps.end, job, true);
+      const checkouts = [];
       for (const step of entries) {
+        if (repositoryFiles && /^actions\/checkout@/iu.test(step.uses ?? "")) {
+          checkouts.push({ step, inputs: readWorkflowStepInputs(path, step, workflow.lines) });
+        }
         if (step.uses || step.condition !== null || step.continueOnError !== null || !step.run) continue;
         const run = scalars.normalizeWorkflowRunCommand(step.run);
-        required.push({ name: step.name, directory: step.workingDirectory, run });
+        const directory = step.workingDirectory;
+        if (repositoryFiles && directory !== null && !ownCheckout(directory, checkouts, repositoryFiles)) continue;
+        required.push({ name: step.name, directory, run });
       }
     }
   } catch (error) {
@@ -42,6 +49,40 @@ function requiredSteps(path, source) {
     throw error;
   }
   return required;
+}
+
+// A working directory only names this checkout when the job actually placed
+// the candidate there. Sibling checkouts cannot supply any of its tracked files.
+function shadowsCheckout(target, directory, files) {
+  const root = directory.toLowerCase();
+  const path = target.toLowerCase();
+  if (path === root || root.startsWith(path + "/")) return true;
+  if (!path.startsWith(root + "/")) return false;
+  const prefix = path.slice(root.length + 1);
+  for (const file of files) {
+    const tracked = file.toLowerCase();
+    if (tracked === prefix || tracked.startsWith(prefix + "/") || prefix.startsWith(tracked + "/")) return true;
+  }
+  return false;
+}
+
+function ownCheckout(directory, checkouts, files) {
+  const literal = /^(?:[.a-zA-Z0-9_-]+\/)*[.a-zA-Z0-9_-]+$/u;
+  let matched = false;
+  for (const { step, inputs } of checkouts) {
+    const target = inputs.get("path");
+    if (!target || !literal.test(target) || target.split("/").some(p => p === "." || p === "..") ||
+        !/^actions\/checkout@[a-f0-9]{40}$/u.test(step.uses)) return false;
+    if (target !== directory) {
+      if (shadowsCheckout(target, directory, files)) return false;
+      continue;
+    }
+    if (matched || step.condition !== null || step.continueOnError !== null ||
+        inputs.get("persist-credentials") !== "false" ||
+        [...inputs.keys()].some(k => !["path", "persist-credentials", "fetch-depth"].includes(k))) return false;
+    matched = true;
+  }
+  return matched;
 }
 
 // Only direct process invocations from the repository root identify a
@@ -52,8 +93,7 @@ export function workflowCommands(trackedFiles, readText) {
     if (!/^\.github\/workflows\/[^/]+\.ya?ml$/u.test(path)) continue;
     const source = readText(path);
     if (/^\s*["']?defaults["']?\s*:/mu.test(source)) continue;
-    for (const { run, directory } of requiredSteps(path, source)) {
-      if (directory !== null) continue;
+    for (const { run } of requiredSteps(path, source, trackedFiles)) {
       const match = /^(?:node +(?:\.\/)?([\w./-]+\.mjs)|python3 +(?:-B +)?(?:\.\/)?([\w./-]+\.py))(?: +(?:[\w=./-]+|"\$\{?\w+\}?"|'\$\{\{ +matrix\.[\w-]+ +\}\}'))*$/u.exec(run);
       if (match) commands.add(match[1] ?? match[2]);
     }

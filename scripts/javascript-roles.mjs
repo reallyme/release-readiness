@@ -16,7 +16,7 @@ import { managedUrl, aliasExposures, generatedPackageExports, privateLocalImport
 /** @typedef {import("./protobuf-lex.mjs").Token} Token
  * @typedef {Readonly<Record<string, unknown>>} Manifest
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, generated: ReadonlySet<string>,
- *   commands: ReadonlySet<string>, readText: (path:string) => string,
+ *   generatorInputs?: ReadonlySet<string>, commands: ReadonlySet<string>, readText: (path:string) => string,
  *   decode: (source:string) => string}>} Sources
  * @typedef {ReadonlyMap<string, ReadonlySet<string>>} Graph
  */
@@ -141,8 +141,15 @@ function hasExport(tokens) {
     (tokens[i - 1]?.value !== "." || tokens[i + 1]?.value !== "("));
 }
 
+/** @param {readonly Token[]} tokens @param {readonly string[]} requests @param {string} code */
+function bufDriver(tokens, requests, code) {
+  return requests.includes("node:child_process") &&
+    tokens.some((t, i) => t.literal === "buf" && tokens[i - 2]?.value === "spawnSync" && tokens[i + 3]?.literal === "convert") &&
+    /; process \. stdout \. write \( [a-zA-Z_]\w* \. stdout \) ;$/u.test(code);
+}
+
 /** @param {readonly Token[]} tokens @param {readonly string[]} requests */
-function processEntry(tokens, requests) {
+function processEntry(tokens, requests, plugin = false) {
   const code = tokens.map(t => t.value).join(" ");
   const guarded = code.includes("if ( import . meta . main )") || (requests.includes("node:url") &&
     code.includes("fileURLToPath ( import . meta . url ) = = = process . argv [ 1 ]"));
@@ -150,6 +157,8 @@ function processEntry(tokens, requests) {
   // A process script can consume arguments and terminate. An exporting
   // module needs an independent entry point or an actual caller.
   if (hasExport(tokens)) return false;
+  // A reviewed driver can delegate framing to Buf. Its codecs are still checked.
+  if (plugin && bufDriver(tokens, requests, code)) return true;
   if (code.includes("process . stdin") && code.includes("fromBinary ( CodeGeneratorRequestSchema ,") &&
       code.includes("process . stdout . write ( toBinary ( CodeGeneratorResponseSchema ,")) return true;
   if (!code.includes("process . argv")) return false;
@@ -229,7 +238,8 @@ function invocationGraph(sources, paths, requests, closed) {
     const tokens = tokenize(source, "mjs", () => { valid = false; });
     if (!valid || (boundary.scope === "command" && (!boundary.command || hasExport(tokens)))) continue;
     if (testEntry(path, source, imports, tokens)) tests.add(path);
-    if (verificationTool(path) && (commands.has(path) || boundary.command || processEntry(tokens, imports))) {
+    const plugin = sources.generatorInputs?.has(path);
+    if (verificationTool(path) && (commands.has(path) || boundary.command || processEntry(tokens, imports, plugin))) {
       tools.add(path);
     }
     const children = childModules(path, tokens, imports, files);
