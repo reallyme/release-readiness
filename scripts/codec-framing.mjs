@@ -279,4 +279,27 @@ function storage({ find, body }, kind) {
   return [write, read, dispatch];
 }
 
+// Shared validators may carry the caller's typed failure reason. Bind the
+// length check and both error paths to that same decoder invocation.
+export function boundedMapDecoder(tokens, find, name, reason) {
+  const shared = /^([A-Z]\w*)::from\(self\.0\)$/u.exec(reason);
+  const fixed = /^([A-Z]\w*)::from\(([A-Z]\w*::[A-Z]\w*\([A-Z]\w*::[A-Z]\w*\)),?\)$/u.exec(reason);
+  const error = shared ?? fixed;
+  if (!error) return;
+  const carrier = shared ? "(ErrorReason)" : "";
+  if (!find("struct " + name + carrier + ";")) return;
+  const parameter = shared ? ", reason: ErrorReason," : "";
+  const signature = "(bytes: &[u8]" + parameter + ") -> Result<(), " + error[1] + "> { ";
+  const guard = signature + "if bytes.is_empty() || bytes.len() > ";
+  const limit = tokens[find(guard)?.end]?.value;
+  if (!/^[A-Z][A-Z_0-9]*$/u.test(limit ?? "")) return;
+  const failure = (shared ? "reason" : fixed[2]) + ".into()";
+  const decoder = "serde_json::Deserializer::from_slice(bytes); decoder.deserialize_map(" +
+    name + (shared ? "(reason)" : "") + ")";
+  const input = find(guard + limit + " { return Err(" + failure + "); } let mut decoder = " +
+    decoder + ".and_then(|()| decoder.end()).map_err(|_| " + failure + ") }");
+  const site = input && find(decoder, input, false);
+  if (site) return { end: input.end, decoder: site };
+}
+
 export { matcher, owners, storage, decodePath, messages, framing };

@@ -161,6 +161,24 @@ test("a bounded object visitor can reject duplicate names while discarding every
     }`;
   assert.deepEqual(validationFindings(source), []);
   checkValidationReader(source);
+  const shared = source.replace("bytes: &[u8]", "bytes: &[u8], reason: ErrorReason,")
+    .replaceAll("ErrorReason::Invalid(Field::Envelope).into()", "reason.into()")
+    .replace("struct Check;", "struct Check(ErrorReason);")
+    .replace("deserialize_map(Check)", "deserialize_map(Check(reason))")
+    .replace("InputError::from(ErrorReason::Invalid(Field::Envelope),)", "InputError::from(self.0)");
+  assert.deepEqual(validationFindings(shared), []);
+  checkValidationReader(shared);
+  for (const altered of [
+    shared.replace("Check(reason)", "Check(other)"),
+    shared.replace("from(self.0)", "from(key)"),
+    shared.replace("reason: ErrorReason", "reason: Transfer"),
+    shared.replace("struct Check(ErrorReason)", "struct Check(String)"),
+    shared.replace("decoder.end()", "Ok(())"),
+    shared.replace("return Err(reason.into());", "log(bytes);"),
+    shared.replace("map.next_value::<IgnoredAny>", "map.next_value::<Transfer>"),
+    shared.replace("bytes.len() > MAX_BYTES", "false"),
+    shared.replace("names.push(key)", "save(&key); names.push(key)"),
+  ]) assert.ok(validationFindings(altered).length, altered);
   for (const altered of [
     source.replace("type Value = ();", "type Value = Transfer;"),
     source.replace("next_value::<IgnoredAny>", "next_value::<Transfer>"),

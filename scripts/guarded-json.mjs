@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { matcher } from "./codec-framing.mjs";
+import { matcher, boundedMapDecoder } from "./codec-framing.mjs";
 import { verifiedInclusion } from "./rust-service-roles.mjs";
 
 // This trait implementation enforces access control. It discards the
@@ -408,18 +408,6 @@ function seedGuard(tokens, { find, body, ordered }) {
       ".and_then(|()| decoder.end()).is_err()", undefined, false)];
 }
 
-function boundedMapInput(tokens, find, name, reason) {
-  const error = /^([A-Z]\w*)::from\(([A-Z]\w*::[A-Z]\w*\([A-Z]\w*::[A-Z]\w*\)),?\)$/u.exec(reason);
-  if (!error) return;
-  const limit = tokens[find("if bytes.is_empty() || bytes.len() >", undefined, false)?.end]?.value;
-  if (!/^[A-Z][A-Z_0-9]*$/u.test(limit ?? "")) return;
-  const failure = error[2] + ".into()";
-  return find("(bytes: &[u8]) -> Result<(), " + error[1] + "> { " +
-    "if bytes.is_empty() || bytes.len() > " + limit + " { return Err(" + failure + "); } " +
-    "let mut decoder = serde_json::Deserializer::from_slice(bytes); " +
-    "decoder.deserialize_map(" + name + ").and_then(|()| decoder.end()).map_err(|_| " + failure + ") }");
-}
-
 // A top-level uniqueness check needs decoded keys, but never the values.
 // Match the entire key lifetime, including the rejection path. A unit
 // return type alone cannot rule out copying keys into external state.
@@ -429,7 +417,7 @@ function uniqueKeysOnly(tokens, { find, body }, path, serde) {
   if (!imports || !wipe || (imports.start && ![";", "}"].includes(tokens[imports.start - 1].value))) return [];
   const header = find("impl<'de> Visitor<'de> for");
   const name = tokens[header?.end]?.value;
-  if (!/^[A-Z]\w*$/u.test(name ?? "") || !find("struct " + name + ";")) return [];
+  if (!/^[A-Z]\w*$/u.test(name ?? "")) return [];
   const visitor = body(find("impl<'de> Visitor<'de> for " + name + " {"));
   if (!visitor || !find("type Value = ();", visitor)) return [];
   const map = body(find("fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {", visitor));
@@ -441,11 +429,10 @@ function uniqueKeysOnly(tokens, { find, body }, path, serde) {
   if (prefix?.start !== map.start || suffix?.end !== map.end || suffix.start <= prefix.end) return [];
   // The error may identify the rejected field, never its runtime name.
   const reason = tokens.slice(prefix.end, suffix.start).map(t => t.value).join("");
-  const input = boundedMapInput(tokens, find, name, reason);
+  const input = boundedMapDecoder(tokens, find, name, reason);
   if (!input || tokens.slice(0, Math.max(visitor.end, input.end)).some(t => t.value === "#")) return [];
   if (!unshadowedMapVisitor(tokens, map, imports, wipe, path, serde)) return [];
-  const decoder = find("serde_json::Deserializer::from_slice(bytes); decoder.deserialize_map(" + name + ")", input, false);
-  return decoder ? [imports, decoder] : [];
+  return [imports, input.decoder];
 }
 
 // A generated reader may follow the validation code. Reject imports,
