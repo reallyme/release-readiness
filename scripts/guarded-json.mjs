@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { matcher, boundedMapDecoder } from "./codec-framing.mjs";
+import { matcher, boundedMapDecoder, recursiveKeyGuard } from "./codec-framing.mjs";
 import { verifiedInclusion } from "./rust-service-roles.mjs";
 
 // This trait implementation enforces access control. It discards the
@@ -480,6 +480,8 @@ export function validationSites(tokens, lex, path, serde) {
   if (ignored.length) return ignored;
   if (!tokens.some(t => t.value === "Visitor") ||
       tokens.some(t => ["disable_recursion_limit", "serialize", "Serialize"].includes(t.value))) return [];
+  const recursive = recursiveKeyGuard(tokens, matches);
+  if (recursive.length) return recursive;
   const ranges = [...markerGuard(tokens, matches), ...seedGuard(tokens, matches), ...uniqueKeysOnly(tokens, matches, path, serde)];
   return ranges.every(Boolean) ? ranges : [];
 }

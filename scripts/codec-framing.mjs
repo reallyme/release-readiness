@@ -303,3 +303,78 @@ export function boundedMapDecoder(tokens, find, name, reason) {
 }
 
 export { matcher, owners, storage, decodePath, messages, framing };
+
+// Recursive uniqueness validation is distinct from a map decoder. Bind the
+// complete module so no alternate impl, key sink, or stateful callback can
+// coexist with the checked visitor. Only the input and seed own codec sites.
+export function recursiveKeyGuard(tokens, { find }) {
+  const prefix = find("use super::");
+  const header = find("use crate::error::{");
+  const implementation = find("impl<'de> DeserializeSeed<'de> for");
+  const wrapper = find("#[derive(PartialEq, Eq, PartialOrd, Ord, ZeroizeOnDrop)] struct");
+  if (prefix?.start !== 0 || !header || !implementation || !wrapper) return [];
+  const module = tokens[prefix.end]?.value;
+  const bound = tokens[prefix.end + 3]?.value;
+  const error = tokens[header.end]?.value;
+  const seed = tokens[implementation.end]?.value;
+  const key = tokens[wrapper.end]?.value;
+  if (!/^[a-z][a-z_0-9]*$/u.test(module ?? "") || !/^MAX_[A-Z0-9_]+$/u.test(bound ?? "") ||
+      ![error, seed, key].every(id => /^[A-Z]\w+$/u.test(id ?? ""))) return [];
+  const imports = find(`use super::${module}::${bound}; use crate::error::{${error}, ErrorReason};
+    use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+    use std::collections::BTreeSet; use zeroize::ZeroizeOnDrop;`);
+  const validation = find(`pub(super) fn validate(input: &str) -> Result<(), ${error}> {
+    if input.is_empty() || input.len() > ${bound} { return Err(ErrorReason::InvalidPayload.into()); }
+    let mut decoder = serde_json::Deserializer::from_str(input);
+    ${seed}.deserialize(&mut decoder).and_then(|()| decoder.end()).map_err(|_| ErrorReason::InvalidPayload.into())
+  }`);
+  const types = find(`#[derive(PartialEq, Eq, PartialOrd, Ord, ZeroizeOnDrop)] struct ${key}(String);
+    struct ${seed};`);
+  const dispatch = find(`impl<'de> DeserializeSeed<'de> for ${seed} { type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
+      decoder.deserialize_any(self)
+    }
+  }`);
+  const scalar = ["unit", "bool", "i64", "u64", "f64", "str"].map(type => {
+    const arg = type === "unit" ? "" : ", _: " + (type === "str" ? "&str" : type);
+    return `fn visit_${type}<E>(self${arg}) -> Result<(), E> { Ok(()) }`;
+  });
+  const description = tokens[find("formatter.write_str(", undefined, false)?.end]?.literal;
+  if (!/^[A-Za-z ]{1,100}$/u.test(description ?? "")) return [];
+  const visitor = find(`impl<'de> Visitor<'de> for ${seed} {
+    type Value = ();
+    fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+      formatter.write_str("${description}")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+      let mut names = BTreeSet::new();
+      while let Some(key) = map.next_key::<String>()? {
+        if !names.insert(${key}(key)) {
+          return Err(serde::de::Error::custom(${error}::from(ErrorReason::InvalidPayload,)));
+        }
+        map.next_value_seed(${seed})?;
+      }
+      Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<(), A::Error> {
+      while sequence.next_element_seed(${seed})?.is_some() {}
+      Ok(())
+    }
+    ${scalar.join(" ")}
+  }`);
+  if (!coversValidator(tokens, find, [imports, validation, types, dispatch, visitor])) return [];
+  return [validation, dispatch];
+}
+
+function coversValidator(tokens, find, pieces) {
+  let end = 0;
+  for (const piece of pieces) {
+    if (!piece || piece.start !== end) return false;
+    end = piece.end;
+  }
+  if (end === tokens.length) return true;
+  const testFile = tokens[end + 11]?.literal;
+  if (!/^[a-z_0-9]+_tests\.rs$/u.test(testFile ?? "")) return false;
+  const tests = find(`#[cfg(test)] #[path = "${testFile}"] mod tests;`);
+  return tests?.start === end && tests.end === tokens.length;
+}

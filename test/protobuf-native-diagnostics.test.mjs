@@ -236,3 +236,64 @@ function checkValidationReader(validator) {
     source + " fn extra(bytes: &[u8]) { serde_json::from_slice::<Transfer>(bytes); }",
   ]) assert.ok(inspect(changed, reader).length, changed);
 }
+
+test("recursive duplicate checks discard scalars and retain keys only within each map", () => {
+  const source = `use super::limits::MAX_BYTES;
+    use crate::error::{InputError, ErrorReason};
+    use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+    use std::collections::BTreeSet;
+    use zeroize::ZeroizeOnDrop;
+    pub(super) fn validate(input: &str) -> Result<(), InputError> {
+      if input.is_empty() || input.len() > MAX_BYTES { return Err(ErrorReason::InvalidPayload.into()); }
+      let mut decoder = serde_json::Deserializer::from_str(input);
+      Audit.deserialize(&mut decoder).and_then(|()| decoder.end()).map_err(|_| ErrorReason::InvalidPayload.into())
+    }
+    #[derive(PartialEq, Eq, PartialOrd, Ord, ZeroizeOnDrop)] struct Key(String);
+    struct Audit;
+    impl<'de> DeserializeSeed<'de> for Audit {
+      type Value = ();
+      fn deserialize<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
+        decoder.deserialize_any(self)
+      }
+    }
+    impl<'de> Visitor<'de> for Audit {
+      type Value = ();
+      fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str("distinct names")
+      }
+      fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut names = BTreeSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+          if !names.insert(Key(key)) {
+            return Err(serde::de::Error::custom(InputError::from(ErrorReason::InvalidPayload,)));
+          }
+          map.next_value_seed(Audit)?;
+        }
+        Ok(())
+      }
+      fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<(), A::Error> {
+        while sequence.next_element_seed(Audit)?.is_some() {}
+        Ok(())
+      }
+      fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+      fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+      fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+      fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+      fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+      fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+    }`;
+  assert.deepEqual(validationFindings(source), []);
+  assert.deepEqual(validationFindings(source + '#[cfg(test)] #[path = "unique_tests.rs"] mod tests;'), []);
+  for (const altered of [
+    source.replace("if !names.insert", "save(&key); if !names.insert"),
+    source.replace("decoder.end()", "Ok(())"),
+    source.replace("input.len() > MAX_BYTES", "false"),
+    source.replace("map.next_value_seed(Audit)?", "save(map.next_value::<String>()?)"),
+    source.replace("sequence.next_element_seed(Audit)", "sequence.next_element::<String>()"),
+    source.replace("ZeroizeOnDrop)]", "Default)]"),
+    source.replace("struct Audit;", "struct Audit(String);"),
+    source.replace("decoder.deserialize_any(self)", "decoder.deserialize_any(Other)"),
+    source + "impl Drop for Key { fn drop(&mut self) { save(&self.0); } }",
+    source + '#[cfg(unix)] #[path = "unique_tests.rs"] mod tests;',
+  ]) assert.ok(validationFindings(altered).length);
+});
