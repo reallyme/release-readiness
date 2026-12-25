@@ -462,7 +462,7 @@ test("a missing compiler pin blocks tool verification without asserting a confir
   t.after(() => rmSync(root, { recursive: true, force: true }));
   cpSync(new URL("../scripts", import.meta.url), join(root, "scripts"), { recursive: true });
   // Force an unverified compiler even if node_modules exists above the fixture.
-  const dependency = join(root, "node_modules", "typescript");
+  const dependency = join(root, "node_modules", "typescript-compiler-api");
   mkdirSync(dependency, { recursive: true });
   writeFileSync(join(dependency, "index.js"), "module.exports = {};");
   const isolated = file => import(pathToFileURL(join(root, "scripts", file)).href);

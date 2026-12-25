@@ -213,9 +213,10 @@ check. No new build job or remote approval service is needed.
 
 ## Keeping Pins Current
 
-The checker loads `typescript` for compiler-backed source analysis and
-`@bufbuild/protobuf` for descriptor sets. Both are pinned development
-dependencies. Type checking the checker itself also requires `@types/node`.
+The checker uses the native `typescript` CLI for type checking and the
+separately pinned `typescript-compiler-api` npm alias for in-process source
+analysis. It uses `@bufbuild/protobuf` for descriptor sets. Install all
+locked development dependencies, including `@types/node`, with `npm ci`.
 Update the compiler and protobuf version checks alongside the manifest and
 lockfile. Workflows pin `actions/checkout`, `actions/setup-node` and the CLA
 action to immutable commits. The release checker verifies each named action's

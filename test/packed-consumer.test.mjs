@@ -100,18 +100,22 @@ test("the offline npm artifact loads in an independent consumer and runs the sou
   run("git", ["add", "--", check], consumer);
   const missing = new Set(["src/helpers.ts", "src/index.ts", check]);
   assert.deepEqual(checkConsumer(), missing);
+  // The native CLI alone cannot prove a consumer's export graph.
+  symlinkSync(join(root, "node_modules", "typescript"), join(scratch, "node_modules", "typescript"), "junction");
+  assert.deepEqual(checkConsumer(), missing);
   // A hoisted package can advertise the expected version. Its entry point
   // must not run until the actual compiler bytes have been verified.
-  const compiler = join(scratch, "node_modules", "typescript");
+  const apiName = "typescript-compiler-api";
+  const compiler = join(scratch, "node_modules", apiName);
   mkdirSync(compiler);
   writeFileSync(join(compiler, "package.json"), JSON.stringify({
-    version: manifest.devDependencies.typescript, main: "./typescript.js",
+    version: manifest.devDependencies[apiName].slice("npm:typescript@".length), main: "./typescript.js",
   }));
   writeFileSync(join(compiler, "typescript.js"), 'require("node:fs").writeFileSync("executed", "yes");');
   assert.deepEqual(checkConsumer(), missing);
   assert.equal(existsSync(join(consumer, "executed")), false);
   rmSync(compiler, { recursive: true });
-  symlinkSync(join(root, "node_modules", "typescript"), compiler, "junction");
+  symlinkSync(join(root, "node_modules", apiName), compiler, "junction");
   assert.deepEqual(checkConsumer(), new Set(["src/index.ts"]));
 
   const files = new Map([
