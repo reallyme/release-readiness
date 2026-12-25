@@ -83,6 +83,13 @@ try {
     case "authz":
       generateAuth(project);
       break;
+    case "ssi":
+      env.PATH += ":/usr/bin:/bin";
+      env.DIDME_PROTO_ROOT = join(tools, "didme");
+      env.CRYPTO_PROTO_ROOT = join(tools, "reallyme-crypto-proto-0.6.1/proto");
+      mkdirSync("crates/delivery/contact/core/src/cbor", { recursive: true });
+      run("/bin/sh", "scripts/generate-protos.sh", "--isolated");
+      break;
     case "platform":
       execFileSync("/bin/bash", ["scripts/generation/regenerate-isolated.sh", tools], {
         env: { HOME: process.cwd(), TMPDIR: process.cwd(), REALLYME_PROVENANCE_ISOLATED: "1" },

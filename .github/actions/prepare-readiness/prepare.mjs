@@ -4,7 +4,7 @@
 import { PolicyError, POLICY_ERROR_CODES } from "../../../scripts/diagnostics.mjs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -25,6 +25,29 @@ function regularInput(root, file) {
   return readFileSync(path);
 }
 
+// SSI runs both at workspace root and beside its pinned schema checkout.
+// Never follow a checkout-controlled link or select a nested tree over Git.
+export function checkoutRoot(repository, workspace) {
+  const base = realpathSync(workspace);
+  if (repository !== "reallyme/ssi" || existsSync(join(base, ".git"))) return base;
+  const root = join(base, repository);
+  requireInput(existsSync(join(root, ".git")) && realpathSync(root) === root &&
+    lstatSync(join(root, ".git")).isDirectory(), "expected a regular nested SSI checkout");
+  return root;
+}
+
+export function stageDidSchema(root, tools, temporary) {
+  const directory = realpathSync(temporary);
+  requireInput(directory !== root && !directory.startsWith(root + sep), "DID schema must be external");
+  const bytes = regularInput(directory, "ssi-did.proto");
+  // me-id/didme at f50fd82b88a69b0872227b1d079b30c0cfd60041.
+  const digest = "901e3e8bc959230fa656bf9cfdeb3141475b9bcf35afa730f657aa3b72e3053d";
+  requireInput(createHash("sha256").update(bytes).digest("hex") === digest, "unexpected DID schema");
+  const target = join(tools, "didme/meid/did/v1/did.proto");
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, bytes, { flag: "wx" });
+}
+
 export function review(repository, root) {
   const match = /^reallyme\/([a-z0-9][a-z0-9._-]*)$/u.exec(repository);
   requireInput(match && Object.hasOwn(approvals, match[1]), "unsupported generator repository");
@@ -34,8 +57,19 @@ export function review(repository, root) {
   files.delete("");
   const reviewed = verifyInputs(root, files, approval);
   if (approval.buf) verifyBufProfile(approval, files);
+  if (project === "ssi") verifySsiSchemas(files);
   for (const file of approval.data) requireInput(files.has(file), "missing tracked data input: " + file);
   return { project, approval, files, reviewed };
+}
+
+// SSI constructs its multi-module Buf workspace in the reviewed shell driver.
+export function verifySsiSchemas(files) {
+  const schemas = [...files].filter(file => file.endsWith(".proto"));
+  const roots = ["crates/proto/proto/identity/", "crates/proto/proto/reallyme/", "crates/proto/native/identity/"];
+  const fixed = ["crates/proto/tools/plugin/transport.proto", "crates/proto/tools/inspection/ssi/inspection/v1/syntax.proto"];
+  requireInput(fixed.every(file => files.has(file)) && roots.every(root => schemas.some(file => file.startsWith(root))) &&
+    schemas.every(file => isSafeRepoPath(file) && (fixed.includes(file) || roots.some(root => file.startsWith(root)))),
+    "missing or unsupported SSI schema root");
 }
 
 export function verifyInputs(root, files, approval, driverRoot = root) {
@@ -175,12 +209,13 @@ export function prepare(root, tools, { project, approval, files, reviewed }) {
 
 function main() {
   const [mode, workspace, directory] = process.argv.slice(2);
-  const root = realpathSync(workspace);
+  const root = checkoutRoot(process.env.GITHUB_REPOSITORY, workspace);
   const tools = realpathSync(directory);
   requireInput(!tools.startsWith(root + sep) && tools !== root, "tools must be outside the checkout");
   requireInput(process.versions.node.startsWith("26."), "Node 26 is required");
   const reviewed = review(process.env.GITHUB_REPOSITORY, root);
   if (mode === "review") {
+    if (reviewed.project === "ssi") stageDidSchema(root, tools, process.env.RUNNER_TEMP);
     if (reviewed.approval.driver.length && reviewed.project !== "crypto") stageCompiler(root, tools, reviewed);
     return;
   }

@@ -1,14 +1,15 @@
 // SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// Review executable inputs and generator configuration together. Schema bytes
-// and Rust formatting inputs vary per candidate and cannot approve a tool.
+import { ssi } from "./ssi.mjs";
+
+// Only reviewed executable inputs and configurations may approve a generator.
 export const approvals = {
+  ssi,
   authn: {
     wasmNative: { "crates/authn-webauthn/Cargo.toml": "native-postgres" },
     buf: "contract/buf.gen.yaml",
-    buffa: "0.1.3",
-    digest: "7d704c1744ae0cf388a074a7a29077fa75551fe4aebe38f89415655abeb52297",
+    buffa: "0.1.3", digest: "7d704c1744ae0cf388a074a7a29077fa75551fe4aebe38f89415655abeb52297",
     generators: [
       "contract/buf.gen.yaml",
       "contract/buf.yaml",
@@ -60,8 +61,7 @@ export const approvals = {
   },
   authz: {
     buf: "contract/buf.gen.yaml",
-    buffa: "0.1.3",
-    digest: "7ff40b433cf8eb5a3fbce097e281a00536db7b0337a6629168fcb432fc78d068",
+    buffa: "0.1.3", digest: "7ff40b433cf8eb5a3fbce097e281a00536db7b0337a6629168fcb432fc78d068",
     generators: ["contract/buf.gen.yaml", "contract/buf.yaml"],
     driver: [
       "tools/connect-owned-codegen/Cargo.toml",

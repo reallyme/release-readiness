@@ -4,13 +4,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { approvals } from "../.github/actions/prepare-readiness/approvals.mjs";
-import { environmentText, review, stageCompiler, verifyBufProfile, verifyInputs, verifyPlan } from "../.github/actions/prepare-readiness/prepare.mjs";
+import { checkoutRoot, stageDidSchema, verifySsiSchemas, environmentText, review, stageCompiler, verifyBufProfile, verifyInputs, verifyPlan } from "../.github/actions/prepare-readiness/prepare.mjs";
 import { isSafeRepoPath } from "../scripts/isolated-regeneration.mjs";
 import { PolicyError } from "../scripts/diagnostics.mjs";
 
@@ -24,11 +24,14 @@ test("the action accepts only supported repositories and disjoint generator and 
   for (const name of ["crypto", "other/crypto", "reallyme/crypto/extra", "reallyme/unknown"]) {
     assert.throws(() => review(name, "."), PolicyError);
   }
-  assert.deepEqual(Object.keys(approvals).sort(), ["authn", "authz", "cose", "crypto", "jose", "platform"]);
+  assert.deepEqual(Object.keys(approvals).sort(), ["authn", "authz", "cose", "crypto", "jose", "platform", "ssi"]);
   for (const { outputs, generators, data, driver, digest, buf, config } of Object.values(approvals)) {
     assert.match(digest, /^[a-f0-9]{64}$/u);
     assert(generators.includes(config ?? buf ?? "buf.gen.yaml"));
-    assert(generators.some(path => path === "buf.yaml" || path.endsWith("/buf.yaml")));
+    if (generators === approvals.ssi.generators) {
+      for (const file of ["buf.lock", "scripts/proto-workspace.sh", "scripts/generate-protos.sh",
+        "crates/proto/native/buf.gen.yaml", "scripts/architecture/inspector/buf.gen.yaml"]) assert(generators.includes(file));
+    } else assert(generators.some(path => path === "buf.yaml" || path.endsWith("/buf.yaml")));
     assert(outputs.length > 0);
     const paths = [...outputs, ...generators, ...data, ...driver];
     assert(paths.every(isSafeRepoPath));
@@ -142,5 +145,51 @@ test("additional Buf modules require reviewed configurations, schema inputs and 
     const subset = profile[key].filter(file => !file.startsWith("integrations/recommendations/contract/") ||
       file.endsWith("buf.yaml"));
     assert.throws(() => verifyBufProfile({ ...profile, [key]: subset }, schemas), PolicyError);
+  }
+});
+
+test("SSI stages only a real checkout and a separately pinned external DID schema", t => {
+  const workspace = fixture(t);
+  const repository = "reallyme/ssi";
+  const nested = join(workspace, repository);
+  assert.throws(() => checkoutRoot(repository, workspace), PolicyError);
+  mkdirSync(join(nested, ".git"), { recursive: true });
+  assert.equal(checkoutRoot(repository, workspace), nested);
+  assert.equal(checkoutRoot("reallyme/other", workspace), workspace);
+  const other = fixture(t);
+  symlinkSync(join(workspace, "reallyme"), join(other, "reallyme"), "dir");
+  assert.throws(() => checkoutRoot(repository, other), PolicyError);
+  mkdirSync(join(workspace, ".git"));
+  assert.equal(checkoutRoot(repository, workspace), workspace);
+  const tools = fixture(t);
+  assert.throws(() => stageDidSchema(workspace, tools, nested), PolicyError);
+  writeFileSync(join(other, "ssi-did.proto"), "message Unverified {}");
+  assert.throws(() => stageDidSchema(workspace, tools, other), PolicyError);
+  const links = fixture(t);
+  symlinkSync(join(other, "ssi-did.proto"), join(links, "ssi-did.proto"));
+  assert.throws(() => stageDidSchema(workspace, tools, links), PolicyError);
+  assert.deepEqual(readdirSync(tools), []);
+});
+
+test("SSI requires every reviewed schema family and rejects unbound modules", () => {
+  const files = [
+    "crates/proto/proto/identity/a.proto", "crates/proto/proto/reallyme/b.proto",
+    "crates/proto/native/identity/c.proto", "crates/proto/tools/plugin/transport.proto",
+    "crates/proto/tools/inspection/ssi/inspection/v1/syntax.proto",
+  ];
+  verifySsiSchemas(new Set(files));
+  for (const omitted of files) {
+    assert.throws(() => verifySsiSchemas(new Set(files.filter(file => file !== omitted))), PolicyError);
+  }
+  for (const extra of ["other.proto", "crates/proto/native/identity/../other.proto",
+    "scripts/architecture/inspector/proto/ssi/inspection/v1/syntax.proto"]) {
+    assert.throws(() => verifySsiSchemas(new Set([...files, extra])), PolicyError);
+  }
+  const { driver, outputs } = approvals.ssi;
+  assert(driver.includes("scripts/architecture/generator/Cargo.lock"));
+  assert(driver.includes("crates/proto/tools/generate_legacy_projections.rs"));
+  for (const file of ["crates/proto/native/generated", "crates/claims/src/generated",
+    "crates/delivery/contact/core/src/cbor/contact_projection.rs", "scripts/architecture/inspector/src/generated"]) {
+    assert(outputs.includes(file));
   }
 });

@@ -35,9 +35,8 @@ download() {
   printf '%s  %s\n' "$3" "$1" | shasum -a 256 --check
 }
 
-# Both contract workspaces use the same pinned Rust generators. Install
-# only their required plugins, with no remote plugins during regeneration.
-if [[ "$GITHUB_REPOSITORY" == reallyme/authn || "$GITHUB_REPOSITORY" == reallyme/authz ]]; then
+# Use the same pinned Buf release for the isolated contract workspaces.
+if [[ "$GITHUB_REPOSITORY" == reallyme/authn || "$GITHUB_REPOSITORY" == reallyme/authz || "$GITHUB_REPOSITORY" == reallyme/ssi ]]; then
   case "$buf" in
     Linux-x86_64) buf_sha=fad1e38d6909bbb583a4da81d8c02a01046e2cd663bde7e337dd24277393764b ;;
     Darwin-arm64) buf_sha=f71b009ebd8530b12fd85b060c6c245e15d6e5110ccc8da48d8b6fa71e59330b ;;
@@ -45,10 +44,22 @@ if [[ "$GITHUB_REPOSITORY" == reallyme/authn || "$GITHUB_REPOSITORY" == reallyme
   download bin/buf "https://github.com/bufbuild/buf/releases/download/v1.75.0/buf-$buf" "$buf_sha"
   chmod 755 bin/buf
   rustup toolchain install 1.100.1 --profile minimal --no-self-update
+  version=0.1.3
+  if [[ "$GITHUB_REPOSITORY" == reallyme/ssi ]]; then version=0.1.6; fi
   for plugin in reallyme-protoc-gen-buffa reallyme-protoc-gen-buffa-packaging; do
-    cargo +1.100.1 install --root "$work" --locked --version '=0.1.3' "$plugin"
+    cargo +1.100.1 install --root "$work" --locked --version "=$version" "$plugin"
   done
-  if [[ "$GITHUB_REPOSITORY" == reallyme/authz ]]; then
+  if [[ "$GITHUB_REPOSITORY" == reallyme/ssi ]]; then
+    download crypto.crate "https://static.crates.io/crates/reallyme-crypto-proto/reallyme-crypto-proto-0.6.1.crate" \
+      b1b1eb0b566090aea4569805337ffc47dae27df34731206c6c4da0783f381218
+    tar -xzf crypto.crate reallyme-crypto-proto-0.6.1/proto
+    rustup component add --toolchain 1.100.1 rustfmt
+    ln -s "$(rustup which --toolchain 1.100.1 rustfmt)" bin/rustfmt
+    ln -s "$(node -p 'process.execPath')" bin/node
+    cargo +1.100.1 build --locked --manifest-path compiler/scripts/architecture/generator/Cargo.toml \
+      --target-dir "$work/build" --bin generate_legacy_projections
+    install -m 755 build/debug/generate_legacy_projections bin/
+  elif [[ "$GITHUB_REPOSITORY" == reallyme/authz ]]; then
     cargo +1.100.1 install --root "$work" --locked --version '=0.9.0' connectrpc-codegen
     cargo +1.100.1 build --locked --manifest-path compiler/tools/connect-owned-codegen/Cargo.toml \
       --target-dir "$work/build" --bin protoc-gen-reallyme-connect-owned
