@@ -1,0 +1,190 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import assert from "node:assert/strict";
+import test from "node:test";
+import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
+
+function findings(path, source, extra = []) {
+  const files = new Map([["api.proto", "message Operation {}"], [path, source], ...extra]);
+  const errors = [];
+  assertProtobufSources({
+    trackedFiles: new Set(files.keys()), readText: file => files.get(file),
+    fail: message => errors.push(message),
+  });
+  return errors.filter(message => message.includes(path));
+}
+
+function requireApi(path, source, extra) {
+  assert.ok(findings(path, source, extra).some(m => m.includes("handwritten public API")), source);
+}
+
+const tool = "scripts/check.py";
+const processMain = `import argparse
+
+def validate(config):
+    return config is not None
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    args = parser.parse_args()
+    if validate(args):
+        return
+    parser.error("missing configuration")
+
+if __name__ == "__main__":
+    main()
+`;
+
+test("a real argument parser can terminate without a result, including an early bare return", () => {
+  assert.deepEqual(findings(tool, processMain), []);
+  for (const invalid of [
+    processMain.replace("return\n", "return args\n"),
+    processMain.replace("-> None", "-> str"),
+    processMain.replace("parser.parse_args()", "parser.parse_args([])"),
+    processMain.replace("import argparse", "import local as argparse"),
+    processMain.replace("    args =", "    parser = other\n    args ="),
+    processMain.replace("    main()", "    consume(main())"),
+  ]) requireApi(tool, invalid);
+  requireApi(tool, processMain, [["lib.py", "from scripts.check import validate"]]);
+});
+
+test("ExitStack may own the CLI resources only if the driver still returns literal exit statuses", () => {
+  const program = `import argparse
+from contextlib import ExitStack
+
+def run(args) -> int:
+    with ExitStack() as stack:
+        if args:
+            return 1
+        return 0
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    return run(parser.parse_args())
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+`;
+  assert.deepEqual(findings(tool, program), []);
+  for (const invalid of [
+    program.replace("from contextlib", "from library"),
+    program.replace("return 1", "return args"),
+    program.replace("return 0", "return 256"),
+    program.replace("return 0", "pass"),
+    program.replace("with ExitStack()", "with ExitStack(), other()"),
+    program.replace("def run", "ExitStack = other\ndef run"),
+  ]) requireApi(tool, invalid);
+  requireApi(tool, program, [["contextlib.py", "class ExitStack: pass"]]);
+});
+
+test("fixture roots require a fixed suite directory and a local byte writer", () => {
+  const path = "crates/data/tests/support/fixtures.py";
+  const program = `from pathlib import Path
+
+def sample():
+    return b"fixture"
+
+def main():
+    destination = Path(__file__).resolve().parents[1] / "fixtures" / "certificates"
+    (destination / "sample.der").write_bytes(sample())
+
+if __name__ == "__main__":
+    main()
+`;
+  assert.deepEqual(findings(path, program), []);
+  for (const invalid of [
+    program.replace('"fixtures"', '"src"'),
+    program.replace('"certificates"', '".."'),
+    program.replace("from pathlib", "from fake"),
+    program.replace("parents[1]", "parents[2]"),
+    program.replace("sample.der", "../src/sample.der"),
+    program.replace("sample.der", "/sample.der"),
+    program.replace("(destination /", "(unrelated /"),
+    program.replace("    (destination /", "    destination = external\n    (destination /"),
+    program.replace("write_bytes", "send"),
+  ]) requireApi(path, invalid);
+  requireApi("src/support/fixtures.py", program);
+  requireApi(path, program, [["app.py", "import fixtures"]]);
+  const codec = program.replace("return b\"fixture\"", "import json\n    return json.dumps(data)");
+  assert.ok(findings(path, codec).some(m => m.includes("handwritten JSON")));
+});
+
+test("a standalone test generator may pass only direct parsed arguments to its local driver", () => {
+  const path = "crates/data/tests/make_vector.py";
+  const program = `import argparse
+
+def generate(output, *, alternate=False):
+    save(output, alternate)
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("output")
+    parser.add_argument("--alternate", action="store_true")
+    args = parser.parse_args()
+    generate(args.output, alternate=args.alternate)
+`;
+  assert.deepEqual(findings(path, program), []);
+  for (const invalid of [
+    program.replace("import argparse", "import other as argparse"),
+    program.replace("parser.parse_args()", "parser.parse_args(inputs)"),
+    program.replace("args.output", "user.output"),
+    program.replace("args.alternate", "factory(args)"),
+    program.replace("    save(", "    return save("),
+    program.replace("def generate", "@api\ndef generate"),
+    program.replace("    generate(args", "    other(args"),
+  ]) requireApi(path, invalid);
+  requireApi("src/make_vector.py", program);
+  requireApi(path, program, [["app.py", "from make_vector import generate"]]);
+});
+
+test("unpacked built-in map calls consume only the actual callable occurrence", () => {
+  const source = processMain.replace("if validate(args):", "a, b = map(validate, args[:2])\n    if a and b:");
+  assert.deepEqual(findings(tool, source), []);
+  for (const invalid of [
+    source.replace("import argparse", "import argparse\nfrom plugin import map"),
+    source.replace("a, b =", "map = register\n    a, b ="),
+    source.replace("a, b =", "lazy ="),
+    source.replace("a, b =", "store.a, b ="),
+    source.replace("a, b =", "callback = validate\n    a, b ="),
+    source.replace("map(validate", "register(validate"),
+  ]) requireApi(tool, invalid);
+});
+
+test("only a context manager yielding its acquired temporary path can be a private resource owner", () => {
+  const source = `import argparse
+from contextlib import contextmanager
+import tempfile
+from pathlib import Path
+
+@contextmanager
+def workspace():
+    with tempfile.TemporaryDirectory(prefix="check-") as directory:
+        root = Path(directory)
+        prepare(root)
+        yield root
+
+def main():
+    parser = argparse.ArgumentParser()
+    args = parser.parse_args()
+    with workspace() as path:
+        inspect(path, args)
+
+if __name__ == "__main__":
+    main()
+`;
+  assert.deepEqual(findings(tool, source), []);
+  for (const invalid of [
+    source.replace("from contextlib", "from unrelated"),
+    source.replace("@contextmanager", "@export\n@contextmanager"),
+    source.replace("tempfile.TemporaryDirectory", "tempfile.TemporaryFile"),
+    source.replace("Path(directory)", "Path(other)"),
+    source.replace("yield root", "yield payload"),
+    source.replace("yield root", "yield root\n        yield root"),
+    source.replace("yield root", "root = other\n        yield root"),
+    source.replace("prepare(root)", "return root"),
+  ]) requireApi(tool, invalid);
+  requireApi(tool, source, [["tempfile/__init__.py", ""]]);
+  requireApi(tool, source, [["runtime.py", "from scripts.check import workspace"]]);
+});

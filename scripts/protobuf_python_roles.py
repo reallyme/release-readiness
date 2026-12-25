@@ -9,7 +9,7 @@ import re
 import tarfile
 
 from protobuf_python_errors import exception_reasons
-from protobuf_python_entry import namespace_target, parent_imports
+from protobuf_python_entry import namespace_target, parent_imports, temporary_owner, unpacked_maps
 from protobuf_python_commands import clean_module, dotted, managed_calls, worker_inputs
 from protobuf_python_calls import binding, called_members, command_uses, function_body, functions, module_nodes, module_reads, rebound
 
@@ -451,10 +451,14 @@ def command_scope(modules, roots, users, tests, definitions, exposes):
                     target = binding(bindings, path, use.id)
                     if target:
                         exposed.setdefault(target[0], set()).add(target[1])
-    direct, escaped = command_uses(bindings, reached, exposed, modules)
+    consumed = {p: unpacked_maps(modules[p]) for p in reached}
+    direct, escaped = command_uses(bindings, reached, exposed, modules, consumed)
     shadowed = any(path.name == "dataclasses.py" or "dataclasses" in path.parts for path in modules)
+    resources = {"contextlib", "pathlib", "tempfile"}
+    standard = not any(resources.intersection((*p.parts, p.stem)) for p in modules)
     candidates = {p: {n for n in nodes - exposed.get(p, set())
-                      if private_helper(modules[p], n) and not (shadowed and n.decorator_list)}
+                      if (private_helper(modules[p], n) and not (shadowed and n.decorator_list)
+                          or standard and temporary_owner(modules[p], n))}
                   for p, nodes in reached.items() if p not in external}
     decorated = set()
     for tree in modules.values():

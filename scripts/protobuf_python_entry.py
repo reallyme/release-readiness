@@ -85,7 +85,24 @@ def subprocess_status(node, value):
     return isinstance(result, ast.Call) and dotted(result.func) == "subprocess.run"
 
 
-def delegated_status(tree, value):
+def imported_once(tree, module, name):
+    bindings = [alias for node in tree.body if isinstance(node, ast.ImportFrom)
+                and node.module == module and not node.level
+                for alias in node.names if alias.name == name and not alias.asname]
+    return len(bindings) == 1 and not rebound(tree, name, original=bindings[0])
+
+
+def exit_stack(tree, statement):
+    # ExitStack changes resource lifetime, not the explicit exit values.
+    # A user-defined context manager is not evidence of this CLI pattern.
+    if not isinstance(statement, ast.With) or len(statement.items) != 1:
+        return False
+    context = statement.items[0].context_expr
+    return (isinstance(context, ast.Call) and dotted(context.func) == "ExitStack"
+            and not context.args and not context.keywords and imported_once(tree, "contextlib", "ExitStack"))
+
+
+def delegated_status(tree, value, stack):
     # A CLI may delegate to one local driver. An annotation alone cannot
     # prove that the returned value is an exit code rather than a payload.
     if not isinstance(value, ast.Call) or not isinstance(value.func, ast.Name):
@@ -96,6 +113,8 @@ def delegated_status(tree, value):
         return False
     tail = driver.body[-1]
     if isinstance(tail, ast.Try) and tail.finalbody and not tail.handlers and not tail.orelse:
+        tail = tail.body[-1]
+    if stack and exit_stack(tree, tail):
         tail = tail.body[-1]
     if not status_tail(tail):
         return False
@@ -111,7 +130,7 @@ def literal_status(value):
     return isinstance(value, ast.Constant) and type(value.value) is int and 0 <= value.value <= 255
 
 
-def command_entry(node, roots, tree, invoked=False, process=False):
+def command_entry(node, roots, tree, invoked=False, process=False, stack=False):
     if node.name != "main" or len(roots) != 1:
         return False
     if list(ast.iter_child_nodes(node.args)) or getattr(node, "type_params", ()):
@@ -122,7 +141,9 @@ def command_entry(node, roots, tree, invoked=False, process=False):
     statuses = [n.value for n in function_body(node) if isinstance(n, ast.Return)]
     call = exit_call(guard)
     if not call:
-        if not process or statuses or len(guard.body) != 1 or node.returns is not None:
+        if not process or any(v is not None for v in statuses) or len(guard.body) != 1:
+            return False
+        if node.returns is not None and not (isinstance(node.returns, ast.Constant) and node.returns.value is None):
             return False
         statement = guard.body[0]
         if isinstance(statement, ast.Try) and len(statement.body) == 1 and not statement.orelse and not statement.finalbody:
@@ -137,7 +158,7 @@ def command_entry(node, roots, tree, invoked=False, process=False):
     child = process and clean_module(tree, "subprocess")
     return bool(statuses) and all(
         literal_status(n) or child and subprocess_status(node, n)
-        or invoked and delegated_status(tree, n) for n in statuses)
+        or invoked and delegated_status(tree, n, stack) for n in statuses)
 
 
 def replaces_files(tree, calls):
@@ -210,9 +231,159 @@ def argv_entry(tree, guard, definitions):
     return isinstance(argument, ast.Subscript) and dotted(argument.value) == "sys.argv"
 
 
+def fixture_root(value):
+    # Match a literal subdirectory of this test suite's fixtures. Neither a
+    # directory named tests nor a write_bytes method proves an entry point.
+    parts = []
+    while isinstance(value, ast.BinOp) and isinstance(value.op, ast.Div):
+        name = value.right
+        if not (isinstance(name, ast.Constant) and isinstance(name.value, str) and name.value.isidentifier()):
+            return False
+        parts.append(name.value)
+        value = value.left
+    expected = ast.parse("Path(__file__).resolve().parents[1]", mode="eval").body
+    return (bool(parts) and parts[-1] == "fixtures" and isinstance(value, ast.Subscript)
+            and ast.dump(value) == ast.dump(expected))
+
+
+def fixture_name(value):
+    # Interpolations may name local axes of a test matrix. Calls and
+    # path expressions are not evidence of a suite-local output.
+    parts = value.values if isinstance(value, ast.JoinedStr) else [value]
+    for part in parts:
+        if isinstance(part, ast.FormattedValue) and isinstance(part.value, ast.Name) and not part.format_spec:
+            continue
+        if not isinstance(part, ast.Constant) or not isinstance(part.value, str):
+            return False
+        if any(separator in part.value for separator in ("/", '\\', "..")):
+            return False
+    if not parts or not isinstance(parts[-1], ast.Constant):
+        return False
+    _, dot, suffix = parts[-1].value.rpartition(".")
+    return bool(dot) and suffix.isalnum()
+
+
+def writes_fixtures(path, tree, main, shadowed):
+    if (path.parent.parts[-2:] != ("tests", "support") or "pathlib" in shadowed
+            or not imported_once(tree, "pathlib", "Path") or rebound(tree, "__file__")):
+        return False
+    for node in main.body:
+        if not (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                and fixture_root(node.value)):
+            continue
+        target = node.targets[0]
+        if rebound(main, target.id, original=target):
+            continue
+        for call in function_body(main):
+            if not isinstance(call, ast.Call) or call.lineno <= node.lineno or len(call.args) != 1 or call.keywords:
+                continue
+            if not isinstance(call.func, ast.Attribute) or call.func.attr != "write_bytes":
+                continue
+            file = call.func.value
+            if (isinstance(file, ast.BinOp) and isinstance(file.op, ast.Div)
+                    and dotted(file.left) == target.id and fixture_name(file.right)):
+                return True
+    return False
+
+
+def parsed_argument(node, name):
+    return (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+            and node.value.id == name and not node.attr.startswith("_"))
+
+
+def fixture_cli(path, tree, guard, defs, shadowed):
+    # Only a direct parser-to-command invocation under the entry guard can
+    # seed this graph. All imported helpers remain subject to exposure checks.
+    if (path.parent.name != "tests" or "argparse" in shadowed or not clean_module(tree, "argparse")
+            or len(guard.body) < 4 or not isinstance(guard.body[-1], ast.Expr)):
+        return False
+    start, args = guard.body[0], guard.body[-2]
+    for assignment in (start, args):
+        if not (isinstance(assignment, ast.Assign) and len(assignment.targets) == 1 and
+                isinstance(assignment.targets[0], ast.Name) and isinstance(assignment.value, ast.Call)):
+            return False
+        target = assignment.targets[0]
+        if rebound(tree, target.id, original=target):
+            return False
+    parser, values = start.targets[0].id, args.targets[0].id
+    if (dotted(start.value.func) != "argparse.ArgumentParser" or args.value.args or args.value.keywords or
+            dotted(args.value.func) != parser + ".parse_args"):
+        return False
+    for item in guard.body[1:-2]:
+        if not (isinstance(item, ast.Expr) and isinstance(item.value, ast.Call)
+                and dotted(item.value.func) == parser + ".add_argument"):
+            return False
+    call = guard.body[-1].value
+    if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or not call.args:
+        return False
+    driver = defs.get(call.func.id)
+    return (isinstance(driver, ast.FunctionDef) and not driver.decorator_list and
+            not rebound(tree, driver.name, original=driver) and
+            (driver.returns is None or isinstance(driver.returns, ast.Constant) and driver.returns.value is None) and
+            not any(isinstance(n, (ast.Return, ast.Yield, ast.YieldFrom)) for n in function_body(driver))
+            and all(parsed_argument(arg, values) for arg in call.args)
+            and all(arg.arg and parsed_argument(arg.value, values) for arg in call.keywords))
+
+
+def unpacked_maps(tree):
+    # Unpacking immediately consumes the built-in iterator. Returning it,
+    # aliasing it, or calling a different map would let the callback escape.
+    if rebound(tree, "map", member="__call__"):
+        return set()
+    callbacks = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1 or not isinstance(node.targets[0], ast.Tuple):
+            continue
+        targets = node.targets[0].elts
+        if len(targets) < 2 or not all(isinstance(t, ast.Name) for t in targets):
+            continue
+        call = node.value
+        if not (isinstance(call, ast.Call) and dotted(call.func) == "map"
+                and not call.keywords and len(call.args) == 2):
+            continue
+        function, items = call.args
+        if (isinstance(function, ast.Name) and isinstance(items, ast.Subscript)
+                and isinstance(items.value, ast.Name) and isinstance(items.slice, ast.Slice)):
+            callbacks.add(function)
+    return callbacks
+
+
+def temporary_owner(tree, fn):
+    # A single yield of the acquired temporary path is resource management.
+    # Other decorators and generators may define exported interfaces.
+    if (not isinstance(fn, ast.FunctionDef) or getattr(fn, "type_params", ())
+            or len(fn.decorator_list) != 1 or dotted(fn.decorator_list[0]) != "contextmanager"
+            or not imported_once(tree, "contextlib", "contextmanager")
+            or not imported_once(tree, "pathlib", "Path") or not clean_module(tree, "tempfile")):
+        return False
+    body = fn.body[1:] if ast.get_docstring(fn) is not None else fn.body
+    if len(body) != 1 or not isinstance(body[0], ast.With) or len(body[0].items) != 1:
+        return False
+    item = body[0].items[0]
+    call, directory = item.context_expr, item.optional_vars
+    if (not isinstance(call, ast.Call) or dotted(call.func) != "tempfile.TemporaryDirectory"
+            or call.args or len(call.keywords) > 1 or not isinstance(directory, ast.Name)
+            or rebound(fn, directory.id, original=directory)):
+        return False
+    if any(k.arg != "prefix" or not isinstance(k.value, ast.Constant)
+           or not isinstance(k.value.value, str) for k in call.keywords):
+        return False
+    opening, closing = body[0].body[0], body[0].body[-1]
+    if not (isinstance(opening, ast.Assign) and len(opening.targets) == 1
+            and isinstance(opening.targets[0], ast.Name) and isinstance(opening.value, ast.Call)
+            and dotted(opening.value.func) == "Path" and not opening.value.keywords
+            and len(opening.value.args) == 1 and dotted(opening.value.args[0]) == directory.id):
+        return False
+    root = opening.targets[0]
+    results = [n for n in function_body(fn) if isinstance(n, (ast.Return, ast.Yield, ast.YieldFrom))]
+    return (isinstance(closing, ast.Expr) and isinstance(closing.value, ast.Yield)
+            and results == [closing.value] and isinstance(closing.value.value, ast.Name)
+            and closing.value.value.id == root.id and not rebound(fn, root.id, original=root))
+
+
 def command_roots(modules, commands, entry, references, exposes_names):
     roots = {}
-    shadowed = {p.stem for p in modules}
+    shadowed = {p.stem for p in modules} | {part for p in modules for part in p.parent.parts}
     for path, tree in modules.items():
         guards = {n for n in tree.body if entry(n)}
         if len(guards) != 1 or exposes_names(tree):
@@ -223,8 +394,9 @@ def command_roots(modules, commands, entry, references, exposes_names):
         if main:
             if not isinstance(main, ast.FunctionDef) or main.decorator_list:
                 continue
-            process = process_entry(tree, main, shadowed)
-            if (invoked or process) and command_entry(main, guards, tree, invoked=True, process=process):
+            process = process_entry(tree, main, shadowed) or writes_fixtures(path, tree, main, shadowed)
+            if (invoked or process) and command_entry(main, guards, tree, invoked=True, process=process,
+                                                      stack="contextlib" not in shadowed):
                 roots[path] = guards
         elif "main" not in defs and not any(isinstance(n, ast.Name) and n.id in ("__name__", "SystemExit")
                                            and not isinstance(n.ctx, ast.Load) for n in module_nodes(tree)):
@@ -233,6 +405,8 @@ def command_roots(modules, commands, entry, references, exposes_names):
                                and dotted(n.exc.func) == "SystemExit" and len(n.exc.args) == 1
                                and isinstance(n.exc.args[0], ast.Constant) and type(n.exc.args[0].value) is int
                                for n in ast.walk(guard)):
+                roots[path] = guards
+            elif fixture_cli(path, tree, guard, defs, shadowed):
                 roots[path] = guards
             elif "sys" not in shadowed and argv_entry(tree, guard, defs):
                 roots[path] = guards

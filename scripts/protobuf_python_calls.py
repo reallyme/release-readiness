@@ -450,11 +450,11 @@ def receiver_shadowed(scope, name):
     return rebound(scope, name, original=imports[0] if len(imports) == 1 else None)
 
 
-def command_uses(bindings, reached, exposed, modules):
+def command_uses(bindings, reached, exposed, modules, consumed):
     direct, escaped = {}, set()
     shadowed = any(p.stem == "concurrent" or "concurrent" in p.parts for p in modules)
     for path, nodes in reached.items():
-        callbacks = set() if shadowed else pool_callbacks(modules[path])
+        callbacks = (set() if shadowed else pool_callbacks(modules[path])) | consumed[path]
         for node in nodes:
             descendants = tuple(ast.walk(node))
             instance_calls(bindings, path, node, descendants, direct)
