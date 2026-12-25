@@ -7,7 +7,7 @@
 import ast
 
 from protobuf_python_calls import bound_pattern, function_body, functions, module_nodes, rebound
-from protobuf_python_commands import clean_module, dotted
+from protobuf_python_commands import clean_module, dotted, statement_is
 
 
 def exit_call(guard):
@@ -436,3 +436,59 @@ def namespace_target(module, path, roots, files, directories):
         if directory in path.parents and directory.joinpath(*parts).with_suffix(".py") == target:
             return target
     return None
+
+
+def scratch_stems(tree, guard):
+    # Trace just the name inventory under a temporary directory. Any
+    # use of those names for dynamic imports still vetoes private roles.
+    if len(guard.items) != 1:
+        return
+    item = guard.items[0]
+    directory, call = item.optional_vars, item.context_expr
+    if (not isinstance(directory, ast.Name) or directory.id != "temporary"
+            or not isinstance(call, ast.Call) or dotted(call.func) != "tempfile.TemporaryDirectory"
+            or call.args or len(call.keywords) > 1
+            or any(k.arg != "prefix" or not isinstance(k.value, ast.Constant)
+                   or not isinstance(k.value.value, str) for k in call.keywords)
+            or rebound(tree, "temporary", original=directory)):
+        return
+    pending = ['directory = Path(temporary)', 'source = directory / "source"']
+    for stmt in guard.body:
+        if not isinstance(stmt, ast.Assign):
+            continue
+        if pending and statement_is(stmt, pending[0]):
+            if rebound(tree, stmt.targets[0].id, original=stmt.targets[0]):
+                return
+            pending.pop(0)
+        elif not pending and statement_is(stmt, 'module_names = {p.stem for p in (source / "scripts").glob("*.py")}'):
+            yield stmt.value.generators[0].iter.args[0]
+
+
+def inventory_patterns(tree, modules):
+    # Exclude only the two observed inventory arguments from the import
+    # index. Any other "*.py" occurrence must still block private roles.
+    nodes = module_nodes(tree)
+    if not any(isinstance(n, ast.Constant) and n.value in ("*.py", "scripts/*.py") for n in nodes):
+        return set()
+    if any({"subprocess", "pathlib", "tempfile"}.intersection((*p.parent.parts, p.stem)) for p in modules):
+        return set()
+    # Resolving the temporary directory requires whole-module binding
+    # checks. Avoid repeating those scans for ambiguous directory owners.
+    guards = [n for n in nodes if isinstance(n, ast.With) and any(
+        isinstance(item.context_expr, ast.Call) and dotted(item.context_expr.func) == "tempfile.TemporaryDirectory"
+        for item in n.items)]
+    paths = set()
+    scratch = clean_module(tree, "tempfile") and imported_once(tree, "pathlib", "Path")
+    git = clean_module(tree, "subprocess")
+    if scratch and len(guards) == 1:
+        paths.update(scratch_stems(tree, guards[0]))
+    for node in nodes:
+        if (git and isinstance(node, ast.Call) and dotted(node.func) == "subprocess.run"
+                and len(node.args) == 1 and isinstance(node.args[0], ast.List)
+                and all(isinstance(a, ast.Constant) for a in node.args[0].elts)
+                and [a.value for a in node.args[0].elts] == [
+                    "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+                    "--", "*.rs", "*.proto", "scripts/*.py"]
+                and all(k.arg in {"cwd", "stdout", "stderr", "timeout", "check"} for k in node.keywords)):
+            paths.add(node.args[0].elts[-1])
+    return paths

@@ -4,6 +4,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { pythonScopes } from "../scripts/protobuf-package-surface.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 
 function findings(path, source, extra = []) {
@@ -251,4 +252,39 @@ class LocalTests(unittest.TestCase):
   for (const extra of [["src/check.py", definitions], ["enum.py", ""], ["scripts/__init__.py", ""],
     ["scripts/enum/__init__.py", ""], ["scripts/check/__init__.py", ""],
     ["src/main.py", "from test_check import LocalTests"]]) requireApi(path, suite, [[tool, definitions], extra]);
+});
+
+test("verified command inventory filters do not make every module a possible import", () => {
+  const command = `def helper(): return 1
+def main() -> int:
+    print(helper())
+    return 0
+if __name__ == "__main__": raise SystemExit(main())`;
+  const inventory = `import tempfile
+import subprocess
+from pathlib import Path
+with tempfile.TemporaryDirectory(prefix="checks-") as temporary:
+    directory = Path(temporary)
+    source = directory / "source"
+    module_names = {p.stem for p in (source / "scripts").glob("*.py")}
+subprocess.run(["git","ls-files","-z","--cached","--others","--exclude-standard","--","*.rs","*.proto","scripts/*.py"],check=True)
+`;
+  const scan = (text, extra = []) => {
+    const files = new Map([["check.py", command], ["tools.py", text], ...extra]);
+    return pythonScopes({ trackedFiles: new Set(files.keys()), readText: path => files.get(path) },
+      new Set(), new Set(["check.py"])).scopes.get("check.py").implementation;
+  };
+  assert.deepEqual([...scan(inventory)], [1, 2]);
+  for (const text of [
+    inventory.replace("Path(temporary)", "Path('.')"), inventory.replace("p.stem", "load(p)"),
+    inventory.replace("temporary:", "temporary:\n    temporary = foreign"),
+    inventory.replace("prefix=", "dir="), inventory.replace("source /", "other /"),
+    inventory.replace("ls-files", "show"), inventory.replace("check=True", "shell=True"),
+    inventory + "subprocess.run = invoke", inventory + "other('*.py')", inventory + "from tools import *",
+    inventory + "__import__(name)", inventory + "importlib.import_module(name)", inventory + "load('check.py')",
+    inventory + "from check import helper", inventory + "import check",
+  ]) assert.equal(scan(text).size, 0, text);
+  for (const shadow of ["pathlib.py", "tempfile/__init__.py", "subprocess.py"]) {
+    assert.equal(scan(inventory, [[shadow, "pass"]]).size, 0);
+  }
 });

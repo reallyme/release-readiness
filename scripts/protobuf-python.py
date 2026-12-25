@@ -15,7 +15,7 @@ import sys
 # Isolated mode excludes the checked project from the module search path.
 # Only the installed policy package supplies the role classifier.
 sys.path.append(str(Path(__file__).resolve().parent))
-from protobuf_python_entry import command_entry, command_roots
+from protobuf_python_entry import command_entry, command_roots, inventory_patterns
 from protobuf_python_commands import command_metadata, dotted, json_consumers, resource_managers, stderr_paths
 from protobuf_python_calls import bound_pattern, function_body, functions, local_calls_only, module_nodes, rebound
 from protobuf_python_errors import local_error
@@ -118,10 +118,10 @@ def buf_driver(tree, program):
 
 
 def dependents(modules):
-    # Index imports once. Ambiguous module stems intentionally collect all
-    # consumers. File-based loading can also cross package boundaries.
+    # Index every potential consumer of an ambiguous module stem.
     users = defaultdict(set)
     for path, tree in modules.items():
+        patterns = inventory_patterns(tree, modules)
         for node in module_nodes(tree):
             if isinstance(node, ast.ImportFrom):
                 users[(node.module or "").split(".")[-1]].add(path)
@@ -130,7 +130,7 @@ def dependents(modules):
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     users[alias.name.split(".")[-1]].add(path)
-            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.endswith(".py"):
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.endswith(".py") and node not in patterns:
                 users[PurePosixPath(node.value).stem].add(path)
             elif isinstance(node, ast.Call) and dotted(node.func).split(".")[-1] in ("import_module", "__import__"):
                 if not node.args or not isinstance(node.args[0], ast.Constant) or not isinstance(node.args[0].value, str):
