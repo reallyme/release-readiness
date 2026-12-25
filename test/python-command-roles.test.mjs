@@ -213,3 +213,42 @@ def run(excluded):
   ]) assert.ok(findings(script, invalid).length, invalid);
   assert.ok(findings(tool, program).length);
 });
+
+test("only a resolved literal enum can supply a member default in an isolated test helper", () => {
+  const path = "scripts/test_check.py";
+  const definitions = `from enum import StrEnum
+class Status(StrEnum):
+    READY = "ready"
+`;
+  const suite = `import unittest
+from check import Status
+
+class LocalTests(unittest.TestCase):
+    def matches(self, *, status=Status.READY):
+        return status == Status.READY
+
+    def test_default(self):
+        self.assertTrue(self.matches())
+`;
+  assert.deepEqual(findings(path, suite, [[tool, definitions]]), []);
+  for (const code of [
+    suite.replace("status=Status.READY", "status=Status.MISSING"),
+    suite.replace("status=Status.READY", "status=Status.READY.value"),
+    suite.replace("status=Status.READY", "status=Status.READY()"),
+    suite.replace("from check", "from other"),
+    suite.replace("class LocalTests", "Status = other\nclass LocalTests"),
+    suite.replace("class LocalTests", "Status.READY = other\nclass LocalTests"),
+    suite.replace("class LocalTests", "setattr(Status, 'READY', other)\nclass LocalTests"),
+  ]) requireApi(path, code, [[tool, definitions]]);
+  for (const code of [
+    definitions.replace("from enum", "from other"),
+    definitions.replace("class Status", "@wrap\nclass Status"),
+    definitions.replace('"ready"', "read_config()"),
+    definitions + "    READY = 'again'\n",
+    definitions + "Status = other\n",
+    definitions + "Status.READY = other\n",
+  ]) requireApi(path, suite, [[tool, code]]);
+  for (const extra of [["src/check.py", definitions], ["enum.py", ""], ["scripts/__init__.py", ""],
+    ["scripts/enum/__init__.py", ""], ["scripts/check/__init__.py", ""],
+    ["src/main.py", "from test_check import LocalTests"]]) requireApi(path, suite, [[tool, definitions], extra]);
+});

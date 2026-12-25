@@ -452,7 +452,7 @@ def main():
     users = dependents(modules)
     for path, tree in modules.items():
         isolated = closed and not users["*"] and not (users[path.stem] - {path}) and not exposes_names(tree)
-        tests[path] = test_cases(tree, path, isolated)
+        tests[path] = test_cases(tree, path, isolated, modules)
         program = reachable((n for n in tree.body if entry(n)), references(tree))
         if plugin(tree, program):
             plugins.add(path)

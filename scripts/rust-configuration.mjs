@@ -26,6 +26,11 @@ function stagedPath(literal, path, files, direct, data = false) {
  * @param {number} depth @param {number} braces */
 function supportedPath(tokens, i, path, files, depth, braces) {
   if (tokens[i]?.value === "path") {
+    // The lexer splits the fat arrow in a macro matcher like
+    // `$source:path => $target:path`. It cannot assign a module path.
+    // Continue checking the expansion, which may contain real attributes.
+    if (tokens[i + 2]?.value === ">" && tokens[i - 1]?.value === ":" &&
+        /^\$[A-Za-z_]\w*$/u.test(tokens[i - 2]?.value ?? "")) return true;
     // Inline modules change the base directory. A macro can relocate its
     // input. Only a direct, file-scope attribute has this known anchor.
     const direct = depth === 1 && !braces && tokens[i - 2]?.value === "#" &&

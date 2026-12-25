@@ -155,6 +155,53 @@ export function managedUrl({ ts, checker }, value) {
     binding.initializer?.getText() === "process.env.RELEASE_READINESS_CORE_URL";
 }
 
+// A failed import may terminate with a fixed diagnostic. Never accept a
+// fallback loader, a returned module, or forwarding the rejected value.
+/** @param {Tool} tool @param {Node} expression */
+function managedFailure({ ts, checker }, expression) {
+  if (!ts.isPropertyAccessExpression(expression) || expression.questionDotToken ||
+      expression.name.text !== "catch") return;
+  const call = expression.parent;
+  if (!ts.isCallExpression(call) || call.questionDotToken || call.arguments.length !== 1) return;
+  const handler = call.arguments[0];
+  if (!handler || !ts.isArrowFunction(handler) || handler.modifiers?.length ||
+      handler.parameters.length || !ts.isBlock(handler.body) || handler.body.statements.length !== 2) return;
+  if (failureStatements({ ts, checker }, handler.body.statements)) return call.parent;
+}
+
+/** @param {Pick<Tool, "ts" | "checker">} tool @param {readonly Node[]} statements */
+function failureStatements({ ts, checker }, statements) {
+  const [log, exit] = statements;
+  if (!log || !ts.isExpressionStatement(log) || !ts.isCallExpression(log.expression) ||
+      !exit || !ts.isExpressionStatement(exit) || !ts.isCallExpression(exit.expression)) return false;
+  const report = log.expression, stop = exit.expression;
+  const message = report.arguments[0];
+  return ts.isPropertyAccessExpression(report.expression) && !checker.getSymbolAtLocation(report.expression.expression) &&
+    report.expression.getText() === "console.error" && !report.questionDotToken && report.arguments.length === 1 &&
+    !!message && ts.isStringLiteral(message) && message.text === "release readiness core unavailable" &&
+    stop.expression.getText() === "process.exit" && !stop.questionDotToken &&
+    stop.arguments.length === 1 && stop.arguments[0]?.getText() === "1";
+}
+
+// Reading the core version alongside its factory does not add a module
+// dependency. Require the actual bindings, with no alias or initializer.
+/** @param {Tool} tool */
+export function managedRunnerImport(tool) {
+  const { ts, dynamicImports, file } = tool;
+  const [call] = dynamicImports;
+  if (!call || dynamicImports.length !== 1 || call.arguments.length !== 1 ||
+      !managedUrl(tool, call.arguments[0])) return false;
+  const awaited = ts.isAwaitExpression(call.parent) ? call.parent : managedFailure(tool, call.parent);
+  if (!awaited || !ts.isAwaitExpression(awaited)) return false;
+  const declaration = awaited.parent;
+  if (!ts.isVariableDeclaration(declaration) || declaration.initializer !== awaited ||
+      !ts.isVariableDeclarationList(declaration.parent) || !(declaration.parent.flags & ts.NodeFlags.Const) ||
+      declaration.parent.parent.parent !== file || !ts.isObjectBindingPattern(declaration.name)) return false;
+  const names = declaration.name.elements.map(item => item.getText());
+  return names[0] === "createReleaseReadinessContext" &&
+    (names.length === 1 || names.length === 2 && names[1] === "RELEASE_READINESS_VERSION");
+}
+
 /** @param {Tool} tool @param {Identifier} core @param {Sources} sources */
 function loadedCore(tool, core, sources) {
   const { ts, references, checker } = tool;

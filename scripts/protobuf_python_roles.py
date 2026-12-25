@@ -8,7 +8,7 @@ import ast
 import re
 import tarfile
 
-from protobuf_python_errors import exception_reasons
+from protobuf_python_errors import exception_reasons, fixture_default, fixture_members
 from protobuf_python_entry import namespace_target, parent_imports, temporary_owner, unpacked_maps
 from protobuf_python_commands import clean_module, dotted, managed_calls, worker_inputs
 from protobuf_python_calls import binding, called_members, command_uses, function_body, functions, module_nodes, module_reads, rebound
@@ -61,7 +61,7 @@ def test_references(methods, tests, isolated):
     return called, reads
 
 
-def test_class(node, isolated):
+def test_class(node, isolated, members):
     if node.decorator_list or node.keywords or len(node.bases) != 1:
         return False
     base = node.bases[0]
@@ -92,16 +92,17 @@ def test_class(node, isolated):
             if m.name not in fixtures and (m.name not in calls or m.decorator_list[0].id != "staticmethod"):
                 return False
         defaults = [*m.args.defaults, *m.args.kw_defaults]
-        if any(d is not None and not isinstance(d, (ast.Constant, ast.Name)) for d in defaults):
+        if any(not fixture_default(d, members) for d in defaults):
             return False
         if m in tests and returns_value(m):
             return False
     return True
 
 
-def test_cases(tree, path, isolated):
+def test_cases(tree, path, isolated, modules):
     if not re.fullmatch(r"test_.+\.py|.+_test\.py", path.name):
         return set()
+    members = fixture_members(tree, path, modules) if isolated else set()
     bindings = [n for n in module_nodes(tree) if (
         isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id == "unittest"
         or isinstance(n, (ast.ClassDef, *functions)) and n.name == "unittest"
@@ -120,7 +121,7 @@ def test_cases(tree, path, isolated):
                     and any(isinstance(n, ast.Assert) for n in node.body)
                     and not returns_value(node)):
                 tests.add(node)
-        elif found and isinstance(node, ast.ClassDef) and test_class(node, isolated):
+        elif found and isinstance(node, ast.ClassDef) and test_class(node, isolated, members):
             tests.add(node)
     return tests
 

@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Verify that a command's exception reasons stay inside its failure handling."""
+"""Resolve literal enum members and verify command-local exception handling."""
 
 import ast
 
@@ -40,6 +40,54 @@ def reason_enum(tree, node):
         isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
         and not n.targets[0].id.startswith("_") and isinstance(n.value, ast.Constant)
         and isinstance(n.value.value, str) for n in node.body)
+
+
+def stable_fixture_binding(tree, name, original):
+    if rebound(tree, name, original=original):
+        return False
+    return not any(isinstance(n, ast.Call) and dotted(n.func).split(".")[-1] in
+                   {"setattr", "delattr", "vars", "exec", "eval", "globals", "locals"}
+                   for n in module_nodes(tree))
+
+
+def fixture_members(tree, path, modules):
+    # Attribute access in a default argument executes during class creation.
+    # Only a direct import of a literal sibling enum supplies inert members.
+    if not any(isinstance(d, ast.Attribute) for n in tree.body if isinstance(n, ast.ClassDef)
+               for m in n.body if isinstance(m, ast.FunctionDef) for d in (*m.args.defaults, *m.args.kw_defaults)):
+        return set()
+    packages = {p.parent for p in modules if p.name == "__init__.py"}
+    if (any(p.stem == "enum" for p in modules) or any(p.name == "enum" for p in packages)
+            or packages.intersection(path.parents)):
+        return set()
+    siblings = {p.stem: p for p in modules if p.parent == path.parent and p != path}
+    members = set()
+    for stmt in tree.body:
+        if not isinstance(stmt, ast.ImportFrom) or stmt.level or stmt.module not in siblings:
+            continue
+        sibling = siblings[stmt.module]
+        if sibling.with_suffix("") in packages or sum(p.stem == sibling.stem for p in modules) != 1:
+            continue
+        source = modules[sibling]
+        imports = {item.name: item for item in stmt.names if not item.asname}
+        for cls in source.body:
+            if not isinstance(cls, ast.ClassDef) or cls.name not in imports or not reason_enum(source, cls):
+                continue
+            if (not stable_fixture_binding(tree, cls.name, imports[cls.name])
+                    or not stable_fixture_binding(source, cls.name, cls)):
+                continue
+            names = {n.targets[0].id for n in cls.body}
+            if len(names) == len(cls.body):
+                members.update((cls.name, name, stmt.lineno) for name in names)
+    return members
+
+
+def fixture_default(node, members):
+    if node is None or isinstance(node, (ast.Constant, ast.Name)):
+        return True
+    return (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+            and any(node.value.id == owner and node.attr == name and line < node.lineno
+                    for owner, name, line in members))
 
 
 def reason_constructor(node, enum):

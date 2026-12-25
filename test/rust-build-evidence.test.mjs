@@ -9,6 +9,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
+import { unsupportedInput } from "../scripts/rust-configuration.mjs";
+import { rustTokens } from "../scripts/rust-native-declarations.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 import { compileCommandLibrary, compileStagedTest, stagedTestBuilds } from "../scripts/rust-build-evidence.mjs";
 
@@ -171,4 +173,15 @@ test("protected staging passes only build inputs and requires a fresh external c
   assert.deepEqual(scan(files, ...stagedTestBuilds(source)), []);
   writeFileSync(join(request.packageRoot, "src/observe.rs"), "invalid Rust");
   assert.throws(() => stagedTestBuilds(source), { code: "INVALID_COMPILER_INVENTORY" });
+});
+
+test("a macro path fragment before a fat arrow does not resolve a module", () => {
+  const inspect = expansion => unsupportedInput(rustTokens(`macro_rules! map {
+    ($value:expr, { $($source:path => $target:path),+ }) => { ${expansion} };
+  }`), new Set(), "src/lib.rs", new Set(["src/lib.rs"]), new Set(), { wasm: false });
+  assert.equal(inspect("match $value { $($source => $target),+ }"), undefined);
+  for (const item of ['#[path = "../private.rs"] mod private;', "#[path = $target] mod child;",
+    'include!("../private.rs");', '#[cfg_attr(test, path = "/absolute.rs")] mod other;']) {
+    assert.match(inspect(item), /unresolved Rust include or module path|unverified conditional compilation/u);
+  }
 });

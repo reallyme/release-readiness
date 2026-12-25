@@ -13,7 +13,7 @@ import { fixedUrlImports, runsWorkflowCheck, stableRunner } from "./javascript-e
 import { MAX_DEPTH, CONTRACT_SUFFIX, MAX_SOURCE_BYTES, nameKey } from "./protobuf-lex.mjs";
 import { scrubJavaScriptCommentsAndStrings } from "./core-scrub.mjs";
 import { dedicatedTest, verificationTool } from "./protobuf-package-surface.mjs";
-import { managedUrl, aliasExposures, generatedPackageExports, privateLocalImports } from "./javascript-module-scope.mjs";
+import { managedRunnerImport, aliasExposures, generatedPackageExports, privateLocalImports } from "./javascript-module-scope.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Token} Token
  * @typedef {Readonly<Record<string, unknown>>} Manifest
@@ -289,13 +289,7 @@ function runnerImport(path, source) {
   if (!verificationTool(path) || !source.includes("RELEASE_READINESS_CORE_URL")) return false;
   const tool = parseTool(source, MAX_DEPTH);
   if (!tool || !stableRunner(tool) || tool.names.some(id => ["require", "globalThis", "eval"].includes(id.text))) return false;
-  const [call] = tool.dynamicImports;
-  if (!call || tool.dynamicImports.length !== 1 || call.arguments.length !== 1 ||
-      !managedUrl(tool, call.arguments[0]) || !tool.ts.isAwaitExpression(call.parent)) return false;
-  const declaration = call.parent.parent;
-  return tool.ts.isVariableDeclaration(declaration) && declaration.parent.parent.parent === tool.file &&
-    tool.ts.isObjectBindingPattern(declaration.name) && declaration.name.elements.length === 1 &&
-    declaration.name.elements[0]?.getText() === "createReleaseReadinessContext";
+  return managedRunnerImport(tool);
 }
 
 // Positive edges require parser or literal call evidence. For exclusion,

@@ -238,3 +238,27 @@ test("source diagnostic quoting can only feed the private console failure list",
     'import { createHash } from "node:crypto"; createHash("sha256").update(JSON.stringify(payload)).digest("hex");',
   ]) assert.ok(codecFindings(bad).length, bad);
 });
+
+test("managed runner version checks and terminal import failures preserve tool isolation", () => {
+  const file = "scripts/inspect.mjs";
+  const declaration = "const core = process.env.RELEASE_READINESS_CORE_URL;\n" +
+    "const { createReleaseReadinessContext, RELEASE_READINESS_VERSION } = await import(core)";
+  const checked = declaration +
+    '.catch(() => { console.error("release readiness core unavailable"); process.exit(1); });';
+  const classify = source => javascriptRoles({
+    trackedFiles: new Set([file, "scripts/check.mjs"]), generated: new Set(), commands: new Set([file]),
+    readText: path => path === file ? "export function inspect() {}" : source, decode: text => text,
+  })?.roles.get(file);
+  assert.equal(classify(declaration + ";"), "tool");
+  assert.equal(classify(checked), "tool");
+  for (const source of [
+    checked.replace("const core", "let core"), checked.replace("import(core)", "import(other)"),
+    checked.replace("import(core)", "import(core ?? fallback)"), checked.replace("catch(()", "catch((error)"),
+    checked.replace("release readiness core unavailable", "other"),
+    checked.replace("process.exit(1)", "return other"), checked.replace("exit(1)", "exit(0)"),
+    checked.replace("exit(1)", "exit?.(1)"), checked.replace("exit(1)", "exit(1); return fallback"),
+    checked.replace("RELEASE_READINESS_VERSION", "other"), checked.replace("VERSION }", "VERSION, other }"),
+    checked.replace("VERSION }", "VERSION: alias }"), checked.replace("VERSION }", "VERSION = load() }"),
+    "const console = other;\n" + checked, checked + "await import(extra);",
+  ]) assert.equal(classify(source), undefined, source);
+});
