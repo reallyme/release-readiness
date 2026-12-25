@@ -6,13 +6,10 @@ import { ARCHITECTURE_CONTRACT_PATH, verifyArchitectureCapabilities } from "./ar
 import { extractProtoPrimitiveAnnotations, verifyNativePrimitiveMappings } from "./contract-primitives.mjs";
 import { nextApplications } from "./protobuf-framework.mjs";
 import { PolicyError, POLICY_ERROR_CODES } from "./diagnostics.mjs";
-import { codecEvidence, serdeReport } from "./protobuf-json.mjs";
-import { generatedBindings, projectionInventory, verifiedProjections } from "./protobuf-bindings.mjs";
+import { codecEvidence, generatedJsonSymbols, serdeReport } from "./protobuf-json.mjs";
+import { dependencyRoot, generatedBindings, projectionInventory, verifiedProjections } from "./protobuf-bindings.mjs";
 import {
-  reject, MAX_SOURCE_BYTES,
-  tokenize,
-  hasNativeChecks,
-  hasGeneratorHeader,
+  reject, MAX_SOURCE_BYTES, tokenize, hasNativeChecks, hasGeneratorHeader,
   bufPluginOutputs,
   sourceRule,
   MAX_DEPTH,
@@ -392,7 +389,9 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readBytes, rea
   contract.swiftTests = swiftTestExecutables({ trackedFiles, readText, cargo }, contract.rustTests);
   contract.examplePrograms = standaloneVerificationExamples(trackedFiles, readText, cargo);
   contract.packagePrivate = packagePrivateExports({ trackedFiles, readText, readPackageModule });
-  contract.serde = { generated, pending, readText, cache: new Map() };
+  const symbols = generatedJsonSymbols({ trackedFiles, readText, generated, cargo }, graph,
+    dir => dependencyRoot(cargo(), dir, "reallyme-ssi-proto") === "crates/proto");
+  contract.serde = { generated, pending, readText, cache: new Map(), symbols };
   contract.checks = { generated: new Map(), sources: new Map() };
   contract.codec = codecEvidence(trackedFiles, readText, buffaVersion, pending);
   contract.references = generatedBindings(trackedFiles, readText, cargo, (path, source, language) => {

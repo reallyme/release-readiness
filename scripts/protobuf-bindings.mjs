@@ -93,7 +93,7 @@ function dependencySpec(manifests, directory, name, optional = false) {
   return { dependency, directory };
 }
 
-function dependencyRoot(manifests, directory, name) {
+export function dependencyRoot(manifests, directory, name) {
   const spec = dependencySpec(manifests, directory, name);
   if (!spec) return;
   const { dependency } = spec;

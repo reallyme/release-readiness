@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+export { generatedJsonSymbols } from "./rust-generated-json.mjs";
 import { parseFeatureGuard, topLevel } from "./rust-signatures.mjs";
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 import { posix } from "node:path";
@@ -279,7 +280,8 @@ function verifiedSites(path, tokens, contract, lex, rejectAt) {
       const imports = serdeImports(path, tokens, contract, lex, rejectAt);
       const validation = tokens.some(t => t.value === "serde_json") && contract.references.hasSerde(path)
         ? validationSites(tokens, lex, path, contract.serde) : [];
-      ranges = [...imports, ...validation, ...verifiedProjectionJsonValue(tokens, contract.projections)];
+      ranges = [...imports, ...validation, ...contract.serde.symbols(path, tokens),
+        ...verifiedProjectionJsonValue(tokens, contract.projections)];
       if (ranges.length === 0) return;
     }
   }
