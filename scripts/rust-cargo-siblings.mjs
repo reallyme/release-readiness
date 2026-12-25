@@ -1,0 +1,95 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join, posix } from "node:path";
+import { isSafeRepoPath } from "./isolated-regeneration.mjs";
+import { cargoResource } from "./rust-configuration.mjs";
+import { reviewedWorkers, workerCertificate } from "./rust-worker-profile.mjs";
+
+/** @param {unknown} input @returns {input is Record<string,unknown>} */
+function record(input) {
+  return input !== null && typeof input === "object" && !Array.isArray(input);
+}
+
+// Never let a path dependency pick a checkout from the host. A protected
+// launcher selects the repository, immutable commit and subtrees. Read
+// objects directly so local edits, filters and untracked build scripts
+// cannot contribute to the staged compiler inputs.
+/** @param {string} dir @param {unknown} input @param {boolean} workers */
+function stageSibling(dir, input, workers) {
+  if (!record(input) || typeof input.root !== "string" || !posix.isAbsolute(input.root) ||
+      typeof input.commit !== "string" || !/^[0-9a-f]{40}$/u.test(input.commit) ||
+      !Array.isArray(input.paths) || !input.paths.length || !input.paths.every(isSafeRepoPath)) return false;
+  const options = {
+    cwd: input.root, env: { PATH: process.env.PATH, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
+    timeout: 30_000, maxBuffer: 64 * 1024 * 1024,
+  };
+  const git = ["--literal-pathspecs"];
+  if (workers) {
+    const object = spawnSync("git", [...git, "cat-file", "-t", input.commit], { ...options, encoding: "utf8" });
+    if (object.error || object.status !== 0 || object.stdout !== "commit\n") return false;
+  }
+  const listing = spawnSync("git", [...git, "ls-tree", "-rz", "--full-tree", input.commit, "--", ...input.paths],
+    { ...options, encoding: "utf8" });
+  if (listing.status !== 0 || listing.error) return false;
+  const files = siblingFiles(listing.stdout, workers);
+  if (!files?.size || !input.paths.every(path => [...files.keys()].some(f => f === path || f.startsWith(path + "/")))) return false;
+  const batch = spawnSync("git", ["cat-file", "--batch"], { ...options, input: [...files.values()].join("\n") + "\n" });
+  return batch.status === 0 && !batch.error && writeBlobs(dir, files, batch.stdout);
+}
+
+/** @param {string} listing @param {boolean} workers */
+function siblingFiles(listing, workers) {
+  /** @type {Map<string,string>} */
+  const files = new Map();
+  for (const line of listing.split("\0")) {
+    if (!line) continue;
+    const match = /^100(?:644|755) blob ([a-f0-9]{40})\t(.+)$/u.exec(line);
+    const file = match?.[2];
+    if (!match?.[1] || !file || file.includes("\uFFFD") || !isSafeRepoPath(file) || file.split("/").includes(".cargo")) return;
+    if (/(?:^|\/)Cargo\.(?:toml|lock)$|\.rs$/u.test(file) || cargoResource(file) || workers && workerCertificate(file)) files.set(file, match[1]);
+  }
+  return files;
+}
+
+/** @param {string} dir @param {ReadonlyMap<string,string>} files @param {Buffer} data */
+function writeBlobs(dir, files, data) {
+  let start = 0;
+  for (const [file, id] of files) {
+    const split = data.indexOf(10, start);
+    if (split < start) return false;
+    const [hash, kind, size] = data.toString("ascii", start, split).split(" ");
+    if (hash !== id || kind !== "blob" || !size || !/^\d+$/u.test(size)) return false;
+    const end = split + 1 + Number(size);
+    if (end >= data.length || data[end] !== 10) return false;
+    const bytes = data.subarray(split + 1, end);
+    if (createHash("sha1").update("blob " + size + "\0").update(bytes).digest("hex") !== id) return false;
+    const target = join(dir, file);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, bytes, { flag: "wx" });
+    start = end + 1;
+  }
+  return start === data.length;
+}
+
+/** @param {string} base @param {boolean} workers */
+export function consumerDirectory(base, workers) {
+  const raw = process.env.RELEASE_READINESS_CI_CARGO_SIBLINGS;
+  if (raw === undefined) return workers ? undefined : base;
+  /** @type {unknown} */
+  const input = JSON.parse(raw);
+  if (workers && !reviewedWorkers(input, process.env.RELEASE_READINESS_CI_AUTHN_WORKER_LOCK_SHA256)) return;
+  const name = /^[a-zA-Z0-9][\w.-]*$/u;
+  if (!record(input) || typeof input.consumer !== "string" || !name.test(input.consumer) ||
+      !record(input.repositories) || !Object.keys(input.repositories).length) return;
+  const dir = join(base, input.consumer);
+  mkdirSync(dir);
+  for (const [key, spec] of Object.entries(input.repositories)) {
+    if (!name.test(key) || key === input.consumer || !stageSibling(join(base, key), spec, workers)) return;
+  }
+  return dir;
+}

@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { workerManifest } from "./rust-worker-profile.mjs";
 import { posix } from "node:path";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 import { hasRestrictedRustVisibility } from "./protobuf-runtime.mjs";
@@ -229,7 +230,7 @@ function expressionBlock(tokens, start) {
 // Without reviewed target information every combination is required on Wasm.
 /** @param {string[][]} features @param {string} manifest @param {string | undefined} raw */
 export function wasmConfigurations(features, manifest, raw) {
-  if (raw === undefined) return features;
+  if (raw === undefined || workerManifest(manifest)) return features;
   try {
     /** @type {unknown} */
     const profiles = JSON.parse(raw);
@@ -269,4 +270,16 @@ export function proofModule(tokens, i, file, proofs, indices) {
   if (!isSafeRepoPath(child) || !proofs.has(child)) return;
   indices.add(start + 2);
   indices.add(path + 2);
+}
+
+// Allow a clean dependency build plus time for each requested profile.
+// A ceiling still bounds the largest combined native and Wasm matrices.
+// A timeout never establishes visibility, even after a partial success.
+/** @param {number} profiles @param {string} [manifest] */
+export function matrixBudgetMs(profiles, manifest) {
+  const initialBuildMs = 300_000;
+  const perProfileMs = 8_000;
+  const maximumMs = 3_600_000;
+  if (manifest && workerManifest(manifest)) return maximumMs;
+  return Math.min(maximumMs, initialBuildMs + profiles * perProfileMs);
 }

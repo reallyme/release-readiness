@@ -2,8 +2,9 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { workerConfiguration, workerManifest, workerTargets } from "./rust-worker-profile.mjs";
 import { nativeEvidence } from "./rust-native-evidence.mjs";
-import { proofModule, unsupportedInput, wasmConfigurations } from "./rust-configuration.mjs";
+import { matrixBudgetMs, proofModule, unsupportedInput, wasmConfigurations } from "./rust-configuration.mjs";
 import { cargoVisibility, featureBuilds, libraryRoots } from "./rust-cargo-visibility.mjs";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -194,16 +195,7 @@ function compileConfigurations(dir, root, files, features, edition, native) {
   }, "standalone rustc could not compile the crate", native);
 }
 
-// Allow a clean dependency build plus time for each requested profile.
-// A ceiling still bounds the largest combined native and Wasm matrices.
-// A timeout never establishes visibility, even after a partial success.
-/** @param {number} profiles */
-export function matrixBudgetMs(profiles) {
-  const initialBuildMs = 300_000;
-  const perProfileMs = 8_000;
-  const maximumMs = 3_600_000;
-  return Math.min(maximumMs, initialBuildMs + profiles * perProfileMs);
-}
+export { matrixBudgetMs };
 
 /** @param {string} dir @param {Files} files @param {string[][] | null} features
  * @param {Compile} compile @param {string} failure @param {Native} native @param {string} [wasmManifest]
@@ -216,7 +208,7 @@ function verifyConfigurations(dir, files, features, compile, failure, native, wa
   const workers = wasmManifest ? wasmConfigurations(features, wasmManifest, process.env.RELEASE_READINESS_CI_WASM_NATIVE) : [];
   if (!workers) return { sites: null, reason: "invalid reviewed Wasm configuration" };
   const matrix = [...features.map(enabled => ({ enabled, wasm: false })), ...workers.map(enabled => ({ enabled, wasm: true }))];
-  const deadline = performance.now() + matrixBudgetMs(matrix.length);
+  const deadline = performance.now() + matrixBudgetMs(matrix.length, wasmManifest);
   for (const { enabled, wasm } of matrix) {
     if (performance.now() > deadline) {
       return { sites: null, reason: "feature build time budget exhausted after " + builds.length + " of " + matrix.length + " builds" };
@@ -276,7 +268,8 @@ function inspectCrate(root, files, edition, cargo, manifest, tests, proofs, trac
         return { sites: null, reason: "crate source exceeds verification size limit" };
       }
       let valid = true;
-      const tokens = tokenize(source, "rs", () => { valid = false; });
+      const input = manifest && workerManifest(manifest) ? workerConfiguration(path, source) : source;
+      const tokens = tokenize(input, "rs", () => { valid = false; });
       const reason = valid ? unsupportedInput(tokens, features, path, staged, testIndices(tokens, path, tests, proofs), targets) : "invalid Rust source";
       if (reason) {
         // An isolated rustc invocation cannot inherit the owning workspace's
@@ -323,7 +316,8 @@ function privateIndices(path, source, sites, native) {
 }
 
 /** @param {string} root @param {ReadonlyArray<string>} prefixes @param {Sources} sources @param {ReadonlySet<string>} tests */
-function crateSourceFiles(root, prefixes, { trackedFiles, readText }, tests) {
+function crateSourceFiles(root, prefixes, sources, tests) {
+  const { trackedFiles, readText } = sources;
   const prefix = posix.dirname(root) === "." ? "" : posix.dirname(root) + "/";
   const nested = prefixes.filter(other => other !== prefix && other.startsWith(prefix));
   const files = new Map();
@@ -333,6 +327,9 @@ function crateSourceFiles(root, prefixes, { trackedFiles, readText }, tests) {
     if (!path.endsWith(".rs") || !path.startsWith(prefix) || tests.has(path)) continue;
     if (nested.some(other => path.startsWith(other))) continue;
     files.set(path, readText(path));
+  }
+  for (const file of workerTargets(sources)?.get(root)?.extra ?? []) {
+    if (trackedFiles.has(file) && !tests.has(file)) files.set(file, readText(file));
   }
   return files;
 }
@@ -440,7 +437,9 @@ export function rustVisibility(sources, authored, graph, scopes, builds = []) {
   }
   const staged = stagedInputs(sources, graph, scopes, builds, unknown);
   const options = commandOptions(graph, builds);
-  return { internal, unknown, roots, staged, options, native: native.finish(internal, unknown) };
+  const evidence = native.finish(internal, unknown);
+  cargoProof.reportIncompleteWorkers(evidence.failures);
+  return { internal, unknown, roots, staged, options, native: evidence };
 }
 
 /** @param {ReadonlyMap<string, UnknownVisibility>} unknown @param {ReadonlySet<string>} pending */
