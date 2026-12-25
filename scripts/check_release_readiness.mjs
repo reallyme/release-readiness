@@ -149,7 +149,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/rust-build-evidence.mjs",
     "scripts/rust-cargo-visibility.mjs",
     "scripts/rust-configuration.mjs",
-    "scripts/rust-fixtures.mjs",
+    "scripts/rust-fixture-readers.mjs", "scripts/rust-fixtures.mjs",
     "scripts/rust-native-declarations.mjs",
     "scripts/rust-native-evidence.mjs",
     "scripts/rust-service-roles.mjs",

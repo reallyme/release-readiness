@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { fixtureReaders } from "./rust-fixture-readers.mjs";
 import { tokenize } from "./protobuf-lex.mjs";
 import { createHash } from "node:crypto";
 import { chainedJsonMethod } from "./protobuf-lex.mjs";
@@ -193,11 +194,12 @@ function proofFixtures(tokens, allowed) {
 
 // Match a direct module at file scope. A macro can accept a guarded module
 // as input and emit an unguarded item, so never treat its tokens as proof.
-/** @param {Tokens} tokens @param {boolean} [exclusiveProof] */
-export function rustTestFixtureIndices(tokens, exclusiveProof = false) {
+/** @param {Tokens} tokens @param {boolean} [exclusiveProof] @param {boolean} [isolated] */
+export function rustTestFixtureIndices(tokens, exclusiveProof = false, isolated = false) {
   const prefix = ["#", "[", "cfg", "(", "test", ")", "]", "mod"];
   /** @type {Set<number>} */
   const allowed = new Set();
+  fixtureReaders(tokens, isolated, allowed);
   if (exclusiveProof) proofFixtures(tokens, allowed);
   let depth = 0;
   let body = -1;

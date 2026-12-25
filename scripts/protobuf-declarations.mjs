@@ -46,7 +46,7 @@ import { privateCryptoHelperExport } from "./protobuf-typescript.mjs";
  *     unknown: ReadonlyMap<string, import("./rust-visibility.mjs").UnknownVisibility>},
  *   recordUnknownVisibility: (path: string, token: Token) => void,
  *   python: import("./protobuf-package-surface.mjs").PythonAnalysis,
- *   rustProbes: ReadonlySet<string>,
+ *   rustProbes: ReadonlySet<string>, rustTests: ReadonlySet<string>,
  *   kotlinTests: ReturnType<typeof import("./protobuf-kotlin-tests.mjs").kotlinTestEvidence>,
  *   launcher: boolean, joseFixture: boolean
  * }> & import("./protobuf-ownership.mjs").Ownership} Contract
@@ -99,7 +99,7 @@ function rustEvidence({ path, tokens, contract, rejectAt }) {
   const runtime = contract.references.runtimeScope(path, tokens);
   return {
     runtime, tracing: (/** @type {number} */ i) => tracingFormat(runtime, i) && contract.references.tracingSubscriber(path),
-    primitives, bindings, emitted, fixtures: rustTestFixtureIndices(tokens, contract.proofs?.has(path)),
+    primitives, bindings, emitted, fixtures: rustTestFixtureIndices(tokens, contract.proofs?.has(path), contract.rustTests.has(path)),
     codec: (/** @type {number} */ i) => primitives.verified?.has(i) || emitted?.codecs.has(i), stringData: contract.stringData(path, tokens),
     fuzz: fuzzJsonUse(path, tokens, contract.fuzzManifest) };
 }
