@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { requiredFlags, mixedVerificationModule } from "./rust-verification-guards.mjs";
 import { OPEN, CLOSE, metadataDepth, proofOperations, detachedHarnesses, guardedHarnesses } from "./rust-fixtures.mjs";
 export { metadataDepth, isolatedRustProbes } from "./rust-fixtures.mjs";
 import { posix } from "node:path";
@@ -32,26 +33,6 @@ function conditionalPaths(attr, conditional) {
     conditional.push(target);
   }
   return true;
-}
-
-// A bare flag in a conjunction is necessary in every build satisfying
-// that condition. Do not infer a requirement from any(), not() or values.
-/** @param {Tokens} tokens */
-function requiredFlags(tokens) {
-  const flags = new Set();
-  if (tokens.length === 1) flags.add(tokens[0]?.value);
-  if (tokens[0]?.value !== "all" || tokens[1]?.value !== "(" || tokens.at(-1)?.value !== ")") return flags;
-  let depth = 0;
-  let start = 2;
-  for (let i = start; i < tokens.length; i++) {
-    const value = tokens[i]?.value ?? "";
-    if (depth === 0 && (value === "," || i === tokens.length - 1)) {
-      if (i === start + 1) flags.add(tokens[start]?.value);
-      start = i + 1;
-    } else if (OPEN.has(value)) depth++;
-    else if (CLOSE.has(value)) depth--;
-  }
-  return flags;
 }
 
 // Only an unconditional test guard proves that this edge is absent in
@@ -275,6 +256,18 @@ export function rustSourceRoles(sources, reject) {
     if (!proofOperations(tokens)) continue;
     harnesses.add(file);
     if (inclusions.get(file)?.some(edge => edge.test)) testHarnesses.add(file);
+  }
+  // A proof can exercise a helper shared with ordinary tests. Keep the
+  // harness restrictions on that helper, without exempting its dependencies.
+  for (const proof of [...harnesses]) {
+    const [edge, other] = inclusions.get(proof) ?? [];
+    if (!edge?.proof || other || !proofs.has(proof)) continue;
+    const owner = edge.parent;
+    const parents = inclusions.get(owner);
+    if (parents?.length !== 1 || !parents[0]?.module || sources.generated?.has(owner)) continue;
+    if (!mixedVerificationModule(sources.readText(owner))) continue;
+    harnesses.add(owner);
+    testHarnesses.add(owner);
   }
   addFuzzHarnesses(sources, inclusions, harnesses, reject);
   return { tests, harnesses, testHarnesses };

@@ -541,3 +541,23 @@ test("streaming verified Rust retains production edges beyond the ordinary token
   assert.equal(roles.tests.has("src/checks.rs"), false);
   assert.throws(() => rustSourceRoles(sources, reject), /token/iu);
 });
+
+test("shared test helpers need a whole-module guard and a verified proof child", () => {
+  const guard = 'any(kani, all(test, any(feature = "native", all(target_arch = "wasm32", feature = "wasm"))))';
+  const check = (condition, extra = "", proof = "#[kani::proof] fn ordered() { assert!(true); }", prefix = "#!") =>
+    checkHarness({
+      "src/lib.rs": "pub(crate) mod queue;" + extra,
+      "src/queue.rs": prefix + "[cfg(" + condition + ")]\n" +
+        "#[cfg(kani)] #[path = \"order.rs\"] mod order;\n#[cfg(test)] fn count() { Some(1).expect(\"count\"); }",
+      "src/order.rs": proof,
+    });
+  const actual = check(guard);
+  assert.equal(actual.status, 0, actual.stderr);
+  for (const invalid of ['any(test, kani, unix)', 'any(test, feature = "kani")',
+    'any(kani, not(test))', 'any(kani, all(any(test, unix), feature = "test"))']) {
+    assert.notEqual(check(invalid).status, 0);
+  }
+  assert.notEqual(check(guard, "", "fn no_proof() {}").status, 0);
+  assert.notEqual(check(guard, 'include!("queue.rs");').status, 0);
+  assert.notEqual(check(guard, "", undefined, "#").status, 0);
+});

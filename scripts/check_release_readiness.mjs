@@ -156,7 +156,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/rust-signatures.mjs",
     "scripts/rust-string-data.mjs",
     "scripts/rust-targets.mjs",
-    "scripts/rust-visibility.mjs",
+    "scripts/rust-verification-guards.mjs", "scripts/rust-visibility.mjs",
     "scripts/rustdoc-api.mjs",
     "scripts/secondary-inputs.mjs",
     "scripts/tooling-inputs.mjs",

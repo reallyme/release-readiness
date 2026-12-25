@@ -50,6 +50,7 @@
     "scripts/rust-service-roles.mjs",
     "scripts/rust-string-data.mjs",
     "scripts/rust-targets.mjs",
+    "scripts/rust-verification-guards.mjs",
     "scripts/rust-visibility.mjs",
     "scripts/rustdoc-api.mjs",
     "scripts/self-compliance.mjs",
