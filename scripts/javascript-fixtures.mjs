@@ -224,3 +224,116 @@ function digestInput(tool, value) {
   return !!algorithm && ts.isStringLiteral(algorithm) && algorithm.text === "sha256" && !!input &&
     vectorRead(tool, boundConstant(tool, input)?.initializer, false);
 }
+
+// An imported command is not necessarily a public module. Require a
+// top-level invocation of a second, independently established CI command
+// with inherited stdio and a working directory anchored at this checkout.
+/** @param {Tool} tool @param {Node} directory */
+function checkoutRoot(tool, directory) {
+  const { ts } = tool;
+  const root = boundConstant(tool, directory);
+  if (!root || !ts.isVariableStatement(root.parent.parent) ||
+      root.parent.parent.parent !== tool.file || root.parent.parent.modifiers?.length) return false;
+  const resolve = root.initializer;
+  if (!builtinCall(tool, resolve, "path", "resolve", 2)) return false;
+  const [dirname, up] = resolve.arguments;
+  if (!up || !ts.isStringLiteral(up) || up.text !== ".." || !builtinCall(tool, dirname, "path", "dirname", 1)) return false;
+  const source = dirname.arguments[0];
+  return builtinCall(tool, source, "url", "fileURLToPath", 1) && source.arguments[0]?.getText() === "import.meta.url";
+}
+
+/** @param {Tool} tool @param {Node | undefined} options */
+function directOptions({ ts }, options) {
+  if (!options || !ts.isObjectLiteralExpression(options)) return;
+  /** @type {Map<string, Node>} */
+  const fields = new Map();
+  for (const entry of options.properties) {
+    if (!ts.isPropertyAssignment(entry) || !ts.isIdentifier(entry.name) || fields.has(entry.name.text)) return;
+    fields.set(entry.name.text, entry.initializer);
+  }
+  return fields;
+}
+
+/** @param {Tool} tool @param {Call} call */
+function nodeScript(tool, call) {
+  const { ts } = tool;
+  const [binary, args, options] = call.arguments;
+  if (!binary || !ts.isStringLiteral(binary) || binary.text !== "node" ||
+      !args || !ts.isArrayLiteralExpression(args) || args.elements.length !== 1) return;
+  const script = args.elements[0];
+  if (!script || !ts.isStringLiteral(script) || !/^scripts\/[\w-]+\.mjs$/u.test(script.text)) return;
+  const fields = directOptions(tool, options);
+  const cwd = fields?.get("cwd");
+  const stdio = fields?.get("stdio");
+  if (fields?.size === 2 && cwd && stdio && ts.isStringLiteral(stdio) &&
+      stdio.text === "inherit" && checkoutRoot(tool, cwd)) return script.text;
+}
+
+/** @param {Tool} tool @param {ReadonlySet<string>} commands @param {ReadonlySet<string>} files */
+export function invokesCheck(tool, commands, files) {
+  for (const statement of tool.file.statements) {
+    if (!tool.ts.isExpressionStatement(statement) || !builtinCall(tool, statement.expression, "child_process", "execFileSync", 3)) continue;
+    const script = nodeScript(tool, statement.expression);
+    if (script && commands.has(script) && files.has(script)) return true;
+  }
+  return false;
+}
+
+/** @param {Tool} tool @param {string} key @param {Node} value */
+function metadataOption(tool, key, value) {
+  const { ts } = tool;
+  switch (key) {
+    case "encoding":
+      return ts.isStringLiteral(value) && value.text === "utf8";
+    case "cwd":
+      return checkoutRoot(tool, value);
+    case "stdio":
+      return ts.isArrayLiteralExpression(value) && value.elements.length === 3 &&
+        value.elements.every((item, i) => ts.isStringLiteral(item) &&
+          item.text === ["ignore", "pipe", "inherit"][i]);
+    case "maxBuffer":
+    case "timeout":
+      return ts.isNumericLiteral(value) || /^\d+(?:\s*\*\s*\d+){1,2}$/u.test(value.getText());
+    default:
+      return false;
+  }
+}
+
+/** @param {Tool} tool @param {Node | undefined} options */
+function metadataOptions(tool, options) {
+  const fields = directOptions(tool, options);
+  return fields?.has("encoding") && [...fields].every(([key, value]) => metadataOption(tool, key, value));
+}
+
+/** @param {Tool} tool @param {Node | undefined} args */
+function metadataCommand({ ts }, args) {
+  if (!args || !ts.isArrayLiteralExpression(args)) return false;
+  const words = [];
+  for (const arg of args.elements) {
+    if (!ts.isStringLiteral(arg)) return false;
+    words.push(arg.text);
+  }
+  const [command, ...flags] = words;
+  const format = flags.indexOf("--format-version");
+  if (command !== "metadata" || format < 0 || flags[format + 1] !== "1") return false;
+  flags.splice(format, 2);
+  const allowed = new Set(["--no-deps", "--locked", "--offline", "--quiet", "--all-features"]);
+  return (flags.includes("--no-deps") || flags.includes("--locked")) && flags.every(flag => allowed.delete(flag));
+}
+
+// This consumes Cargo's own versioned package graph. Do not transfer
+// evidence to a variable carrying subprocess output or to a second parser.
+/** @param {Tool} tool @param {Set<number>} sites */
+export function cargoMetadataReads(tool, sites) {
+  const { ts } = tool;
+  for (const id of tool.names) {
+    if (id.text !== "JSON" || !ts.isPropertyAccessExpression(id.parent) || id.parent.expression !== id) continue;
+    const parse = methodCall(ts, id.parent, "parse");
+    if (parse?.arguments.length !== 1) continue;
+    const child = parse.arguments[0];
+    if (!builtinCall(tool, child, "child_process", "execFileSync", 3)) continue;
+    const [binary, args, options] = child.arguments;
+    if (binary && ts.isStringLiteral(binary) && binary.text === "cargo" && metadataCommand(tool, args) &&
+        metadataOptions(tool, options)) sites.add(id.getStart());
+  }
+}

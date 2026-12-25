@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import { posix } from "node:path";
 import vm from "node:vm";
 import { parseTool } from "./typescript-compiler.mjs";
-import { fixedUrlImports, stableRunner } from "./javascript-evidence.mjs";
+import { fixedUrlImports, runsWorkflowCheck, stableRunner } from "./javascript-evidence.mjs";
 import { MAX_DEPTH, CONTRACT_SUFFIX, MAX_SOURCE_BYTES, nameKey, tokenize } from "./protobuf-lex.mjs";
 import { scrubJavaScriptCommentsAndStrings } from "./core-scrub.mjs";
 import { dedicatedTest, verificationTool } from "./protobuf-package-surface.mjs";
@@ -238,8 +238,8 @@ function invocationGraph(sources, paths, requests, closed) {
     const tokens = tokenize(source, "mjs", () => { valid = false; });
     if (!valid || (boundary.scope === "command" && (!boundary.command || hasExport(tokens)))) continue;
     if (testEntry(path, source, imports, tokens)) tests.add(path);
-    const plugin = sources.generatorInputs?.has(path);
-    if (verificationTool(path) && (commands.has(path) || boundary.command || processEntry(tokens, imports, plugin))) {
+    if (verificationTool(path) && (commands.has(path) || boundary.command || processEntry(tokens, imports, sources.generatorInputs?.has(path)) ||
+        !hasExport(tokens) && runsWorkflowCheck(path, source, commands, files))) {
       tools.add(path);
     }
     const children = childModules(path, tokens, imports, files);

@@ -100,3 +100,73 @@ test("nested tooling evidence cannot authorize a codec or a production import", 
   mixed.set("src/main.mjs", 'export * from "../scripts/lib/check.mjs";');
   assert.equal(roleMap(mixed)?.has(helper), false);
 });
+
+const runner = "scripts/inspect.mjs";
+const commandRoot = `import { execFileSync } from "node:child_process";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");`;
+
+test("a top-level driver can run a verified workflow command from the checkout", () => {
+  const source = commandRoot + '\nexecFileSync("node", ["scripts/check.mjs"], { cwd: root, stdio: "inherit" });';
+  function roles(script, additions = []) {
+    return roleMap(new Map([...files, [runner, script], ...additions]));
+  }
+  assert.equal(roles(source)?.get(runner), "tool");
+  assert.equal(roles(source)?.get(helper), "tool");
+  for (const invalid of [
+    source.replace("node:child_process", "fake"),
+    source.replace("node:url", "fake"),
+    source.replace('import.meta.url', 'other.url'),
+    source.replace('".."', '"../.."'),
+    source.replace("cwd: root", "cwd: external"),
+    source.replace("stdio:", "shell: true, stdio:"),
+    source.replace("inherit", "pipe"),
+    source.replace("execFileSync(", "if (false) execFileSync("),
+    source.replace('"node"', '"wrapper"'),
+    source.replace('"scripts/check.mjs"', '"--eval", "scripts/check.mjs"'),
+    source + "\nexport const api = root;",
+  ]) assert.equal(roles(invalid)?.has(runner), false, invalid);
+  assert.equal(roles(source, [[workflow, ""]])?.has(runner), false);
+  const exposed = roles(source, [["src/server.mjs", 'import "../scripts/inspect.mjs";']]);
+  assert.equal(exposed?.has(runner), false);
+  assert.equal(exposed?.has(helper), false);
+});
+
+function codecFindings(program, extra = []) {
+  const inputs = new Map([...files, [cli, program], ...extra]);
+  inputs.delete(helper);
+  const errors = [];
+  analyzeProtobufBindings({
+    trackedFiles: new Set(inputs.keys()), readText: p => inputs.get(p), fail: message => errors.push(message),
+  }, new Set());
+  return errors.filter(message => message.includes(cli) && message.includes("handwritten JSON"));
+}
+
+test("only the direct JSON read of a fixed Cargo metadata command is tooling evidence", () => {
+  const program = commandRoot + `
+const workspace = JSON.parse(execFileSync("cargo", ["metadata", "--no-deps", "--format-version", "1"], {
+  cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], maxBuffer: 32 * 1024 * 1024,
+}));
+inspect(workspace.packages);`;
+  assert.deepEqual(codecFindings(program), []);
+  assert.deepEqual(codecFindings(program.replace('"--no-deps"', '"--locked", "--all-features"')), []);
+  for (const invalid of [
+    program.replace("node:child_process", "wrapper"),
+    program.replace('"cargo"', '"other"'),
+    program.replace('"metadata"', '"run"'),
+    program.replace('"--no-deps"', '...args'),
+    program.replace('"--no-deps"', '"--config", "other"'),
+    program.replace('"--no-deps"', '"--no-deps", "--no-deps"'),
+    program.replace('"1"', '"2"'),
+    program.replace("cwd: root", "cwd: other"),
+    program.replace("encoding:", "shell: true, encoding:"),
+    program.replace("encoding:", "...other, encoding:"),
+    program.replace("encoding:", "encoding: value, encoding:"),
+    program.replace("}));", "}), revive);"),
+    program.replace("}));", "}) + input);"),
+    program.replace("const workspace", "const JSON = replacement;\nconst workspace"),
+    program + "\nJSON.parse(other);",
+  ]) assert.ok(codecFindings(invalid).length > 0, invalid);
+  assert.ok(codecFindings(program, [["src/server.mjs", 'import "../scripts/check.mjs";']]).length > 0);
+});

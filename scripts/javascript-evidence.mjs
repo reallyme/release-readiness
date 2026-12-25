@@ -6,7 +6,7 @@ import { posix } from "node:path";
 import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
 import { constant, indexedParameters, optionQuotes, rustArrays } from "./javascript-source-slots.mjs";
 import { boundAssertions, cargoPathQuotes, contextBinding, destructured, exclusivePolicy, importedFrom, verifiedAssertion } from "./javascript-module-scope.mjs";
-import { boundConstant, temporaryManifests, testFixtures, vectorAssertions } from "./javascript-fixtures.mjs";
+import { boundConstant, cargoMetadataReads, invokesCheck, temporaryManifests, testFixtures, vectorAssertions } from "./javascript-fixtures.mjs";
 import { sourceQuotes } from "./javascript-projections.mjs";
 import { sourceOutputQuotes } from "./javascript-source-output.mjs";
 import { rustOutputQuotes } from "./javascript-rust-output.mjs";
@@ -425,6 +425,7 @@ export function toolEvidence(sources, roles, edges) {
   function jsonSites(tool, sites, generator, path, tokens, uncertain) {
     if (!builtIn(tool, "JSON")) return;
     const role = roles.get(path);
+    if (role) cargoMetadataReads(tool, sites);
     if (role === "tool") {
       cargoPathQuotes(tool, sites);
       vectorAssertions(tool, sites);
@@ -476,4 +477,16 @@ export function toolEvidence(sources, roles, edges) {
       return;
     }
   };
+}
+
+/** @param {string} path @param {string} source @param {ReadonlySet<string>} commands @param {ReadonlySet<string>} files */
+export function runsWorkflowCheck(path, source, commands, files) {
+  if (!/^scripts\/[\w-]+\.mjs$/u.test(path) || !commands.size || !source.includes("execFileSync")) return false;
+  try {
+    const tool = parseTool(source, MAX_DEPTH);
+    return !!tool && invokesCheck(tool, commands, files);
+  } catch (error) {
+    if (error instanceof PolicyError && error.code === POLICY_ERROR_CODES.INVALID_COMPILER_INVENTORY) return false;
+    throw error;
+  }
 }
