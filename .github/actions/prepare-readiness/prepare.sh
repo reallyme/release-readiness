@@ -44,10 +44,8 @@ if [[ "$GITHUB_REPOSITORY" == reallyme/authn || "$GITHUB_REPOSITORY" == reallyme
   download bin/buf "https://github.com/bufbuild/buf/releases/download/v1.75.0/buf-$buf" "$buf_sha"
   chmod 755 bin/buf
   rustup toolchain install 1.100.1 --profile minimal --no-self-update
-  version=0.1.3
-  if [[ "$GITHUB_REPOSITORY" == reallyme/ssi ]]; then version=0.1.6; fi
   for plugin in reallyme-protoc-gen-buffa reallyme-protoc-gen-buffa-packaging; do
-    cargo +1.100.1 install --root "$work" --locked --version "=$version" "$plugin"
+    cargo +1.100.1 install --root "$work" --locked --version "=0.1.6" "$plugin"
   done
   if [[ "$GITHUB_REPOSITORY" == reallyme/ssi ]]; then
     download crypto.crate "https://static.crates.io/crates/reallyme-crypto-proto/reallyme-crypto-proto-0.6.1.crate" \
