@@ -9,6 +9,7 @@ import re
 import tarfile
 
 from protobuf_python_errors import exception_reasons
+from protobuf_python_entry import namespace_target, parent_imports
 from protobuf_python_commands import clean_module, dotted, managed_calls, worker_inputs
 from protobuf_python_calls import binding, called_members, command_uses, function_body, functions, module_nodes, module_reads, rebound
 
@@ -363,15 +364,7 @@ def suite_helpers(path, cases, users, defs):
     return all(isinstance(n, ast.FunctionDef) and not n.decorator_list and n.name in calls for n in helpers)
 
 
-def parent_imports(tree):
-    # A test runner may explicitly insert its parent directory before
-    # importing the code under test. Do not infer a search path by basename.
-    return any(isinstance(n, ast.Expr) and isinstance(n.value, ast.Call) and
-               ast.unparse(n.value) == "sys.path.insert(0, str(Path(__file__).resolve().parents[1]))"
-               for n in tree.body)
-
-
-def command_bindings(modules, definitions, exposes, isolated):
+def command_bindings(modules, definitions, exposes, isolated, roots):
     files, bindings = {}, {}
     for path in modules:
         files[path.stem] = None if path.stem in files else path
@@ -387,8 +380,8 @@ def command_bindings(modules, definitions, exposes, isolated):
         for node in module_nodes(tree):
             if not isinstance(node, ast.ImportFrom) or node.level or not node.module:
                 continue
-            target = files.get(node.module)
-            if target is None or target.parent not in directories:
+            target = namespace_target(node.module, path, roots, files, directories)
+            if target is None:
                 continue
             for item in node.names:
                 key = item.asname or item.name
@@ -422,7 +415,7 @@ def command_scope(modules, roots, users, tests, definitions, exposes):
     if not roots or users["*"]:
         return {}, {}
     isolated = {p for p in modules if not exposes(modules[p]) and suite_helpers(p, tests[p], users, definitions(modules[p]))}
-    bindings = command_bindings(modules, definitions, exposes, isolated)
+    bindings = command_bindings(modules, definitions, exposes, isolated, {p.parent for p in roots})
     reached = tool_references(bindings, ((path, n) for path in roots for n in roots[path]))
     # Tests can exercise extra branches of an established tool. They
     # cannot turn an otherwise unrelated library into a private tool.

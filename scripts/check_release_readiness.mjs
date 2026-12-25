@@ -122,7 +122,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/protobuf-python.py",
     "scripts/protobuf_python_calls.py",
     "scripts/protobuf_python_commands.py",
-    "scripts/protobuf_python_errors.py",
+    "scripts/protobuf_python_entry.py", "scripts/protobuf_python_errors.py",
     "scripts/protobuf_python_generators.py",
     "scripts/protobuf_python_probes.py",
     "scripts/protobuf_python_roles.py",

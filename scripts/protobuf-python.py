@@ -15,7 +15,8 @@ import sys
 # Isolated mode excludes the checked project from the module search path.
 # Only the installed policy package supplies the role classifier.
 sys.path.append(str(Path(__file__).resolve().parent))
-from protobuf_python_commands import command_entry, command_roots, dotted, json_consumers, resource_managers, stderr_paths
+from protobuf_python_entry import command_entry, command_roots
+from protobuf_python_commands import dotted, json_consumers, resource_managers, stderr_paths
 from protobuf_python_calls import bound_pattern, function_body, functions, local_calls_only, module_nodes, rebound
 from protobuf_python_errors import local_error
 from protobuf_python_probes import probe_sources, static_text_sites

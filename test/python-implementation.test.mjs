@@ -701,3 +701,77 @@ test("Python static labels cannot authorize calls, dynamic values or shadowed co
     "import json as JSON\n" + source + data,
   ]) assert.ok(pythonTool(bad).includes("CONTRACT-003"), bad);
 });
+
+test("a guarded CLI can forward a local driver's proven exit codes through cleanup", () => {
+  const cli = `from support.files import inspect
+def run(path) -> int:
+    try:
+        inspect(path)
+        return 0
+    finally:
+        cleanup()
+def main() -> int:
+    return run("input")
+if __name__ == "__main__": raise SystemExit(main())
+`;
+  const helper = ["support/files.py", "def inspect(path): pass"];
+  const issues = (code, extras = []) => pythonFindings(code, [helper, ...extras])
+    .filter(d => d.file === helper[0]);
+  assert.deepEqual(issues(cli), []);
+  for (const code of [
+    cli.replace("return 0", "return payload"),
+    cli.replace("cleanup()", "return payload"),
+    cli.replace("return 0", "return 256"),
+    cli.replace("return 0", "yield 0"),
+    cli.replace("def run", "@handler\ndef run"),
+    cli.replace("return run", "run = lookup()\n    return run"),
+    cli.replace("support.files", "other.files"),
+  ]) assert.ok(issues(code).length, code);
+  for (const entry of [
+    ["support/__init__.py", ""],
+    ["other/files.py", "def inspect(path): pass"],
+    ["support.py", ""],
+    ["app.py", "from support.files import inspect"],
+    ["app.py", "import support.files as public"],
+  ]) assert.ok(issues(cli, [entry]).length, entry[0]);
+});
+
+test("a file installer must invoke a real private transaction with protected error reasons", () => {
+  const driver = `import os
+import sys
+from safety.failures import Failure, InstallError
+def install():
+    os.replace(source, target)
+    if failed: raise InstallError(Failure.IO)
+def main() -> int:
+    try:
+        install()
+        return 0
+    except InstallError as error:
+        print(error.reason.value, file=sys.stderr)
+        return 1
+if __name__ == "__main__": sys.exit(main())
+`;
+  const helper = `import enum
+class Failure(enum.StrEnum):
+    IO = "io"
+class InstallError(Exception):
+    """Do not disclose the failed pathname."""
+    def __init__(self, reason: Failure):
+        self.reason = reason
+        super().__init__(reason.value)`;
+  const path = "safety/failures.py";
+  const findings = (code, errors = helper) => pythonFindings("", [["install.py", code], [path, errors]])
+    .filter(d => d.file === path);
+  assert.deepEqual(findings(driver), []);
+  for (const code of [
+    driver.replace("file=sys.stderr", "file=sys.stdout"),
+    driver.replace("os.replace", "write"),
+    driver.replace("import os", "import other as os"),
+    driver.replace("def install", "@command\ndef install"),
+    driver.replace("install()\n", "pass\n"),
+    driver.replace("os.replace", "yield 0\n    os.replace"),
+    driver + "expose(Failure.IO)",
+  ]) assert.ok(findings(code).some(d => d.line === 2), code);
+  assert.ok(findings(driver, helper.replace("import enum", "import fake as enum")).length);
+});

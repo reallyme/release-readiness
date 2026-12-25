@@ -23,12 +23,20 @@ def local_error(node, program):
 
 def reason_enum(tree, node):
     if (not isinstance(node, ast.ClassDef) or node.decorator_list or node.keywords
-            or [dotted(base) for base in node.bases] != ["Enum"]):
+            or len(node.bases) != 1):
+        return False
+    base = dotted(node.bases[0])
+    if base not in {"Enum", "StrEnum", "enum.Enum", "enum.StrEnum"}:
         return False
     imports = [item for stmt in tree.body if isinstance(stmt, ast.ImportFrom)
                and stmt.module == "enum" and not stmt.level for item in stmt.names
-               if item.name == "Enum" and not item.asname]
-    return len(imports) == 1 and not rebound(tree, "Enum", original=imports[0]) and all(
+               if item.name == base and not item.asname]
+    if base.startswith("enum."):
+        if not clean_module(tree, "enum"):
+            return False
+    elif len(imports) != 1 or rebound(tree, base, original=imports[0]):
+        return False
+    return all(
         isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
         and not n.targets[0].id.startswith("_") and isinstance(n.value, ast.Constant)
         and isinstance(n.value.value, str) for n in node.body)
@@ -36,9 +44,12 @@ def reason_enum(tree, node):
 
 def reason_constructor(node, enum):
     if (not isinstance(node, ast.ClassDef) or node.keywords or node.decorator_list
-            or [dotted(n) for n in node.bases] != ["Exception"] or len(node.body) != 1):
+            or [dotted(n) for n in node.bases] != ["Exception"]):
         return
-    init = node.body[0]
+    body = node.body[1:] if ast.get_docstring(node) is not None else node.body
+    if len(body) != 1:
+        return
+    init = body[0]
     if (not isinstance(init, ast.FunctionDef) or init.name != "__init__" or init.decorator_list
             or len(init.args.args) < 2 or init.args.args[0].arg != "self" or init.args.posonlyargs):
         return
@@ -144,7 +155,7 @@ def confined(tree, enum, error, param, owner):
                         continue
                     allowed = {v.value for v in terminal if isinstance(v, ast.Attribute) and v.attr == param.arg}
                     allowed.update(v.value for v in ast.walk(n) if isinstance(v, ast.Attribute)
-                                   and v.attr in {arg.arg for arg in error.body[0].args.args[2:]})
+                                   and v.attr in {arg.arg for arg in error.body[-1].args.args[2:]})
                     if any(isinstance(v, ast.Name) and v.id == n.name and v not in allowed for v in ast.walk(n)):
                         return False, False
     for value in terminal:
