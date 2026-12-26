@@ -4,6 +4,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 import { rustSourceGraph } from "../scripts/rust-targets.mjs";
 import { tokenize } from "../scripts/protobuf-lex.mjs";
 import { unsupportedInput } from "../scripts/rust-configuration.mjs";
@@ -153,4 +154,144 @@ test("a literal crate include resolves unguarded sibling modules in either file 
   const onlyTest = inspectRoutes("", body, false, [["tests/check.rs", 'include!("../src/api.rs");']]);
   assert.ok(onlyTest.tests.has("src/api.rs"));
   assert.ok(!onlyTest.tests.has(paths[0]));
+});
+
+test("a literal path module resolves test siblings only through verified parents", () => {
+  const file = "tests/support/fixtures.rs";
+  const sibling = "tests/support/reader.rs";
+  const nested = "tests/support/parser/mod.rs";
+  const shadow = "tests/support/fixtures/reader.rs";
+  const entry = '#[path = "support/fixtures.rs"] mod fixtures;';
+  const body = "#![allow(dead_code)] mod reader; mod parser;";
+  function inspectPaths({ reverse = false, source = body, library = "", extra = [], testRoot = entry } = {}) {
+    const files = new Map([
+      ["Cargo.toml", ""], ["src/lib.rs", library], ["tests/a.rs", testRoot], ["tests/b.rs", testRoot],
+      [file, source], [sibling, ""], [nested, ""], [shadow, ""], ...extra,
+    ]);
+    const paths = [...files.keys()];
+    return rustSourceGraph({
+      trackedFiles: new Set(reverse ? paths.reverse() : paths), readText: path => files.get(path),
+      cargo: () => new Map([[".", { package: {} }]]),
+    }, () => assert.fail("unexpected route diagnostic"));
+  }
+  for (const reverse of [true, false]) {
+    const only = inspectPaths({ reverse });
+    assert(only.tests.has(file) && only.tests.has(sibling) && only.tests.has(nested));
+    assert(!only.tests.has(shadow));
+    const shared = inspectPaths({ reverse, library: '#[path = "../tests/support/reader.rs"] mod reader;' });
+    assert(shared.reachable.has(sibling) && !shared.tests.has(sibling));
+    assert(shared.tests.has(nested));
+    const parent = inspectPaths({ reverse, library: '#[path = "../tests/support/fixtures.rs"] mod fixtures;' });
+    assert(parent.reachable.has(sibling) && !parent.tests.has(sibling));
+    assert(parent.reachable.has(nested) && !parent.tests.has(nested));
+    for (const library of [
+      '#[path = "../tests/support/shared.rs"] mod shared;',
+      '#[cfg_attr(unix, path = "../tests/support/shared.rs")] mod shared;',
+    ]) {
+      const mixed = inspectPaths({ reverse, library, extra: [
+        ["tests/support/shared.rs", '#[cfg(feature = "live")] pub(crate) mod reader;'],
+      ] });
+      assert(!mixed.tests.has(sibling));
+      for (const source of ['#[cfg(test)] mod reader;', '#[path = "alternate.rs"] mod reader;']) {
+        const distinct = inspectPaths({ reverse, library, extra: [
+          ["tests/support/shared.rs", source], ["tests/support/alternate.rs", ""],
+        ] });
+        assert(distinct.tests.has(sibling));
+      }
+    }
+  }
+  for (const options of [
+    { source: "tokens! { mod reader; }" }, { source: "mod inner { mod reader; }" },
+    { source: "#[cfg(test)] mod reader;" }, { source: "mod reader; #![cfg(test)] mod parser;" },
+    { testRoot: '#[cfg_attr(test, path = "support/fixtures.rs")] mod fixtures;' },
+    { extra: [["tests/support/reader/mod.rs", ""]] },
+  ]) assert(!inspectPaths(options).tests.has(sibling));
+});
+
+test("verified generated includes keep sibling routes across bounded token batches", () => {
+  const file = "src/generated.rs";
+  const inspect = (source, verified) => {
+    const files = new Map([
+      ["src/lib.rs", 'include!("generated.rs");'], ["src/first.rs", ""], ["src/last.rs", ""], [file, source],
+    ]);
+    const issues = [];
+    const graph = rustSourceGraph({
+      trackedFiles: new Set(files.keys()), generated: new Set(verified ? [file] : []),
+      readText: path => files.get(path), cargo: () => new Map(),
+    }, (path, reason) => issues.push([path, reason]));
+    return { issues, graph };
+  };
+  const source = "mod first;" + "const _: () = ();\n".repeat(60_000) + "mod last;";
+  const { issues, graph } = inspect(source, true);
+  assert.deepEqual(issues, []);
+  for (const path of ["src/first.rs", "src/last.rs"]) {
+    assert(graph.reachable.has(path));
+    assert.equal(graph.inclusions.get(path).length, 1);
+  }
+  for (const result of [
+    inspect(source, false),
+    inspect(source + "fn huge() {" + ";".repeat(500_001) + "}", true),
+  ]) {
+    assert(result.issues.some(([path, reason]) => path === file && reason === "source token limit exceeded"));
+    assert(!result.graph.reachable.has("src/first.rs"));
+  }
+});
+
+test("test-only Rust modules follow Cargo targets, guarded edges and their helpers, including adapters", () => {
+  const cargo = '[package]\nname = "demo"\nversion = "1.0.0"\n';
+  const child = "pub fn check() { assert_eq!(serde_json::to_string(&1), Ok(String::new())); }";
+  function scan(root, manifest = cargo, extra = [], nestedPath = "src/adapters/nested.rs") {
+    const files = new Map([
+      ["contract.proto", "message Transfer {}"], ["Cargo.toml", manifest],
+      ["src/lib.rs", root], ["src/adapters/tests.rs", "mod nested;"],
+      [nestedPath, child], ["tests/api.rs", child], ...extra,
+    ]);
+    const messages = [];
+    assertProtobufSources({
+      trackedFiles: new Set(files.keys()), readText: path => files.get(path),
+      fail: message => messages.push(message),
+    });
+    return messages;
+  }
+  const guarded = '#[cfg(test)] #[path = "adapters/tests.rs"] mod cases;';
+  assert.deepEqual(scan(guarded), []);
+  // A path attribute resolves children beside tests.rs. An ordinary
+  // module resolves them inside tests/ instead.
+  const ordinary = "#[cfg(test)] mod adapters { mod tests; }";
+  const stem = "src/adapters/tests/nested.rs";
+  assert.deepEqual(scan(ordinary, cargo, [], stem), []);
+  assert.match(scan(ordinary).join(), /nested\.rs.*handwritten JSON/u);
+  assert.match(scan(guarded, cargo, [], stem).join(), /nested\.rs.*handwritten JSON/u);
+  const harness = 'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/api.rs"));';
+  assert.deepEqual(scan(guarded, cargo, [["tests/harness.rs", harness]]), []);
+  assert.deepEqual(scan(guarded + harness), []);
+  const mixed = guarded + harness.replace("/fixtures/api.rs", "/src/adapters/nested.rs");
+  assert.match(scan(mixed).join(), /nested\.rs.*handwritten JSON/u);
+  // A single malformed input blocks verification without attributing
+  // unrelated diagnostics to confirmed test targets.
+  const errors = scan(guarded, cargo, [["other/src/lib.rs", "mod invalid; /*"]]);
+  assert.ok(errors.length);
+  assert.ok(errors.every(error => error.includes("other/src/lib.rs")), errors.join("\n"));
+  for (const source of [
+    guarded.replace("cfg(test)", 'cfg(any(test, feature = "live"))'),
+    guarded.replace("#[cfg(test)]", ""), guarded + ' include!("adapters/nested.rs");',
+    guarded + ' #[path = "adapters/nested.rs"] pub mod prod;',
+    guarded + ' #[cfg_attr(feature = "live", path = "adapters/nested.rs")] mod prod;',
+    guarded + " mod adapters { mod nested; }",
+    guarded + ' include!(concat!("adapters/", "nested.rs"));',
+    "// " + guarded,
+  ]) assert.match(scan(source).join(), /nested\.rs.*handwritten JSON/u);
+  assert.match(scan(guarded, cargo + 'autotests = false\n').join(), /api\.rs.*handwritten JSON/u);
+  assert.deepEqual(scan(guarded, cargo + 'autotests = false\n[[test]]\nname = "api"\n'), []);
+  assert.deepEqual(scan(guarded + '\ninclude!(concat!(env!("OUT_DIR"), "/generated.rs"));'), []);
+  const testInclude = '#[cfg(test)] mod tools { include!(env!("HARNESS")); }';
+  assert.deepEqual(scan(guarded + testInclude), []);
+  for (const input of [
+    "wrapper!{" + testInclude + "}", "wrapper!{" + guarded + "}",
+    guarded + ' #[path="adapters/\\x6eested.rs"] pub mod other;',
+    guarded + ' #[cfg_attr(unix, path="adapters/\\x6eested.rs")] mod other;',
+  ]) assert.match(scan(input).join(), /nested\.rs.*handwritten JSON/u);
+  assert.match(scan(guarded + '\ninclude!(concat!(env!("OUT_DIR"), "/../tests/api.rs"));').join(), /api\.rs.*handwritten JSON/u);
+  assert.match(scan(guarded, cargo + '[[bin]]\nname="prod"\npath="tests/api.rs"').join(), /api\.rs.*handwritten JSON/u);
+  assert.match(scan(guarded, cargo, [["src/orphan_tests.rs", child]]).join(), /orphan_tests\.rs.*handwritten JSON/u);
 });

@@ -2,14 +2,15 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { includedModuleRoutes, requiredFlags, mixedVerificationModule, fuzzEntry, verifyFuzzModels } from "./rust-verification-guards.mjs";
+import { includedModuleRoutes, rustItemAttributes, mixedVerificationModule, fuzzEntry, verifyFuzzModels } from "./rust-verification-guards.mjs";
 import { metadataDepth, proofOperations, detachedHarnesses, guardedHarnesses } from "./rust-fixtures.mjs";
+export { rustItemAttributes };
 export { metadataDepth, isolatedRustProbes } from "./rust-fixtures.mjs";
 import { posix } from "node:path";
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
- * @typedef {Readonly<{parent: string, test: boolean, module?: string, proof?: boolean, included?: boolean}>} Edge
+ * @typedef {Readonly<{parent: string, test: boolean, module?: string, proof?: boolean, included?: boolean, relocated?: boolean, stem?: string}>} Edge
  * @typedef {Map<string, Edge[]>} Graph
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readText: (path:string) => string,
  * readBytes?: import("./provenance.mjs").ReadBytes, staged?: import("./rust-fixtures.mjs").Tests, scopes?: import("./protobuf-package-surface.mjs").PythonAnalysis["scopes"],
@@ -34,59 +35,6 @@ function defaultTarget(path, files) {
   const source = posix.dirname(path);
   return files.has(posix.join(source, "Cargo.toml")) ||
     !files.has(posix.join(source, "..", "Cargo.toml"));
-}
-
-/** @param {Tokens} attr @param {string[]} conditional */
-function conditionalPaths(attr, conditional) {
-  for (const [i, part] of attr.entries()) {
-    if (part.value !== "path" || attr[i + 1]?.value !== "=") continue;
-    const target = attr[i + 2]?.literal;
-    if (!target) return false;
-    conditional.push(target);
-  }
-  return true;
-}
-
-// Only an unconditional test guard proves that this edge is absent in
-// production. cfg(any(test, feature = ...)) and cfg_attr cannot do so.
-/** @param {Tokens} tokens @param {number} index */
-export function rustItemAttributes(tokens, index) {
-  let cursor = index - 1;
-  if (tokens[cursor]?.value === ")") {
-    while (cursor >= 0 && tokens[cursor]?.value !== "(") cursor--;
-    cursor--;
-  }
-  if (tokens[cursor]?.value === "pub") cursor--;
-  const attributed = tokens[cursor]?.value === "]";
-  let test = false;
-  let proof = false;
-  /** @type {string[]} */
-  const conditional = [];
-  let unresolved = false;
-  /** @type {string | undefined} */
-  let path;
-  let pathIndex;
-  while (cursor >= 0 && tokens[cursor]?.value === "]") {
-    const end = cursor;
-    while (cursor >= 0 && tokens[cursor]?.value !== "[") cursor--;
-    if (tokens[cursor - 1]?.value !== "#") break;
-    const attr = tokens.slice(cursor + 1, end);
-    if (attr[0]?.value === "cfg" && attr[1]?.value === "(" && attr.at(-1)?.value === ")") {
-      const flags = requiredFlags(attr.slice(2, -1));
-      test ||= flags.has("test");
-      proof ||= flags.has("kani");
-    }
-    if (attr[0]?.value === "path" && attr[1]?.value === "=") {
-      if (path !== undefined || !attr[2]?.literal) unresolved = true;
-      path = attr[2]?.literal;
-      pathIndex = cursor + 1;
-    }
-    if (attr[0]?.value === "cfg_attr" && !conditionalPaths(attr, conditional)) unresolved = true;
-    cursor -= 2;
-  }
-  // Escaped literals may designate a different file after Rust decodes them.
-  const unsafe = [...conditional, path].some(p => p && (posix.isAbsolute(p) || /[\\:\x00-\x1f\x7f]/u.test(p)));
-  return { test, proof, path, pathIndex, conditional, attributed, unresolved: unresolved || unsafe };
 }
 
 /** @param {Tokens} tokens @param {number} index */
@@ -139,17 +87,19 @@ function connectInclude(graph, file, test, target, included) {
 /** @param {Graph} graph @param {string} file @param {ModuleScope} scope @param {string} name
  * @param {ReturnType<typeof rustItemAttributes>} attr @param {boolean} guarded @param {boolean} direct */
 function connectModule(graph, file, scope, name, attr, guarded, direct) {
-  for (const path of attr.conditional) connect(graph, posix.join(scope.dir, path), file, guarded);
+  for (const path of attr.conditional) graph.get(posix.join(scope.dir, path))?.push({ parent: file, test: guarded, relocated: false });
   const proof = direct && attr.proof && !attr.conditional.length && !attr.unresolved;
-  if (attr.path) connect(graph, posix.join(scope.dir, attr.path), file, guarded, undefined, proof);
-  else {
+  if (attr.path) {
+    const relocated = direct && !attr.unresolved && !attr.conditional.length;
+    graph.get(posix.join(scope.dir, attr.path))?.push({ parent: file, test: guarded, proof, relocated });
+  } else {
     const flat = posix.join(scope.base, name + ".rs");
     const nested = posix.join(scope.base, name, "mod.rs");
     // Only direct, unconditional modules can prove the owner of a crate
     // import. Keep every conditional edge for reachability checks.
     const unique = direct && !attr.attributed && !(graph.has(flat) && graph.has(nested));
-    connect(graph, flat, file, guarded, unique ? name : undefined, proof);
-    connect(graph, nested, file, guarded, unique ? name : undefined, proof);
+    const edge = { parent: file, test: guarded, module: unique ? name : undefined, proof, stem: direct ? name : undefined };
+    for (const path of [flat, nested]) graph.get(path)?.push(edge);
   }
 }
 
@@ -353,7 +303,7 @@ export function rustSourceGraph(sources, reject) {
     };
     index(tokenize(text, "rs", (_line, reason) => reject(path, reason), sources.generated?.has(path) ? index : undefined));
   }
-  includedModuleRoutes(graph, resolveTests(graph, true), sources.readText, reject);
+  includedModuleRoutes(graph, resolveTests(graph, true), sources, reject);
   const tests = resolveTests(graph);
   // Ignore only the guarded route. Its imported source retains production policy.
   const guarded = guardedHarnesses(sources, graph, reject);

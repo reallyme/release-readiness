@@ -66,59 +66,6 @@ test("a dedicated Python test may check JSON while a renamed or mixed module rem
   assert.match(diagnostics("packages/demo/scripts/data.py", "class Value: pass").join(), /handwritten public API/u);
 });
 
-test("test-only Rust modules follow Cargo targets, guarded edges and their helpers, including adapters", () => {
-  const cargo = '[package]\nname = "demo"\nversion = "1.0.0"\n';
-  const child = "pub fn check() { assert_eq!(serde_json::to_string(&1), Ok(String::new())); }";
-  function scan(root, manifest = cargo, extra = []) {
-    const files = new Map([
-      ["contract.proto", "message Transfer {}"], ["Cargo.toml", manifest],
-      ["src/lib.rs", root], ["src/adapters/tests.rs", "mod nested;"],
-      ["src/adapters/tests/nested.rs", child], ["tests/api.rs", child], ...extra,
-    ]);
-    const messages = [];
-    assertProtobufSources({
-      trackedFiles: new Set(files.keys()), readText: path => files.get(path),
-      fail: message => messages.push(message),
-    });
-    return messages;
-  }
-  const guarded = '#[cfg(test)] #[path = "adapters/tests.rs"] mod cases;';
-  assert.deepEqual(scan(guarded), []);
-  assert.deepEqual(scan("#[cfg(test)] mod adapters { mod tests; }"), []);
-  const harness = 'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/api.rs"));';
-  assert.deepEqual(scan(guarded, cargo, [["tests/harness.rs", harness]]), []);
-  assert.deepEqual(scan(guarded + harness), []);
-  const mixed = guarded + harness.replace("/fixtures/api.rs", "/src/adapters/tests/nested.rs");
-  assert.match(scan(mixed).join(), /nested\.rs.*handwritten JSON/u);
-  // A single malformed input blocks verification without attributing
-  // unrelated diagnostics to confirmed test targets.
-  const errors = scan(guarded, cargo, [["other/src/lib.rs", "mod invalid; /*"]]);
-  assert.ok(errors.length);
-  assert.ok(errors.every(error => error.includes("other/src/lib.rs")), errors.join("\n"));
-  for (const source of [
-    guarded.replace("cfg(test)", 'cfg(any(test, feature = "live"))'),
-    guarded.replace("#[cfg(test)]", ""), guarded + ' include!("adapters/tests/nested.rs");',
-    guarded + ' #[path = "adapters/tests/nested.rs"] pub mod prod;',
-    guarded + ' #[cfg_attr(feature = "live", path = "adapters/tests/nested.rs")] mod prod;',
-    guarded + " mod adapters { mod tests { mod nested; } }",
-    guarded + ' include!(concat!("adapters/tests/", "nested.rs"));',
-    "// " + guarded,
-  ]) assert.match(scan(source).join(), /nested\.rs.*handwritten JSON/u);
-  assert.match(scan(guarded, cargo + 'autotests = false\n').join(), /api\.rs.*handwritten JSON/u);
-  assert.deepEqual(scan(guarded, cargo + 'autotests = false\n[[test]]\nname = "api"\n'), []);
-  assert.deepEqual(scan(guarded + '\ninclude!(concat!(env!("OUT_DIR"), "/generated.rs"));'), []);
-  const testInclude = '#[cfg(test)] mod tools { include!(env!("HARNESS")); }';
-  assert.deepEqual(scan(guarded + testInclude), []);
-  for (const input of [
-    "wrapper!{" + testInclude + "}", "wrapper!{" + guarded + "}",
-    guarded + ' #[path="adapters/tests/\\x6eested.rs"] pub mod other;',
-    guarded + ' #[cfg_attr(unix, path="adapters/tests/\\x6eested.rs")] mod other;',
-  ]) assert.match(scan(input).join(), /nested\.rs.*handwritten JSON/u);
-  assert.match(scan(guarded + '\ninclude!(concat!(env!("OUT_DIR"), "/../tests/api.rs"));').join(), /api\.rs.*handwritten JSON/u);
-  assert.match(scan(guarded, cargo + '[[bin]]\nname="prod"\npath="tests/api.rs"').join(), /api\.rs.*handwritten JSON/u);
-  assert.match(scan(guarded, cargo, [["src/orphan_tests.rs", child]]).join(), /orphan_tests\.rs.*handwritten JSON/u);
-});
-
 test("unresolved Rust inclusions block candidate tests without declaring their production use proven", () => {
   const dynamic = '#[macro_export]\nmacro_rules! load { ($name:literal) => {\n' +
     '    include!(concat!(env!("OUT_DIR"), "/", $name));\n}; }';

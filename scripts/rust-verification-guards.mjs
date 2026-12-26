@@ -196,30 +196,140 @@ export function verifyFuzzModels(file, tokens, entry, { sources, inclusions, tes
   }
 }
 
-// In an include! expansion rustc resolves a direct mod declaration relative
-// to the included file's directory, without adding its stem. Revisit literal
-// inclusions after indexing so file order cannot affect the route. These are
-// production edges only. A conditional item needs separate guard evidence.
-/** @param {import("./rust-targets.mjs").Graph} graph @param {ReadonlySet<string>} guarded
- * @param {(path:string)=>string} readText @param {(path:string, reason:string)=>void} reject */
-export function includedModuleRoutes(graph, guarded, readText, reject) {
-  for (const [file, parents] of graph) {
-    if (guarded.has(file)) continue;
-    if (!parents.some(edge => edge.included && !edge.test) || /(?:^|\/)(?:lib|main|mod)\.rs$/u.test(file)) continue;
-    const source = readText(file);
-    if (!/\bmod\b/u.test(source) || Buffer.byteLength(source) > MAX_SOURCE_BYTES) continue;
-    const tokens = tokenize(source, "rs", (_line, reason) => reject(file, reason));
+/** @param {Tokens} attr @param {string[]} conditional */
+function conditionalPaths(attr, conditional) {
+  for (const [i, part] of attr.entries()) {
+    if (part.value !== "path" || attr[i + 1]?.value !== "=") continue;
+    const target = attr[i + 2]?.literal;
+    if (!target) return false;
+    conditional.push(target);
+  }
+  return true;
+}
+
+// Only an unconditional test guard proves that this edge is absent in
+// production. cfg(any(test, feature = ...)) and cfg_attr cannot do so.
+/** @param {Tokens} tokens @param {number} index */
+export function rustItemAttributes(tokens, index) {
+  let cursor = index - 1;
+  if (tokens[cursor]?.value === ")") {
+    while (cursor >= 0 && tokens[cursor]?.value !== "(") cursor--;
+    cursor--;
+  }
+  if (tokens[cursor]?.value === "pub") cursor--;
+  const attributed = tokens[cursor]?.value === "]";
+  let test = false;
+  let proof = false;
+  /** @type {string[]} */
+  const conditional = [];
+  let unresolved = false;
+  /** @type {string | undefined} */
+  let path;
+  let pathIndex;
+  while (cursor >= 0 && tokens[cursor]?.value === "]") {
+    const end = cursor;
+    while (cursor >= 0 && tokens[cursor]?.value !== "[") cursor--;
+    if (tokens[cursor - 1]?.value !== "#") break;
+    const attr = tokens.slice(cursor + 1, end);
+    if (attr[0]?.value === "cfg" && attr[1]?.value === "(" && attr.at(-1)?.value === ")") {
+      const flags = requiredFlags(attr.slice(2, -1));
+      test ||= flags.has("test");
+      proof ||= flags.has("kani");
+    }
+    if (attr[0]?.value === "path" && attr[1]?.value === "=") {
+      if (path !== undefined || !attr[2]?.literal) unresolved = true;
+      path = attr[2]?.literal;
+      pathIndex = cursor + 1;
+    }
+    if (attr[0]?.value === "cfg_attr" && !conditionalPaths(attr, conditional)) unresolved = true;
+    cursor -= 2;
+  }
+  // Escaped literals may designate a different file after Rust decodes them.
+  const unsafe = [...conditional, path].some(p => p && (posix.isAbsolute(p) || /[\\:\x00-\x1f\x7f]/u.test(p)));
+  return { test, proof, path, pathIndex, conditional, attributed, unresolved: unresolved || unsafe };
+}
+
+// The second pass needs only sibling names. Keep the same per-item token
+// budget as the initial scan of regenerated Rust. Publish no partial list
+// if a later group is malformed or a single item exceeds the budget.
+/** @param {string} source @param {boolean} generated @param {boolean} production
+ * @param {(reason:string)=>void} reject */
+function siblingModules(source, generated, production, reject) {
+  /** @type {string[]} */
+  const names = [];
+  let complete = true;
+  /** @param {Tokens} tokens */
+  function collect(tokens) {
+    if (!complete || !tokens.length) return;
     const groups = rustTokenGroups(tokens);
-    if (!groups) continue;
-    const items = [...rustItems(tokens, groups, 0, tokens.length)];
-    if (items.at(-1)?.end !== tokens.length) continue;
-    for (const { start, end } of items) {
-      if (end !== start + 3 || tokens[start]?.value !== "mod" || tokens[start + 2]?.value !== ";") continue;
-      const name = tokens[start + 1]?.value;
-      if (!name || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(name)) continue;
-      const paths = [name + ".rs", name + "/mod.rs"].map(suffix => posix.join(posix.dirname(file), suffix));
+    const items = groups && [...rustItems(tokens, groups, 0, tokens.length)];
+    if (!items || items.at(-1)?.end !== tokens.length) {
+      complete = false;
+      return;
+    }
+    for (const { start, item, end } of items) {
+      // Visibility and conditional attributes can introduce a production
+      // route. They cannot establish exclusive test ownership.
+      let index = start;
+      if (production) {
+        index = item;
+        if (tokens[index]?.value === "pub") {
+          index++;
+          if (tokens[index]?.value === "(") index = (groups.get(index) ?? end) + 1;
+        }
+      }
+      if (end !== index + 3 || tokens[index]?.value !== "mod" || tokens[index + 2]?.value !== ";") continue;
+      if (production) {
+        const attr = rustItemAttributes(tokens, index);
+        if (attr.test || attr.path || attr.unresolved) continue;
+      }
+      const name = tokens[index + 1]?.value;
+      if (name && /^[A-Za-z_][A-Za-z0-9_]*$/u.test(name)) names.push(name);
+    }
+  }
+  collect(tokenize(source, "rs", (_line, reason) => {
+    complete = false;
+    reject(reason);
+  }, generated ? collect : undefined));
+  return complete ? names : [];
+}
+
+// Both literal include! expansions and files selected by #[path] resolve
+// plain out-of-line modules relative to the directory, without the file
+// stem. Defer resolution until all incoming edges are known. Only an
+// explicit module route can establish that a sibling is test-only.
+/** @param {import("./rust-targets.mjs").Graph} graph @param {ReadonlySet<string>} guarded
+ * @param {import("./rust-targets.mjs").Sources} sources @param {(path:string, reason:string)=>void} reject */
+export function includedModuleRoutes(graph, guarded, sources, reject) {
+  /** @type {Map<string, string[]>} */
+  const replacements = new Map();
+  for (const [file, parents] of graph) {
+    const included = !guarded.has(file) && parents.some(edge => edge.included && !edge.test);
+    const production = !guarded.has(file) && parents.some(edge => edge.relocated !== undefined && !edge.test);
+    const relocated = production || parents.some(edge => edge.relocated);
+    if ((!included && !relocated) || /(?:^|\/)(?:lib|main|mod)\.rs$/u.test(file)) continue;
+    const source = sources.readText(file);
+    if (!/\bmod\b/u.test(source) || Buffer.byteLength(source) > MAX_SOURCE_BYTES) continue;
+    const names = siblingModules(source, sources.generated?.has(file) === true, production, reason => reject(file, reason));
+    if (relocated) replacements.set(file, names);
+    for (const name of names) {
+      const suffixes = [name + ".rs", name + "/mod.rs"];
+      const paths = suffixes.map(suffix => posix.join(posix.dirname(file), suffix));
       const matches = paths.filter(path => graph.has(path));
       if (matches.length === 1 && matches[0]) graph.get(matches[0])?.push({ parent: file, test: false });
+    }
+  }
+  // A file under the apparent stem must not inherit test-only status
+  // from a guessed route. Retain both paths when the same source is
+  // also loaded as an ordinary module, including via a later sibling.
+  for (const [file, names] of replacements) {
+    if (!graph.get(file)?.every(edge => edge.relocated)) continue;
+    for (const name of names) {
+      for (const suffix of [name + ".rs", name + "/mod.rs"]) {
+        const path = posix.join(file.slice(0, -3), suffix);
+        const edges = graph.get(path);
+        if (edges) graph.set(path, edges.filter(edge => edge.parent !== file || edge.stem !== name));
+      }
     }
   }
 }
