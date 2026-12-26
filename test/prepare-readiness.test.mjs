@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { approvals } from "../.github/actions/prepare-readiness/approvals.mjs";
-import { checkoutRoot, stageDidSchema, verifySsiSchemas, environmentText, review, stageCompiler, verifyBufProfile, verifyInputs, verifyPlan } from "../.github/actions/prepare-readiness/prepare.mjs";
+import { pluginVersion, checkoutRoot, stageDidSchema, verifySsiSchemas, environmentText, review, stageCompiler, verifyBufProfile, verifyInputs, verifyPlan } from "../.github/actions/prepare-readiness/prepare.mjs";
 import { isSafeRepoPath } from "../scripts/isolated-regeneration.mjs";
 import { PolicyError } from "../scripts/diagnostics.mjs";
 
@@ -25,7 +25,6 @@ test("the action accepts only supported repositories and disjoint generator and 
     assert.throws(() => review(name, "."), PolicyError);
   }
   assert.deepEqual(Object.keys(approvals).sort(), ["authn", "authz", "cose", "crypto", "jose", "platform", "ssi"]);
-  for (const key of ["authn", "authz", "ssi", "platform"]) assert.equal(approvals[key].buffa, "0.1.6");
   for (const { outputs, generators, data, driver, digest, buf, config } of Object.values(approvals)) {
     assert.match(digest, /^[a-f0-9]{64}$/u);
     assert(generators.includes(config ?? buf ?? "buf.gen.yaml"));
@@ -40,6 +39,15 @@ test("the action accepts only supported repositories and disjoint generator and 
     for (const path of [...data, ...generators]) {
       assert(!outputs.some(output => path === output || path.startsWith(output + "/")));
     }
+  }
+});
+
+test("plugin installation and regeneration require an exact reviewed Buffa version", () => {
+  for (const [name, approval] of Object.entries(approvals)) {
+    assert.equal(pluginVersion(approval), name === "platform" ? "0.1.7" : "0.1.6");
+  }
+  for (const buffa of [undefined, null, 7, "0.1.5", "0.2.0", "^0.1.6", "0.1.7-rc.1", "0.1.7+dev", "0.1.7\n"]) {
+    assert.throws(() => pluginVersion({ buffa }), PolicyError);
   }
 });
 

@@ -9,10 +9,10 @@ export const approvals = {
   ssi,
   ...authentication,
   platform: {
-    buffa: "0.1.6",
+    buffa: "0.1.7",
     wasmNative: { "kits/mcp/Cargo.toml": "native" },
     config: "scripts/generation/generate-rust-contracts.sh",
-    digest: "0bf8c21bfde2b69eea8c8aa1162a9725ea82c8c564eab82c0a4c4e36c5771bb8",
+    digest: "2668c7346467b60ea2bbce55935a9945ee98ae577bb258ec44817191c9d6f292",
     generators: [
       "apps/example/contract/buf.gen.yaml",
       "apps/example/contract/buf.yaml",
@@ -92,6 +92,7 @@ export const approvals = {
     data: [],
   },
   crypto: {
+    buffa: "0.1.6",
     digest: "59faf97b00754ecbab57c992173f60c743cc3c1129bcb4b4f215f47d6db08ed4",
     generators: [
       "buf.gen.yaml",
@@ -246,6 +247,7 @@ export const approvals = {
     ],
   },
   cose: {
+    buffa: "0.1.6",
     digest: "8946e898aaad17df79a479694b2836234537d62797c04caca012be15acd2925b",
     generators: [
       "buf.gen.yaml",
@@ -301,6 +303,7 @@ export const approvals = {
     ],
   },
   jose: {
+    buffa: "0.1.6",
     digest: "573c3947ae718a61397152ef4d22dfa654ee2b3496224e27ce78862ef865a4b1",
     generators: [
       "buf.gen.yaml",

@@ -187,7 +187,10 @@ test("Buffa requires the shared runtime range in inherited, aliased and standalo
     [path]: '[build-dependencies]\nwire = { package = "reallyme-buffa", version = "' + version + '" }',
   });
   assert.deepEqual(checkCargoCarets(manifest("^0.1.6")).violations, []);
-  for (const version of ["^0.1.3", "^0.1.5", "^0.1", "0.1.6", "=0.1.6", "^0.2.0"]) {
+  const mixed = { ...manifest("^0.1.7"), [path]: manifest("^0.1.6")[path] };
+  assert.deepEqual(checkCargoCarets(mixed).violations, []);
+  for (const version of ["^0.1.3", "^0.1.5", "^0.1", "0.1.6", "=0.1.6", "^0.2.0",
+    "0.1.7", "=0.1.7", "^0.1.7-rc.1", "^0.1.7+local", "^0.1.7, <0.2", "^0.1.07"]) {
     const result = checkCargoCarets(manifest(version));
     assert.deepEqual(result.violations.map(v => v.path).sort(), ["Cargo.toml", path]);
     assert.ok(result.violations.every(v => v.required === "^0.1.6"));

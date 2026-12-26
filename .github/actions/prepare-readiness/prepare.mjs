@@ -10,6 +10,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { generatorEnvironment } from "../../../scripts/provenance.mjs";
 import { isSafeRepoPath } from "../../../scripts/isolated-regeneration.mjs";
+import { supportedBuffaVersion } from "../../../scripts/protobuf-buffa.mjs";
 import { approvals } from "./approvals.mjs";
 
 function requireInput(condition, message) {
@@ -17,6 +18,14 @@ function requireInput(condition, message) {
 }
 
 const plugins = ["protoc-gen-reallyme-buffa", "protoc-gen-reallyme-buffa-packaging"];
+
+// Selection belongs to the reviewed generator profile. Installation and
+// regeneration must use the same exact patch, regardless of the consumer lock.
+export function pluginVersion(approval) {
+  requireInput(typeof approval.buffa === "string" && supportedBuffaVersion(approval.buffa),
+    "expected an exact supported Buffa release");
+  return approval.buffa;
+}
 
 function regularInput(root, file) {
   const path = resolve(root, file);
@@ -194,7 +203,7 @@ export function prepare(root, tools, { project, approval, files, reviewed }) {
     root, outputDirectories: outputs, extraInputs,
     generators: [
       { id: "node", executablePath: process.execPath, version: process.versions.node, configPath },
-      ...plugins.map((id, index) => ({ id, executablePath: binaries[index], version: approval.buffa ?? "0.1.6", configPath })),
+      ...plugins.map((id, index) => ({ id, executablePath: binaries[index], version: pluginVersion(approval), configPath })),
     ],
     commands: [
       ...binaries.map(path => [path, ["--version"]]),
@@ -219,6 +228,7 @@ function main() {
   if (mode === "review") {
     if (reviewed.project === "ssi") stageDidSchema(root, tools, process.env.RUNNER_TEMP);
     if (reviewed.approval.driver.length && reviewed.project !== "crypto") stageCompiler(root, tools, reviewed);
+    process.stdout.write(pluginVersion(reviewed.approval) + "\n");
     return;
   }
   requireInput(mode === "launch", "invalid preparation mode");

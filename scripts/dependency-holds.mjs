@@ -226,12 +226,14 @@ export function checkReallyMeCargoCarets(context, trackedFiles, run, today = new
       }
       const name = fields.package ?? dependency;
       const requirement = fields.version ?? null;
-      // A locked build cannot protect downstream users from an older
-      // permitted runtime. Apply the shared requirement even to aliases,
-      // unpublished tools and dependencies with a generic caret exception.
-      if (name === "reallyme-buffa" && requirement?.trim() !== BUFFA_REQUIREMENT) {
-        violations.push({ path, table, dependency, package: name, requirement, required: BUFFA_REQUIREMENT });
-        continue;
+      if (name === "reallyme-buffa") {
+        // Newer generators can require APIs added in a later patch. Permit
+        // a stricter lower bound only within the shared compatibility range.
+        const range = requirement?.trim();
+        if (!range?.startsWith("^") || !supportedBuffaVersion(range.slice(1))) {
+          violations.push({ path, table, dependency, package: name, requirement, required: BUFFA_REQUIREMENT });
+          continue;
+        }
       }
       const publication = published.has(caretLocation({ path, table, dependency }));
       if (publication ? compatibleCargoRequirement(requirement) && fields.git === undefined

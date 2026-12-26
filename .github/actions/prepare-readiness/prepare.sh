@@ -12,7 +12,9 @@ work="$(mktemp -d "$PWD/readiness.XXXXXXXX")"
 cd "$work"
 mkdir bin
 unset NODE_OPTIONS NODE_PATH CARGO_ENCODED_RUSTFLAGS RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
-node "$action/prepare.mjs" review "$workspace" "$work"
+buffa_version="$(node "$action/prepare.mjs" review "$workspace" "$work")"
+[[ "$buffa_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+readonly buffa_version
 
 # Build outside the consumer tree so its npm, Swift and Cargo configuration
 # cannot select the tools that verify its output.
@@ -38,7 +40,7 @@ download() {
 install_buffa_plugins() {
   local plugin
   for plugin in reallyme-protoc-gen-buffa reallyme-protoc-gen-buffa-packaging; do
-    cargo +1.100.1 install --root "$work" --locked --version "=0.1.6" "$plugin"
+    cargo +1.100.1 install --root "$work" --locked --version "=$buffa_version" "$plugin"
   done
 }
 
