@@ -66,6 +66,7 @@
     "scripts/protobuf_python_roles.py",
     "scripts/protobuf_python_templates.py",
     "scripts/protobuf-framework.mjs",
+    "scripts/javascript-diagnostics.mjs",
     "scripts/javascript-evidence.mjs",
     "scripts/javascript-fixtures.mjs",
     "scripts/javascript-output-probe.mjs",

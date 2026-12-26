@@ -262,3 +262,90 @@ test("managed runner version checks and terminal import failures preserve tool i
     "const console = other;\n" + checked, checked + "await import(extra);",
   ]) assert.equal(classify(source), undefined, source);
 });
+
+const failureList = [
+  "const failures = [];",
+  "if (failures.length !== 0) {",
+  "  for (const failure of failures) { console.error(`- ${failure}`); }",
+  "  process.exit(1);",
+  "}",
+];
+
+test("source markers are literal checks of tracked text with only a console failure sink", () => {
+  const path = "policy.json";
+  const policy = '{"enabled": false}';
+  const program = [
+    'import { readFileSync } from "node:fs";',
+    'import { resolve } from "node:path";',
+    'import { fileURLToPath } from "node:url";',
+    'const root = resolve(fileURLToPath(new URL("..", import.meta.url)));',
+    'const read = (path) => readFileSync(resolve(root, path), "utf8");',
+    failureList[0],
+    "const requireText = (path, text) => {",
+    "  if (!read(path).includes(text)) {",
+    "    failures.push(`${path}: missing required boundary marker ${JSON.stringify(text)}`);",
+    "  }",
+    "};",
+    `requireText("policy.json", '"enabled": false');`,
+    ...failureList.slice(1),
+  ].join("\n");
+  const inspect = source => codecFindings(source, [[path, policy]]);
+  assert.deepEqual(inspect(program), []);
+  assert.equal(codecFindings(program).length, 1);
+  assert.equal(inspect(program.replace('"enabled": false', '"enabled": true')).length, 1);
+  assert.equal(inspect(program + "\nJSON.stringify(payload);").length, 1);
+  for (const bad of [
+    program.replace("node:fs", "wrapper"),
+    program.replace('URL(".."', 'URL("../other"'),
+    program.replace("!read(path)", "!other(path)"),
+    program.replace("includes(text)", "includes(text.toString())"),
+    program.replace("  if (!read", "  send(text); if (!read"),
+    program.replace("${path}", "${submit(path)}"),
+    program.replace("JSON.stringify(text)", "JSON.stringify(text, replacer)"),
+    program.replace("const read =", "let read ="),
+    program.replace("const failures", "export const failures"),
+    program.replace("console.error", "log"),
+    program.replace("failures.push", "send"),
+    program + "\nconst alias = requireText;",
+    program + "\nrequireText(...args, 'plain');",
+    program + "\nrequireText('input', data);",
+    program + "\nexport { failures };",
+    program + "\nsubmit({ failures });",
+    program + "\nforward(failures.length !== 0);",
+    program + "\nconsole.error = submit;",
+    program + "\nconst console = logger;",
+    program + "\nconst URL = Foreign;",
+  ]) assert.ok(inspect(bad).length, bad);
+});
+
+test("boundary checks quote only the current item of closed string lists", () => {
+  const program = [
+    failureList[0],
+    "const scan = (path, markers) => {",
+    "  const source = read(path);",
+    "  for (const marker of markers) {",
+    "    if (source.includes(marker)) {",
+    "      failures.push(`${path}: deprecated compatibility marker ${JSON.stringify(marker)}`);",
+    "    }",
+    "  }",
+    "};",
+    'scan("lib.rs", ["legacy", "removed"]);',
+    ...failureList.slice(1),
+  ].join("\n");
+  assert.deepEqual(codecFindings(program), []);
+  const local = program.replace("  const source", '  const forbidden = ["obsolete"]; const source')
+    .replace("of markers", "of forbidden").replace("deprecated compatibility marker", "direct JSON boundary call")
+    .replaceAll("marker", "text");
+  assert.deepEqual(codecFindings(local), []);
+  for (const bad of [
+    program.replace("source.includes(marker)", "source.includes(other)"),
+    program.replace("JSON.stringify(marker)", "JSON.stringify(payload)"),
+    program.replace("legacy", "obsolete").replace('"removed"', "extra"),
+    program.replace("of markers", "of userInput"),
+    program.replace("scan(\"lib.rs\"", "scan(...args"),
+    program + "\nscan(path, extras);",
+    program + "\nregister(scan);",
+    program.replace("const source", "markers.push(data); const source"),
+    local.replace("const source", "forbidden.push(data); const source"),
+  ]) assert.ok(codecFindings(bad).length, bad);
+});

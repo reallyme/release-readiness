@@ -125,7 +125,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/protobuf_python_probes.py", "scripts/protobuf_python_process.py",
     "scripts/protobuf_python_roles.py", "scripts/protobuf_python_templates.py",
     "scripts/protobuf-framework.mjs",
-    "scripts/javascript-evidence.mjs",
+    "scripts/javascript-diagnostics.mjs", "scripts/javascript-evidence.mjs",
     "scripts/javascript-fixtures.mjs",
     "scripts/javascript-output-probe.mjs",
     "scripts/javascript-projections.mjs",

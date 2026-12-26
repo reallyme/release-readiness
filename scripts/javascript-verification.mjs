@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createHash } from "node:crypto";
+import { diagnostic } from "./javascript-diagnostics.mjs";
 import { boundConstant, checkoutRoot } from "./javascript-fixtures.mjs";
 import { methodCall } from "./javascript-source-slots.mjs";
 import { metadataRead, inventoryReader, runnerMetadata, runnerRead } from "./javascript-tool-inputs.mjs";
@@ -141,6 +142,7 @@ function observation({ ts }, call, sites) {
  * @param {Sources} sources @param {ReadonlyMap<string,string>} roles @param {Edges | undefined} edges */
 export function verificationSites(tool, path, generator, sites, sources, roles, edges) {
   const runner = path === "scripts/check_release_readiness.mjs";
+  const command = roles.get(path) === "tool" && /^scripts\/[\w-]+\.mjs$/u.test(path);
   if (runner) runnerMetadata(tool, sources, sites);
   const independent = independentCommand(tool, path, sources, roles, edges) ||
     descriptorBridge(tool, path, sources, roles, edges);
@@ -152,7 +154,7 @@ export function verificationSites(tool, path, generator, sites, sources, roles, 
     const call = parse ?? write;
     if (!call) continue;
     if (write) {
-      diagnostic(tool, write, sites);
+      diagnostic(tool, write, sites, command ? sources : undefined);
       manifestVersion(tool, write, sites);
       if (architectureKey(tool, write, sources, path)) sites.add(id.getStart());
     }
@@ -206,48 +208,6 @@ function descriptorBridge(tool, path, sources, roles, edges) {
     digest(tool.file.text) === projection.implementation &&
     digest(readText(snapshot)) === "54452039933559ea5fb89c7165adf236a1cac2ba3165481d59331cab0917652a" &&
     digest(readText(descriptorIndex)) === descriptorDigest;
-}
-
-// Only a human-readable failure list can consume these quoted needles.
-// Reject escaping the list, replacing push, or passing the template onward.
-/** @param {Tool} tool @param {Call} call @param {Set<number>} sites */
-function diagnostic(tool, call, sites) {
-  const { ts } = tool;
-  const span = call.parent;
-  if (!ts.isTemplateSpan(span) || call.arguments.length !== 1 || call.arguments[0]?.getText() !== "needle") return;
-  const text = span.parent;
-  const push = text.parent;
-  const [first, last] = text.templateSpans;
-  if (text.head.text || text.templateSpans.length !== 2 || !first || !ts.isIdentifier(first.expression) ||
-      ![": missing ", ": contains forbidden "].includes(first.literal.text) || last !== span || last.literal.text) return;
-  if (printedFailure(tool, push)) sites.add(text.getStart());
-}
-
-/** @param {Tool} tool @param {Node} push */
-function printedFailure(tool, push) {
-  const { ts } = tool;
-  if (!ts.isCallExpression(push) || push.arguments.length !== 1 || push.expression.getText() !== "failures.push" ||
-      !ts.isExpressionStatement(push.parent) || !ts.isPropertyAccessExpression(push.expression)) return;
-  const list = boundConstant(tool, push.expression.expression);
-  if (!list || !ts.isIdentifier(list.name) || list.initializer?.getText() !== "[]" ||
-      !ts.isVariableStatement(list.parent.parent) || list.parent.parent.parent !== tool.file || list.parent.parent.modifiers?.length) return;
-  return failureUses(tool, list.name);
-}
-
-/** @param {Tool} tool @param {Identifier} name */
-function failureUses(tool, name) {
-  const { ts } = tool;
-  let printed = false;
-  for (const ref of tool.references(name) ?? []) {
-    if (ref === name) continue;
-    const use = ref.parent;
-    if (ts.isPropertyAccessExpression(use) && use.expression === ref &&
-        (methodCall(ts, use, "push") || use.getText() === "failures.length" && use.parent.getText() === "failures.length > 0")) continue;
-    if (!ts.isForOfStatement(use) || use.expression !== ref || use.initializer.getText() !== "const failure" ||
-        !/^\{\s*console\.error\(`[a-z -]+: \$\{failure\}`\);\s*\}$/u.test(use.statement.getText())) return;
-    printed = true;
-  }
-  return printed && !tool.names.some(id => id.text === "console" && tool.checker.getSymbolAtLocation(id));
 }
 
 /** @param {Tool} tool @param {Sources} sources @param {Call} call */
