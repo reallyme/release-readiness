@@ -111,10 +111,19 @@ function privateModelModules(source) {
   for (let i = 0; i < tokens.length; i++) {
     const end = pairs.get(i);
     if (end !== undefined) { i = end; continue; }
-    if (tokens[i]?.value === "pub" && tokens[i-1]?.value === "]" &&
-        tokens.slice(i-7, i).map(t => t.value).join(" ") !== "# [ allow ( dead_code ) ]") continue;
-    if (tokens[i]?.value === "pub" && tokens.slice(i + 1, i + 4).map(t => t.value).join(" ") === "fn fuzz (" &&
-        tokens.slice(i + 5, i + 12).map(t => t.value).join(" ") === ": & [ u8 ] ) {") return modules;
+    if (tokens[i]?.value !== "pub") continue;
+    // The forwarding call needs access from the parent module only. A
+    // dead-code allowance for the independent test must not mask a cfg.
+    let start = i;
+    if (i >= 7 && tokens.slice(i - 7, i).map(t => t.value).join(" ") === "# [ allow ( dead_code ) ]") {
+      start -= 7;
+    }
+    if (start && ![";", "}"].includes(tokens[start - 1]?.value ?? "")) continue;
+    const restricted = tokens.slice(i + 1, i + 4).map(t => t.value).join(" ") === "( super )";
+    const fn = i + (restricted ? 4 : 1);
+    if (tokens.slice(fn, fn + 3).map(t => t.value).join(" ") === "fn fuzz (" &&
+        /^[A-Za-z_]\w*$/u.test(tokens[fn + 3]?.value ?? "") &&
+        tokens.slice(fn + 4, fn + 11).map(t => t.value).join(" ") === ": & [ u8 ] ) {") return modules;
   }
 }
 

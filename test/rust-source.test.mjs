@@ -583,6 +583,25 @@ test("qualified and shared libFuzzer targets require exclusive verification load
   const inputs = { "tests/unit.rs": module, "checks/model.rs": source, "checks/child.rs": child };
   const valid = target(forward, inputs);
   assert.equal(valid.status, 0, valid.stderr);
+  const restricted = source.replace("pub fn fuzz", "#[allow(dead_code)]\npub(super) fn fuzz");
+  const shared = { ...inputs, "checks/model.rs": restricted };
+  for (const model of [restricted, restricted.replace("#[allow(dead_code)]", "")]) {
+    const result = target(forward, { ...shared, "checks/model.rs": model });
+    assert.equal(result.status, 0, result.stderr);
+  }
+  for (const model of [
+    restricted.replace("#[allow", "#[cfg(unix)] #[allow"),
+    restricted.replace("pub(super)", "pub(crate)"),
+    restricted.replace("pub(super)", "pub(self)"),
+    restricted.replace("&[u8]", "&[i8]"),
+    restricted.replace("pub(super)", "mod nested { pub(super)") + " }",
+  ]) assert.match(target(forward, { ...shared, "checks/model.rs": model }).stderr, /forbidden production assert/u);
+  for (const extra of [
+    { "src/lib.rs": module },
+    { "src/lib.rs": 'include!("../checks/child.rs");' },
+    { "tests/unit.rs": "" },
+    { "checks/child.rs": child.replace("true", "value.unwrap()") },
+  ]) assert.match(target(forward, { ...shared, ...extra }).stderr, /forbidden production/u);
   for (const extra of [
     { "tests/unit.rs": "" }, { "src/lib.rs": module },
     { "src/lib.rs": 'include!("../checks/child.rs");' },
