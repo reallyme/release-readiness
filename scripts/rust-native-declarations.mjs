@@ -75,10 +75,25 @@ function header(tokens, item) {
   return tokens.slice(item.start, item.body);
 }
 
+// A private field may be read only by a feature-specific consumer. This
+// lint leaves the handle available in both builds. Keep its feature in
+// the signature and reject extra attributes, including conditional derives.
+const conditionalLint = rustTokens('#[cfg_attr(not(feature = "name"), allow(dead_code))]');
+
+/** @param {Tokens} attrs @param {number} start */
+function conditionalDeadCode(attrs, start) {
+  return conditionalLint.length > 0 && conditionalLint.every((expected, offset) => {
+    const token = attrs[start + offset];
+    if (expected.literal === undefined) return token?.value === expected.value;
+    return token?.quote === '"' && /^[A-Za-z0-9_-]+$/u.test(token.literal ?? "");
+  });
+}
+
 /** @param {Tokens} tokens @param {Item} item */
 function allowedAttributes(tokens, item) {
   const attrs = tokens.slice(item.start, item.item);
   return attrs.every((t, i) => t.value !== "#" ||
+    (tokens[item.item + 1]?.value === "struct" && conditionalDeadCode(attrs, i)) ||
     ["cfg", "must_use", "inline", "allow", "expect", "deny", "derive", "non_exhaustive"].includes(attrs[i + 2]?.value ?? ""));
 }
 

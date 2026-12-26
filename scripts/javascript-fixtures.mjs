@@ -285,15 +285,114 @@ function nodeScript(tool, call) {
       stdio.text === "inherit" && checkoutRoot(tool, cwd)) return script.text;
 }
 
-/** @param {Tool} tool @param {ReadonlySet<string>} commands @param {ReadonlySet<string>} files */
-export function invokesCheck(tool, commands, files) {
+// A managed invocation must forward each setting under its original
+// name. Local fallbacks cannot override the caller's runner or pin.
+/** @param {Tool} tool @param {Node | undefined} entry @param {string} name */
+function settingFallback({ ts }, entry, name) {
+  if (!entry || !ts.isPropertyAssignment(entry) || entry.name.getText() !== name) return;
+  const value = entry.initializer;
+  if (ts.isBinaryExpression(value) && value.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken &&
+      value.left.getText() === "process.env." + name) return value.right;
+}
+
+/** @param {Tool} tool @param {Node | undefined} expr */
+function managedEnvironment(tool, expr) {
+  const { ts } = tool;
+  if (!expr || !ts.isObjectLiteralExpression(expr) || expr.properties.length !== 3) return false;
+  const [base, core, version] = expr.properties;
+  if (!base || !ts.isSpreadAssignment(base) || base.expression.getText() !== "process.env") return false;
+  const url = settingFallback(tool, core, "RELEASE_READINESS_CORE_URL");
+  const pin = settingFallback(tool, version, "RELEASE_READINESS_ENFORCED_VERSION");
+  return url?.getText() === 'new URL("../.release-readiness/core.mjs", import.meta.url).href' &&
+    !!pin && ts.isStringLiteral(pin) && /^\d+\.\d+\.\d+$/u.test(pin.text);
+}
+
+/** @param {Tool} tool @param {Node} cwd */
+function parentDirectory(tool, cwd) {
+  const root = boundConstant(tool, cwd);
+  if (!root || root.parent.parent.parent !== tool.file) return false;
+  const resolve = root.initializer;
+  if (!builtinCall(tool, resolve, "path", "resolve", 1)) return false;
+  const path = resolve.arguments[0];
+  return builtinCall(tool, path, "url", "fileURLToPath", 1) &&
+    path.arguments[0]?.getText() === 'new URL("..", import.meta.url)';
+}
+
+// Only a workflow entry point can establish this edge. The child runs
+// in the same checkout and reports failures to the driver's exit check.
+/** @param {Tool} tool @param {number} index */
+function managedChild(tool, index) {
+  const { ts, file } = tool;
+  const statement = file.statements[index];
+  if (!statement || !ts.isVariableStatement(statement) || statement.modifiers?.length ||
+      statement.declarationList.declarations.length !== 1) return;
+  const entry = statement.declarationList.declarations[0];
+  if (!entry || !constant(ts, entry) || !ts.isIdentifier(entry.name) ||
+      !builtinCall(tool, entry.initializer, "child_process", "spawnSync", 3)) return;
+  const script = managedScript(tool, entry.initializer);
+  if (script && checkedStatus(tool, index, entry.name.text)) return script;
+}
+
+/** @param {Tool} tool @param {Call} call */
+function managedScript(tool, call) {
+  const { ts } = tool;
+  const [binary, args, options] = call.arguments;
+  if (binary?.getText() !== "process.execPath" || !args || !ts.isArrayLiteralExpression(args) ||
+      args.elements.length !== 1) return;
+  const target = args.elements[0];
+  if (!builtinCall(tool, target, "path", "resolve", 2)) return;
+  const [base, script] = target.arguments;
+  const fields = directOptions(tool, options);
+  const cwd = fields?.get("cwd");
+  if (!base || !script || !ts.isStringLiteral(script) || !/^scripts\/[\w-]+\.mjs$/u.test(script.text) ||
+      fields?.size !== 3 || !cwd || !parentDirectory(tool, cwd) || boundConstant(tool, cwd) !== boundConstant(tool, base) ||
+      fields.get("stdio")?.getText() !== '"inherit"' || !managedEnvironment(tool, fields.get("env"))) return;
+  return script.text;
+}
+
+/** @param {Tool} tool @param {number} index @param {string} result */
+function checkedStatus(tool, index, result) {
+  const { ts, file } = tool;
+  const guard = file.statements[index + 1];
+  const exit = file.statements[index + 2];
+  if (!guard || !ts.isIfStatement(guard) || guard.elseStatement ||
+      guard.expression.getText() !== `${result}.error !== undefined || ${result}.status !== 0` ||
+      !ts.isBlock(guard.thenStatement) || guard.thenStatement.statements.length !== 1) return false;
+  const errors = failureList(tool, guard.thenStatement.statements[0]);
+  return !!errors && !!exit && ts.isIfStatement(exit) && exit.expression.getText() === errors + ".length !== 0" &&
+    ts.isBlock(exit.thenStatement) && exit.thenStatement.statements.at(-1)?.getText() === "process.exit(1);";
+}
+
+/** @param {Tool} tool @param {Node | undefined} failure */
+function failureList(tool, failure) {
+  const { ts } = tool;
+  if (!failure || !ts.isExpressionStatement(failure) || !ts.isCallExpression(failure.expression)) return;
+  const call = failure.expression;
+  if (!ts.isPropertyAccessExpression(call.expression) || !methodCall(ts, call.expression, "push") ||
+      call.arguments.length !== 1 || !call.arguments[0] || !ts.isStringLiteral(call.arguments[0])) return;
+  const errors = call.expression.expression;
+  const initial = boundConstant(tool, errors)?.initializer;
+  if (initial && ts.isArrayLiteralExpression(initial) && !initial.elements.length) return errors.getText();
+}
+
+/** @param {Tool} tool @param {ReadonlySet<string>} commands @param {ReadonlySet<string>} files @param {boolean} entry */
+export function invokesCheck(tool, commands, files, entry) {
   const children = new Set();
   for (const statement of tool.file.statements) {
     if (!tool.ts.isExpressionStatement(statement) || !builtinCall(tool, statement.expression, "child_process", "execFileSync", 3)) continue;
     const script = nodeScript(tool, statement.expression);
     if (script && files.has(script)) children.add(script);
   }
-  if ([...children].some(path => commands.has(path))) return children;
+  const verified = [...children].some(path => commands.has(path));
+  const result = verified ? children : new Set();
+  if (entry && !tool.names.some(n => ["URL", "process", "undefined"].includes(n.text) &&
+      tool.checker.getSymbolAtLocation(n)?.declarations?.length)) {
+    for (const index of tool.file.statements.keys()) {
+      const script = managedChild(tool, index);
+      if (script && files.has(script)) result.add(script);
+    }
+  }
+  if (result.size) return result;
 }
 
 /** @param {Tool} tool @param {string} key @param {Node} value */

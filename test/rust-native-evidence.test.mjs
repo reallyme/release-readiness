@@ -288,6 +288,28 @@ test("unsafe consumer calls require exact qualifiers, arguments and bounds", () 
   assert.ok(run({ items: [incorrect], body, lib }).length);
 });
 
+test("a conditional dead-code lint preserves an exact handle in both feature builds", () => {
+  const lint = '#[cfg_attr(not(feature = "fast"), allow(dead_code))] ';
+  const body = lint + implementation;
+  const typed = { ...handle, declaration: lint + handle.declaration };
+  assert.deepEqual(run({ items: [typed, read], body, manifest: true }), []);
+  const index = declarationIndex(body);
+  assert.ok(matchingSite(index, typed.declaration));
+  assert.equal(matchingSite(index, handle.declaration), undefined);
+  assert.equal(matchingSite(index, typed.declaration.replace("fast", "slow")), undefined);
+  assert.equal(matchingSite(declarationIndex(body.replace("inner: T", "pub inner: T")), typed.declaration), undefined);
+  for (const altered of [
+    lint.replace("dead_code", "warnings"), lint.replace("dead_code", "dead_code, unused"),
+    lint.replace("allow(dead_code)", "derive(Serialize)"),
+    lint.replace("allow(dead_code)", "allow(dead_code), cfg(test)"),
+    lint.replace("allow(dead_code)", "allow(dead_code), derive(Deserialize)"),
+    lint.replace('feature = "fast"', "test"), lint.replace('"fast"', '""'),
+  ]) {
+    const changed = declarationIndex(altered + implementation);
+    assert.equal(matchingSite(changed, altered + handle.declaration), undefined, altered);
+  }
+});
+
 test("native API checks cannot authorize a handwritten serializer or wire type", () => {
   const codec = {
     source, guard: "", declaration: "pub fn encode_json() {}",

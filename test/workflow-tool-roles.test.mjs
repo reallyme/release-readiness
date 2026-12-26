@@ -349,3 +349,51 @@ test("boundary checks quote only the current item of closed string lists", () =>
     local.replace("const source", "forbidden.push(data); const source"),
   ]) assert.ok(codecFindings(bad).length, bad);
 });
+
+test("a managed Node verification child requires an anchored workflow caller and a checked status", () => {
+  const child = "scripts/validate.mjs";
+  const driver = `import { spawnSync } from "node:child_process";
+    import { resolve } from "node:path";
+    import { fileURLToPath } from "node:url";
+    const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
+    const failures = [];
+    const validation = spawnSync(process.execPath, [resolve(root, "scripts/validate.mjs")], {
+      cwd: root, stdio: "inherit",
+      env: {
+        ...process.env,
+        RELEASE_READINESS_CORE_URL: process.env.RELEASE_READINESS_CORE_URL ??
+          new URL("../.release-readiness/core.mjs", import.meta.url).href,
+        RELEASE_READINESS_ENFORCED_VERSION: process.env.RELEASE_READINESS_ENFORCED_VERSION ?? "0.10.0",
+      },
+    });
+    if (validation.error !== undefined || validation.status !== 0) { failures.push("failed"); }
+    if (failures.length !== 0) { process.exit(1); }`;
+  function entry(program, extra = []) {
+    return new Map([...files, [cli, program], [child, 'import { inspect } from "./lib/check.mjs"; inspect();'], ...extra]);
+  }
+  const roles = roleMap(entry(driver));
+  assert.equal(roles?.get(child), "tool");
+  assert.equal(roles?.get(helper), "tool");
+  for (const [from, to] of [
+    ["node:child_process", "other"], ["node:url", "other"], ["node:path", "other"],
+    ["process.execPath", '"node"'], ['new URL(".."', 'new URL("../other"'],
+    ["resolve(root,", "resolve(other,"], ["cwd: root", "cwd: elsewhere"], ["env: {", "shell: true, env: {"],
+    ["...process.env", "...mutable"], ["../.release-readiness/", "../other/"], ["0.10.0", "nightly"],
+    ["scripts/validate.mjs", "../scripts/validate.mjs"], ["const validation", "let validation"],
+    ["validation.status", "other.status"], ["validation.error", "other.error"], ["failures.push", "log.push"],
+    ["process.exit(1)", "process.exit(0)"], ["failures.length", "other.length"],
+  ]) assert.equal(roleMap(entry(driver.replace(from, to)))?.has(child), false, from);
+  for (const binding of ["process", "URL", "undefined"]) {
+    assert.equal(roleMap(entry("const " + binding + " = fake;\n" + driver))?.has(child), false);
+  }
+  for (const extra of [
+    [workflow, ""], ["src/main.mjs", 'import "../scripts/check.mjs";'],
+    ["src/main.mjs", 'import "../scripts/validate.mjs";'],
+  ]) assert.equal(roleMap(entry(driver, [extra]))?.has(helper), false);
+  const errors = [];
+  const checked = entry(driver);
+  analyzeProtobufBindings({
+    trackedFiles: new Set(checked.keys()), readText: p => checked.get(p), fail: message => errors.push(message),
+  }, new Set());
+  assert.ok(errors.some(m => m.includes(helper) && m.includes("handwritten JSON")));
+});

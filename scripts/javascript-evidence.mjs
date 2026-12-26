@@ -485,10 +485,11 @@ export function toolEvidence(sources, roles, edges) {
 
 /** @param {string} path @param {string} source @param {ReadonlySet<string>} commands @param {ReadonlySet<string>} files */
 export function runsWorkflowCheck(path, source, commands, files) {
-  if (!/^scripts\/[\w-]+\.mjs$/u.test(path) || !commands.size || !source.includes("execFileSync")) return false;
+  if (!/^scripts\/[\w-]+\.mjs$/u.test(path) || !commands.size ||
+      (!source.includes("execFileSync") && !source.includes("spawnSync"))) return false;
   try {
     const tool = parseTool(source, MAX_DEPTH);
-    return !!tool && invokesCheck(tool, commands, files);
+    return !!tool && invokesCheck(tool, commands, files, commands.has(path));
   } catch (error) {
     if (error instanceof PolicyError && error.code === POLICY_ERROR_CODES.INVALID_COMPILER_INVENTORY) return false;
     throw error;
