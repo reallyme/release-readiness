@@ -12,6 +12,37 @@ export { createUnknownVisibilityTracker, rustVisibility } from "./rust-visibilit
 export { compiledRoles, stagedTestBuilds } from "./rust-build-evidence.mjs";
 export { rustStringData } from "./rust-string-data.mjs";
 
+// A fieldless error named Serialize or Deserialize is a failure category.
+// Restrict the evidence to its declaration token. A derive, import, trait
+// bound or call elsewhere in the same file still needs independent evidence.
+/** @param {import("./protobuf-lex.mjs").Tokens} tokens */
+export function errorVariantSites(tokens) {
+  const sites = new Set();
+  if (!tokens.some(t => t.value === "Serialize" || t.value === "Deserialize")) return sites;
+  const header = ["#", "[", "derive", "(", "Debug", ",", "Error", ")", "]", "enum"];
+  const attribute = ["#", "[", "error", "(", "<literal>", ")", "]"];
+  const complete = topLevel(tokens, start => {
+    if (!header.every((value, offset) => tokens[start + offset]?.value === value)) return;
+    const name = start + header.length;
+    if (!/^[A-Za-z_]\w*Error(?:Reason)?$/u.test(tokens[name]?.value ?? "") || tokens[name + 1]?.value !== "{") return;
+    const variants = new Map();
+    let i = name + 2;
+    while (tokens[i]?.value !== "}") {
+      if (!attribute.every((value, offset) => tokens[i + offset]?.value === value)) return;
+      i += attribute.length;
+      const variant = tokens[i]?.value;
+      if (!variant || !/^[A-Za-z_]\w*$/u.test(variant) || variants.has(variant) || tokens[i + 1]?.value !== ",") return;
+      variants.set(variant, i);
+      i += 2;
+    }
+    for (const [variant, index] of variants) {
+      if (variant === "Serialize" || variant === "Deserialize") sites.add(index);
+    }
+  });
+  if (!complete) sites.clear();
+  return sites;
+}
+
 // A native proof binds the schema declaration, Rust function pointer and
 // implementation in the same module. Type assignments alone cannot verify a
 // JS export name or tell two adjacent equal-width parameters apart.

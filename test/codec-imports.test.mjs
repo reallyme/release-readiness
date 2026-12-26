@@ -7,6 +7,41 @@ import assert from "node:assert/strict";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
 
+test("fieldless Rust errors distinguish failure names from serialization traits", () => {
+  const source = `use thiserror::Error;
+#[derive(Debug, Error)]
+enum EvidenceErrorReason {
+    #[error("invalid fixture")]
+    InvalidFixture,
+    #[error("serialization failed")]
+    Serialize,
+    #[error("output failed")]
+    Output,
+}`;
+  function codecs(text) {
+    const files = new Map([["spec.proto", "message Evidence {}"], ["src/emit.rs", text]]);
+    const collector = createDiagnosticCollector();
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: path => files.get(path),
+      collector, fail: () => {} });
+    return collector.all().filter(item => item.rule === "CONTRACT-003").map(item => item.line);
+  }
+  assert.deepEqual(codecs(source), []);
+  assert.deepEqual(codecs(source.replace("ErrorReason", "Error").replace("Serialize", "Deserialize")), []);
+  for (const operation of [
+    "use serde::Serialize;", "#[derive(Deserialize)] struct Row;", "impl Serialize for Row {}",
+    "fn write<T: Serialize>() {}", "fn read() { serde_json::from_slice(data); }",
+  ]) assert.deepEqual(codecs(source + "\n" + operation), [11], operation);
+
+  for (const uncertain of [
+    source.replace("enum", "pub enum"), source.replace("enum", "#[custom] enum"),
+    source.replace("Serialize,", "Serialize(u32),"), source.replace("Output,", "Output = 3,"),
+    source.replace("Output,", "Serialize,"), source.replace("Output,", "nested!(),"),
+    source.replace("Debug, Error", "Debug, Error, Serialize"),
+    source.replace('error("serialization failed")', "error(message!())"),
+    "expand! { " + source + " }", source.slice(0, -1),
+  ]) assert.ok(codecs(uncertain).includes(7), uncertain);
+});
+
 test("codec imports require proof and never authorize handwritten uses", () => {
   for (const [file, binding, operation] of [
     ["app.rs", "use serde::{de::value::StrDeserializer,\nDeserialize};", "#[derive(Deserialize)] struct Row;"],

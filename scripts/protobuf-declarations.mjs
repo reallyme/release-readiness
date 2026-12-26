@@ -19,7 +19,7 @@ import { rustTestFixtureIndices, stagedCallback } from "./rust-fixtures.mjs";
 import { authorizeCapabilityTokens } from "./architecture-capabilities.mjs";
 import { privatePackageDeclaration, verificationTool } from "./protobuf-package-surface.mjs";
 import { codecPrimitives, storageBindings } from "./protobuf-json.mjs";
-import { bindFunctions, nativeDeclarations } from "./protobuf-rust.mjs";
+import { bindFunctions, errorVariantSites, nativeDeclarations } from "./protobuf-rust.mjs";
 import { privateCryptoHelperExport } from "./protobuf-typescript.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Token} Token
@@ -97,11 +97,12 @@ function rustEvidence({ path, tokens, contract, rejectAt }) {
   bindFunctions(tokens, contract.checks.sources.get(path), bindings, contract.checks.methods?.get(path));
   storageBindings(path, tokens, contract, lex, bindings);
   const runtime = contract.references.runtimeScope(path, tokens);
+  const errors = errorVariantSites(tokens);
   return {
     runtime, tracing: (/** @type {number} */ i) => tracingFormat(runtime, i) && contract.references.tracingSubscriber(path),
     primitives, bindings, emitted, fixtures: rustTestFixtureIndices(tokens, contract.proofs?.has(path), contract.rustTests.has(path)),
-    codec: (/** @type {number} */ i) => primitives.verified?.has(i) || emitted?.codecs.has(i), stringData: contract.stringData(path, tokens),
-    fuzz: fuzzJsonUse(path, tokens, contract.fuzzManifest) };
+    codec: (/** @type {number} */ i) => errors.has(i) || primitives.verified?.has(i) || emitted?.codecs.has(i),
+    stringData: contract.stringData(path, tokens), fuzz: fuzzJsonUse(path, tokens, contract.fuzzManifest) };
 }
 
 // Quoting a path for a tool's stderr is diagnostic escaping. Keep the
