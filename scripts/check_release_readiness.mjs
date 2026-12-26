@@ -127,7 +127,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/protobuf-framework.mjs",
     "scripts/javascript-diagnostics.mjs", "scripts/javascript-evidence.mjs",
     "scripts/javascript-fixtures.mjs",
-    "scripts/javascript-output-probe.mjs",
+    "scripts/javascript-output-probe.mjs", "scripts/javascript-generator-data.mjs",
     "scripts/javascript-projections.mjs",
     "scripts/javascript-module-scope.mjs",
     "scripts/javascript-roles.mjs", "scripts/javascript-test-programs.mjs", "scripts/javascript-connect.mjs",
