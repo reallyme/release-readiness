@@ -76,6 +76,64 @@ test("a real argument parser can terminate without a result, including an early 
   requireApi(tool, processMain, [["lib.py", "from scripts.check import validate"]]);
 });
 
+test("private JSON validation callbacks never approve the command's decoder", () => {
+  const source = `import argparse
+import json
+
+def unique(pairs):
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate")
+        result[key] = value
+    return result
+
+def reject(value):
+    raise ValueError("invalid number")
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    args = parser.parse_args()
+    json.loads(args.data, object_pairs_hook=unique, parse_constant=reject)
+
+if __name__ == "__main__":
+    main()
+`;
+  const roles = (text, other = []) => {
+    const files = new Map([[tool, text], ...other]);
+    const result = pythonScopes({ trackedFiles: new Set(files.keys()), readText: file => files.get(file) },
+      new Set(), new Set([tool]));
+    assert.equal(result.failure, undefined);
+    const lines = result.scopes.get(tool).implementation;
+    return ["unique", "reject"].filter(name =>
+      lines.has(text.split("\n").findIndex(line => line.startsWith("def " + name + "(")) + 1));
+  };
+  assert.deepEqual(roles(source), ["unique", "reject"]);
+  const errors = findings(tool, source);
+  assert.ok(errors.some(message => message.includes("handwritten JSON")), errors.join("\n"));
+  assert.ok(!errors.some(message => message.includes("handwritten public API")), errors.join("\n"));
+  for (const edit of [
+    ["import json", "import other as json"], ["import json", "import json\njson.loads = custom"],
+    ["import json", "import json\nexec(source)"], ["import json", "import json\nregister(json)"],
+    ["import json", "import json\nregister(json.loads)"], ["args.data,", "args.data, cls=Custom,"],
+    ["args.data,", "args.data, **options,"], ["args.data,", "*args.data,"],
+    ["json.loads", "other.loads"], ["object_pairs_hook=unique, parse_constant=reject",
+      "object_pairs_hook=reject, parse_constant=unique"],
+    ["    json.loads", "    json = custom\n    json.loads"],
+    ["    json.loads", "    export(unique, reject)\n    json.loads"],
+  ]) assert.deepEqual(roles(source.replace(...edit)), [], edit[1]);
+  for (const edit of [
+    ["key in result", "key not in result"], ["result[key]", "result[rename(key)]"],
+    ["= value\n", "= convert(value)\n"], ["return result", "return dict(result)"],
+    ["def unique", "@export\ndef unique"], ["raise ValueError(\"duplicate\")", "continue"],
+    ["in pairs:", "in pairs[1:]:"], ['raise ValueError("invalid number")', "return value"],
+  ]) assert.deepEqual(roles(source.replace(...edit)), [], edit[1]);
+  assert.deepEqual(roles(source.replace("def reject", "alias = unique\ndef reject")), ["reject"]);
+  assert.deepEqual(roles(source.replace(", parse_constant=reject", "")), ["unique"]);
+  assert.deepEqual(roles(source, [["json.py", "def loads(*args): pass"]]), []);
+  assert.deepEqual(roles(source, [["api.py", "from scripts.check import unique, reject"]]), []);
+});
+
 test("ExitStack may own the CLI resources only if the driver still returns literal exit statuses", () => {
   const program = `import argparse
 from contextlib import ExitStack

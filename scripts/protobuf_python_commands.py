@@ -31,6 +31,76 @@ def clean_module(tree, name):
         and isinstance(n.value, ast.Name) and n.value.id == name for n in module_nodes(tree))
 
 
+def fixed_rejection(stmt):
+    if not isinstance(stmt, ast.Raise) or stmt.cause:
+        return False
+    error = stmt.exc
+    return (isinstance(error, ast.Call) and isinstance(error.func, ast.Name) and not error.keywords
+            and len(error.args) == 1 and isinstance(error.args[0], ast.Constant)
+            and isinstance(error.args[0].value, str))
+
+
+def duplicate_guard(fn):
+    # The callback must return precisely the original members. A rename,
+    # coercion or default would define a projection of its own.
+    if len(fn.body) != 3:
+        return False
+    init, loop, result = fn.body
+    if not (isinstance(init, (ast.Assign, ast.AnnAssign)) and isinstance(init.value, ast.Dict)
+            and not init.value.keys and isinstance(loop, ast.For) and not loop.orelse
+            and len(loop.body) == 2 and isinstance(loop.target, ast.Tuple)
+            and len(loop.target.elts) == 2 and isinstance(result, ast.Return)):
+        return False
+    targets = init.targets if isinstance(init, ast.Assign) else [init.target]
+    if len(targets) != 1 or not all(isinstance(t, ast.Name) for t in [*targets, *loop.target.elts]):
+        return False
+    output = targets[0].id
+    key, value = (t.id for t in loop.target.elts)
+    source = fn.args.args[0].arg
+    check, store = loop.body
+    return (len({output, source, key, value}) == 4 and dotted(loop.iter) == source
+            and isinstance(check, ast.If) and not check.orelse and len(check.body) == 1
+            and fixed_rejection(check.body[0]) and ast.unparse(check.test) == f"{key} in {output}"
+            and ast.unparse(store) == f"{output}[{key}] = {value}" and dotted(result.value) == output)
+
+
+def json_validation_hooks(tree):
+    # Only the callback reference at the call site is consumed. Keep the
+    # decoder and any other references subject to their independent checks.
+    if not clean_module(tree, "json"):
+        return set()
+    nodes = module_nodes(tree)
+    calls = [n for n in nodes if isinstance(n, ast.Call) and dotted(n.func) == "json.loads"]
+    receivers = {call.func.value for call in calls}
+    receivers.update(n.value for n in nodes if isinstance(n, ast.Attribute) and n.attr == "JSONDecodeError")
+    reflective = {"eval", "exec", "__import__", "globals", "locals", "vars", "setattr", "delattr"}
+    if not calls or any(isinstance(n, ast.Name) and (n.id in reflective or n.id == "json" and n not in receivers)
+                        or isinstance(n, ast.alias) and n.name in reflective
+                        or isinstance(n, ast.Attribute) and n.attr in reflective for n in nodes):
+        return set()
+    hooks = {}
+    for fn in tree.body:
+        if not isinstance(fn, ast.FunctionDef) or fn.decorator_list:
+            continue
+        args = fn.args
+        if args.posonlyargs or args.vararg or args.kwarg or args.kwonlyargs or args.defaults or len(args.args) != 1:
+            continue
+        if len(fn.body) == 1 and fixed_rejection(fn.body[0]):
+            hooks[fn.name] = "parse_constant"
+        elif duplicate_guard(fn):
+            hooks[fn.name] = "object_pairs_hook"
+    consumed = set()
+    for call in calls:
+        if len(call.args) != 1 or isinstance(call.args[0], ast.Starred):
+            continue
+        keys = {k.arg for k in call.keywords}
+        if len(keys) != len(call.keywords) or not keys <= {"parse_constant", "object_pairs_hook"}:
+            continue
+        if all(isinstance(k.value, ast.Name) and hooks.get(k.value.id) == k.arg for k in call.keywords):
+            consumed.update(k.value for k in call.keywords)
+    return consumed
+
+
 def dictionary_result(fn):
     # The receiver of items() must originate in a dictionary literal. A
     # method with this spelling on an unknown request can return anything.

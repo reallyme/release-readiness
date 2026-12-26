@@ -11,7 +11,7 @@ import tarfile
 from protobuf_python_process import mock_assertion, suite_helpers
 from protobuf_python_errors import exception_reasons, fixture_default, fixture_members
 from protobuf_python_entry import namespace_target, parent_imports, temporary_owner, unpacked_maps
-from protobuf_python_commands import clean_module, dotted, managed_calls, worker_inputs
+from protobuf_python_commands import clean_module, dotted, json_validation_hooks, managed_calls, worker_inputs
 from protobuf_python_calls import binding, called_members, command_uses, function_body, functions, module_nodes, module_reads, rebound
 
 fixtures = {"setUp", "tearDown", "setUpClass", "tearDownClass", "asyncSetUp", "asyncTearDown"}
@@ -448,6 +448,9 @@ def command_scope(modules, roots, users, tests, definitions, exposes):
                     if target:
                         exposed.setdefault(target[0], set()).add(target[1])
     consumed = {p: unpacked_maps(modules[p]) for p in reached}
+    if not any(p.stem == "json" or "json" in p.parts for p in modules):
+        for path in reached:
+            consumed[path].update(json_validation_hooks(modules[path]))
     direct, escaped = command_uses(bindings, reached, exposed, modules, consumed)
     shadowed = any(path.name == "dataclasses.py" or "dataclasses" in path.parts for path in modules)
     resources = {"contextlib", "pathlib", "tempfile"}
