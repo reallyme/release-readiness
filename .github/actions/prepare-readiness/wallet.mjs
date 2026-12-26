@@ -7,7 +7,7 @@ export const wallet = {
   config: "buf.gen.yaml",
   wasmNative: { "crates/http/Cargo.toml": "native" },
   buffa: "0.1.7",
-  digest: "6aafbeba843ad09223a94d935b29dede2c2d922eb6928359b4b3781ad22c3e4b",
+  digest: "c2c911e7669c5de68b6c8d04c7819890d1125ef5e6df336feceffc19c884953e",
   generators: [
     "buf.yaml",
     "buf.gen.yaml",
