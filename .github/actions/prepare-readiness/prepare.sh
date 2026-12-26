@@ -95,6 +95,29 @@ for tool in cargo cargo-fmt rustfmt rustc; do
 done
 ln -s "$(node -p 'process.execPath')" bin/node
 install_buffa_plugins
+case "$GITHUB_REPOSITORY" in
+  reallyme/rmdoc|reallyme/openid4vci|reallyme/openid4vp|reallyme/wallet)
+    # Resolve only the utilities used by the reviewed build scripts. The
+    # generator process receives this bin directory as its entire PATH.
+    for tool in awk base64 bash cat cmp cp cut diff dirname find fold grep head mkdir mktemp mv od python3 rm rmdir sed sort tr wc xargs; do
+      ln -s "$(type -P "$tool")" "bin/$tool"
+    done
+    bin/python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 11))'
+    if [[ "$GITHUB_REPOSITORY" != reallyme/rmdoc ]]; then
+      download codec.crate "https://static.crates.io/crates/reallyme-codec-proto/reallyme-codec-proto-0.5.2.crate" \
+        3270d70178dbcfd6a38915f3ec37967f559720f13ba666d2aaabb415072b50ad
+      schema=reallyme/codec/v1/codec.proto
+      mkdir -p codec/reallyme/codec/v1
+      tar -xOzf codec.crate "reallyme-codec-proto-0.5.2/proto/$schema" > "codec/$schema"
+    fi
+    if [[ "$GITHUB_REPOSITORY" == reallyme/wallet ]]; then
+      # Populate a fresh cache from the reviewed module and its b5 lock.
+      # Do not allow a checkout-provided Buf config or cache to participate.
+      (cd compiler && BUF_CACHE_DIR="$work/buf-cache" "$work/bin/buf" build -o "$work/wallet.binpb")
+    fi
+    exec node "$action/prepare.mjs" launch "$workspace" "$work"
+    ;;
+esac
 if [[ "$GITHUB_REPOSITORY" == reallyme/platform ]]; then
   ln -s "$(command -v python3)" bin/python3
   ln -s "$(command -v jq)" bin/jq

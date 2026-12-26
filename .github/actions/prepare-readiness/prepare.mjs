@@ -67,8 +67,20 @@ export function review(repository, root) {
   const reviewed = verifyInputs(root, files, approval);
   if (approval.buf) verifyBufProfile(approval, files);
   if (project === "ssi") verifySsiSchemas(files);
+  if (["openid4vci", "openid4vp", "rmdoc", "wallet"].includes(project)) {
+    verifySdkSchemas(approval, files);
+  }
   for (const file of approval.data) requireInput(files.has(file), "missing tracked data input: " + file);
   return { project, approval, files, reviewed };
+}
+
+export function verifySdkSchemas(approval, files) {
+  // The code generator and all schemas share one approval digest. Extra
+  // files could affect Buf discovery even if no imports have changed.
+  const allowed = new Set(approval.generators.filter(path => path.endsWith(".proto")));
+  const schemas = [...files].filter(path => path.endsWith(".proto"));
+  requireInput(allowed.size > 0 && schemas.length === allowed.size &&
+    schemas.every(path => isSafeRepoPath(path) && allowed.has(path)), "unexpected SDK schema inventory");
 }
 
 // SSI constructs its multi-module Buf workspace in the reviewed shell driver.
@@ -227,7 +239,9 @@ function main() {
   const reviewed = review(process.env.GITHUB_REPOSITORY, root);
   if (mode === "review") {
     if (reviewed.project === "ssi") stageDidSchema(root, tools, process.env.RUNNER_TEMP);
-    if (reviewed.approval.driver.length && reviewed.project !== "crypto") stageCompiler(root, tools, reviewed);
+    if (reviewed.project === "wallet" || (reviewed.approval.driver.length && reviewed.project !== "crypto")) {
+      stageCompiler(root, tools, reviewed);
+    }
     process.stdout.write(pluginVersion(reviewed.approval) + "\n");
     return;
   }

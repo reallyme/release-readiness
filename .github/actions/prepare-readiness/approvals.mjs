@@ -2,12 +2,20 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { authentication } from "./auth.mjs";
+import { openid4vci } from "./openid4vci.mjs";
+import { openid4vp } from "./openid4vp.mjs";
+import { rmdoc } from "./rmdoc.mjs";
+import { wallet } from "./wallet.mjs";
 import { ssi } from "./ssi.mjs";
 
 // Only reviewed executable inputs and configurations may approve a generator.
 export const approvals = {
   ssi,
   ...authentication,
+  openid4vci,
+  openid4vp,
+  rmdoc,
+  wallet,
   platform: {
     buffa: "0.1.7",
     wasmNative: { "kits/mcp/Cargo.toml": "native" },

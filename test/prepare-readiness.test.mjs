@@ -4,13 +4,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { approvals } from "../.github/actions/prepare-readiness/approvals.mjs";
-import { pluginVersion, checkoutRoot, stageDidSchema, verifySsiSchemas, environmentText, review, stageCompiler, verifyBufProfile, verifyInputs, verifyPlan } from "../.github/actions/prepare-readiness/prepare.mjs";
+import { pluginVersion, checkoutRoot, stageDidSchema, verifySsiSchemas, environmentText, review, stageCompiler, verifyBufProfile, verifyInputs, verifyPlan, verifySdkSchemas } from "../.github/actions/prepare-readiness/prepare.mjs";
 import { isSafeRepoPath } from "../scripts/isolated-regeneration.mjs";
 import { PolicyError } from "../scripts/diagnostics.mjs";
 
@@ -24,7 +24,7 @@ test("the action accepts only supported repositories and disjoint generator and 
   for (const name of ["crypto", "other/crypto", "reallyme/crypto/extra", "reallyme/unknown"]) {
     assert.throws(() => review(name, "."), PolicyError);
   }
-  assert.deepEqual(Object.keys(approvals).sort(), ["authn", "authz", "cose", "crypto", "jose", "platform", "ssi"]);
+  assert.deepEqual(Object.keys(approvals).sort(), ["authn", "authz", "cose", "crypto", "jose", "openid4vci", "openid4vp", "platform", "rmdoc", "ssi", "wallet"]);
   for (const { outputs, generators, data, driver, digest, buf, config } of Object.values(approvals)) {
     assert.match(digest, /^[a-f0-9]{64}$/u);
     assert(generators.includes(config ?? buf ?? "buf.gen.yaml"));
@@ -203,5 +203,53 @@ test("SSI requires every reviewed schema family and rejects unbound modules", ()
   for (const file of ["crates/proto/native/generated", "crates/claims/src/generated",
     "crates/delivery/contact/core/src/cbor/contact_projection.rs", "scripts/architecture/inspector/src/generated"]) {
     assert(outputs.includes(file));
+  }
+});
+
+test("SDK approval closes every schema root, including private descriptors", () => {
+  for (const project of ["openid4vci", "openid4vp", "rmdoc", "wallet"]) {
+    const approval = approvals[project];
+    const files = new Set([...approval.generators, ...approval.data, ...approval.outputs]);
+    verifySdkSchemas(approval, files);
+    const schemas = approval.generators.filter(path => path.endsWith(".proto"));
+    assert(schemas.length > 1);
+    for (const path of schemas) {
+      const changed = new Set(files);
+      changed.delete(path);
+      assert.throws(() => verifySdkSchemas(approval, changed), PolicyError);
+      changed.add("other/duplicate.proto");
+      assert.throws(() => verifySdkSchemas(approval, changed), PolicyError);
+    }
+    files.add("unreviewed.proto");
+    assert.throws(() => verifySdkSchemas(approval, files), PolicyError);
+  }
+});
+
+test("SDK launch rejects invalid external inputs before running any consumer code", t => {
+  const script = fileURLToPath(new URL("../.github/actions/prepare-readiness/regenerate.mjs", import.meta.url));
+  for (const [project, file, size] of [
+    ["wallet", "codec/reallyme/codec/v1/codec.proto", 77265],
+    ["openid4vci", "codec/reallyme/codec/v1/codec.proto", 77265],
+    ["openid4vp", "conformance/scripts/oidf_wallet_control.pb.hex", 9301],
+  ]) {
+    const root = fixture(t);
+    const tools = fixture(t);
+    const base = project === "openid4vp" ? root : tools;
+    const path = join(base, file);
+    mkdirSync(dirname(path), { recursive: true });
+    const reject = () => {
+      const result = spawnSync(process.execPath, [script, project, tools], { cwd: root, encoding: "utf8" });
+      assert.equal(result.status, 1);
+      assert(result.stderr.includes("PolicyError: unexpected SDK dependency"));
+      assert(!readdirSync(tools).some(entry => entry.startsWith("state-")));
+    };
+    reject();
+    writeFileSync(path, Buffer.alloc(size + 1));
+    reject();
+    writeFileSync(path, Buffer.alloc(size));
+    reject();
+    renameSync(path, path + ".copy");
+    symlinkSync(path + ".copy", path);
+    reject();
   }
 });
