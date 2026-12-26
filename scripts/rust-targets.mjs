@@ -14,7 +14,7 @@ import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
  * @typedef {Map<string, Edge[]>} Graph
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readText: (path:string) => string,
  * readBytes?: import("./provenance.mjs").ReadBytes, staged?: import("./rust-fixtures.mjs").Tests, scopes?: import("./protobuf-package-surface.mjs").PythonAnalysis["scopes"],
- * generated?: ReadonlySet<string>, cargo: ReturnType<typeof import("./cargo-manifests.mjs").cargoManifestReader>}>} Sources
+ * generated?: ReadonlySet<string>, generatorInputs?: ReadonlySet<string>, cargo: ReturnType<typeof import("./cargo-manifests.mjs").cargoManifestReader>}>} Sources
  */
 
 /** @param {Graph} graph @param {string} path @param {string} parent @param {boolean} test
@@ -238,14 +238,14 @@ export function rustSourceRoles(sources, reject) {
 }
 
 /** @param {unknown} runtime */
-function libFuzzerRuntime(runtime) {
+export function libFuzzerRuntime(runtime) {
   if (typeof runtime === "string") return runtime.length > 0;
   return record(runtime) && typeof runtime.version === "string" && runtime.version.length > 0 &&
     !["package", "path", "git", "optional", "registry"].some(key => key in runtime);
 }
 
 /** @param {unknown} pkg */
-function privateFuzzPackage(pkg) {
+export function privateFuzzPackage(pkg) {
   return record(pkg) && pkg.publish === false && record(pkg.metadata) && pkg.metadata["cargo-fuzz"] === true;
 }
 

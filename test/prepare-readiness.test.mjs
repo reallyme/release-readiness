@@ -44,7 +44,7 @@ test("the action accepts only supported repositories and disjoint generator and 
 
 test("plugin installation and regeneration require an exact reviewed Buffa version", () => {
   for (const [name, approval] of Object.entries(approvals)) {
-    assert.equal(pluginVersion(approval), name === "platform" ? "0.1.7" : "0.1.6");
+    assert.equal(pluginVersion(approval), ["platform", "ssi", "rmdoc", "wallet", "openid4vp", "openid4vci"].includes(name) ? "0.1.7" : "0.1.6");
   }
   for (const buffa of [undefined, null, 7, "0.1.5", "0.2.0", "^0.1.6", "0.1.7-rc.1", "0.1.7+dev", "0.1.7\n"]) {
     assert.throws(() => pluginVersion({ buffa }), PolicyError);

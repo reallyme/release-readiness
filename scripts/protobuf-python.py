@@ -19,21 +19,17 @@ from protobuf_python_entry import command_entry, command_roots, inventory_patter
 from protobuf_python_commands import command_metadata, dotted, json_consumers, resource_managers, stderr_paths
 from protobuf_python_calls import bound_pattern, function_body, functions, local_calls_only, module_nodes, rebound
 from protobuf_python_errors import local_error
+from protobuf_python_readers import delegated_readers, transport_callbacks
+from protobuf_python_process import entry
 from protobuf_python_probes import probe_sources, static_text_sites
 from protobuf_python_generators import generator_roles, descriptor_sites, inventory_sites
 from protobuf_python_roles import command_scope, test_cases
+from protobuf_python_tools import fixture_literals, regex_positions
+from protobuf_python_build import descriptor_indexes, private_build_sites
 
 
 def names(node):
     return {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
-
-
-def entry(node):
-    return (isinstance(node, ast.If) and not node.orelse and isinstance(node.test, ast.Compare)
-            and isinstance(node.test.left, ast.Name) and node.test.left.id == "__name__"
-            and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.Eq)
-            and isinstance(node.test.comparators[0], ast.Constant)
-            and node.test.comparators[0].value == "__main__")
 
 
 def references(tree):
@@ -312,20 +308,6 @@ def source_quotes(tree, program, validators):
     return positions
 
 
-def regex_positions(tree):
-    # A raw counted range passed directly to the standard regex compiler
-    # cannot be a JSON array. Do not infer this from the literal alone.
-    ranges = r"\[0-9[A-Za-z0-9-]*\](?:\{\d+\}|\+)"
-    pattern = re.compile(ranges + r"(?:\\\." + ranges + r")*(?:\(\?:" + ranges + r"\)\?)?(?:\\Z)?")
-    # Decimal validators may prohibit a leading zero and bound the
-    # number of following digits. Both classes must be digit ranges.
-    decimal = re.compile(r"(?:\[1-9\])?\[0-9\]\{[0-9]+,[0-9]+\}")
-    return [(arg.lineno, arg.col_offset + 1) for call in calls([tree])
-            if dotted(call.func) in ("re.compile", "re.fullmatch") for arg in call.args[:1]
-            if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
-            and (pattern.fullmatch(arg.value) or decimal.fullmatch(arg.value))]
-
-
 def ir_comparisons(tree):
     # An LLVM array type followed by its initializer cannot be a JSON
     # array. Restrict this to literal operands of equality comparisons.
@@ -357,7 +339,7 @@ def regex_callbacks(tree, modules):
     return patterns
 
 
-def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes, closed, internal):
+def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes, closed, internal, source):
     tree = modules[path]
     cases = tests[path]
     ignored = {line for node in cases for line in range(node.lineno, node.end_lineno + 1)}
@@ -405,7 +387,7 @@ def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes,
         if isinstance(node, ast.FunctionDef) and (node.lineno in private or (standalone and node in suite)):
             private.extend(n.lineno for n in function_body(node, declarations=True) if isinstance(n, ast.FunctionDef)
                            and not n.decorator_list and local_calls_only(node, n, patterns))
-    quotes = regex_positions(tree) if "re" in patterns else []
+    quotes = regex_positions(tree, source) if "re" in patterns else []
     quotes.extend(ir_comparisons(tree))
     if plugin_role and not external:
         validators = string_validators(tree)
@@ -437,8 +419,10 @@ def utf16_sites(source, positions):
         cursor = end
     return offsets
 
+
 def main():
-    sources, closed, shapes, commands, reviewed, inventories = json.load(sys.stdin)
+    sources, closed, shapes, commands, reviewed, inventories, generated = json.load(sys.stdin)
+    generated = set(map(PurePosixPath, generated))
     modules = {}
     for index, (filename, source) in enumerate(sources):
         try:
@@ -469,19 +453,28 @@ def main():
         if any(re.fullmatch("adapters?|wrappers?|facades?", p, re.I) for p in path.parts):
             evidence.append([[], [], [], [], [], [], [], [], utf16_sites(source, json_consumers(tree, []))])
             continue
-        ignored, private, quotes = classify(path, modules, tests, plugins, drivers, users, shapes, closed, internal)
+        ignored, private, quotes = classify(path, modules, tests, plugins, drivers, users, shapes, closed, internal, source)
         if path in approved:
             private.extend(n.lineno for n in approved[path])
             quotes.extend(descriptor_sites(tree, approved[path]))
             if inventories:
                 quotes.extend(inventory_sites(path, modules, approved, inventories, entry, outputs))
+        if closed and not exposes_names(tree):
+            quotes.extend(fixture_literals(tree, path, modules, tests[path], users, references(tree)))
+        if path in internal:
+            quotes.extend(private_build_sites(path, modules, internal, reviewed, inventories, inputs))
         copies = []
         probes = probe_sources(path, modules, internal.get(path, ()), quotes, copies) if path in eligible else []
         if path in eligible:
+            private.extend(transport_callbacks(path, modules, generated, internal))
+            for fn, callback in delegated_readers(path, modules, generated, internal):
+                quotes.append((fn.lineno, fn.col_offset))
+                if callback:
+                    private.append(fn.lineno)
             quotes.extend(stderr_paths(modules[path], modules))
             quotes.extend(command_metadata(path, modules, internal, tests, source))
         quotes.extend(static_text_sites(tree))
-        consumers = json_consumers(tree, quotes)
+        consumers = json_consumers(tree, quotes, tests[path])
         lines = source.split("\n")
         ignored = [i for i in ignored if lines[i - 1].strip() == "import json" or
                    any(n.lineno <= i <= n.end_lineno for n in tests[path])]
@@ -491,6 +484,7 @@ def main():
                        for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
                        if isinstance(arg.annotation, (ast.Name, ast.Attribute))]
         managed = list(resource_managers(modules[path], modules, internal.get(path, ())))
+        managed.extend(descriptor_indexes(path, modules, reviewed, internal))
         evidence.append([ignored, private, offsets, annotations, probes, managed, inputs.get(path, []), copies,
                          utf16_sites(source, consumers)])
     json.dump(evidence, sys.stdout)

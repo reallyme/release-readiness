@@ -3,6 +3,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createHash } from "node:crypto";
+import { conformanceInputs } from "./javascript-conformance-inputs.mjs";
+import { commandInputs } from "./javascript-command-inputs.mjs";
+import { projectionSites } from "./javascript-projection-sites.mjs";
+import { descriptorSites } from "./javascript-descriptors.mjs";
 import { diagnostic } from "./javascript-diagnostics.mjs";
 import { boundConstant, checkoutRoot } from "./javascript-fixtures.mjs";
 import { methodCall } from "./javascript-source-slots.mjs";
@@ -13,7 +17,8 @@ import { importedFunction } from "./typescript-compiler.mjs";
  * @typedef {import("typescript-compiler-api").Identifier} Identifier
  * @typedef {import("typescript-compiler-api").CallExpression} Call
  * @typedef {NonNullable<ReturnType<typeof import("./typescript-compiler.mjs").parseTool>>} Tool
- * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, generatorInputs?: ReadonlySet<string>, readText: (path:string) => string}>} Sources
+ * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, generatorInputs?: ReadonlySet<string>,
+ *   generated?: ReadonlySet<string>, readText: (path:string) => string}>} Sources
  * @typedef {ReadonlyMap<string,ReadonlySet<string>>} Edges
  */
 
@@ -140,10 +145,24 @@ function observation({ ts }, call, sites) {
 
 /** @param {Tool} tool @param {string} path @param {boolean} generator @param {Set<number>} sites
  * @param {Sources} sources @param {ReadonlyMap<string,string>} roles @param {Edges | undefined} edges */
-export function verificationSites(tool, path, generator, sites, sources, roles, edges) {
+function verificationInputs(tool, path, generator, sites, sources, roles, edges) {
   const runner = path === "scripts/check_release_readiness.mjs";
   const command = roles.get(path) === "tool" && /^scripts\/[\w-]+\.mjs$/u.test(path);
   if (runner) runnerMetadata(tool, sources, sites);
+  if (generator) {
+    descriptorSites(tool, sources, path, sites);
+    projectionSites(tool, sources, sites);
+  }
+  if (command) commandInputs(tool, sources, path, sites);
+  if (command) conformanceInputs(tool, sources, sites, !!edges && edges.get(path)?.size === 0 &&
+    [...edges.values()].every(deps => !deps.has(path)));
+  return command;
+}
+
+/** @param {Tool} tool @param {string} path @param {boolean} generator @param {Set<number>} sites
+ * @param {Sources} sources @param {ReadonlyMap<string,string>} roles @param {Edges | undefined} edges */
+export function verificationSites(tool, path, generator, sites, sources, roles, edges) {
+  const command = verificationInputs(tool, path, generator, sites, sources, roles, edges);
   const independent = independentCommand(tool, path, sources, roles, edges) ||
     descriptorBridge(tool, path, sources, roles, edges);
   for (const id of tool.names) {

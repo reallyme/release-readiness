@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { fileURLToPath } from "node:url";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempDisposableSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { after } from "node:test";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { renderDependencyUpdates } from "../scripts/dependency-updates.mjs";
@@ -41,7 +42,9 @@ exec /usr/bin/git "$@"
 `, { mode: 0o755 });
 
 const createConsumer = () => {
-  const root = mkdtempSync(join(tmpdir(), "reallyme-release-runner-"));
+  const fixture = mkdtempDisposableSync(join(tmpdir(), "reallyme-release-runner-"));
+  after(() => fixture.remove());
+  const root = fixture.path;
   writeFileSync(join(root, ".gitignore"), privacyRules);
   mkdirSync(join(root, "scripts"), { recursive: true });
   mkdirSync(join(root, ".github"), { recursive: true });

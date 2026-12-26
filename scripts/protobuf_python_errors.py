@@ -7,7 +7,8 @@
 import ast
 
 from protobuf_python_calls import binding, module_nodes, rebound, receiver_shadowed
-from protobuf_python_commands import clean_module, dotted
+from protobuf_python_commands import clean_module, dotted, statement_is
+from protobuf_python_process import bytecode_setup, guarded_body
 
 
 def local_error(node, program):
@@ -19,6 +20,12 @@ def local_error(node, program):
     return any(isinstance(n, ast.Raise) and n.exc and
                dotted(n.exc.func if isinstance(n.exc, ast.Call) else n.exc) == node.name
                for root in program for n in ast.walk(root))
+
+
+def enum_members(node):
+    # Only the first literal may be documentation. A later expression can
+    # execute arbitrary code while the enum namespace is being populated.
+    return node.body[1:] if ast.get_docstring(node, clean=False) is not None else node.body
 
 
 def reason_enum(tree, node):
@@ -36,10 +43,13 @@ def reason_enum(tree, node):
             return False
     elif len(imports) != 1 or rebound(tree, base, original=imports[0]):
         return False
-    return all(
+    members = enum_members(node)
+    if not members or not all(
         isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
         and not n.targets[0].id.startswith("_") and isinstance(n.value, ast.Constant)
-        and isinstance(n.value.value, str) for n in node.body)
+        and isinstance(n.value.value, str) for n in members):
+        return False
+    return len({n.targets[0].id for n in members}) == len(members)
 
 
 def stable_fixture_binding(tree, name, original):
@@ -76,9 +86,7 @@ def fixture_members(tree, path, modules):
             if (not stable_fixture_binding(tree, cls.name, imports[cls.name])
                     or not stable_fixture_binding(source, cls.name, cls)):
                 continue
-            names = {n.targets[0].id for n in cls.body}
-            if len(names) == len(cls.body):
-                members.update((cls.name, name, stmt.lineno) for name in names)
+            members.update((cls.name, n.targets[0].id, stmt.lineno) for n in enum_members(cls))
     return members
 
 
@@ -111,10 +119,13 @@ def reason_constructor(node, enum):
         return param
 
 
-def stderr_values(tree):
+def stderr_values(tree, guard):
     # Only direct text diagnostics qualify. A JSON report, result object
     # or callback is independently observable even in a private command.
-    if not clean_module(tree, "sys") or rebound(tree, "print") or any(
+    # Reuse the entry proof for commands disabling bytecode generation.
+    # Any other sys mutation invalidates that proof as well.
+    configured = guard is not None and bytecode_setup(tree, guard)
+    if not (configured or clean_module(tree, "sys")) or rebound(tree, "print") or any(
             isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load)
             and dotted(n) == "sys.stderr.write" for n in module_nodes(tree)):
         return set()
@@ -161,7 +172,88 @@ def indirect_access(nodes):
     return False
 
 
-def confined(tree, enum, error, param, owner):
+def exit_diagnostic(tree, guard, error, param):
+    # A string passed directly to SystemExit becomes an interpreter diagnostic.
+    # A helper raising the same exception could instead expose it to its caller.
+    if guard is None or rebound(tree, "SystemExit"):
+        return set()
+    body = guarded_body(tree, guard)
+    if len(body) != 1 or not isinstance(body[0], ast.Try):
+        return set()
+    block = body[0]
+    if block.orelse or block.finalbody:
+        return set()
+    values = set()
+    for handler in block.handlers:
+        if (not isinstance(handler.type, ast.Name) or handler.type.id != error.name
+                or not handler.name or len(handler.body) != 1):
+            continue
+        stmt = handler.body[0]
+        if (not isinstance(stmt, ast.Raise) or not isinstance(stmt.cause, ast.Constant)
+                or stmt.cause.value is not None or not isinstance(stmt.exc, ast.Call)):
+            continue
+        call = stmt.exc
+        if (dotted(call.func) == "SystemExit" and not call.keywords and len(call.args) == 1
+                and dotted(call.args[0]) == f"{handler.name}.{param.arg}.value"):
+            values.add(call.args[0].value)
+    return values
+
+
+def forwarded_reasons(tree, private, nodes, enum, error, members):
+    # A local failure function may replace many identical raise statements.
+    # Require its complete body, and consume the references only if every
+    # caller supplies a literal member in a standalone invocation.
+    refs = set()
+    for fn in tree.body:
+        if not (isinstance(fn, ast.FunctionDef) and fn in private and len(fn.args.args) == 1
+                and len(fn.body) == 1 and isinstance(fn.body[0], ast.Raise)):
+            continue
+        arg = fn.args.args[0]
+        if arg.arg in {enum.name, error.name, fn.name} or rebound(tree, fn.name, original=fn):
+            continue
+        signature = f"def {fn.name}({arg.arg}: {enum.name}) -> None: raise {error.name}({arg.arg})"
+        if not statement_is(fn, signature):
+            continue
+        calls = {n for n in nodes if isinstance(n, ast.Name) and n.id == fn.name}
+        if not calls:
+            continue
+        literals = set()
+        for n in nodes:
+            if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Call) and n.value.func in calls):
+                continue
+            call = n.value
+            if len(call.args) != 1 or call.keywords:
+                continue
+            member = call.args[0]
+            if isinstance(member, ast.Attribute) and dotted(member.value) == enum.name and member.attr in members:
+                calls.remove(call.func)
+                literals.add(member.value)
+        if not calls:
+            refs.update((arg.annotation, fn.body[0].exc.func))
+            refs.update(literals)
+    return refs
+
+
+def rethrow_filter(handler, enum, param, members, uses):
+    # Selecting one local recovery path is not equivalent to returning the
+    # reason. The mismatch branch must immediately re-raise the same error.
+    first = handler.body[0]
+    if not isinstance(first, ast.If) or not isinstance(first.test, ast.Compare):
+        return set()
+    test = first.test
+    if len(test.comparators) != 1 or not isinstance(test.comparators[0], ast.Attribute):
+        return set()
+    member = test.comparators[0]
+    if member.attr not in members or member.value not in uses:
+        return set()
+    condition = f"if {handler.name}.{param.arg} is not {enum.name}.{member.attr}: raise"
+    if not statement_is(first, condition):
+        return set()
+    uses.remove(member.value)
+    return {test.left.value}
+
+
+def confined(tree, enum, error, param, owner, guard, local=()):
     # Match every reference by identity. Even one bare member, returned
     # exception or access outside an error handler invalidates the proof.
     nodes = module_nodes(tree)
@@ -175,9 +267,11 @@ def confined(tree, enum, error, param, owner):
     if indirect_access(nodes):
         return False, False
     uses.discard(param.annotation)
-    terminal = stderr_values(tree)
-    members = {s.targets[0].id for s in enum.body}
-    raised = False
+    terminal = stderr_values(tree, guard) | exit_diagnostic(tree, guard, error, param)
+    members = {s.targets[0].id for s in enum_members(enum)}
+    forwarded = forwarded_reasons(tree, local, nodes, enum, error, members) if local else set()
+    uses.difference_update(forwarded)
+    raised = bool(forwarded)
     for n in nodes:
         if isinstance(n, ast.Raise) and isinstance(n.exc, ast.Call) and n.exc.func in uses:
             call = n.exc
@@ -202,6 +296,8 @@ def confined(tree, enum, error, param, owner):
                     if not n.name:
                         continue
                     allowed = {v.value for v in terminal if isinstance(v, ast.Attribute) and v.attr == param.arg}
+                    if local and len(types) == 1:
+                        allowed.update(rethrow_filter(n, enum, param, members, uses))
                     allowed.update(v.value for v in ast.walk(n) if isinstance(v, ast.Attribute)
                                    and v.attr in {arg.arg for arg in error.body[-1].args.args[2:]})
                     if any(isinstance(v, ast.Name) and v.id == n.name and v not in allowed for v in ast.walk(n)):
@@ -230,7 +326,7 @@ def consumers(path, modules, candidates, isolated):
     return peers
 
 
-def exception_reasons(modules, bindings, reached, candidates, isolated):
+def exception_reasons(modules, bindings, reached, candidates, isolated, roots):
     if any(p.stem in {"enum", "sys"} or "enum" in p.parts for p in modules):
         return
     for path, private in candidates.items():
@@ -253,7 +349,10 @@ def exception_reasons(modules, bindings, reached, candidates, isolated):
                     if any(binding(bindings, peer, cls.name) != (path, cls)
                            for cls in (error, enum) if cls.name in names):
                         break
-                    used, safe = confined(source, enum, error, param, peer == path)
+                    guards = roots.get(peer, ())
+                    guard = next(iter(guards)) if len(guards) == 1 else None
+                    local = private if guard is not None and peers == {path} else ()
+                    used, safe = confined(source, enum, error, param, peer == path, guard, local)
                     if not safe:
                         break
                     raised |= used

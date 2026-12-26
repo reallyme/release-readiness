@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { issuerProbeGuard, issuerProviderGuard } from "./rust-provider-guards.mjs";
+import { nativeSelectors } from "./rust-native-selectors.mjs";
 import { randomBytes } from "node:crypto";
 import { posix } from "node:path";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
@@ -13,7 +15,7 @@ import { consumerProbe, declarationIndex, matchingSite, projectionImport } from 
  * @typedef {Map<string,Set<number>>} Sites
  * @typedef {ReturnType<ReturnType<typeof nativeEvidence>["finish"]>} NativeBindings
  * @typedef {import("./rust-native-declarations.mjs").Site} Site
- * @typedef {{source:string, root:string, path:string, schema:string, site:Site, guard:string, probe:string, scope:string,
+ * @typedef {{source:string, root:string, path:string, schema:string, site:Site, guard:string, declaration:string, probe:string, scope:string,
  * id:string, start:number, end:number, actual:string, expected:string, active:boolean, mismatch:boolean}} Check
  * @typedef {{offset:number, text:string, mark:(key:string, offset:number)=>void}} Edit
  */
@@ -98,7 +100,7 @@ function resolve(item, root, path, sources, authored, indices) {
   if (site.projected && (!sources.pinProject?.(source) || !projectionImport(text))) return;
   const id = randomBytes(16).toString("hex");
   const scope = item.scope === "module" ? source : root;
-  return { source, root, path, site, guard, probe, scope, id, start: 0, end: 0,
+  return { source, root, path, site, guard, declaration, probe, scope, id, start: 0, end: 0,
     actual: "", expected: "", active: false, mismatch: false };
 }
 
@@ -125,6 +127,7 @@ function overlay(sources, checks) {
     list.push(edit);
     edits.set(path, list);
   }
+  const issuer = issuerProviderGuard(sources);
   for (const check of checks) {
     add(check.source, { offset: check.site.offset, text: tag(check.id), mark: key => { check.actual = key; } });
     // Observe the expected gate outside every module even when a private
@@ -133,7 +136,7 @@ function overlay(sources, checks) {
     add(check.root, { offset: sources.readText(check.root).length,
       text: gate + marker + "const _: () = ();\n", mark: key => { check.expected = key; } });
     const allow = check.site.unsafe ? "#[allow(unsafe_code)] " : "";
-    const prefix = gate + allow + "const _: () = {\n";
+    const prefix = gate + issuerProbeGuard(check.scope, issuer) + allow + "const _: () = {\n";
     const text = prefix + check.probe + "\n};\n";
     add(check.scope, { offset: sources.readText(check.scope).length, text, mark(_key, offset) {
       check.start = offset + Buffer.byteLength(prefix + check.probe.slice(0, check.probe.indexOf("fn verify")));
@@ -252,18 +255,26 @@ export function nativeEvidence(sources, authored, roots) {
         handles.set(source + ":" + site.index, check);
         schema.types.add(nameKey(site.name));
       }
+      const selectors = nativeSelectors(sources, checks);
       // A name alone cannot link a handle to a selector in another API.
       // Both inventories must have passed the compiler checks.
       /** @param {string} source @param {number} index @param {import("./protobuf-lex.mjs").Tokens} tokens
        * @param {readonly import("./protobuf-ownership.mjs").Owner[] | undefined} names */
       function separateHandle(source, index, tokens, names) {
-        if (failures.size || names?.length !== 1 || !names[0]) return false;
+        if (failures.size || !names?.length || !names[0]) return false;
         const handle = handles.get(source + ":" + (index - 1));
+        if (handle && selectors.markers(handle, names)) return true;
+        if (names.length !== 1) return false;
         const catalog = schemas.get(names[0].path);
         return !!handle && catalog?.roots.size === 1 && !catalog.roots.has(handle.root) &&
           schemas.get(handle.schema)?.roots.size === 1 && distinctEnumState(tokens, index, names[0], catalog.types);
       }
-      return { bindings, failures, separateHandle };
+      /** @param {string} source @param {number} index @param {readonly import("./protobuf-ownership.mjs").Owner[]} owners */
+      function accessorView(source, index, owners) {
+        const handle = handles.get(source + ":" + (index - 1));
+        return !failures.size && !!handle && selectors.view(handle, owners);
+      }
+      return { bindings, failures, separateHandle, accessorView };
     },
   };
 }

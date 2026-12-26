@@ -12,7 +12,7 @@ import {
   coreUrl,
 } from "./core-fixtures.mjs";
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempDisposableSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
@@ -236,11 +236,11 @@ test("repository reads fail closed on paths outside the repository", () => {
   assert.match(result.stderr, /escapes the repository root/u);
 });
 
-test("repository reads reject absolute paths and symlink traversal", () => {
+test("repository reads reject absolute paths and symlink traversal", (t) => {
   const root = createFixture();
-  const outsideRoot = realpathSync(
-    mkdtempSync(join(tmpdir(), "reallyme-release-readiness-outside-")),
-  );
+  const outside = mkdtempDisposableSync(join(tmpdir(), "reallyme-release-readiness-outside-"));
+  t.after(() => outside.remove());
+  const outsideRoot = realpathSync(outside.path);
   writeFileSync(join(outsideRoot, "secret.txt"), "outside\n");
   symlinkSync(outsideRoot, join(root, "escape"));
 

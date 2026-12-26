@@ -8,6 +8,7 @@ import { constant, indexedParameters, optionQuotes, rustArrays } from "./javascr
 import { boundAssertions, contextBinding, destructured, exclusivePolicy, importedFrom, verifiedAssertion } from "./javascript-module-scope.mjs";
 import { boundConstant, cargoMetadataReads, invokesCheck, temporaryManifests, testFixtures, vectorAssertions } from "./javascript-fixtures.mjs";
 import { cargoPathQuotes, localAssertions } from "./javascript-tool-inputs.mjs";
+import { delegatedPolicies } from "./javascript-command-inputs.mjs";
 import { verificationSites } from "./javascript-verification.mjs";
 import { sourceQuotes } from "./javascript-projections.mjs";
 import { sourceOutputQuotes } from "./javascript-source-output.mjs";
@@ -364,11 +365,11 @@ function directPolicies(tool, sources, sites, runner) {
 
 /** @param {Tool} tool @param {Sources} sources @param {Set<string>} approved
  * @param {Set<number>} sites */
-function checkPolicies(tool, sources, approved, sites) {
+function checkPolicies(tool, sources, approved, sites, delegated = false) {
   const { ts } = tool;
   for (const fn of tool.file.statements) {
     if (!ts.isFunctionDeclaration(fn) || !fn.name || !fn.body || !approved.has(fn.name.text)) continue;
-    if (tool.references(fn.name)?.length !== 1 || tool.names.some(id => id.text === "arguments")) continue;
+    if (tool.references(fn.name)?.length !== (delegated ? 2 : 1) || tool.names.some(id => id.text === "arguments")) continue;
     if (fn.modifiers?.[0]?.kind !== ts.SyntaxKind.ExportKeyword || fn.modifiers.length !== 1 || fn.parameters.length !== 1) continue;
     const param = fn.parameters[0];
     if (!param || !ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken) continue;
@@ -446,9 +447,9 @@ export function toolEvidence(sources, roles, edges) {
     const pattern = tokens.some(t => /^\[\d-\d/u.test(t.literal ?? "") && t.literal?.includes("]{"));
     const config = tokens.some(t => configurationKeys.has(t.value) || t.value === "assertContains");
     const temporary = tokens.some(t => t.literal === "package.json");
-    const json = tokens.some(t => t.value === "JsonObject" || t.value === "JsonValue" || roles.get(path) === "test" && (t.value === "exports" || t.value === "json") ||
-      t.value === "JSON" || (t.quote === "`" && t.literal?.includes("JSON.stringify")));
     const generator = !!sources.generatorInputs?.has(path);
+    const json = tokens.some(t => t.value === "JsonObject" || t.value === "JsonValue" || roles.get(path) === "test" && (t.value === "exports" || t.value === "json") ||
+      t.value === "JSON" || (t.quote === "`" && t.literal?.includes("JSON.stringify")) || generator && (t.value === "JsonDecoder" || t.quote === "`"));
     const arrays = generator && tokens.some(t => t.literal?.startsWith("["));
     if (![pattern, config, json, arrays, temporary].some(Boolean)) return;
     try {
@@ -467,9 +468,10 @@ export function toolEvidence(sources, roles, edges) {
       if (temporary) temporaryManifests(tool, sites);
       if (config) directPolicies(tool, sources, sites, path === runner);
       if (pattern) patternSites(tool, sites);
-      const policies = config && approvedPolicy(path);
-      if (policies) checkPolicies(tool, sources, policies, sites);
       if (!config) return { sites, uncertain };
+      const policies = approvedPolicy(path);
+      const verified = policies || delegatedPolicies(tool, sources, path, roles, edges);
+      if (verified) checkPolicies(tool, sources, verified, sites, !policies);
       const trusted = path === runner && stableRunner(tool) && boundAssertions(tool);
       return { sites, uncertain, assertions: assertionCandidates(tool, sources, trusted ? sites : undefined) };
     } catch (error) {

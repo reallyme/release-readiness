@@ -5,8 +5,9 @@ import { walletOutputs } from "./wallet-outputs.mjs";
 
 export const wallet = {
   config: "buf.gen.yaml",
-  buffa: "0.1.6",
-  digest: "808063b6829044fb896085364ef87b722c068c26011aa0dd18aab8c48557f35c",
+  wasmNative: { "crates/http/Cargo.toml": "native" },
+  buffa: "0.1.7",
+  digest: "6aafbeba843ad09223a94d935b29dede2c2d922eb6928359b4b3781ad22c3e4b",
   generators: [
     "buf.yaml",
     "buf.gen.yaml",

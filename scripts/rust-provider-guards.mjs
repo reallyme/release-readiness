@@ -1,0 +1,190 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// A rejected build cannot prove an item private. Only a compiler rejection of
+// the configuration itself can put it outside the supported feature matrix.
+// Match the dependency identity, primary site and compile_error! text together.
+// In particular, a downstream build script printing the same text is no proof.
+const joseMessage = "reallyme-jose requires a supported runtime lane: enable feature `native` for native Rust cryptography or `wasm` for the WebAssembly lane with package-owned cryptography.";
+const codecMessage = "reallyme-wallet-proto-codec requires either the `native` or `wasm` runtime feature";
+const codecPath = "crates/proto-codec/src/lib.rs";
+const issuerPath = "crates/issuer/src/lib.rs";
+const issuerMessage = "openid4vci-issuer requires the `native` or `wasm` feature";
+const issuerGuard = '#[cfg(any(feature = "native", feature = "wasm"))]';
+const issuerError = 'compile_error!("' + issuerMessage + '");';
+const registry = "registry+https://github.com/rust-lang/crates.io-index#";
+
+// Preserve package identity through classification. The issuer and the
+// Wallet codec both reject absent providers, but cannot explain each
+// other's Cargo summaries. Only the Wallet codec can fail alongside JOSE.
+const rejectedPackages = {
+  wasm: ["reallyme-crypto"],
+  jose: ["reallyme-jose"],
+  provider: ["reallyme-wallet-proto-codec"],
+  "provider-jose": ["reallyme-wallet-proto-codec", "reallyme-jose"],
+  issuer: ["openid4vci-issuer"],
+};
+/** @typedef {keyof typeof rejectedPackages} Rejection */
+
+/** @param {unknown} value @returns {value is Record<string, unknown>} */
+function object(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** @param {unknown} span @param {number} line @param {string[]} lines */
+function guardSite(span, line, lines) {
+  if (!object(span) || span.is_primary !== true || span.line_start !== line ||
+      span.line_end !== line + lines.length - 1 || span.column_start !== 1 ||
+      !Array.isArray(span.text) || span.text.length !== lines.length) return false;
+  return span.text.every((part, i) => object(part) && part.text === lines[i]);
+}
+
+/** @param {Record<string, unknown>} event @param {string} workspace */
+function providerRejection(event, workspace) {
+  const { message, target, package_id: id } = event;
+  if (event.reason !== "compiler-message" || !object(message) || !object(target) ||
+      message.level !== "error" || message.code !== null || !Array.isArray(message.spans) ||
+      message.spans.length !== 1) return false;
+  const [span] = message.spans;
+  if (!object(span) || span.expansion !== null || typeof target.src_path !== "string") return false;
+  return runtimeGuard(id, target, message, span, workspace);
+}
+
+/** @param {unknown} id @param {Record<string,unknown>} target @param {Record<string,unknown>} message
+ * @param {Record<string,unknown>} span @param {string} workspace */
+function runtimeGuard(id, target, message, span, workspace) {
+  if (typeof target.src_path !== "string") return false;
+  if (id === registry + "reallyme-crypto@0.6.1") {
+    return cryptoGuard(target, message, span) ? "wasm" : false;
+  }
+  if (id === registry + "reallyme-jose@0.10.1") {
+    return target.name === "reallyme_jose" && target.src_path.endsWith("/reallyme-jose-0.10.1/src/lib.rs") &&
+      span.file_name === target.src_path && message.message === joseMessage &&
+      guardSite(span, 32, ['compile_error!("' + joseMessage + '");']) && "jose";
+  }
+  return workspaceGuard(id, target, message, span, workspace);
+}
+
+/** @param {unknown} id @param {Record<string,unknown>} target @param {Record<string,unknown>} message
+ * @param {Record<string,unknown>} span @param {string} workspace */
+function workspaceGuard(id, target, message, span, workspace) {
+  if (id === "path+file://" + workspace + "/crates/issuer#openid4vci-issuer@0.6.0") {
+    return target.name === "openid4vci_issuer" && target.src_path === workspace + "/" + issuerPath &&
+      span.file_name === issuerPath && message.message === issuerMessage && guardSite(span, 14, [issuerError]) && "issuer";
+  }
+  if (id !== "path+file://" + workspace + "/crates/proto-codec#reallyme-wallet-proto-codec@0.5.0") return false;
+  return target.name === "reallyme_wallet_proto_codec" && target.src_path === workspace + "/" + codecPath &&
+    span.file_name === codecPath && message.message === codecMessage &&
+    guardSite(span, 12, ["compile_error!(", '    "' + codecMessage + '"', ");"]) && "provider";
+}
+
+/** @param {Record<string,unknown>} target @param {Record<string,unknown>} message
+ * @param {Record<string,unknown>} span */
+function cryptoGuard(target, message, span) {
+  const lines = [
+    "reallyme-crypto's `wasm` backend lane must be checked with",
+    "`--target wasm32-unknown-unknown`. Host builds should use the `native`",
+    "backend lane, or include `native` when running all-feature host checks.",
+  ];
+  return target.name === "reallyme_crypto" && typeof target.src_path === "string" &&
+    target.src_path.endsWith("/reallyme-crypto-0.6.1/src/lib.rs") && span.file_name === target.src_path &&
+    message.message === lines.join(" ") && guardSite(span, 28, [
+      "compile_error!(", '    "' + lines[0] + " \\", "     " + lines[1] + " \\", "     " + lines[2] + '"', ");",
+    ]);
+}
+
+// A local crate controls its own version, path and error text. Require the
+// actual guard at the reported site in the tracked source, before any items.
+/** @param {import("./rust-targets.mjs").Sources} sources */
+export function walletProviderGuard(sources) {
+  if (!sources.trackedFiles.has(codecPath)) return false;
+  const lines = sources.readText(codecPath).split("\n", 14);
+  return lines.slice(0, 10).every(line => !line.trim() || line.startsWith("//")) &&
+    lines[10] === '#[cfg(not(any(feature = "native", feature = "wasm")))]' &&
+    lines[11] === "compile_error!(" && lines[12] === '    "' + codecMessage + '"' && lines[13] === ");";
+}
+
+// The issuer's whole implementation is behind this include. Any additional
+// declaration, alternate include, or altered rejection invalidates the proof.
+/** @param {import("./rust-targets.mjs").Sources} sources */
+export function issuerProviderGuard(sources) {
+  if (!sources.trackedFiles.has(issuerPath) || !sources.trackedFiles.has("crates/issuer/src/issuer_api.rs")) return false;
+  const lines = sources.readText(issuerPath).split("\n");
+  return lines.slice(0, 12).every(line => !line.trim() || line.startsWith("//")) &&
+    lines.slice(12).join("\n") === [
+      '#[cfg(not(any(feature = "native", feature = "wasm")))]', issuerError, "",
+      issuerGuard, 'include!("issuer_api.rs");', "",
+    ].join("\n");
+}
+
+// Keep the availability observation unconditional. Only the generated call
+// must follow the inclusion guard, or it would introduce unresolved symbols
+// into the negative build and mask the original compiler rejection.
+/** @param {string} scope @param {boolean} guarded */
+export function issuerProbeGuard(scope, guarded) {
+  return guarded && scope === issuerPath ? issuerGuard + "\n" : "";
+}
+
+/** @param {string} workspace @param {{wallet?:boolean,issuer?:boolean}} [guards] */
+export function configurationErrors(workspace, guards = {}) {
+  /** @type {Set<ReturnType<typeof providerRejection>>} */
+  const errors = new Set([]);
+  let finished = false;
+  let invalid = false;
+  return {
+    /** @param {Record<string,unknown>} event */
+    observe(event) {
+      if (finished) invalid = true;
+      if (event.reason === "build-finished") {
+        finished = true;
+        invalid ||= event.success !== false;
+      } else if (event.reason === "compiler-message") {
+        if (!object(event.message) || !Array.isArray(event.message.spans)) invalid = true;
+        else if (event.message.level === "error") {
+          const failure = providerRejection(event, workspace);
+          if (errors.has(failure)) invalid = true;
+          errors.add(failure);
+        } else if (typeof event.message.level !== "string" ||
+            !["note", "warning", "help", "failure-note"].includes(event.message.level)) invalid = true;
+      } else if (event.reason !== "compiler-artifact" && event.reason !== "build-script-executed") invalid = true;
+    },
+    /** @returns {Rejection|undefined} */
+    rejection() {
+      if (!finished || invalid || errors.has(false) || !errors.size) return;
+      if (errors.has("wasm")) return errors.size === 1 ? "wasm" : undefined;
+      if (errors.has("issuer")) return guards.issuer && errors.size === 1 ? "issuer" : undefined;
+      if (!errors.has("provider")) return errors.has("jose") ? "jose" : undefined;
+      if (!guards.wallet) return;
+      return errors.has("jose") ? "provider-jose" : "provider";
+    },
+  };
+}
+
+// Cargo may finish parallel jobs in either order. Match each summary once
+// against an independently authenticated rustc rejection. Even a known
+// package can fail for an unrelated reason in the same invocation.
+/** @param {Rejection} rejection @param {string} stderr */
+function matchingSummaries(rejection, stderr) {
+  if (typeof stderr !== "string" || !Object.hasOwn(rejectedPackages, rejection)) return false;
+  const expected = new Set(rejectedPackages[rejection]);
+  for (const line of stderr.split(/\r?\n/u)) {
+    if (!line || /^ +(?:Checking|Compiling|Blocking|Fresh) /u.test(line) || line.startsWith("warning: ")) continue;
+    const name = /^error: could not compile `([a-z\d-]+)` \(lib\) due to 1 previous error(?:; \d+ warnings? emitted)?$/u.exec(line)?.[1];
+    if (!name || !expected.delete(name)) return false;
+  }
+  return !expected.size;
+}
+
+// Only the original invocation can establish that a target is unsupported.
+// In particular a failure induced by an inactivity probe must never count.
+/** @param {Rejection|undefined} rejection @param {number} status @param {string[]} features
+ * @param {string[]} enabled @param {boolean} wasm @param {string} stderr */
+export function runtimeDisposition(rejection, status, features, enabled, wasm, stderr) {
+  if (!rejection || status !== 101 || enabled.includes("native") || !matchingSummaries(rejection, stderr)) return {};
+  if (rejection === "wasm" && enabled.includes("wasm") && !wasm) return { requiresWasm: true };
+  if (rejection !== "wasm" && features.includes("native") && !enabled.includes("wasm")) {
+    return { unsupportedProvider: true, ...(rejection === "jose" ? { unsupportedJose: true } : {}) };
+  }
+  return {};
+}

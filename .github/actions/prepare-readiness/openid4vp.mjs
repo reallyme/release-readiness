@@ -3,8 +3,9 @@
 
 export const openid4vp = {
   config: "buf.gen.yaml",
-  buffa: "0.1.6",
-  digest: "e5da1ff175019e7ffb681ae44ff038f804bb2cd8547a1c219b6bd7ee3f6d47b1",
+  wasmNative: { "crates/openid4vp/Cargo.toml": "native", "crates/verifier/Cargo.toml": "native" },
+  buffa: "0.1.7",
+  digest: "af6db57577b049611f8972a44c4f6247e44058f010fb2198eb33a562d75edd4b",
   generators: [
     "buf.gen.yaml",
     "buf.yaml",

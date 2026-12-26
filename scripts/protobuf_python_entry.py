@@ -8,6 +8,7 @@ import ast
 
 from protobuf_python_calls import bound_pattern, function_body, functions, module_nodes, rebound
 from protobuf_python_commands import clean_module, dotted, statement_is
+from protobuf_python_tools import fixture_writer, local_process, parser_hook, status_driver, temporary_source
 from protobuf_python_process import argv_status, exit_call, guarded_body, signal_loop
 
 
@@ -102,10 +103,10 @@ def literal_status(value):
     return isinstance(value, ast.Constant) and type(value.value) is int and 0 <= value.value <= 255
 
 
-def command_entry(node, roots, tree, invoked=False, process=False, stack=False, system=False, argv=False):
+def command_entry(node, roots, tree, invoked=False, process=False, stack=False, system=False, argv=False, parser=False):
     if node.name != "main" or len(roots) != 1:
         return False
-    if (not argv and list(ast.iter_child_nodes(node.args))) or getattr(node, "type_params", ()):
+    if (not argv and not parser and list(ast.iter_child_nodes(node.args))) or getattr(node, "type_params", ()):
         return False
     guard = next(iter(roots))
     if any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(node)):
@@ -331,6 +332,8 @@ def temporary_owner(tree, fn):
             or not imported_once(tree, "contextlib", "contextmanager")
             or not imported_once(tree, "pathlib", "Path") or not clean_module(tree, "tempfile")):
         return False
+    if clean_module(tree, "sys") and temporary_source(fn):
+        return True
     body = fn.body[1:] if ast.get_docstring(fn) is not None else fn.body
     if len(body) != 1 or not isinstance(body[0], ast.With) or len(body[0].items) != 1:
         return False
@@ -369,12 +372,14 @@ def command_roots(modules, commands, entry, references, exposes_names):
         if main:
             if not isinstance(main, ast.FunctionDef) or main.decorator_list:
                 continue
-            process = process_entry(tree, main, shadowed) or writes_fixtures(path, tree, main, shadowed)
+            parser = parser_hook(tree, main, shadowed)
+            process = (process_entry(tree, main, shadowed) or writes_fixtures(path, tree, main, shadowed)
+                       or local_process(tree, main, shadowed) or parser is not None)
             system = "sys" not in shadowed
             argv = system and argv_status(tree, main, next(iter(guards)))
             if (invoked or process or argv) and command_entry(
                     main, guards, tree, invoked=True, process=process,
-                    stack="contextlib" not in shadowed, system=system, argv=argv):
+                    stack="contextlib" not in shadowed, system=system, argv=argv, parser=parser):
                 roots[path] = guards
         elif "main" not in defs and not any(isinstance(n, ast.Name) and n.id in ("__name__", "SystemExit")
                                            and not isinstance(n.ctx, ast.Load) for n in module_nodes(tree)):
@@ -383,6 +388,10 @@ def command_roots(modules, commands, entry, references, exposes_names):
                                and dotted(n.exc.func) == "SystemExit" and len(n.exc.args) == 1
                                and isinstance(n.exc.args[0], ast.Constant) and type(n.exc.args[0].value) is int
                                for n in ast.walk(guard)):
+                roots[path] = guards
+            elif invoked and status_driver(tree, guard, defs, shadowed):
+                roots[path] = guards
+            elif fixture_writer(tree, guard, defs, shadowed):
                 roots[path] = guards
             elif fixture_cli(path, tree, guard, defs, shadowed):
                 roots[path] = guards

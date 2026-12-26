@@ -397,7 +397,7 @@ function patchUses(tool, args, name, forward = true) {
     if (forward && ts.isReturnStatement(use) && returnedPatch(tool, use)) { used = true; continue; }
     if (!ts.isSpreadElement(use) || !ts.isArrayLiteralExpression(use.parent)) return false;
     const command = use.parent.elements[0];
-    if (!command || !ts.isStringLiteral(command) || !["fetch", "check", "metadata", "test"].includes(command.text)) return false;
+    if (!command || !ts.isStringLiteral(command) || !["fetch", "check", "metadata", "test", "build", "update"].includes(command.text)) return false;
     if (!cargoCommand(tool, use.parent)) return false;
     used = true;
   }

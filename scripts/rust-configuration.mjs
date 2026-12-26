@@ -283,3 +283,84 @@ export function matrixBudgetMs(profiles, manifest) {
   if (manifest && workerManifest(manifest)) return maximumMs;
   return Math.min(maximumMs, initialBuildMs + profiles * perProfileMs);
 }
+
+// A private example module may be the subject of a separate Kani harness.
+// Admit only its literal guarded edge to proofModule. Never add the shared
+// file to graph.proofs or confer test ownership on its example caller.
+/** @param {ReturnType<typeof import("./rust-targets.mjs").rustSourceGraph>} graph
+ * @param {ReadonlySet<string>} harnesses @param {import("./rust-targets.mjs").Sources} [sources] */
+export function guardedExampleEdges(graph, harnesses, sources) {
+  const eligible = new Set(harnesses);
+  if (graph.unverified || !harnesses.size) return eligible;
+  const parents = new Set();
+  for (const harness of harnesses) {
+    const routes = graph.inclusions.get(harness);
+    if (routes?.length === 1 && routes[0]?.proof) parents.add(routes[0].parent);
+  }
+  if (sources) addProofSupport(graph, sources, harnesses, eligible);
+  for (const subject of graph.shared) {
+    const edges = graph.inclusions.get(subject);
+    if (edges?.length !== 2 || graph.tests.has(subject) || !graph.reachable.has(subject)) continue;
+    const guard = edges.find(edge => edge.proof && edge.relocated && !edge.test);
+    const caller = edges.find(edge => !edge.proof && edge.relocated && !edge.test);
+    if (!guard || !caller || !parents.has(guard.parent)) continue;
+    const example = posix.join(posix.dirname(guard.parent), "../examples") + "/";
+    if (subject.startsWith(example) && caller.parent.startsWith(example) &&
+        graph.reachable.has(caller.parent) && !graph.tests.has(caller.parent)) eligible.add(subject);
+  }
+  return eligible;
+}
+
+// Kani models the writes made by zeroize but cannot execute the assembly
+// barrier. The replacement is confined to proofs only if its complete implementation
+// is inert and every caller is a stub attribute on an independent harness.
+const barrier = "omit_assembly_optimization_barrier";
+const stub = "# [ kani : : stub ( zeroize : : optimization_barrier , crate : : proof_support : : " + barrier + " ) ]";
+const support = "# [ allow ( dead_code ) ] pub ( crate ) fn " + barrier + " < T : ? Sized > ( _value : & T ) { }";
+
+/** @param {string} text */
+function proofWords(text) {
+  let valid = true;
+  const tokens = tokenize(text, "rs", () => { valid = false; });
+  return valid ? tokens.map(t => t.value).join(" ") : "";
+}
+
+/** @param {import("./rust-targets.mjs").Sources} sources @param {string} parent @param {string} path
+ * @param {ReadonlySet<string>} harnesses */
+function onlyProofCalls(sources, parent, path, harnesses) {
+  const scope = posix.dirname(parent) + "/";
+  let called = false;
+  for (const file of sources.trackedFiles) {
+    if (!file.startsWith(scope) || !file.endsWith(".rs") || file === path) continue;
+    const text = sources.readText(file);
+    if (!text.includes("proof_support") && !text.includes(barrier)) continue;
+    const words = proofWords(text);
+    if (!words) return false;
+    if (file === parent) {
+      if (!words.includes("mod proof_support ;") ||
+          words.replace("mod proof_support ;", "").includes("proof_support") || words.includes(barrier)) return false;
+      continue;
+    }
+    if (!harnesses.has(file) || !words.includes(stub)) return false;
+    const other = words.replaceAll(stub, "");
+    if (other.includes("proof_support") || other.includes(barrier)) return false;
+    called = true;
+  }
+  return called;
+}
+
+/** @param {ReturnType<typeof import("./rust-targets.mjs").rustSourceGraph>} graph
+ * @param {import("./rust-targets.mjs").Sources} sources @param {ReadonlySet<string>} harnesses
+ * @param {Set<string>} eligible */
+function addProofSupport(graph, sources, harnesses, eligible) {
+  for (const path of graph.proofs ?? []) {
+    if (!path.endsWith("/src/tests/proof_support.rs") || graph.shared.has(path) || graph.tests.has(path)) continue;
+    const edges = graph.inclusions.get(path);
+    const edge = edges?.[0];
+    if (edges?.length !== 1 || !edge?.proof || edge.test || !edge.relocated ||
+        edge.parent !== path.replace(/tests\/proof_support\.rs$/u, "lib.rs")) continue;
+    if (proofWords(sources.readText(path)) === support && onlyProofCalls(sources, edge.parent, path, harnesses)) {
+      eligible.add(path);
+    }
+  }
+}

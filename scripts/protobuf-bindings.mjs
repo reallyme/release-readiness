@@ -439,9 +439,9 @@ export function generatedBindings(files, readText, cargo, lex, inputs, generated
     },
     hasSerde: path => registryAt(path, "serde") && registryAt(path, "serde_json"),
     hasJsonRuntime: path => registryAt(path, "serde_json"),
+    hasJsonRuntimeInCrate: directory => registryDependency(files, cargo(), directory, "serde_json"),
     hasZeroize: path => registryAt(path, "zeroize"),
-    hasMime: path => registryAt(path, "mime"),
-    pinProject: path => registryAt(path, "pin-project-lite"),
+    hasMime: path => registryAt(path, "mime"), pinProject: path => registryAt(path, "pin-project-lite"),
     tracingSubscriber(path) {
       const directory = sourceDirectory(path);
       if (!directory || !registryDependency(files, cargo(), directory, "tracing-subscriber")) return false;

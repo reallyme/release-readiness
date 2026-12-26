@@ -211,8 +211,8 @@ function instrumentation(sources, path, tokens, pkg) {
   return { api: new Set([index]), fixtures: assetReads(tokens) };
 }
 
-/** @param {ReadonlySet<string>} files @param {(path: string) => string} read */
-export function kotlinTestEvidence(files, read) {
+/** @param {ReadonlySet<string>} files @param {(path: string) => string} read @param {ReadonlySet<string>} [commands] */
+export function kotlinTestEvidence(files, read, commands) {
   const sources = { files, read };
   /** @type {Map<string, Evidence>} */
   const evidence = new Map();
@@ -226,6 +226,7 @@ export function kotlinTestEvidence(files, read) {
     const role = testBase(sources, path, tokens, pkg) ?? instrumentation(sources, path, tokens, pkg);
     if (role) evidence.set(path, role);
   }
+  if (commands) nativeTestCallers(files, read, commands, evidence);
   return evidence;
 }
 
@@ -287,6 +288,17 @@ export function packagedJarTest({ files, read }, path) {
     verifiedExecution(gradle, pkg + "." + name + "Kt", set);
 }
 
+/** @param {string} manifest */
+function productionBindingsOnly(manifest) {
+  const pkg = parseCargoDocuments([manifest])?.[0]?.package;
+  if (!pkg || typeof pkg !== "object" || !("name" in pkg) || pkg.name !== "reallyme-mdoc-reader-ffi" ||
+      ("build" in pkg && pkg.build !== false) || !("include" in pkg) || !Array.isArray(pkg.include)) return false;
+  const include = ["/src/**", "/include/**", "/bindings/android/ReaderRequestEncoder.kt", "/bindings/android/consumer-rules.pro",
+    "/bindings/swift/ReaderRequestEncoder.swift", "/bindings/swift/ReaderVerifier.swift", "/bindings/swift/VerifyBatch.swift",
+    "/Cargo.toml", "/LICENSE-MIT", "/LICENSE-APACHE", "/NOTICE"];
+  return pkg.include.length === include.length && pkg.include.every((p,i) => p === include[i]);
+}
+
 // These two JVM programs force exceptions to verify wiping after callbacks.
 // The reviewed runner compiles and executes a separate temporary JAR. This
 // evidence permits its assertions only, never a public API or an unsafe cast.
@@ -303,20 +315,93 @@ export function nativeAssertions(files, read, commands) {
     if (path === batch || path === request || path === base + "ReaderRequestEncoder.kt") continue;
     if (/\.(?:kt|kts|java|jar|gradle|aar)$/iu.test(path)) return assertions;
   }
-  const pkg = parseCargoDocuments([read(manifest)])?.[0]?.package;
-  if (!pkg || typeof pkg !== "object" || !("name" in pkg) || pkg.name !== "reallyme-mdoc-reader-ffi" ||
-      !("include" in pkg) || !Array.isArray(pkg.include)) return assertions;
-  const include = ["/src/**", "/include/**", "/bindings/android/ReaderRequestEncoder.kt", "/bindings/android/consumer-rules.pro",
-    "/bindings/swift/ReaderRequestEncoder.swift", "/bindings/swift/ReaderVerifier.swift", "/bindings/swift/VerifyBatch.swift",
-    "/Cargo.toml", "/LICENSE-MIT", "/LICENSE-APACHE", "/NOTICE"];
-  if (pkg.include.length !== include.length || !pkg.include.every((p,i) => p === include[i])) return assertions;
+  if (!productionBindingsOnly(read(manifest))) return assertions;
   if (!commands().has(runner)) return assertions;
-  for (const [path, hash] of new Map([
-    [runner, "87f8bf7d0f7ac346139f08c5c64558b218cf8ff9d1092cce89b9da161b3c541f"],
+  // Both reviewed drivers run the same temporary consumers. The latter
+  // no longer offers the optional machine-readable execution summary.
+  if (!["87f8bf7d0f7ac346139f08c5c64558b218cf8ff9d1092cce89b9da161b3c541f",
+    "3a1dc9526e7a90c84dcadff06f2ebd58a68df157ba867331ba0c46a6d8c44168"]
+    .includes(createHash("sha256").update(read(runner)).digest("hex"))) return assertions;
+  const reviewed = new Map([
     [batch, "a12615b67d4094448518da21142aef144367aff5d16469365bda454846c5b3fa"],
     [request, "b7483dbcc5b6d3c971fb0c9233598fdd3b3046784709167ee4884d6ee7a9ba5d"],
-  ])) {
-    if (createHash("sha256").update(read(path)).digest("hex") !== hash) return assertions;
+    [batchSwift, "d32767d295aff2cbe4622cccab5666dcc3c629923ddf6cd76666b9d07a98ec22"],
+    [ffi + "tests/support/create_batch_language_harness.rs", "945167ce66c8b2bb2301d76e61327523587022e53101a4269acb19b12222b511"],
+    [ffi + "tests/c/test_native_batch.c", "579fcc53bdd8aff5066d90d3212dbcb4f735b424d1d8ee3483d08cce7b0328d2"],
+    [ffi + "tests/test_native_batch.rs", "830b810ee0223a1697300deef2596bf7f1d8ca7be2a68e4d468a34331555ce21"],
+  ]);
+  for (const [path, hash] of reviewed) {
+    if (!files.has(path) || createHash("sha256").update(read(path)).digest("hex") !== hash) return assertions;
   }
+  // The remaining callers include the runner's own negative tests. A test
+  // directory alone cannot prove that a new caller is isolated.
+  const other = new Set(files);
+  other.delete(runner);
+  for (const path of reviewed.keys()) other.delete(path);
+  if (!isolatedNativeConsumers(other, read)) return assertions;
   return new Set([batch, request]);
+}
+
+const ffi = "crates/mdoc-ffi/";
+const batchSwift = ffi + "bindings/swift/Tests/test_native_batch.swift";
+const testReferences = new Map([
+  ["scripts/tests/test_native_batch_runner.py", "f65d9e00aec4eb1186e0f400055ec48c74daa96f335c4b12c5f418902aa0e484"],
+  ["scripts/tests/test_release_policy.test.mjs", "07e2656b51266e716e6d759ed85d5d65f5426278e959bf9fe0619869529ac174"],
+]);
+
+// Check the entire workspace for references from other crates, build scripts
+// and package metadata. The published src and include globs also cover files
+// with no extension and private header formats.
+const binaryFixture = /^(?:fuzz\/seeds\/[\w-]+\/[\w-]+|(?:vectors|contracts)\/[\w/-]+\.(?:bin|binpb|cbor|der))$/u;
+const harnessUse = /NativeBatchHarness|TestNative(?:Batch|Request)|\bnativeRun\b|rmdoc_test_run_batch|rmdoc_batch_fixture|rmdoc-native-batch-fixture|language_harness|\btest_native_batch\b/iu;
+const testBindings = /(?:bindings\/(?:android\/(?:src\/)?|swift\/)?|android\/src\/|swift\/)(?:tests?\b|[*?])/iu;
+
+/** @param {ReadonlySet<string>} files @param {(path: string) => string} read */
+export function isolatedNativeConsumers(files, read) {
+  let total = 0;
+  for (const path of files) {
+    if (/\.swift$/iu.test(path) && !/^crates\/mdoc-ffi\/bindings\/swift\/(?:ReaderRequestEncoder|ReaderVerifier|VerifyBatch|Tests\/test_(?:native_request|verify_link))\.swift$/u.test(path)) return false;
+    if (path === ffi + "build.rs") return false;
+    if (binaryFixture.test(path)) continue;
+    const source = read(path);
+    const bytes = Buffer.byteLength(source);
+    total += bytes;
+    if (bytes > MAX_SOURCE_BYTES || total > 4 * MAX_SOURCE_BYTES || /[\0\uFFFD]/u.test(source)) return false;
+    if (!harnessUse.test(source) && !testBindings.test(source.replaceAll("\\", "/"))) continue;
+    if (testReferences.get(path) !== createHash("sha256").update(source).digest("hex")) return false;
+  }
+  return true;
+}
+
+// The JNI and Swift test symbols must be visible to their temporary clients.
+// Register only the exact tokens from the already authenticated programs.
+/** @param {ReadonlySet<string>} files @param {(path:string)=>string} read
+ * @param {ReadonlySet<string>} commands @param {Map<string,Evidence>} evidence */
+function nativeTestCallers(files, read, commands, evidence) {
+  /** @type {Map<string,string>} */
+  const sources = new Map();
+  const programs = nativeAssertions(files, path => {
+    const text = read(path);
+    if (path === batchSwift || path.endsWith(".kt")) sources.set(path, text);
+    return text;
+  }, () => commands);
+  if (programs.size !== 2) return;
+  /** @type {Map<string,Evidence>} */
+  const pending = new Map();
+  for (const path of [...programs, batchSwift]) {
+    const source = sources.get(path);
+    if (!source) return;
+    let valid = true;
+    const tokens = tokenize(source, path === batchSwift ? "swift" : "kt", () => { valid = false; });
+    if (!valid) return;
+    const api = new Set();
+    for (const [i, token] of tokens.entries()) {
+      if (path === batchSwift ? token.value === "_silgen_name" && tokens[i + 2]?.literal === "rmdoc_test_run_batch" :
+          matches(tokens, i, "object NativeBatchHarness") || matches(tokens, i, "fun main (") ||
+          matches(tokens, i, "fun nativeRun (") || matches(tokens, i, "fun consume (")) api.add(i);
+    }
+    if (api.size !== (path.endsWith("/TestNativeBatch.kt") ? 4 : 1)) return;
+    pending.set(path, { api, fixtures: new Set() });
+  }
+  for (const [path, role] of pending) evidence.set(path, role);
 }

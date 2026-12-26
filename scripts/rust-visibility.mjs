@@ -3,8 +3,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { workerConfiguration, workerManifest, workerTargets } from "./rust-worker-profile.mjs";
+import { oracleSnapshot } from "./rust-fuzz-oracles.mjs";
 import { nativeEvidence } from "./rust-native-evidence.mjs";
-import { matrixBudgetMs, proofModule, unsupportedInput, wasmConfigurations } from "./rust-configuration.mjs";
+import { guardedExampleEdges, matrixBudgetMs, proofModule, unsupportedInput } from "./rust-configuration.mjs";
+import { runtimeMatrix } from "./rust-runtime-matrix.mjs";
 import { cargoVisibility, featureBuilds, libraryRoots } from "./rust-cargo-visibility.mjs";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -61,7 +63,6 @@ export function testIndices(tokens, file, tests, proofs) {
   }
   return indices;
 }
-
 /** @param {RecordValue} span @param {Files} files */
 function singleExpansion(span, files) {
   if (span.expansion == null) return true;
@@ -79,7 +80,6 @@ function singleExpansion(span, files) {
   }
   return calls === 1;
 }
-
 /** @param {string} output @param {Files} files */
 function unreachableSites(output, files) {
   const sites = new Set();
@@ -99,7 +99,6 @@ function unreachableSites(output, files) {
   }
   return sites;
 }
-
 /** @param {string} dir @param {string[]} args */
 function runCompiler(dir, args) {
   return spawnSync("rustc", args, {
@@ -137,7 +136,6 @@ function restrictedSource(source, path, missing, expected) {
   }
   return Buffer.concat([...parts, bytes.subarray(cursor)]);
 }
-
 /** @param {string} output @param {Map<string,string>} expected */
 function activeRestrictions(output, expected) {
   const active = new Set();
@@ -157,7 +155,6 @@ function activeRestrictions(output, expected) {
   }
   return active.size ? active : null;
 }
-
 /** @param {string} dir @param {() => ReturnType<Compile>} probe @param {Files} files @param {Set<string>} missing */
 function activeInBuild(dir, probe, files, missing) {
   const paths = new Set([...missing].map(site => site.slice(0, site.lastIndexOf(":"))));
@@ -181,7 +178,6 @@ function activeInBuild(dir, probe, files, missing) {
     for (const [path, original] of originals) writeFileSync(path, original);
   }
 }
-
 /** @param {string} dir @param {string} root @param {Files} files @param {string[]} features @param {string} edition @param {Native} native */
 function compileConfigurations(dir, root, files, features, edition, native) {
   return verifyConfigurations(dir, files, featureBuilds(features), (enabled) => {
@@ -198,25 +194,31 @@ function compileConfigurations(dir, root, files, features, edition, native) {
 export { matrixBudgetMs };
 
 /** @param {string} dir @param {Files} files @param {string[][] | null} features
- * @param {Compile} compile @param {string} failure @param {Native} native @param {string} [wasmManifest]
- * @param {ReadonlySet<string>} [generated] */
-function verifyConfigurations(dir, files, features, compile, failure, native, wasmManifest, generated) {
+ * @param {Compile} compile @param {string} failure @param {Native} native
+ * @param {import("./rust-runtime-matrix.mjs").Runtime} [runtime] */
+function verifyConfigurations(dir, files, features, compile, failure, native, runtime) {
+  const generated = runtime?.sources.generated;
   const builds = [];
   /** @type {Set<string>} */
   const privateSites = new Set();
   if (!features) return { sites: null, reason: "distinct feature configurations exceed the verification budget" };
-  const workers = wasmManifest ? wasmConfigurations(features, wasmManifest, process.env.RELEASE_READINESS_CI_WASM_NATIVE) : [];
-  if (!workers) return { sites: null, reason: "invalid reviewed Wasm configuration" };
-  const matrix = [...features.map(enabled => ({ enabled, wasm: false })), ...workers.map(enabled => ({ enabled, wasm: true }))];
-  const deadline = performance.now() + matrixBudgetMs(matrix.length, wasmManifest);
+  const plan = runtimeMatrix(dir, files, features, runtime);
+  if (!plan) return { sites: null, reason: "invalid reviewed Wasm configuration" };
+  const { matrix } = plan;
+  // The first native and cross builds each start with a cold dependency
+  // graph. Allow one bounded setup window, never a per-attempt extension.
+  const allowance = matrixBudgetMs(matrix.length, runtime?.wasmManifest) + (generated?.size ? 1_500_000 : 0);
+  const deadline = performance.now() + Math.min(3_600_000, allowance);
   for (const { enabled, wasm } of matrix) {
     if (performance.now() > deadline) {
       return { sites: null, reason: "feature build time budget exhausted after " + builds.length + " of " + matrix.length + " builds" };
     }
+    if (wasm && plan.excluded(enabled)) continue;
     const result = compile(enabled, false, wasm);
     if (!result) return { sites: null, reason: "rustc unavailable or resource limit reached" };
     const configuration = (wasm ? "wasm32-unknown-unknown " : "") +
       (enabled.length ? "features " + JSON.stringify(enabled) : "no default features");
+    if (plan.rejected(enabled, wasm, result)) continue;
     if (result.status !== 0) return { sites: null, reason: (result.failure ?? failure) + " with " + configuration };
     const sites = unreachableSites(result.stderr, files);
     if (!sites) return { sites: null, reason: "rustc reported errors or malformed diagnostics" };
@@ -229,6 +231,13 @@ function verifyConfigurations(dir, files, features, compile, failure, native, wa
       if (!generated?.has(file)) privateSites.add(site);
     }
   }
+  if (!builds.length) return { sites: null, reason: "no supported compiler configurations" };
+  return inactiveSites(dir, files, builds, privateSites, deadline);
+}
+/** @param {string} dir @param {Files} files
+ * @param {{configuration:string, probe:()=>ReturnType<Compile>, sites:Set<string>}[]} builds
+ * @param {Set<string>} privateSites @param {number} deadline */
+function inactiveSites(dir, files, builds, privateSites, deadline) {
   for (const { probe, sites, configuration } of builds) {
     const missing = new Set([...privateSites].filter(site => !sites.has(site)));
     // Compilers can truncate diagnostics. Only a successful build proves
@@ -246,7 +255,6 @@ function verifyConfigurations(dir, files, features, compile, failure, native, wa
   }
   return { sites: privateSites, reason: null };
 }
-
 /** @param {string} root @param {Files} files @param {string} edition
  * @param {ReturnType<typeof cargoVisibility>} cargo @param {string | undefined} manifest
  * @param {ReadonlySet<string>} tests @param {ReadonlySet<string>} proofs @param {ReadonlySet<string>} tracked
@@ -314,7 +322,6 @@ function privateIndices(path, source, sites, native) {
   }
   return result;
 }
-
 /** @param {string} root @param {ReadonlyArray<string>} prefixes @param {Sources} sources @param {ReadonlySet<string>} tests */
 function crateSourceFiles(root, prefixes, sources, tests) {
   const { trackedFiles, readText } = sources;
@@ -364,43 +371,42 @@ function locateStaging(unknown, scopes) {
     }
   }
 }
-
 /** @param {Sources} sources @param {ReadonlySet<string>} authored
  * @param {ReturnType<typeof import("./rust-targets.mjs").rustSourceGraph>} graph @param {PythonScopes} scopes
  * @param {ReturnType<typeof import("./rust-build-evidence.mjs").compiledRoles>} [builds] */
 export function rustVisibility(sources, authored, graph, scopes, builds = []) {
   const { shared, tests, reachable, unverified } = graph;
-  const proofs = new Set([...(graph.proofs ?? [])].filter(file => {
+  const proofs = guardedExampleEdges(graph, new Set([...(graph.proofs ?? [])].filter(file => {
     if (unverified || tests.has(file) || !graph.inclusions.get(file)?.some(edge => edge.proof)) return false;
     let valid = true;
     const proof = tokenize(sources.readText(file), "rs", () => { valid = false; });
     return valid && proofOperations(proof);
-  }));
+  })), sources);
   /** @type {Sites} */
   const internal = new Map();
   /** @type {Map<string, UnknownVisibility>} */
   const unknown = new Map();
   const roots = libraryRoots(sources);
   const native = nativeEvidence(sources, authored, roots);
-  const snapshot = { ...sources, readText: native.snapshot.readText };
+  const snapshot = oracleSnapshot(sources, graph, native.snapshot);
   // An unresolved inclusion may add a route into any crate. It invalidates
   // a negative visibility proof without establishing a second inclusion.
   const unresolved = unverified &&
     "unresolved Rust module or inclusion at " + JSON.stringify(unverified.file) + ":" + unverified.line;
   const prefixes = [...roots.keys()].map(root => posix.dirname(root) === "." ? "" : posix.dirname(root) + "/");
-  const cargoProof = cargoVisibility(sources, (dir, files, matrix, compile, failure, wasm) => {
+  const cargoProof = cargoVisibility(sources, (dir, files, matrix, compile, failure, wasmManifest, tree) => {
     // Each Cargo target must see its dependencies exactly as published.
     // Diagnostic attributes from another crate can trip deny(warnings)
     // or change which declaration a consumer sees as deprecated.
     const originals = new Map();
     try {
       for (const [path, staged] of files) {
-        if (!native.snapshot.changed(path)) continue;
+        if (!snapshot.changed(path)) continue;
         const target = join(dir, path);
         originals.set(target, sources.readText(path));
         writeFileSync(target, staged);
       }
-      return verifyConfigurations(dir, files, matrix, compile, failure, native, wasm, sources.generated);
+      return verifyConfigurations(dir, files, matrix, compile, failure, native, { sources, wasmManifest, tree });
     } finally {
       for (const [target, original] of originals) writeFileSync(target, original);
     }
@@ -439,9 +445,8 @@ export function rustVisibility(sources, authored, graph, scopes, builds = []) {
   const options = commandOptions(graph, builds);
   const evidence = native.finish(internal, unknown);
   cargoProof.reportIncompleteWorkers(evidence.failures);
-  return { internal, unknown, roots, staged, options, native: evidence };
+  return { internal, unknown, roots, staged, options, native: evidence, oracles: snapshot.oracleSites(internal) };
 }
-
 /** @param {ReadonlyMap<string, UnknownVisibility>} unknown @param {ReadonlySet<string>} pending */
 export function createUnknownVisibilityTracker(unknown, pending) {
   /** @type {Map<string, {crateName: string, reasons: Set<string>, files: Set<string>,

@@ -3,8 +3,8 @@
 
 export const rmdoc = {
   config: "buf.gen.yaml",
-  buffa: "0.1.6",
-  digest: "82cc0fda2b734a8cc4a29dadc3e9fba5732f58e705882b6ca6e8d25fa6f490ea",
+  buffa: "0.1.7",
+  digest: "6586f7eba44b0a2f46b1b750cd51ce893107396deb20cfc1964d53bc28ec4b8d",
   generators: [
     "buf.gen.yaml",
     "buf.yaml",

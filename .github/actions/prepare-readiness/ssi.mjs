@@ -4,8 +4,8 @@
 // Approve packaging destinations independently of the consumer inventory.
 // The isolated comparison checks every primary output and every crate copy.
 export const ssi = {
-  buffa: "0.1.6",
-  digest: "9e61f9635a9f5ec988fa3232cdf3cc3ebf647fee33278b1d2fff993863de7245",
+  buffa: "0.1.7",
+  digest: "34746109742f5ef2d13ff64035e87c74d0fead3b18d2137fb467e3586fc1f1c9",
   generators: [
     "buf.gen.yaml",
     "buf.lock",

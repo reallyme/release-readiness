@@ -319,7 +319,10 @@ export function includedModuleRoutes(graph, guarded, sources, reject) {
     if ((!included && !relocated) || /(?:^|\/)(?:lib|main|mod)\.rs$/u.test(file)) continue;
     const source = sources.readText(file);
     if (!/\bmod\b/u.test(source) || Buffer.byteLength(source) > MAX_SOURCE_BYTES) continue;
-    const names = siblingModules(source, sources.generated?.has(file) === true, production, reason => reject(file, reason));
+    // A literal include expands here, including pub and feature-gated mod
+    // items. A possible production edge is enough to require inspection.
+    // It never establishes that a declaration is private or test-only.
+    const names = siblingModules(source, sources.generated?.has(file) === true, production || included, reason => reject(file, reason));
     if (relocated) replacements.set(file, names);
     for (const name of names) {
       const suffixes = [name + ".rs", name + "/mod.rs"];

@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { jsonInspections } from "./rust-json-inspections.mjs";
+import { verificationJson } from "./rust-json-fixtures.mjs";
+import { documentDelegation } from "./rust-document-delegation.mjs";
 import { posix } from "node:path";
 import { rustItems, rustTokens, rustTokenGroups } from "./rust-native-declarations.mjs";
 import { MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
@@ -9,6 +12,8 @@ import { MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
  * @typedef {import("./rust-targets.mjs").Sources} Sources
  * @typedef {ReturnType<typeof import("./rust-targets.mjs").rustSourceGraph>} Graph
  * @typedef {(path:string) => Tokens} Read
+ * @typedef {{references:Parameters<typeof jsonInspections>[2],
+ * visibility:{native:{bindings:ReadonlyMap<string, ReadonlySet<number>>}}}} Contract
  * @typedef {{names:Set<string>, blocked:Set<string>, imports:Set<number>, excluded:Set<number>, local:Map<string,Array<[number, number]>>}} Scope
  */
 
@@ -358,17 +363,17 @@ export function generatedJsonSymbols(sources, graph, dependencyBound) {
   const definitions = modelDefinitions(read, generated);
   if (definitions.size && !modelOwner(sources)) definitions.clear();
   const rules = inspectorLabels(read, generated);
-  /** @param {string} path @param {Tokens} tokens */
-  return (path, tokens) => {
+  /** @param {string} path @param {Tokens} tokens @param {Contract} [contract] */
+  return (path, tokens, contract) => {
     if (graph.unverified) return [];
     if (path === inspector + "rust.rs") return labelSites(tokens, rules);
-    if (!definitions.size || !tokens.some(t => definitions.has(t.value))) return [];
+    const sites = codecSites({ path, graph, read, generated }, tokens, contract, sources);
+    if (!definitions.size || !tokens.some(t => definitions.has(t.value))) return sites;
     let dir = posix.dirname(path);
     while (dir !== "." && !sources.cargo().has(dir)) dir = posix.dirname(dir);
-    if (dir !== modelCrate && !dependencyBound(dir)) return [];
+    if (dir !== modelCrate && !dependencyBound(dir)) return sites;
     const root = dir === modelCrate ? "crate" : dependency;
     const scope = localScope(graph, read, path, tokens, root);
-    const sites = [];
     for (const [i, { value }] of tokens.entries()) {
       if (!definitions.has(value) || scope.blocked.has(value) || scope.excluded.has(i) || tokens[i - 1]?.value === ".") continue;
       const qualifiedPath = tokens[i - 1]?.value === ":" && tokens[i - 2]?.value === ":";
@@ -379,4 +384,83 @@ export function generatedJsonSymbols(sources, graph, dependencyBound) {
     }
     return sites;
   };
+}
+
+/** @param {Parameters<typeof jsonInspections>[0]} context @param {Tokens} tokens
+ * @param {Contract | undefined} contract @param {Sources} sources */
+function codecSites(context, tokens, contract, sources) {
+  if (!contract) return [];
+  const sites = [];
+  if (tokens.some(t => ["serde_json", "JsonValue", "Deserializer", "Serializer"].includes(t.value))) {
+    sites.push(...verificationJson(context, tokens, contract.references, sources));
+    sites.push(...jsonInspections(context, tokens, contract.references, nativeHarness(context, sources)));
+  }
+  if (tokens.some(t => t.value === "parse_json" || t.value === "to_json") &&
+      contract.references.hasSerde(context.path)) {
+    const bindings = contract.visibility.native.bindings.get(context.path);
+    sites.push(...documentDelegation(context, tokens, bindings));
+  }
+  return sites;
+}
+
+/** @param {unknown} input @returns {input is Readonly<Record<string, unknown>>} */
+function table(input) {
+  return !!input && typeof input === "object" && !Array.isArray(input);
+}
+
+/** @param {unknown} item */
+function registryVersion(item) {
+  if (typeof item === "string") return item.length > 0;
+  return table(item) && typeof item.version === "string" && item.version.length > 0 &&
+    Object.keys(item).every(key => ["version", "features", "default-features"].includes(key));
+}
+
+/** @param {unknown} target @param {unknown} workspace @param {string} name */
+function nativeDependency(target, workspace, name) {
+  if (!table(target) || Object.keys(target).length !== 1 || !table(workspace)) return false;
+  const native = target['cfg(not(target_arch = "wasm32"))'];
+  if (!table(native) || !table(native.dependencies) || !table(workspace.dependencies)) return false;
+  const spec = native.dependencies[name];
+  if (!table(spec) || spec.workspace !== true || !registryVersion(workspace.dependencies[name])) return false;
+  return name === "serde_json"
+    ? spec.optional === true && Object.keys(spec).length === 2
+    : Object.keys(spec).length === 1;
+}
+
+/** @param {Sources} sources @param {string} directory */
+function nativeManifest(sources, directory) {
+  const manifests = sources.cargo();
+  const owner = manifests.get(directory);
+  if (!owner?.package || owner.lib || owner.dependencies || owner.workspace) return false;
+  const features = owner.features;
+  if (!table(features)) return false;
+  const harness = features["oidf-conformance-harness"];
+  if (!Array.isArray(harness) || !harness.includes("dep:serde_json")) return false;
+  for (let dir = directory; ; dir = posix.dirname(dir)) {
+    const manifest = manifests.get(dir);
+    if (manifest?.patch || manifest?.replace || sources.trackedFiles.has(posix.join(dir, ".cargo/config")) ||
+        sources.trackedFiles.has(posix.join(dir, ".cargo/config.toml"))) return false;
+    if (dir === ".") break;
+    if (manifest?.workspace) return false;
+  }
+  return ["serde_json", "zeroize"].every(name => nativeDependency(owner.target, manifests.get(".")?.workspace, name));
+}
+
+// Target dependencies cannot establish crate-wide availability. Follow
+// just the guarded harness edge and its literal private module declaration.
+/** @param {Parameters<typeof jsonInspections>[0]} context @param {Sources} sources */
+function nativeHarness({ path, graph, read }, sources) {
+  if (!path.endsWith("/src/strict_json_value.rs")) return false;
+  const src = posix.dirname(path);
+  const harness = posix.join(src, "serve_oidf_wallet_harness.rs");
+  const root = posix.join(src, "lib.rs");
+  const parents = graph.inclusions.get(path);
+  const route = graph.inclusions.get(harness);
+  if (parents?.length !== 1 || !parents[0]?.relocated || parents[0].parent !== harness ||
+      route?.length !== 1 || route[0]?.parent !== root) return false;
+  return singleModule(read(root), "serve_oidf_wallet_harness") &&
+    contains(read(root), '#[cfg(all(not(target_arch = "wasm32"), feature = "oidf-conformance-harness"))] mod serve_oidf_wallet_harness;') &&
+    singleModule(read(harness), "strict_json_value", 1) &&
+    contains(read(harness), '#[path = "strict_json_value.rs"] mod strict_json_value;') &&
+    nativeManifest(sources, posix.dirname(src));
 }

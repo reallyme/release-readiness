@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import manifest from "../package.json" with { type: "json" };
-import { copyFileSync, mkdtempSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempDisposableSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { after } from "node:test";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createReleaseReadinessContext } from "../core.mjs";
@@ -15,9 +16,11 @@ const coreUrl = new URL("../core.mjs", import.meta.url).href;
 const fullSha = "0123456789abcdef0123456789abcdef01234567";
 
 const createFixture = () => {
-  const root = realpathSync(
-    mkdtempSync(join(tmpdir(), "reallyme-release-readiness-")),
-  );
+  const fixture = mkdtempDisposableSync(join(tmpdir(), "reallyme-release-readiness-"));
+  // Register before setup so a failed Git or filesystem operation cannot
+  // strand the copied checker and its index in the shared temp directory.
+  after(() => fixture.remove());
+  const root = realpathSync(fixture.path);
   mkdirSync(join(root, "scripts"), { recursive: true });
   mkdirSync(join(root, ".github", "workflows"), { recursive: true });
   writeFileSync(join(root, "policy.txt"), "required\nrequired\nsafe\n");

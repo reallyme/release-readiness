@@ -11,6 +11,7 @@ import { MAX_DEPTH, TYPE_KEYWORDS, nameKey } from "./protobuf-lex.mjs";
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
  * @typedef {Readonly<{path: string, line: number, kind: string, name: string, fields: Map<string,string>}> & {partial?: boolean, selections?: readonly string[]}} Owner
  * @typedef {Readonly<{names: Map<string, Owner[]>, shapes: Map<string, Owner[]>}>} Ownership
+ * @typedef {(index:number, owners: readonly Owner[])=>boolean} View
  * @typedef {readonly Owner[] | "shape"} RecordEvidence
  * @typedef {readonly Owner[] | "service" | "options" | "operation" | "rpc-binding" | "generator-quote" | "codec-import" | "codec-receiver" | "codec-fragment" | Readonly<{derive: string}>
  *   | "tool-compiler" | "codec-assertion" | Readonly<{dependency: string}> | Readonly<{guardedCodec: string}>
@@ -51,7 +52,6 @@ export function outputEvidence(rule, reason, manifest) {
     remediation: "verify-generation-before-resolving-duplicates",
   };
 }
-
 /** @param {string} reason @param {Exclude<Conflict, string>} conflict */
 function sourceEvidence(reason, conflict) {
   if ("pythonAnalyzer" in conflict) {
@@ -184,7 +184,6 @@ function remember(index, key, owner) {
 function shape(fields) {
   return [...fields].sort().join(",");
 }
-
 /** @param {Tokens} tokens @param {number} start */
 function requestName(tokens, start) {
   let cursor = start;
@@ -384,12 +383,13 @@ function unrelatedWitness(record, tokens, witnesses, owners) {
 
 /** @param {SourceRecord} record @param {Tokens} tokens @param {Ownership} contract
  * @param {string} language @param {Report} rejectAt @param {Map<number,RecordEvidence>} records
- * @param {ReadonlySet<string> | undefined} witnesses */
-function compareRecord(record, tokens, contract, language, rejectAt, records, witnesses) {
+ * @param {ReadonlySet<string> | undefined} witnesses @param {View} [view] */
+function compareRecord(record, tokens, contract, language, rejectAt, records, witnesses, view) {
   const name = nameKey(tokens[record.index + 1]?.value ?? "");
   const named = contract.names.get(name);
   const matches = contract.shapes.get(shape(record.fields.keys()));
   if (matches) {
+    if (language === "rs" && view?.(record.index, matches)) return;
     if (!named && witnesses && unrelatedWitness(record, tokens, witnesses, matches)) return;
     records.set(record.index, "shape");
     const different = language === "rs" && matches.every(owner => conflictingFields(record, name, owner));
@@ -405,8 +405,8 @@ function fieldSeparator(tokens, i) {
 }
 
 /** @param {Tokens} tokens @param {Ownership} contract @param {string} language @param {Report} rejectAt
- * @param {boolean} [proof] @param {ReadonlySet<number>} [emitted] */
-export function checkRecordShapes(tokens, contract, language, rejectAt, proof = false, emitted) {
+ * @param {boolean} [proof] @param {ReadonlySet<number>} [emitted] @param {View} [view] */
+export function checkRecordShapes(tokens, contract, language, rejectAt, proof = false, emitted, view) {
   const witnesses = proof ? proofWitnesses(tokens) : undefined;
   /** @type {Map<number, RecordEvidence>} */
   const records = new Map();
@@ -425,7 +425,7 @@ export function checkRecordShapes(tokens, contract, language, rejectAt, proof = 
       declaration = undefined;
     } else if (value === "}" || value === ")") {
       const record = stack.pop();
-      if (record) compareRecord(record, tokens, contract, language, rejectAt, records, witnesses);
+      if (record) compareRecord(record, tokens, contract, language, rejectAt, records, witnesses, view);
     } else if (fieldSeparator(tokens, i)) {
       const field = tokens[i - (tokens[i - 1]?.value === "?" ? 2 : 1)];
       if (field) stack.at(-1)?.fields.set(nameKey(field.literal ?? field.value), fieldType(tokens, i));

@@ -233,7 +233,7 @@ def stderr_paths(tree, modules):
         yield attribute.end_lineno, attribute.end_col_offset - len(attribute.attr)
 
 
-def json_consumers(tree, quotes):
+def json_consumers(tree, quotes, cases=()):
     # A resolved import is redundant only when *every* consumer is either
     # approved independently or covered by an actual codec diagnostic.
     if not clean_module(tree, "json"):
@@ -242,6 +242,9 @@ def json_consumers(tree, quotes):
     if not uses or any(isinstance(n, ast.alias) and n.name == "*" for n in module_nodes(tree)):
         return []
     approved = set(quotes)
+    # Assertion bodies are already excluded from the token stream. Check all
+    # references outside them, including separately proven fixture helpers.
+    test_nodes = {n for case in cases for n in ast.walk(case)}
     calls = []
     for node in module_nodes(tree):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
@@ -249,7 +252,7 @@ def json_consumers(tree, quotes):
             continue
         uses.remove(node.func.value)
         site = node.func.end_lineno, node.func.end_col_offset - len(node.func.attr)
-        if site not in approved:
+        if site not in approved and node not in test_nodes:
             calls.append(site)
     if not uses:
         for n in tree.body:
@@ -366,7 +369,7 @@ def resource_managers(tree, modules, private):
             continue
         # Reject even one bare constructor or reference outside a with
         # statement, including references through a local import alias.
-        if exclusively_managed(cls.name, modules):
+        if cls.name.endswith("Policy") and exclusively_managed(cls.name, modules):
             yield cls.lineno
 
 

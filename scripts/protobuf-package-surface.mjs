@@ -111,7 +111,6 @@ export function pythonRoleFinding({ file, reason, sites }) {
     ...(sites.length ? { relatedFindings: sites.length, relatedLocations: sites } : {}),
   };
 }
-
 // Analyze the tracked Python graph in one isolated process. No imported user
 // modules, and no concessions if the evidence is incomplete or malformed.
 /** @param {Sources} sources @param {ReadonlySet<string>} shapes @param {ReadonlySet<string>} commands
@@ -135,7 +134,8 @@ export function pythonScopes({ trackedFiles, readText }, shapes, commands, input
   const worker = fileURLToPath(new URL("./protobuf-python.py", import.meta.url));
   const result = spawnSync("python3", ["-I", "-S", "-B", worker], {
     input: JSON.stringify([files, closed, [...shapes], [...commands], [...inputs].filter(p => p.endsWith(".py")),
-      [...generated].filter(p => p.endsWith(".native-api.json") || /\/(?:binding_failure|challenge_rejection)\.rs$/u.test(p))]), encoding: "utf8", timeout: 10_000, maxBuffer: MAX_SOURCE_BYTES,
+      [...generated].filter(p => p.endsWith(".native-api.json") || /\/(?:binding_failure|challenge_rejection)\.rs$/u.test(p)),
+      [...generated].filter(p => p.endsWith(".py"))]), encoding: "utf8", timeout: 10_000, maxBuffer: MAX_SOURCE_BYTES,
   });
   if (result.status !== 0 || result.error) {
     const code = result.error && "code" in result.error && result.error.code;

@@ -11,6 +11,7 @@ import { consumerDirectory } from "./rust-cargo-siblings.mjs";
 import {
   stageWorkerInputs, workerBuilder, workerLock, workerOwner, workerPackage, workerProfiles, workerTargets,
 } from "./rust-worker-profile.mjs";
+import { configurationErrors, issuerProviderGuard, runtimeDisposition, walletProviderGuard } from "./rust-provider-guards.mjs";
 import { cargoResource, embeddedFiles } from "./rust-configuration.mjs";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 
@@ -19,7 +20,7 @@ import { isSafeRepoPath } from "./isolated-regeneration.mjs";
  * @typedef {ReadonlyMap<string,string>} Files
  * @typedef {Record<string,unknown>} Entry
  * @typedef {{sites: Set<string>|null, reason: string|null}} Result
- * @typedef {(enabled: string[], probe: boolean, wasm: boolean) => {status: number, stderr: string, failure?: string}|null} Compile
+ * @typedef {(enabled: string[], probe: boolean, wasm: boolean) => {status: number, stderr: string, failure?: string, unsupportedProvider?:boolean, unsupportedJose?:boolean, requiresWasm?:boolean}|null} Compile
  */
 
 /** @param {unknown} input @returns {input is Entry} */
@@ -42,7 +43,7 @@ function cargo(dir, args, profile, worker = false) {
   // even when the host default is unavailable to a sandboxed compiler.
   const TMPDIR = mkdtempSync(join(dir, ".compiler-"));
   const result = spawnSync("cargo", args, {
-    cwd: dir, encoding: "utf8", timeout: worker ? 1_200_000 : 180_000, maxBuffer: 32 * 1024 * 1024,
+    cwd: dir, encoding: "utf8", timeout: worker ? 1_200_000 : 900_000, maxBuffer: 32 * 1024 * 1024,
     env: { PATH, HOME, TMPDIR, ...(profile ? { AUTHN_PROFILE_DIR: profile } : {}),
       LC_ALL: "C", RUSTUP_HOME, CARGO_HOME, CARGO_NET_OFFLINE: "true", CARGO_INCREMENTAL: "0" },
   });
@@ -178,18 +179,20 @@ function buildIssue(event) {
   if (typeof code === "string" && /^E[0-9]{4}$/u.test(code)) return code;
 }
 
-/** @param {string} output @param {string} root @param {string} id @param {string} workspace @param {string} snapshot */
-function diagnostics(output, root, id, workspace, snapshot) {
+/** @param {string} output @param {string} root @param {string} id @param {string} workspace @param {string} snapshot @param {{wallet?:boolean,issuer?:boolean}} providers */
+function diagnostics(output, root, id, workspace, snapshot, providers) {
   const lines = [];
   let missingInput = false;
   let unexpectedCfg = false;
   let compilerCode;
+  const guards = configurationErrors(workspace, providers);
   let artifact = false;
   let fresh = false;
   for (const line of output.trim().split("\n")) {
     /** @type {unknown} */
     const event = JSON.parse(line);
     if (!record(event)) return null;
+    guards.observe(event);
     const issue = buildIssue(event);
     if (issue === "missing") missingInput = true;
     else if (issue === "unexpected_cfgs") unexpectedCfg ||= event.package_id === id;
@@ -209,14 +212,17 @@ function diagnostics(output, root, id, workspace, snapshot) {
     }
     lines.push(JSON.stringify(message));
   }
-  return { artifact, fresh, missingInput, unexpectedCfg, compilerCode, stderr: lines.join("\n") };
+  const rejection = artifact ? undefined : guards.rejection();
+  return { rejection, artifact, fresh, missingInput, unexpectedCfg, compilerCode, stderr: lines.join("\n") };
 }
 
 // Only exact, local Cargo feature implications merge configurations.
 // Dependency features and weak activation stay in Cargo's own resolver.
 /** @param {string[]} names @param {Entry} [definitions] @returns {string[][] | null} */
 export function featureBuilds(names, definitions = {}) {
-  const limit = 512;
+  // Allow space for provider-free negative checks as well as supported builds.
+  // Independent toggles still stop short of a ten-dimensional power set.
+  const limit = 768;
   if (names.length >= limit) return null;
   const local = new Set(names);
   /** @type {Map<string, string[]>} */
@@ -262,10 +268,20 @@ export function intersectProfiles(profiles, verify) {
   return common ? { sites: common, reason: null } : unavailable("no compiler configurations");
 }
 
+// Resolve the target graph from the very same workspace and feature set.
+// Host-only dependencies need not be available on the WebAssembly target.
+/** @param {string} cwd @param {string[]} args @param {string[]} enabled */
+function wasmTree(cwd, args, enabled) {
+  const tree = cargo(cwd, ["tree", ...args, "--target=wasm32-unknown-unknown", "--locked", "--no-default-features",
+    "--edges", "normal,no-proc-macro", "--format", "{p}|{f}", "--prefix", "none",
+    ...enabled.flatMap(name => ["--features", name])]);
+  return tree?.status === 0 ? tree.stdout : undefined;
+}
+
 // A single disposable target directory lets Cargo reuse dependencies only
 // within this verification. No artifact from a previous checkout is read.
 /** @param {Sources} sources
- * @param {(dir:string, files:Files, features:string[][] | null, compile:Compile, failure:string, wasmManifest?:string) => Result} verify
+ * @param {(dir:string, files:Files, features:string[][] | null, compile:Compile, failure:string, wasmManifest:string|undefined, wasmTree:(enabled:string[])=>string|undefined) => Result} verify
  * @param {(root:string)=>string[]} flags */
 export function cargoVisibility(sources, verify, flags) {
   /** @type {string | undefined} */
@@ -273,6 +289,7 @@ export function cargoVisibility(sources, verify, flags) {
   /** @type {string | undefined} */
   let base;
   const targets = workerTargets(sources);
+  const providers = { wallet: walletProviderGuard(sources), issuer: issuerProviderGuard(sources) };
   // A removed module, a local substitute manifest or a root with no visible
   // declarations must not silently drop a required deployment from the run.
   const pending = new Set(targets?.keys());
@@ -304,13 +321,13 @@ export function cargoVisibility(sources, verify, flags) {
         const result = intersectProfiles(workerProfiles(worker, dir), profile =>
           verify(cwd, files, matrix, (enabled, probe, wasmTarget) => {
             const output = cargo(cwd, ["rustc", ...args, ...(wasmTarget ? ["--target=wasm32-unknown-unknown"] : []), "--locked", "--profile", "check", "--lib",
-              "--message-format=json", "--no-default-features", ...enabled.flatMap(name => ["--features", name]),
+              "--message-format=json", "--color=never", "--no-default-features", ...enabled.flatMap(name => ["--features", name]),
               // An inactive module is absent from Cargo's dep-info. Give each
               // probe a distinct compiler invocation even in that configuration.
               "--", ...(probe ? ["-Cmetadata=visibility_probe_" + ++probeId] : []),
               ...check, ...flags(root), "--force-warn=unreachable-pub", "--force-warn=unnameable-types", "--allow=dead-code"], profile, !!worker);
             if (!output) return null;
-            const report = diagnostics(output.stdout, join(cwd, root), id, workspace, cwd);
+            const report = diagnostics(output.stdout, join(cwd, root), id, workspace, cwd, workspace === cwd ? providers : {});
             // An inactive-item probe must have actually recompiled the changed file.
             if (!report || output.status === 0 && (!report.artifact || probe && report.fresh)) return null;
             if (checkFeatures && report.unexpectedCfg) {
@@ -318,10 +335,11 @@ export function cargoVisibility(sources, verify, flags) {
             }
             return {
               status: output.status, stderr: report.stderr,
+              ...(!probe && !worker && !report.missingInput ? runtimeDisposition(report.rejection, output.status, features, enabled, wasmTarget, output.stderr) : {}),
               failure: compileFailure(output.stderr, report.compilerCode),
               ...(report.missingInput ? { failure: "Cargo compilation requires a file missing from the tracked snapshot" } : {}),
             };
-          }, "offline Cargo library compilation failed", worker || wasm ? manifest : undefined));
+          }, "offline Cargo library compilation failed", worker || wasm ? manifest : undefined, enabled => wasmTree(cwd, args, enabled)));
         if (result.sites) pending.delete(root);
         return result;
       } catch {

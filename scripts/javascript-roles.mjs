@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 import { posix } from "node:path";
 import vm from "node:vm";
 import { branchConfiguration, loopbackRunner, nodeTypeTests } from "./javascript-test-programs.mjs";
+import { generatorCommand } from "./javascript-descriptors.mjs";
 import { managedCommand } from "./javascript-verification.mjs";
 import { parseTool } from "./typescript-compiler.mjs";
 import { moduleTokens, hasExport } from "./javascript-fixtures.mjs";
@@ -216,6 +217,10 @@ function childModules(path, tokens, imports, files) {
   return children;
 }
 
+/** @param {Sources} sources @param {string} path @param {readonly Token[]} tokens @param {readonly string[]} imports */
+function toolEntry(sources, path, tokens, imports) {
+  return processEntry(tokens, imports, sources.generatorInputs?.has(path)) || !hasExport(tokens) && generatorCommand(sources, path);
+}
 /** @param {Sources} sources @param {string[]} paths @param {string[][]} requests @param {ReadonlySet<string>} closed */
 function invocationGraph(sources, paths, requests, closed) {
   const { commands, readText } = sources;
@@ -233,8 +238,7 @@ function invocationGraph(sources, paths, requests, closed) {
     if (testEntry(path, source, imports, tokens)) tests.add(path);
     const children = childModules(path, tokens, imports, files);
     const checks = hasExport(tokens) ? undefined : runsWorkflowCheck(path, source, commands, files);
-    if (verificationTool(path) && (checks || commands.has(path) || boundary.command ||
-        processEntry(tokens, imports, sources.generatorInputs?.has(path)))) tools.add(path);
+    if (verificationTool(path) && (checks || commands.has(path) || boundary.command || toolEntry(sources, path, tokens, imports))) tools.add(path);
     if (managedCommand(sources, path, source, () => !hasExport(tokens) && runnerImport(path, source, true))) tools.add(path);
     if (checks) checks.forEach(child => children.add(child));
     // A closed private package can also have unregistered build callers.

@@ -128,9 +128,15 @@ test("a literal crate include resolves unguarded sibling modules in either file 
     }, () => assert.fail("invalid source fixture"));
   }
   const body = "mod alpha; mod beta; pub use alpha::call;";
+  const exposed = 'pub mod alpha; #[cfg(feature = "jose")] pub mod beta;';
   for (const reverse of [true, false]) {
     const graph = inspectRoutes(root, body, reverse);
+    const included = inspectRoutes(root, exposed, reverse);
     for (const path of paths) {
+      assert.ok(included.reachable.has(path));
+      assert.ok(!included.tests.has(path));
+      assert.deepEqual(included.inclusions.get(path), [{ parent: "src/api.rs", test: false }]);
+      assert.ok(inspectRoutes(root + root, exposed, reverse).shared.has(path));
       assert.ok(graph.reachable.has(path));
       assert.ok(!graph.shared.has(path));
       assert.ok(!graph.tests.has(path));
@@ -142,6 +148,7 @@ test("a literal crate include resolves unguarded sibling modules in either file 
     ["mod api;", body], ["tokens!(" + root + ");", body],
     ['mod tests { include!("api.rs"); }', body],
     [root, "#[cfg(test)] mod alpha;"], [root, '#[path="elsewhere.rs"] mod alpha;'],
+    [root, "#[cfg(test)] pub mod alpha;"], [root, '#[path="elsewhere.rs"] pub mod alpha;'],
     [root, "mod nested { mod alpha; }"], [root, "tokens! { mod alpha; }"],
     [root, "mod alpha; #![cfg(test)] mod beta;"],
   ]) {

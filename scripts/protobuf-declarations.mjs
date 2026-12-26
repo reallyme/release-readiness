@@ -5,6 +5,7 @@
 import {
   tokenize, MAX_DEPTH, hasUnreboundTomllib, checkJson, TYPE_KEYWORDS, nameKey, CONTRACT_SUFFIX,
 } from "./protobuf-lex.mjs";
+import { distinctNativeState, matchingOwners, privateTransport } from "./rust-native-state.mjs";
 import { localModuleNames, roleExport } from "./javascript-roles.mjs";
 import { checkRecordShapes, distinctRequestInputs, runtimeEnum, rustStructRole, pythonCodecSites, rpcBindingCandidate } from "./protobuf-ownership.mjs";
 export { addSchema, ownershipEvidence, outputEvidence } from "./protobuf-ownership.mjs";
@@ -31,7 +32,7 @@ import { privateCryptoHelperExport } from "./protobuf-typescript.mjs";
  *   operations: ReadonlySet<string>, requests: ReadonlySet<string>, rpcPairs: ReadonlySet<string>,
  *   nextApplications: unknown, joseSdkCodes: ReadonlySet<string>, rustProjections: FileIndices,
  *   sdkBindings: FileIndices, verifiedCapabilities?: unknown, packagePrivate: ReadonlyMap<string, ReadonlySet<string>>,
- *   fuzzManifest?: string, schemaNative: ReadonlyMap<string, unknown>, native: unknown,
+ *   localState?: ReadonlySet<string>, generatorInputs?: ReadonlySet<string>, fuzzManifest?: string, schemaNative: ReadonlyMap<string, unknown>, native: unknown,
  *   checks: {sources: ReadonlyMap<string, unknown>, methods?: ReadonlyMap<string, unknown>},
  *   references: ReturnType<typeof import("./protobuf-bindings.mjs").generatedBindings>,
  *   typescript: ReturnType<typeof import("./protobuf-typescript.mjs").typescriptBindings>,
@@ -41,7 +42,7 @@ import { privateCryptoHelperExport } from "./protobuf-typescript.mjs";
  *     assertions: (path: string, tokens: Tokens) => {sites: Indices, uncertain: Indices, independent?: Indices, assertions?: Indices, compilerUnavailable?: boolean} | undefined
  *   }>, proofs?: ReadonlySet<string>,
  *   stringData: ReturnType<typeof import("./rust-string-data.mjs").rustStringData>,
- *   visibility: {internal: FileIndices, native: import("./rust-native-evidence.mjs").NativeBindings,
+ *   visibility: {internal: FileIndices, oracles?: FileIndices, native: import("./rust-native-evidence.mjs").NativeBindings,
  *     options: ReadonlyMap<string,string>, staged: ReadonlyMap<string, ReadonlySet<string>>,
  *     unknown: ReadonlyMap<string, import("./rust-visibility.mjs").UnknownVisibility>},
  *   recordUnknownVisibility: (path: string, token: Token) => void,
@@ -62,24 +63,28 @@ const IDENTIFIER = /^[A-Za-z_]\w*$/u;
 const PUBLIC_API = "handwritten public API";
 
 /** @param {Source} source @param {Scope} state @param {number} i @param {string} name */
-function contractMatch({ contract, tokens, language, path }, state, i, name) {
-  const { names } = contract;
+function structRole({ contract, path, tokens }, state, i, name) {
+  const views = contract.names.get(nameKey(name + "View"));
+  if (views && /(?:Request|Payload)$/u.test(name) && contract.visibility.native.accessorView(path, i, views)) return;
+  const internal = state.pending === "privateStruct";
+  if (internal && name.endsWith("Request") && workerRequestContext(tokens, i)) return;
+  return rustStructRole(name, { internal, options: contract.visibility.options.get(path) === name,
+    bound: contract.visibility.native.bindings.get(path)?.has(i - 1) ?? false });
+}
+/** @param {Source} source @param {Scope} state @param {number} i @param {string} name */
+function contractMatch(source, state, i, name) {
+  const { contract, tokens, language, path } = source, { names } = contract;
   const key = nameKey(name);
   const base = key.replace(/(?:dto|model|wire|record|data)$/u, "");
+  const owners = matchingOwners(names, key, base);
+  if (owners && distinctNativeState(source, i, name, owners)) return;
   if (base !== key && names.has(base)) return "schema";
   if (names.has(key)) return language === "rs" && contract.visibility.native.separateHandle(path, i, tokens, names.get(key)) ? undefined : "schema";
-  if (!CONTRACT_SUFFIX.test(name)) return;
+  if (!CONTRACT_SUFFIX.test(name) || privateTransport(source, i, name)) return;
   if (contract.typescript.disposition(path, tokens, i, name)) return;
   if (runtimeEnum(language, tokens, i, names, () => contract.references.parentTokens(path))) return;
-  if (language === "rs" && tokens[i]?.value === "struct") {
-    if (state.pending === "privateStruct" && name.endsWith("Request") && workerRequestContext(tokens, i)) return;
-    return rustStructRole(name, {
-      internal: state.pending === "privateStruct",
-      options: contract.visibility.options.get(path) === name,
-      bound: contract.visibility.native.bindings.get(path)?.has(i - 1) ?? false,
-    });
-  }
-  if (language === "py" && name.endsWith("Policy") && contract.python.scopes.get(path)?.managed.has(tokens[i]?.line ?? 0)) return;
+  if (language === "rs" && tokens[i]?.value === "struct") return structRole(source, state, i, name);
+  if (language === "py" && /(?:Policy|Contract)$/u.test(name) && contract.python.scopes.get(path)?.managed.has(tokens[i]?.line ?? 0)) return;
   if (!state.scopes.length && runtimeNamespace(language, tokens, i)) return;
   return "suffix";
 }
@@ -124,7 +129,6 @@ function pathDiagnostics(path, tokens) {
   }
   return sites;
 }
-
 /** @param {Source} source */
 function declarationEvidence(source) {
   const { path, tokens, language, contract, rejectAt } = source;
@@ -136,7 +140,7 @@ function declarationEvidence(source) {
   const rust = language === "rs" ? rustEvidence(source) : undefined;
   const capabilities = authorizeCapabilityTokens(path, tokens, language, contract.verifiedCapabilities);
   return {
-    records: checkRecordShapes(tokens, contract, language, rejectAt, contract.proofs?.has(path), rust?.emitted?.records),
+    records: checkRecordShapes(tokens, contract, language, rejectAt, contract.proofs?.has(path), rust?.emitted?.records, (i, owners) => contract.visibility.native.accessorView(path, i, owners)),
     writer: javascript ? contract.typescript.writer(path, tokens, (/** @type {string} */ text) => tokenize(text, "ts", rejectAt)) : undefined,
     locals: javascript && contract.scriptHelpers?.roles.has(path) ? localModuleNames(tokens) : undefined,
     assertions: javascript ? contract.scriptHelpers?.assertions(path, tokens) : undefined,
@@ -145,20 +149,18 @@ function declarationEvidence(source) {
     validators: javascript ? contract.typescript.validators(path, tokens) : undefined,
     javascript, nextFile, staticRoute: nextFile && nextStaticRoute(nextFile.file, tokens),
     swift: language === "swift" ? contract.references.swift(tokens) : undefined,
-    kotlinTest: language === "kt" ? contract.kotlinTests.get(path) : undefined,
+    kotlinTest: language === "kt" || language === "swift" ? contract.kotlinTests.get(path) : undefined,
     base64: language === "kt" ? kotlinBase64Calls(tokens) : undefined,
     kotlin: language === "kt" ? contract.references.kotlin(tokens) : undefined,
     unreboundTomllib: language === "py" && hasUnreboundTomllib(tokens),
     rust, projected, capabilities,
   };
 }
-
 /** @typedef {ReturnType<typeof declarationEvidence>} Evidence */
 /** @param {Evidence} evidence @param {number} index */
 function pendingGuard({ rust }, index) {
   if (rust?.primitives.pending?.has(index)) return { guardedCodec: rust.primitives.directory };
 }
-
 /** @param {Source} source @param {Evidence} evidence @param {Site} site */
 function inspectSerialization({ path, contract, language, tokens, rejectAt }, evidence, site) {
   const { i, token, value, before, after, authorized } = site;
@@ -180,7 +182,6 @@ function inspectSerialization({ path, contract, language, tokens, rejectAt }, ev
   };
   checkJson(token, before, after, language, report, { tokens, index: i, unreboundTomllib, rustImport: site.rustImport });
 }
-
 /** @param {Source} source @param {Scope} state @param {Site} site */
 function advanceScope({ language, rejectAt }, state, { value, token, before }) {
   if (value === "(") state.parens++;
@@ -199,7 +200,6 @@ function advanceScope({ language, rejectAt }, state, { value, token, before }) {
   if (value === "override" || (language === "java" && value === "Override" && before === "@")) state.override = true;
   return true;
 }
-
 /** @param {Source} source @param {Scope} state @param {Site} site */
 function rustScope({ tokens, contract, path }, state, { value, i, after }) {
   if (value === "type" && state.scopes.at(-1) === "implementation" && tokens[i + 2]?.value === "=") return false;
@@ -216,7 +216,6 @@ function rustScope({ tokens, contract, path }, state, { value, i, after }) {
   }
   return true;
 }
-
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
 function inspectType(source, evidence, state, site) {
   const { tokens, language, rejectAt } = source;
@@ -232,7 +231,6 @@ function inspectType(source, evidence, state, site) {
   if (match) reportContract(match, record, rejectAt, token.line);
   if (language === "kt" || language === "swift") state.pending = state.restricted ? "private" : "type";
 }
-
 /** @param {NonNullable<ReturnType<typeof contractMatch>>} match
  * @param {import("./protobuf-ownership.mjs").RecordEvidence | undefined} record
  * @param {Reject} rejectAt @param {number} line */
@@ -247,6 +245,7 @@ function reportContract(match, record, rejectAt, line) {
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
 function rustApi({ path, tokens, contract }, { rust }, { scopes, parens }, { i, value, authorized, after }) {
   if (authorized || value !== "pub" || contract.visibility.internal.get(path)?.has(i)) return false;
+  if (contract.visibility.oracles?.get(path)?.has(i)) return false;
   if (rust?.bindings.has(i) || contract.primitiveSites.get(path)?.has(i) || contract.visibility.staged.has(path)) return false;
   if (after === "use") {
     // An unchanged re-export preserves the original declaration. Aliases
@@ -390,7 +389,7 @@ function publicApi(source, evidence, state, site) {
     case "java": case "cs": return managedApi(source, state, site);
     case "kt": return KOTLIN_DECLARATIONS.has(value) && kotlinApi(state, site, evidence);
     case "swift":
-      return !evidence.swift?.has(site.i) && !site.authorized &&
+      return !evidence.kotlinTest?.api.has(site.i) && !evidence.swift?.has(site.i) && !site.authorized &&
         (["public", "_cdecl", "_silgen_name"].includes(value) ||
           (["package", "open"].includes(value) && before !== "." && /^[a-zA-Z_]/u.test(after ?? "")));
     case "go": return !state.scopes.length && goApi(source.tokens, site);
@@ -446,7 +445,7 @@ function inspectOperation(source, evidence, state, site) {
   const { tokens, rejectAt, language, contract } = source;
   const { value, i, after, authorized, token } = site;
   if (!(FUNCTION_KEYWORDS.has(value) || (language === "py" && value === "def")) || !after || authorized) return;
-  if (!evidence.rust?.primitives.verified?.has(i) &&
+  if (!evidence.rust?.primitives.verified?.has(i) && !(token.offset !== undefined && evidence.python?.has(token.offset)) &&
       /^(?:to|from|parse|decode|encode|serialize|deserialize|build)_?json$/iu.test(after)) {
     rejectAt(token.line, "handwritten JSON codec", pendingGuard(evidence, i));
   }

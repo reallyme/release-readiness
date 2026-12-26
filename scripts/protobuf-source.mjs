@@ -6,6 +6,7 @@ import { ARCHITECTURE_CONTRACT_PATH, verifyArchitectureCapabilities } from "./ar
 import { extractProtoPrimitiveAnnotations, verifyNativePrimitiveMappings } from "./contract-primitives.mjs";
 import { nextApplications } from "./protobuf-framework.mjs";
 import { PolicyError, POLICY_ERROR_CODES } from "./diagnostics.mjs";
+import { stateConsumers } from "./rust-native-state.mjs";
 import { codecEvidence, generatedJsonSymbols, serdeReport } from "./protobuf-json.mjs";
 import { dependencyRoot, generatedBindings, projectionInventory, verifiedProjections } from "./protobuf-bindings.mjs";
 import {
@@ -363,7 +364,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readBytes, rea
     provenanceManifestPath = "gen/provenance.json", generationFailure, rustRoles = [] } = {}) {
   const schemas = [...trackedFiles].filter(path => path.endsWith(".proto"));
   const contract = {
-    verifiedCapabilities, joseSdkCodes: new Set(), names: new Map(), operations: new Set(),
+    verifiedCapabilities, generatorInputs, joseSdkCodes: new Set(), names: new Map(), operations: new Set(),
     requests: new Set(), rpcPairs: new Set(), shapes: new Map(), fieldsByName: new Set(), native: new Map(),
   };
   if (trackedFiles.has("fuzz/Cargo.toml")) contract.fuzzManifest = readText("fuzz/Cargo.toml");
@@ -373,6 +374,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readBytes, rea
   const graph = rustSourceGraph({ trackedFiles, readText, cargo, generated },
     (path, reason) => reject(fail, path, 1, reason, collector, "EVIDENCE-004"));
   contract.rustTests = graph.tests;
+  contract.localState = stateConsumers({ trackedFiles, readText, cargo, generated, generatorInputs }, graph);
   contract.proofs = graph.proofs;
   contract.swiftTests = swiftTestExecutables({ trackedFiles, readText, cargo }, contract.rustTests);
   contract.examplePrograms = standaloneVerificationExamples(trackedFiles, readText, cargo);
@@ -427,11 +429,11 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readBytes, rea
       contract.joseSdkCodes = positiveEnumDiscriminators(schemaTokens, "JoseSdkErrorCode");
     }
   }
-  contract.kotlinTests = kotlinTestEvidence(trackedFiles, readText);
+  contract.kotlinTests = kotlinTestEvidence(trackedFiles, readText, commands);
   contract.typescript = typescriptBindings({ trackedFiles, generated, pending, readText, isVerificationSource, operations: contract.operations, surfaces: contract.packagePrivate });
   const python = pythonScopes({ trackedFiles, readText }, new Set(contract.shapes.keys()), commands, generatorInputs, generated);
   contract.python = python;
-  contract.visibility = rustVisibility({ trackedFiles, readText, readBytes, cargo, generated, pinProject: contract.references.pinProject }, authored, graph, python.scopes, rustRoles);
+  contract.visibility = rustVisibility({ trackedFiles, readText, readBytes, cargo, generated, generatorInputs, pinProject: contract.references.pinProject }, authored, graph, python.scopes, rustRoles);
   for (const [file, reason] of contract.visibility.native.failures) reject(fail, file, 1, reason, collector, "EVIDENCE-004");
   contract.stringData = rustStringData(graph, contract.visibility.roots, readText, contract.references.hasMime);
   const visibilityTracker = createUnknownVisibilityTracker(contract.visibility.unknown, pending);
