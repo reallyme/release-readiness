@@ -19,7 +19,7 @@ import { requiresGeneration, generatorPolicy } from "./isolated-regeneration.mjs
 export { requiresGeneration, generatorPolicy };
 import { sdkBindings } from "./protobuf-sdk-bindings.mjs";
 import {
-  checkedFunctions, compiledRoles, stagedTestBuilds,
+  checkedFunctions, compiledRoles, stagedTestBuilds, rustEnumLabels,
   createUnknownVisibilityTracker, indexFunctionChecks, indexGeneratedRust,
   joseRustBindings, schemaNativeChecks, rustVisibility, rustStringData,
 } from "./protobuf-rust.mjs";
@@ -437,6 +437,7 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readBytes, rea
   const visibilityTracker = createUnknownVisibilityTracker(contract.visibility.unknown, pending);
   contract.recordUnknownVisibility = visibilityTracker.record;
   contract.rustProbes = isolatedRustProbes(trackedFiles, readText, graph, python.scopes);
+  const checkLabels = rustEnumLabels(generated, readText);
   for (const path of authored) {
     const source = python.scopes.get(path)?.source ?? readText(path);
     const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);
@@ -473,7 +474,11 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readBytes, rea
       });
       reject(fail, path, line, evidence.message, null, rule);
     };
-    const serde = language === "rs" ? serdeReport(tokens, report) : undefined;
+    let serde;
+    if (language === "rs") {
+      checkLabels(path, tokens, report);
+      serde = serdeReport(tokens, report);
+    }
     checkSource(path, tokens, language, contract, serde?.record ?? report);
     serde?.flush();
   }

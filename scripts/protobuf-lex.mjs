@@ -94,6 +94,7 @@ function sourceRule(reason) {
     case "handwritten JSON codec":
     case "handwritten ProtoJSON field mapping":
     case "handwritten ProtoJSON number rule":
+    case "handwritten Rust enum wire labels":
       return "CONTRACT-003";
     case "duplicate contract field set":
     case "duplicate or handwritten contract type":

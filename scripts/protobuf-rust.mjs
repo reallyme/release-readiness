@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { posix } from "node:path";
+import { MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
+import { rustItems, rustTokenGroups, rustTokens } from "./rust-native-declarations.mjs";
 import { rustAttributes, exportedFunction, linkage } from "./rust-exports.mjs";
 import { topLevel } from "./rust-signatures.mjs";
 import { bindAdapterProofs, bindViewAccessors, bindJweCapabilities } from "./jose-views.mjs";
@@ -11,6 +14,132 @@ export { indexFunctionChecks, checkedFunctions, bindFunctions } from "./rust-sig
 export { createUnknownVisibilityTracker, rustVisibility } from "./rust-visibility.mjs";
 export { compiledRoles, stagedTestBuilds } from "./rust-build-evidence.mjs";
 export { rustStringData } from "./rust-string-data.mjs";
+
+/** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens */
+
+// A generated declaration and a compiled caller establish a method signature.
+// Neither establishes the spelling that a handwritten match puts on the wire.
+const labelMethods = new Set(["as_str", "as_suffix", "identifier", "wire_name", "as_wire_str"]);
+
+/** @param {Tokens} tokens @param {number} start @param {readonly string[]} words */
+function sequence(tokens, start, words) {
+  return words.every((word, i) => tokens[start + i]?.value === word);
+}
+
+// Only a standalone test predicate excludes an item from every library
+// build. A disjunction with a production feature can still ship.
+/** @param {Tokens} tokens @param {Map<number,number>} pairs
+ * @param {{start:number, item:number}} declaration */
+function testOnly(tokens, pairs, declaration) {
+  let i = declaration.start;
+  while (i < declaration.item) {
+    if (sequence(tokens, i, ["#", "[", "cfg", "(", "test", ")", "]"])) return true;
+    i = (pairs.get(i + 1) ?? declaration.item) + 1;
+  }
+  return false;
+}
+
+/** @param {Tokens} tokens @param {number} start @param {number} end */
+function unitVariants(tokens, start, end) {
+  const variants = new Set();
+  for (let i = start; i < end; i += 2) {
+    const name = tokens[i]?.value;
+    if (!name || !/^[A-Za-z_]\w*$/u.test(name) || variants.has(name)) return;
+    if (i + 1 < end && tokens[i + 1]?.value !== ",") return;
+    variants.add(name);
+  }
+  return variants;
+}
+
+/** @param {string} text */
+function includedEnums(text) {
+  /** @type {Map<string, Set<string>>} */
+  const enums = new Map();
+  if (!text.includes("enum") || Buffer.byteLength(text) > MAX_SOURCE_BYTES) return enums;
+  const tokens = rustTokens(text);
+  const pairs = rustTokenGroups(tokens);
+  if (!pairs) return enums;
+  for (const { item, body, end } of rustItems(tokens, pairs, 0, tokens.length)) {
+    if (body !== item + 3 || !sequence(tokens, item, ["pub", "enum"])) continue;
+    const name = tokens[item + 2]?.value;
+    const variants = unitVariants(tokens, body + 1, end - 1);
+    if (name && variants?.size) enums.set(name, variants);
+  }
+  return enums;
+}
+
+// Only a complete literal table is conclusive. Partial matches may select
+// policy, compute a value, or choose an error without defining a vocabulary.
+/** @param {Tokens} tokens @param {number} start @param {number} end
+ * @param {string} owner @param {ReadonlySet<string>} variants */
+function literalLabels(tokens, start, end, owner, variants) {
+  const seen = new Set();
+  for (let i = start; i < end; i += 8) {
+    const prefix = tokens[i]?.value;
+    const variant = tokens[i + 3]?.value;
+    if ((prefix !== "Self" && prefix !== owner) || !sequence(tokens, i + 1, [":", ":"]) ||
+        !variant || !variants.has(variant) || seen.has(variant) ||
+        !sequence(tokens, i + 4, ["=", ">"]) || tokens[i + 6]?.quote !== '"' ||
+        (i + 7 < end && tokens[i + 7]?.value !== ",")) return false;
+    seen.add(variant);
+  }
+  return seen.size === variants.size;
+}
+
+/** @param {Tokens} tokens @param {Map<number, number>} pairs
+ * @param {import("./rust-native-declarations.mjs").Item} declaration
+ * @param {string} owner @param {ReadonlySet<string>} variants
+ * @param {import("./protobuf-ownership.mjs").Report} report */
+function checkLabelMethods(tokens, pairs, declaration, owner, variants, report) {
+  const { body, end } = declaration;
+  for (const method of rustItems(tokens, pairs, body + 1, end - 1)) {
+    if (tokens[method.item]?.value !== "pub" || testOnly(tokens, pairs, method)) continue;
+    const fn = method.item + (tokens[method.item + 1]?.value === "const" ? 2 : 1);
+    const name = tokens[fn + 1];
+    if (tokens[fn]?.value !== "fn" || !name || !labelMethods.has(name.value)) continue;
+    if (!sequence(tokens, method.body - 6, ["-", ">", "&", "'", "static", "str", "{", "match", "self", "{"])) continue;
+    const close = pairs.get(method.body + 3);
+    if (close === method.end - 2 && literalLabels(tokens, method.body + 4, close, owner, variants)) {
+      report(name.line, "handwritten Rust enum wire labels");
+    }
+  }
+}
+
+/** @param {ReadonlySet<string>} generated @param {(path:string)=>string} readText */
+export function rustEnumLabels(generated, readText) {
+  /** @type {Map<string, ReturnType<typeof includedEnums>>} */
+  const cache = new Map();
+  /** @param {string} path @param {Tokens} tokens @param {import("./protobuf-ownership.mjs").Report} report */
+  return (path, tokens, report) => {
+    if (!tokens.some(t => t.value === "include") || !tokens.some(t => labelMethods.has(t.value))) return;
+    const pairs = rustTokenGroups(tokens);
+    if (!pairs) return;
+    const visited = new Set();
+    const local = new Map();
+    for (const declaration of rustItems(tokens, pairs, 0, tokens.length)) {
+      const { item, end } = declaration;
+      if (end !== item + 6 || !sequence(tokens, item, ["include", "!", "("])) continue;
+      if (testOnly(tokens, pairs, declaration)) continue;
+      const file = tokens[item + 3]?.literal;
+      if (!file?.endsWith(".rs")) continue;
+      const target = posix.join(posix.dirname(path), file);
+      if (!generated.has(target) || visited.has(target)) continue;
+      visited.add(target);
+      const enums = cache.get(target) ?? includedEnums(readText(target));
+      cache.set(target, enums);
+      for (const [name, variants] of enums) local.set(name, variants);
+    }
+    if (!local.size) return;
+    for (const declaration of rustItems(tokens, pairs, 0, tokens.length)) {
+      const { item, body } = declaration;
+      if (tokens[item]?.value !== "impl" || body !== item + 2) continue;
+      const owner = tokens[item + 1]?.value;
+      const variants = local.get(owner);
+      if (!owner || !variants || testOnly(tokens, pairs, declaration)) continue;
+      checkLabelMethods(tokens, pairs, declaration, owner, variants, report);
+    }
+  };
+}
 
 // A fieldless error named Serialize or Deserialize is a failure category.
 // Restrict the evidence to its declaration token. A derive, import, trait
