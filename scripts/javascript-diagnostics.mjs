@@ -40,19 +40,20 @@ export function diagnostic(tool, call, sites, sources) {
  * @param {Sources} sources @param {Set<number>} sites @param {number} quote */
 function boundaryDiagnostic(tool, push, value, label, sources, sites, quote) {
   const condition = enclosingCheck(tool, push);
-  if (!condition || conditions.get(label) !== condition.expression.getText()) return;
+  if (!condition || !conditions.get(label)?.includes(condition.expression.getText())) return;
   if (condition.expression.getText() === "source.includes(" + value.text + ")") {
     if (literalMarkers(tool, value)) sites.add(quote);
     return;
   }
-  if (value.text === "text") fileCheck(tool, condition, sources, sites, quote);
+  if (value.text === "text" || value.text === "needle") fileCheck(tool, condition, value, sources, sites, quote);
 }
 
 const conditions = new Map([
-  [": missing required boundary marker ", "!read(path).includes(text)"],
-  [": contains forbidden boundary text ", "read(path).includes(text)"],
-  [": direct JSON boundary call ", "source.includes(text)"],
-  [": deprecated compatibility marker ", "source.includes(marker)"],
+  [": missing required boundary marker ", ["!read(path).includes(text)"]],
+  [": missing required marker ", ["!read(path).includes(needle)"]],
+  [": contains forbidden boundary text ", ["read(path).includes(text)", "read(path).includes(needle)"]],
+  [": direct JSON boundary call ", ["source.includes(text)"]],
+  [": deprecated compatibility marker ", ["source.includes(marker)"]],
 ]);
 
 /** @param {Tool} tool @param {Call} push */
@@ -135,20 +136,23 @@ function checkoutReader(tool) {
 }
 
 /** @param {Tool} tool @param {import("typescript-compiler-api").IfStatement} check
- * @param {Sources} sources @param {Set<number>} sites @param {number} quote */
-function fileCheck(tool, check, sources, sites, quote) {
+ * @param {Identifier} value @param {Sources} sources @param {Set<number>} sites @param {number} quote */
+function fileCheck(tool, check, value, sources, sites, quote) {
   const { ts } = tool;
   const body = check.parent;
   if (!ts.isBlock(body) || body.statements.length !== 1 || !ts.isArrowFunction(body.parent) ||
       body.parent.parameters.length !== 2 || body.parent.parameters[0]?.getText() !== "path" ||
-      body.parent.parameters[1]?.getText() !== "text" || !checkoutReader(tool)) return;
+      body.parent.parameters[1]?.getText() !== value.text ||
+      !check.expression.getText().endsWith(".includes(" + value.text + ")") ||
+      tool.checker.getSymbolAtLocation(value)?.valueDeclaration !== body.parent.parameters[1] ||
+      !checkoutReader(tool)) return;
   const variable = body.parent.parent;
   if (!ts.isVariableDeclaration(variable) || !ts.isIdentifier(variable.name) ||
       privateBinding(tool, variable.name) !== variable) return;
   const calls = searchCalls(tool, variable.name);
   if (!calls) return;
   sites.add(quote);
-  if (check.expression.getText() !== "!read(path).includes(text)") return;
+  if (!check.expression.getText().startsWith("!")) return;
   trackedNeedles(tool, calls, sources, sites);
 }
 
@@ -164,8 +168,25 @@ function trackedNeedles(tool, calls, sources, sites) {
   }
 }
 
-// Quoting an object would run its serialization hooks. Only accept literal
-// search terms or an iteration over a closed list of strings.
+// A generated module name can be surrounded by literal syntax. Prove the
+// single substitution is a string before allowing any implicit coercion.
+/** @param {Tool} tool @param {Node} term */
+function searchTerm(tool, term) {
+  const { ts } = tool;
+  if (ts.isStringLiteral(term)) return true;
+  if (ts.isIdentifier(term)) return literalMarkers(tool, term);
+  if (ts.isTemplateExpression(term) && term.templateSpans.length === 1) {
+    const item = term.templateSpans[0]?.expression;
+    return !!item && ts.isIdentifier(item) && literalMarkers(tool, item);
+  }
+  if (!ts.isBinaryExpression(term) || term.operatorToken.kind !== ts.SyntaxKind.PlusToken ||
+      !ts.isStringLiteral(term.right)) return false;
+  const prefix = term.left;
+  return ts.isBinaryExpression(prefix) && prefix.operatorToken.kind === ts.SyntaxKind.PlusToken &&
+    ts.isStringLiteral(prefix.left) && ts.isIdentifier(prefix.right) && literalMarkers(tool, prefix.right);
+}
+
+// Quoting an object would run its serialization hooks. Validate every call.
 /** @param {Tool} tool @param {Identifier} name */
 function searchCalls(tool, name) {
   const { ts } = tool;
@@ -176,8 +197,7 @@ function searchCalls(tool, name) {
     if (!ts.isCallExpression(call) || call.expression !== id || call.questionDotToken ||
         call.arguments.length !== 2 || !ts.isExpressionStatement(call.parent)) return;
     const [path, term] = call.arguments;
-    if (!path || ts.isSpreadElement(path) || !term || !(ts.isStringLiteral(term) ||
-        ts.isIdentifier(term) && literalMarkers(tool, term))) return;
+    if (!path || ts.isSpreadElement(path) || !term || !searchTerm(tool, term)) return;
     calls.push(call);
   }
   return calls.length ? calls : undefined;

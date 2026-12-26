@@ -318,6 +318,51 @@ test("source markers are literal checks of tracked text with only a console fail
   ]) assert.ok(inspect(bad).length, bad);
 });
 
+test("source searches interpolate only one item from a closed string list", () => {
+  const inspect = code => codecFindings(code, [["policy.json", '{"enabled": false}']]);
+  const program = [
+    'import { readFileSync } from "node:fs";',
+    'import { resolve } from "node:path";',
+    'import { fileURLToPath } from "node:url";',
+    'const root = resolve(fileURLToPath(new URL("..", import.meta.url)));',
+    'const read = (path) => readFileSync(resolve(root, path), "utf8");',
+    failureList[0],
+    "const requireText = (path, needle) => {",
+    "  if (!read(path).includes(needle)) {",
+    "    failures.push(`${path}: missing required marker ${JSON.stringify(needle)}`);",
+    "  }",
+    "};",
+    "const rejectText = (path, needle) => {",
+    "  if (read(path).includes(needle)) {",
+    "    failures.push(`${path}: contains forbidden boundary text ${JSON.stringify(needle)}`);",
+    "  }",
+    "};",
+    `requireText("policy.json", '"enabled": false');`,
+    'for (const item of ["encode", "decode"]) {',
+    '  requireText("lib.rs", "mod " + item + ";");',
+    '  requireText("lib.rs", `fn ${item}`);',
+    '  rejectText("lib.rs", `pub mod ${item}`);',
+    "}",
+    ...failureList.slice(1),
+  ].join("\n");
+  assert.deepEqual(inspect(program), []);
+  assert.equal(inspect(program.replace('"enabled": false', '"enabled": true')).length, 1);
+  for (const bad of [
+    program.replace("const item", "let item"),
+    program.replace('"decode"', "external"),
+    program.replace('"decode"', "...external"),
+    program.replace("includes(needle)", "includes(other)"),
+    program.replace("stringify(needle)", "stringify(other)"),
+    program.replace("fn ${item}", "fn ${item}${payload}"),
+    program.replace("pub mod ${item}", "pub mod ${serialize(item)}"),
+    program.replace("+ item +", "+ get(item) +"),
+    program.replace("+ item +", "- item +"),
+    program.replace('+ ";"', "+ suffix"),
+    program.replace("  requireText(\"lib.rs\"", "  const item = external; requireText(\"lib.rs\""),
+    program + "\nsubmit(failures);",
+  ]) assert.ok(inspect(bad).length, bad);
+});
+
 test("boundary checks quote only the current item of closed string lists", () => {
   const program = [
     failureList[0],
