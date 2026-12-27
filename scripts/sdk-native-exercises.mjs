@@ -134,7 +134,7 @@ function goClients(src, sites) {
 const csharp = /^    public (?:static )?(?:[\w.\[\]]+ )?(\w+)(?:\(| \{)/u;
 /** @param {Sources} src @param {Sites} sites */
 function csharpClients(src, sites) {
-  if (!projected(src, /\.cs$/u, "502e2cdde2097e61a19db51073e8c259c8a40473cdf2069ea0c5c04957546c34")) return;
+  if (!projected(src, /\.cs$/u, "2b62b932fd9f44dcc69f117fe5cbab7225230ae86c03253f36d154ecb5f90d1c")) return;
   const job = ci + "dotnet-package.yml";
   if (!has(src, job, "dotnet pack packages/csharp/src/ReallyMe.Identity/ReallyMe.Identity.csproj")) return;
   if (
@@ -215,7 +215,7 @@ function csharpClients(src, sites) {
 /** @param {Sources} src @param {Sites} sites */
 function javaAndKotlinClients(src, sites) {
   if (
-    !projected(src, /\.(?:java|kt)$/u, "97f7722c3d50e7cae8c0654528f6f98d91792387235284082157569d68404f95") ||
+    !projected(src, /\.(?:java|kt)$/u, "eee3b9b37868809bab57d5dcd759c0a9a6e152817cb7484e4672ba905cc5e385") ||
     !has(
       src,
       ci + "kotlin-jvm-package.yml",

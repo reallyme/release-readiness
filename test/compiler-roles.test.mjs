@@ -7,7 +7,7 @@ import test from "node:test";
 import { execFileSync } from "node:child_process";
 import { catalogHost, catalogRoles, compilerDescriptors, descriptorOffsets, hostDeclaration, presetAssertion, trustBorrow } from "../scripts/compiler-descriptors.mjs";
 import { installedExercises, previewCompilations, previewFixtureSites } from "../scripts/javascript-test-programs.mjs";
-import { calledByTest, snippetSites, wheelSuite } from "../scripts/sdk-test-programs.mjs";
+import { calledByTest, fixtureTest, requiredWasmSuites, snippetSites, wheelSuite } from "../scripts/sdk-test-programs.mjs";
 import { parseTool } from "../scripts/typescript-compiler.mjs";
 import { compilerSites, operationExports, projectionModules } from "../scripts/typescript-overlay.mjs";
 
@@ -41,6 +41,48 @@ test("fixture compilation needs both consumers and excludes the published graph"
   ]) assert.equal(previewCompilations(preview(changes), path), undefined);
   // The compiler graph alone cannot authenticate an unreviewed checkout.
   assert.equal(previewFixtureSites(preview(), path, []), undefined);
+});
+
+test("fixture-only Node roots require the actual rerun and both TAP assertions", () => {
+  const path = "packages/ts/test/example.test.mjs";
+  const workflow = ".github/workflows/typescript-package.yml";
+  const wrapper = "scripts/conformance/with_sdk_wallet_fixtures.py";
+  const trackedFiles = new Set([path, workflow, wrapper]);
+  const step = `required_node_tests() {
+    node --test --test-reporter=tap --test-concurrency=2 "$@" | tee "$work/required.tap"
+    grep -Ex '# skipped 0' "$work/required.tap"
+    grep -Ex '# pass [1-9][0-9]*' "$work/required.tap"
+  }
+  REALLYME_IDENTITY_WASM="$work/web/module.js" required_node_tests ${path}`;
+  const suite = body => requiredWasmSuites({ trackedFiles, readText: f => f === workflow ? body : "" });
+  assert.deepEqual(suite(step).get(path), new Set(["REALLYME_IDENTITY_WASM"]));
+  for (const altered of [
+    step.replace("# skipped 0", "# skipped 1"), step.replace("# pass", "# todo"),
+    step.replace('"$@"', '"$1"'), step.replace("--test ", "--test-only "),
+    step.replace("required_node_tests ", "node --test "), step.replace(path, "*.test.mjs"),
+    step + "\nrequired_node_tests() {\n  :\n}",
+    step.replace(path, path + " || true"), step.replace(path, "packages/ts/test/missing.test.mjs"),
+  ]) assert.equal(suite(altered).size, 0);
+});
+
+test("the skip expression must resolve directly to supplied fixture inputs", () => {
+  const source = `import { test } from "node:test";
+    const entry = process.env.REALLYME_IDENTITY_WASM;
+    const browser = process.env.REALLYME_IDENTITY_TEST_BROWSER;
+    test("browser", { skip: !entry || !browser, timeout: 20_000 }, async () => { await exercise(); });`;
+  const env = new Set(["REALLYME_IDENTITY_WASM", "REALLYME_IDENTITY_TEST_BROWSER"]);
+  const accepts = text => fixtureTest(parseTool(text, 128), env);
+  assert.equal(accepts(source), true);
+  for (const altered of [
+    source.replace("node:test", "./test.mjs"), source.replace('test("browser"', 'test.skip("browser"'),
+    source.replace("const entry", "let entry"), source.replace("!entry", "true"),
+    source.replace("!entry", "entry"), source.replace("||", "&&"),
+    source.replace("REALLYME_IDENTITY_WASM", "REALLYME_IDENTITY_ABSENT"),
+    source.replace("process.env.", "config.env."), "const process = fake;" + source,
+    source.replace("timeout:", "todo:"), source.replace("20_000", "0"),
+    source.replace("async () =>", "async (context) =>").replace("await exercise();", "context.skip();"),
+    source.replace("await exercise();", ""), source.replace("skip:", "...options, skip:"),
+  ]) assert.equal(accepts(altered), false);
 });
 
 test("descriptor roles require both the reviewed compiler calls and authenticated regeneration", () => {
@@ -266,4 +308,100 @@ test("private controls must be reached only by tests, never packaged or used for
     { [suite]: consume }, { [entry]: use }, { [verifier]: 'import "../' + helper + '";' },
     { [entry]: 'import "./leak.ts";', "integrations/mcp/leak.ts": use },
   ]) assert.equal(previewCompilations(preview({ ...files, ...changes }), helper), undefined);
+});
+
+test("verified qualification helpers remain direct and confined to a standalone executable", () => {
+  const script = String.raw`
+import ast
+import runpy
+from pathlib import PurePosixPath
+
+worker = runpy.run_path("scripts/protobuf-python.py")
+path = PurePosixPath("scripts/conformance/test_installed_rust.py")
+source = """def patches(value):
+    return value
+def main():
+    patches(1)
+if __name__ == "__main__":
+    main()
+"""
+
+def roles(code, consumer=None):
+    modules = {path: ast.parse(code)}
+    if consumer:
+        modules[PurePosixPath("consumer.py")] = ast.parse(consumer)
+    users = worker["dependents"](modules)
+    from protobuf_python_qualification import local_programs
+    proof = local_programs(modules, users, worker["references"], worker["reachable"])
+    return proof.get(path, set())
+
+assert roles(source) == {1, 3}
+assert not roles('__name__ = "__main__"\n' + source)
+for branch in ["def unused(): patches(1)", "callback = lambda: patches(1)"]:
+    assert 1 not in roles(source.replace("patches(1)", branch))
+for extra in ["exposed = patches", "publish(patches)", "def shadow(patches): pass",
+              "__all__ = ['patches']", "unknown = globals()", "patches = other"]:
+    assert 1 not in roles(source.replace("if __name__", extra + "\nif __name__"))
+for consumer in ["import test_installed_rust", "from test_installed_rust import patches", "__import__(key)"]:
+    assert not roles(source, consumer)
+for old, new in [("main()", "run()"), ("patches(1)", "pass"), ("patches(1)", "submit(patches)")]:
+    assert 1 not in roles(source.replace(old, new))
+`;
+  execFileSync("python3", ["-I", "-S", "-B", "-c", script], {
+    cwd: new URL("../", import.meta.url), timeout: 10_000,
+  });
+});
+
+test("a wheel fixture needs a collected caller and cannot escape to another module", () => {
+  const script = String.raw`
+import ast
+from pathlib import PurePosixPath
+import runpy
+
+worker = runpy.run_path("scripts/protobuf-python.py")
+from protobuf_python_qualification import exercise_helpers, qualify_programs
+
+path = PurePosixPath("packages/python/tests/test_provider.py")
+original = """class Provider:
+    def invoke(self): pass
+def test_read():
+    Provider().invoke()
+"""
+
+def proof(code, roots, consumer=None):
+    modules = {path: ast.parse(code)}
+    if consumer:
+        modules[PurePosixPath("service.py")] = ast.parse(consumer)
+    users = worker["dependents"](modules)
+    args = modules, users, {path: roots}, worker["references"], worker["reachable"]
+    result = exercise_helpers(*args)
+    # A structural match by itself cannot substitute for observed test calls.
+    original_roots = set(roots)
+    qualify_programs(*args)
+    assert roots == original_roots
+    return result
+
+assert proof(original, {3}) == {path: {1}}
+# Even if a fixture has both callbacks, evidence for one does not
+# authorize the other. A different owner with that method is unrelated.
+path = path.with_name("test_capabilities.py")
+observed = """class CapabilityExecutor:
+    def execute(self): pass
+    def other(self): pass
+def test_read():
+    CapabilityExecutor().execute()
+"""
+assert proof(observed, {4}) == {path: {1, 2}}
+assert proof(observed.replace("CapabilityExecutor", "OtherExecutor"), {4}) == {path: {1}}
+path = path.with_name("test_provider.py")
+assert not proof(original, set())
+assert not proof(original.replace("Provider().invoke()", "pass"), {3})
+for consumer in ["from test_provider import Provider", "__import__(entry)"]:
+    assert not proof(original, {3}, consumer)
+for other in ["export = Provider", "publish(Provider)", "Provider = object", "globals()", "__all__ = ['Provider']"]:
+    assert not proof(original + other, {3})
+`;
+  execFileSync("python3", ["-I", "-S", "-B", "-c", script], {
+    cwd: new URL("../", import.meta.url), timeout: 10_000,
+  });
 });

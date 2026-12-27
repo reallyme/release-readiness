@@ -108,7 +108,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/protobuf_python_probes.py", "scripts/protobuf_python_process.py",
     "scripts/protobuf_python_readers.py", "scripts/protobuf_python_receivers.py",
     "scripts/protobuf_python_roles.py", "scripts/protobuf_python_templates.py",
-    "scripts/protobuf_python_cargo.py", "scripts/protobuf_python_tools.py",
+    "scripts/protobuf_python_cargo.py", "scripts/protobuf_python_qualification.py", "scripts/protobuf_python_tools.py",
     "scripts/protobuf_python_build.py", "scripts/protobuf-framework.mjs",
     "scripts/javascript-diagnostics.mjs", "scripts/javascript-evidence.mjs",
     "scripts/javascript-conformance-inputs.mjs", "scripts/javascript-command-inputs.mjs",

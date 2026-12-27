@@ -320,8 +320,8 @@ function verifiedPlan(inputs, outputs, tracked) {
       .update([...files].sort().join("\0"))
       .digest("hex");
   return (
-    stamp(inputs) === "84e80d0933fa0b36a3810be07ae7e272e35a3c43ae1866a42ed4afadf333ba98" &&
-    stamp(outputs) === "1a969b9317cd462969ff70cba5171e2e56e984c0214a0efa736656e738614298" &&
+    stamp(inputs) === "bc65a310b5877c431776ee45862515ce22c11cea9eb3326952a85d8daacc4107" &&
+    stamp(outputs) === "ec7d89c4c072c165fe2d3ea4f8712f0731538b1c0543c9f1b59207f8a6ae6129" &&
     [...inputs, ...outputs].every((path) => tracked.has(path))
   );
 }

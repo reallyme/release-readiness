@@ -24,6 +24,7 @@ from protobuf_python_process import entry
 from protobuf_python_probes import probe_sources, static_text_sites
 from protobuf_python_generators import generator_roles, descriptor_sites, inventory_sites
 from protobuf_python_roles import command_scope, test_cases
+from protobuf_python_qualification import qualify_programs
 from protobuf_python_tools import collected_cases, fixture_literals, installed_example_calls, regex_positions
 from protobuf_python_build import descriptor_indexes, private_build_sites
 
@@ -419,7 +420,6 @@ def utf16_sites(source, positions):
         cursor = end
     return offsets
 
-
 def main():
     sources, closed, shapes, commands, reviewed, inventories, generated, installed = json.load(sys.stdin)
     generated = set(map(PurePosixPath, generated))
@@ -437,6 +437,8 @@ def main():
     if collected:
         collected.update(installed_example_calls(modules, collected))
     users = dependents(modules)
+    if installed and collected:
+        qualify_programs(modules, users, collected, references, reachable)
     for path, tree in modules.items():
         isolated = closed and not users["*"] and not (users[path.stem] - {path}) and not exposes_names(tree)
         tests[path] = test_cases(tree, path, isolated, modules)

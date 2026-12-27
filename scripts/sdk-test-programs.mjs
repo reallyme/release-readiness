@@ -12,7 +12,7 @@ import { importedFunction } from "./typescript-compiler.mjs";
 // Both installed-package suites rely on the reviewed build roots, package
 // selection, workflow and all potential test importers. Pin unfamiliar
 // source types too. The independent generator checks still apply to data.
-const graph = "1fc2b0e0354d606646e3ef4ceac94d26bd3bc0631fd3db3fc6016fc25ee037b3";
+const graph = "202e2db93d00ef3ce00c6658bde775b553cc23ca3a472744d914a95a0dcee46f";
 const projections = "71313ea969f717494c17ca923fc0fc1b62be2203c96e8582ec3cce8b9fb4e43c";
 
 /** @param {ReadonlySet<string>} files @param {(file:string)=>string} readText @param {ReadonlySet<string>} generated */
@@ -154,5 +154,116 @@ export function calledByTest(suite, path, name) {
   return suite.file.statements.some(statement => {
     const body = testBody(suite, statement, true);
     return body && directUse(suite, body.statements, path, name);
+  });
+}
+
+// Only called after installedPackage authenticates the complete workflow,
+// wrapper, packed file selection and source graph. These particular reruns
+// reject skipped tests. Ordinary "node --test" invocations do not.
+/** @param {{trackedFiles:ReadonlySet<string>,readText:(file:string)=>string}} sources */
+export function requiredWasmSuites({trackedFiles, readText}) {
+  /** @type {Map<string, Set<string>>} */
+  const suites = new Map();
+  const path = ".github/workflows/typescript-package.yml";
+  const wrapper = "scripts/conformance/with_sdk_wallet_fixtures.py";
+  if (!trackedFiles.has(path) || !trackedFiles.has(wrapper)) return suites;
+  const fixtures = readText(wrapper);
+  const lines = readText(path).replaceAll(/ \\\n +/gu, " ").split("\n").map(line => line.trim());
+  const checks = (report = "required") => [
+    `grep -Ex '# skipped 0' "$work/${report}.tap"`,
+    `grep -Ex '# pass [1-9][0-9]*' "$work/${report}.tap"`,
+  ];
+  const runner = "node --test --test-reporter=tap --test-concurrency=2";
+  const start = lines.indexOf("required_node_tests() {");
+  if (start < 0 || start !== lines.lastIndexOf("required_node_tests() {") || ![`${runner} "$@" | tee "$work/required.tap"`, ...checks(), "}"]
+      .every((line, index) => lines[start + index + 1] === line)) return suites;
+  const wallet = `python3 ${wrapper} ${runner} `;
+  for (const [index, line] of lines.entries()) {
+    const command = /^(?:REALLYME_IDENTITY_\w+="(?:\$work\/[\w./-]+|\$browser|\$\(command -v google-chrome\))" )+/u.exec(line);
+    if (!command) continue;
+    let invocation = line.slice(command[0].length);
+    const env = new Set([...command[0].matchAll(/(REALLYME_IDENTITY_\w+)=/gu)].map(match => match[0].slice(0, -1)));
+    if (invocation.startsWith(wallet)) {
+      const destination = ' | tee "$work/required-wallet.tap"';
+      if (!fixtures.includes("    subprocess.run(command, env=env, check=True)\n") ||
+          !invocation.endsWith(destination) ||
+          !checks("required-wallet").every((check, i) => lines[index + i + 1] === check)) continue;
+      invocation = invocation.slice(wallet.length, -destination.length);
+      for (const match of fixtures.matchAll(/"(REALLYME_WALLET_\w+_TEST_BINARY)": str\(providers\[/gu)) {
+        if (match[1]) env.add(match[1]);
+      }
+    } else if (invocation.startsWith("required_node_tests ")) {
+      invocation = invocation.slice("required_node_tests ".length);
+    } else continue;
+    const paths = invocation.split(" ");
+    if (!paths.every(file => /^(?:packages\/ts\/test|bindings\/wasm\/tests)\/[\w-]+\.test\.mjs$/u.test(file) &&
+        trackedFiles.has(file))) continue;
+    for (const file of paths) suites.set(file, env);
+  }
+  return suites;
+}
+
+// Admit only negated, top-level const bindings to environment entries
+// supplied for this specific command. Arbitrary skip conditions, options,
+// shadowed imports and test.todo must never establish test reachability.
+/** @param {Tool} tool @param {Expression} condition @param {ReadonlySet<string>} env */
+function absentFixture(tool, condition, env) {
+  const { ts, file, checker } = tool;
+  const terms = [condition];
+  while (terms.length) {
+    const term = terms.pop();
+    if (!term) return false;
+    if (ts.isBinaryExpression(term) && term.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
+      terms.push(term.left, term.right);
+      continue;
+    }
+    if (!ts.isPrefixUnaryExpression(term) || term.operator !== ts.SyntaxKind.ExclamationToken ||
+        !ts.isIdentifier(term.operand)) return false;
+    const defs = checker.getSymbolAtLocation(term.operand)?.declarations;
+    const decl = defs?.[0];
+    if (!decl || defs.length !== 1 || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) ||
+        !ts.isVariableDeclarationList(decl.parent) || !(decl.parent.flags & ts.NodeFlags.Const) ||
+        decl.parent.parent.parent !== file || decl.end >= term.pos) return false;
+    if (!fixtureInput(tool, decl.initializer, env)) return false;
+  }
+  return true;
+}
+
+/** @param {Tool} tool @param {Expression|undefined} value @param {ReadonlySet<string>} env */
+function fixtureInput(tool, value, env) {
+  const { ts, checker } = tool;
+  if (!value || !ts.isPropertyAccessExpression(value) || value.questionDotToken || !env.has(value.name.text)) return false;
+  const base = value.expression;
+  if (!ts.isPropertyAccessExpression(base) || base.questionDotToken || base.name.text !== "env" ||
+      !ts.isIdentifier(base.expression) || base.expression.text !== "process" ||
+      checker.getSymbolAtLocation(base.expression)?.declarations?.length) return false;
+  return true;
+}
+
+/** @param {Tool} tool @param {Expression} options @param {ReadonlySet<string>} env */
+function fixtureOptions(tool, options, env) {
+  const { ts } = tool;
+  if (!ts.isObjectLiteralExpression(options)) return false;
+  const [skip, timeout] = options.properties;
+  if (options.properties.length > 2 || !skip || !ts.isPropertyAssignment(skip) ||
+      !ts.isIdentifier(skip.name) || skip.name.text !== "skip") return false;
+  if (timeout && !(ts.isPropertyAssignment(timeout) && ts.isIdentifier(timeout.name) &&
+      timeout.name.text === "timeout" && ts.isNumericLiteral(timeout.initializer) &&
+      Number(timeout.initializer.text) > 0 && Number.isSafeInteger(Number(timeout.initializer.text)))) return false;
+  return absentFixture(tool, skip.initializer, env);
+}
+
+/** @param {Tool} tool @param {ReadonlySet<string>} env */
+export function fixtureTest(tool, env) {
+  const { ts, file } = tool;
+  return file.statements.some(statement => {
+    if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) return false;
+    const call = statement.expression;
+    const [label, options, callback] = call.arguments;
+    if (call.questionDotToken || call.arguments.length !== 3 || !label || !ts.isStringLiteral(label) ||
+        !label.text || !options || !callback ||
+        !ts.isArrowFunction(callback) || callback.parameters.length || !ts.isBlock(callback.body) || !callback.body.statements.length ||
+        !runtimeImport(tool, call.expression, "node:test", "test")) return false;
+    return fixtureOptions(tool, options, env);
   });
 }

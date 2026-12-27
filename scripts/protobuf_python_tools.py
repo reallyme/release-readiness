@@ -21,11 +21,11 @@ def expression(node, text):
     return isinstance(node, ast.AST) and ast.dump(node) == ast.dump(ast.parse(text, mode="eval").body)
 
 
-def reflective_access(tree):
+def reflective_access(tree, *, verified=()):
     # Reflective access can register a handler without a Name load.
     dynamic = {"eval", "exec", "getattr", "globals", "locals", "vars", "__dict__", "__import__", "__globals__"}
     return any(isinstance(n, ast.Name) and n.id in dynamic or isinstance(n, ast.Attribute) and n.attr in dynamic
-           or isinstance(n, ast.alias) and n.name in dynamic for n in module_nodes(tree))
+           or isinstance(n, ast.alias) and n.name in dynamic for n in module_nodes(tree) if n not in verified)
 
 
 def only_use(scope, name, original, uses):

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createHash } from "node:crypto";
-import { exerciseExports, installedPackage, snippetSites, testBody } from "./sdk-test-programs.mjs";
+import { exerciseExports, fixtureTest, installedPackage, requiredWasmSuites, snippetSites, testBody } from "./sdk-test-programs.mjs";
 import { posix } from "node:path";
 import { PolicyError, POLICY_ERROR_CODES } from "./diagnostics.mjs";
 import { MAX_DEPTH, MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
@@ -473,7 +473,7 @@ export function installedExercises(sources) {
   const result = new Map();
   if (!installedPackage(sources)) return result;
   installedSnippets(sources, result);
-  const suite = "packages/ts/test/";
+  const suite = "packages/ts/test/", reruns = requiredWasmSuites(sources);
   /** @type {Set<string>} */
   const active = new Set();
   /** @type {Map<string, Tool>} */
@@ -483,7 +483,8 @@ export function installedExercises(sources) {
     const tool = parseTool(sources.readText(file), MAX_DEPTH);
     if (!tool) return result;
     modules.set(file, tool);
-    if (file.endsWith(".test.mjs") && testCall(tool, true)) active.add(file);
+    const env = reruns.get(file);
+    if (file.endsWith(".test.mjs") && (testCall(tool, true) || (env && fixtureTest(tool, env)))) active.add(file);
   }
   for (const file of active) {
     const tool = modules.get(file);
