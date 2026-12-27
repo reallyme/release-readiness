@@ -46,6 +46,7 @@
     "scripts/protobuf-schema.mjs",
     "scripts/protobuf-ownership.mjs",
     "scripts/protobuf-package-surface.mjs",
+    "scripts/protobuf-python-operations.mjs",
     "scripts/protobuf-runtime.mjs",
     "scripts/provenance-inventory.mjs",
     "scripts/provenance.mjs",

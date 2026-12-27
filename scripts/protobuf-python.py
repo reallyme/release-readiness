@@ -25,6 +25,7 @@ from protobuf_python_probes import probe_sources, static_text_sites
 from protobuf_python_generators import generator_roles, descriptor_sites, inventory_sites
 from protobuf_python_roles import command_scope, test_cases
 from protobuf_python_qualification import qualify_programs
+from protobuf_python_receivers import parameter_annotations
 from protobuf_python_tools import collected_cases, fixture_literals, installed_example_calls, regex_positions
 from protobuf_python_build import descriptor_indexes, private_build_sites
 
@@ -485,10 +486,7 @@ def main():
         ignored = [i for i in ignored if lines[i - 1].strip() == "import json" or
                    any(n.lineno <= i <= n.end_lineno for n in tests[path])]
         offsets = utf16_sites(source, quotes)
-        annotations = [[node.lineno, dotted(arg.annotation).split(".")[-1]]
-                       for node in module_nodes(modules[path]) if isinstance(node, functions)
-                       for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
-                       if isinstance(arg.annotation, (ast.Name, ast.Attribute))]
+        annotations = parameter_annotations(modules[path])
         managed = list(resource_managers(modules[path], modules, internal.get(path, ())))
         managed.extend(descriptor_indexes(path, modules, reviewed, internal))
         evidence.append([ignored, private, offsets, annotations, probes, managed, inputs.get(path, []), copies,

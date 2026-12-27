@@ -2,12 +2,32 @@
 #
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Resolve command-local method calls whose receiver has a single proven origin."""
+"""Index Python input types and resolve command-local method receivers."""
 
 import ast
 
-from protobuf_python_calls import binding, function_body, module_nodes, rebound
+from protobuf_python_calls import binding, function_body, functions as function_nodes, module_nodes, rebound
 from protobuf_python_commands import dotted, statement_is
+
+
+def parameter_names(annotation):
+    # A caller can supply any arm of a PEP 604 union. Only follow the
+    # outer alternatives: the type argument of a container, an arbitrary
+    # expression or a quoted forward reference is not a direct input.
+    pending = [annotation]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            pending.extend((node.right, node.left))
+        elif isinstance(node, (ast.Name, ast.Attribute)):
+            yield dotted(node).split(".")[-1]
+
+
+def parameter_annotations(tree):
+    return [[node.lineno, name]
+            for node in module_nodes(tree) if isinstance(node, function_nodes)
+            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+            for name in parameter_names(arg.annotation)]
 
 
 def plain_method(owner, call, escaped):

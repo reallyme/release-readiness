@@ -96,7 +96,7 @@ function select(src, sites, path, pattern, names) {
 
 /** @param {Sources} src @param {Sites} sites */
 function goClients(src, sites) {
-  if (!projected(src, /\.go$/u, "77631a99ea05c30b6e21e57618f05cc8677d959d839dcf30a80c28d850aa597c")) return;
+  if (!projected(src, /\.go$/u, "cdaa96a48ec5344b5b502fe6c3d755500d3274887a1228de1beaf3255f3da9dd")) return;
   const job = ci + "go-package.yml";
   if (
     runner(src, "go") &&
@@ -134,7 +134,7 @@ function goClients(src, sites) {
 const csharp = /^    public (?:static )?(?:[\w.\[\]]+ )?(\w+)(?:\(| \{)/u;
 /** @param {Sources} src @param {Sites} sites */
 function csharpClients(src, sites) {
-  if (!projected(src, /\.cs$/u, "2b62b932fd9f44dcc69f117fe5cbab7225230ae86c03253f36d154ecb5f90d1c")) return;
+  if (!projected(src, /\.cs$/u, "5d4effcf26513e41c7b2b4281bd41a7f1063ddeb341d8c0944cbc2d35386ad5c")) return;
   const job = ci + "dotnet-package.yml";
   if (!has(src, job, "dotnet pack packages/csharp/src/ReallyMe.Identity/ReallyMe.Identity.csproj")) return;
   if (
@@ -215,7 +215,7 @@ function csharpClients(src, sites) {
 /** @param {Sources} src @param {Sites} sites */
 function javaAndKotlinClients(src, sites) {
   if (
-    !projected(src, /\.(?:java|kt)$/u, "eee3b9b37868809bab57d5dcd759c0a9a6e152817cb7484e4672ba905cc5e385") ||
+    !projected(src, /\.(?:java|kt)$/u, "9ee70bfe31a3148ddbb0326391b0319fc1cb51132142001746b2936996158420") ||
     !has(
       src,
       ci + "kotlin-jvm-package.yml",

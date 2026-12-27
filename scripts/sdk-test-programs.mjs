@@ -12,8 +12,8 @@ import { importedFunction } from "./typescript-compiler.mjs";
 // Both installed-package suites rely on the reviewed build roots, package
 // selection, workflow and all potential test importers. Pin unfamiliar
 // source types too. The independent generator checks still apply to data.
-const graph = "202e2db93d00ef3ce00c6658bde775b553cc23ca3a472744d914a95a0dcee46f";
-const projections = "71313ea969f717494c17ca923fc0fc1b62be2203c96e8582ec3cce8b9fb4e43c";
+const graph = "5cd9d024f0b5da6786a8fbb49985faf4797b1fd5b2db43fe6784734b75984c2b";
+const projections = "9494803d6fea13f63f320d732ebf7b792c78ebcef6c5012ddf9ebf372ce7c944";
 
 /** @param {ReadonlySet<string>} files @param {(file:string)=>string} readText @param {ReadonlySet<string>} generated */
 export function wheelSuite(files, readText, generated) {
@@ -48,7 +48,7 @@ export function installedPackage(sources) {
   const projected = [...generated].filter(f => /\.(?:ts|m?js)$/u.test(f)).sort();
   if (projected.some(p => !trackedFiles.has(p)) ||
       createHash("sha256").update(projected.join("\0")).digest("hex") !==
-        "6e6b88cb5a40ce2cfb627d1366eec2f2360f362a67713591ef7d5eaa3f1e30bd") return false;
+        "d0d8e7a21ab1652c3cab68a6891d5ef48077d76ca8bec462070a5a7ec0dfa556") return false;
   return installedGraph(trackedFiles, readText);
 }
 
@@ -262,8 +262,105 @@ export function fixtureTest(tool, env) {
     const [label, options, callback] = call.arguments;
     if (call.questionDotToken || call.arguments.length !== 3 || !label || !ts.isStringLiteral(label) ||
         !label.text || !options || !callback ||
-        !ts.isArrowFunction(callback) || callback.parameters.length || !ts.isBlock(callback.body) || !callback.body.statements.length ||
+        !ts.isArrowFunction(callback) || !cleanupContext(tool, callback) || !ts.isBlock(callback.body) || !callback.body.statements.length ||
         !runtimeImport(tool, call.expression, "node:test", "test")) return false;
     return fixtureOptions(tool, options, env);
   });
+}
+
+// Wallet replay owns a child process per scenario. The test context is a
+// capability to skip a test as well as to register cleanup. Follow its only
+// use into a local provider and require a direct teardown registration.
+// The caller separately verifies the complete installed-package graph.
+/** @param {Tool} tool @param {import("typescript-compiler-api").ArrowFunction} action */
+function cleanupContext(tool, action) {
+  const { ts } = tool;
+  const param = action.parameters[0];
+  if (!param) return true;
+  if (action.parameters.length !== 1 || param.initializer || param.dotDotDotToken ||
+      !ts.isIdentifier(param.name) || !ts.isBlock(action.body)) return false;
+  const uses = tool.references(param.name);
+  const arg = uses?.find(node => node !== param.name);
+  if (uses?.length !== 2 || !arg) return false;
+  const call = arg.parent;
+  if (!ts.isCallExpression(call) || call.questionDotToken || call.arguments.length !== 1 ||
+      call.arguments[0] !== arg || !ts.isIdentifier(call.expression) || call.expression.text !== "fixtureProviders" ||
+      !ts.isVariableDeclaration(call.parent) || call.parent.initializer !== call ||
+      !ts.isVariableDeclarationList(call.parent.parent) || !(call.parent.parent.flags & ts.NodeFlags.Const) ||
+      call.parent.parent.parent.parent !== action.body) return false;
+  return fixtureFactory(tool, call.expression);
+}
+
+/** @param {Tool} tool @param {import("typescript-compiler-api").Identifier} name */
+function fixtureFactory(tool, name) {
+  const { ts, file } = tool;
+  const definitions = tool.checker.getSymbolAtLocation(name)?.declarations;
+  const factory = definitions?.[0];
+  if (!factory || definitions?.length !== 1 || !ts.isFunctionDeclaration(factory) ||
+      factory.parent !== file || factory.modifiers?.length || factory.asteriskToken || !factory.body) return false;
+  // A function declaration can be reassigned. Check the binding at every
+  // reference, including other tests in the module, before crediting the
+  // provider call. An alias or a write could replace cleanup with a skip.
+  if (!factory.name) return false;
+  const readers = tool.references(factory.name);
+  if (!readers?.includes(name)) return false;
+  for (const id of tool.names) {
+    if (id.text !== factory.name.text || id === factory.name) continue;
+    if (!readers.includes(id) || !directProviderUse(tool, id)) return false;
+  }
+  return onlyDisposal(tool, factory);
+}
+
+/** @param {Tool} tool @param {import("typescript-compiler-api").Identifier} id */
+function directProviderUse(tool, id) {
+  const { ts, file } = tool;
+  const use = id.parent;
+  if (!ts.isCallExpression(use) || use.questionDotToken ||
+      use.expression !== id || use.arguments.length !== 1 || !ts.isVariableDeclaration(use.parent) ||
+      use.parent.initializer !== use || !ts.isVariableDeclarationList(use.parent.parent) ||
+      !(use.parent.parent.flags & ts.NodeFlags.Const)) return false;
+  const block = use.parent.parent.parent.parent;
+  if (!ts.isBlock(block) || !ts.isArrowFunction(block.parent) || block.parent.body !== block) return false;
+  return registeredConsumer(tool, block.parent, use);
+}
+
+/** @param {Tool} tool @param {import("typescript-compiler-api").ArrowFunction} fn @param {import("typescript-compiler-api").CallExpression} use */
+function registeredConsumer(tool, fn, use) {
+  const { ts, file } = tool;
+  const test = fn.parent;
+  const arg = use.arguments[0];
+  const binding = fn.parameters[0];
+  if (!ts.isCallExpression(test) || test.questionDotToken || test.arguments.length !== 3 ||
+      test.arguments[2] !== fn || !ts.isExpressionStatement(test.parent) || test.parent.parent !== file ||
+      !runtimeImport(tool, test.expression, "node:test", "test") || !binding || fn.parameters.length !== 1 ||
+      binding.initializer || binding.dotDotDotToken || !ts.isIdentifier(binding.name) ||
+      !arg || !ts.isIdentifier(arg) || !tool.references(binding.name)?.includes(arg)) return false;
+  return true;
+}
+
+/** @param {Tool} tool @param {import("typescript-compiler-api").FunctionDeclaration} factory */
+function onlyDisposal(tool, factory) {
+  const { ts, file } = tool;
+  const context = factory.parameters[0];
+  if (!context || factory.parameters.length !== 1 || !ts.isIdentifier(context.name) ||
+      context.initializer || context.dotDotDotToken) return false;
+  const refs = tool.references(context.name);
+  const receiver = refs?.find(node => node !== context.name);
+  if (refs?.length !== 2 || !receiver || !ts.isPropertyAccessExpression(receiver.parent)) return false;
+  return afterHook(tool, factory, receiver);
+}
+
+/** @param {Tool} tool @param {import("typescript-compiler-api").FunctionDeclaration} factory @param {import("typescript-compiler-api").Identifier} receiver */
+function afterHook(tool, factory, receiver) {
+  const { ts, file } = tool;
+  const access = receiver.parent;
+  if (!ts.isPropertyAccessExpression(access)) return false;
+  const registration = access.parent;
+  if (access.expression !== receiver || access.questionDotToken || access.name.text !== "after" ||
+      !ts.isCallExpression(registration) || registration.expression !== access || registration.questionDotToken ||
+      !ts.isExpressionStatement(registration.parent) || registration.parent.parent !== factory.body ||
+      registration.arguments.length !== 1) return false;
+  const hook = registration.arguments[0];
+  return !!hook && ts.isArrowFunction(hook) && !hook.parameters.length && ts.isBlock(hook.body) &&
+    hook.body.statements.length > 0 && !tool.names.some(node => ["eval", "arguments", "Function"].includes(node.text));
 }

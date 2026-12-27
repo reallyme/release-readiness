@@ -775,3 +775,17 @@ class InstallError(Exception):
   ]) assert.ok(findings(code).some(d => d.line === 2), code);
   assert.ok(findings(driver, helper.replace("import enum", "import fake as enum")).length);
 });
+
+test("RPC input evidence includes direct PEP 604 alternatives only", () => {
+  for (const spelling of ["Job | Other", "Other | pb.Job", "Other | (None | a.b.Job)", "pb.Job | None"]) {
+    for (const marker of ["", "*, "]) {
+      const cases = operations(`def count(${marker}arg: ${spelling}):\n    return arg\n`);
+      assert.deepEqual(cases.map(item => item.rule), ["CONTRACT-001"], spelling);
+    }
+  }
+  for (const spelling of ["Other | None", "pb.JobResult | Other", "list[Job] | None",
+    "factory(Job)", "Job + Other", 'Other | "pb.Job"', "Other | (Job & Marker)"]) {
+    const cases = operations(`def count(arg: ${spelling}):\n    return arg\n`);
+    assert.deepEqual(cases.map(item => item.rule), ["EVIDENCE-004"], spelling);
+  }
+});

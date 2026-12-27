@@ -405,3 +405,31 @@ for other in ["export = Provider", "publish(Provider)", "Provider = object", "gl
     cwd: new URL("../", import.meta.url), timeout: 10_000,
   });
 });
+
+test("Wallet fixture context permits only direct provider cleanup", () => {
+  const body = `import {test} from "node:test";
+    const binary = process.env.REALLYME_WALLET;
+    function fixtureProviders(t) { t.after(async () => { await close(); }); return invoke; }
+    test("node", {skip: !binary}, async (context) => {
+      const provider = fixtureProviders(context);
+      await exercise(provider);
+    });`;
+  const accepts = source => fixtureTest(parseTool(source, 128), new Set(["REALLYME_WALLET"]));
+  assert.equal(accepts(body), true);
+  for (const change of [
+    body.replace('test("node"', 'fixtureProviders = t => t.skip(); test("node"'),
+    body.replace('test("node"', 'const alias = fixtureProviders; test("node"'),
+    body.replace('test("node"', 'use({fixtureProviders}); test("node"'),
+    body.replace('test("node"', 'function escape(){ return fixtureProviders; } test("node"'),
+    body.replace('test("node"', 'const x = () => {const u = fixtureProviders(t)}; test("node"'),
+    body.replace("t.after", "t.skip"), body.replace("t.after", "t?.after"),
+    body.replace("t.after", "t['after']"), body.replace("await close()", "await close(t)"),
+    body.replace("return invoke", "return () => t"), body.replace("return invoke", "return {t}"),
+    body.replace("return invoke", "return arguments[0]"), body.replace("await close()", "eval('t.skip()')"),
+    body.replace("exercise(provider)", "exercise(provider, context)"),
+    body.replace("exercise(provider)", "exercise(() => context)"),
+    body.replace("(context) =>", "(context, done) =>"), body.replace("(t) {", "(t = other) {"),
+    body.replace("fixtureProviders(context)", "foreign.fixtureProviders(context)"),
+    body.replace("fixtureProviders(context)", "fixtureProviders(context, other)"),
+  ]) assert.equal(accepts(change), false);
+});

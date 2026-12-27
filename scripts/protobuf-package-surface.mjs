@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { compilerDescriptors } from "./compiler-descriptors.mjs";
+import { pythonOperations } from "./protobuf-python-operations.mjs";
 import { wheelSuite } from "./sdk-test-programs.mjs";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -93,7 +93,7 @@ function pythonScope(source, data) {
 }
 
 /** @typedef {Readonly<{file: string, reason: string, sites: import("./diagnostics.mjs").FindingLocation[]}>} PythonFailure
- * @typedef {Readonly<{scopes: ReadonlyMap<string, PythonScope>, failure?: PythonFailure}>} PythonAnalysis */
+ * @typedef {Readonly<{scopes: ReadonlyMap<string, PythonScope>, failure?: PythonFailure, verifierRoutes?: ReadonlyMap<string,Readonly<{ input:string, rpc:string }>>}>} PythonAnalysis */
 
 /** @param {string} file @param {string} reason @returns {PythonAnalysis} */
 function incompletePython(file, reason) {
@@ -117,8 +117,7 @@ export function pythonRoleFinding({ file, reason, sites }) {
 /** @param {Sources} sources @param {ReadonlySet<string>} shapes @param {ReadonlySet<string>} commands
  * @param {ReadonlySet<string>} [inputs] @param {ReadonlySet<string>} [generated] @returns {PythonAnalysis} */
 export function pythonScopes({ trackedFiles, readText }, shapes, commands, inputs = new Set(), generated = new Set()) {
-  /** @type {Array<[string,string]>} */
-  const files = [];
+  const files = /** @type {Array<[string, string]>} */ ([]);
   let bytes = 0, closed = true;
   for (const path of trackedFiles) {
     if (/(?:^|\/)(?:pyproject\.toml|setup\.py|setup\.cfg|[^/]+\.pyi)$/iu.test(path)) closed = false;
@@ -132,11 +131,12 @@ export function pythonScopes({ trackedFiles, readText }, shapes, commands, input
   }
   const first = files[0]?.[0];
   if (first === undefined) return { scopes: new Map() };
+  const installed = wheelSuite(trackedFiles, readText, generated);
   const worker = fileURLToPath(new URL("./protobuf-python.py", import.meta.url));
   const result = spawnSync("python3", ["-I", "-S", "-B", worker], {
     input: JSON.stringify([files, closed, [...shapes], [...commands], [...inputs].filter(p => p.endsWith(".py")),
       [...generated].filter(p => p.endsWith(".native-api.json") || /\/(?:binding_failure|challenge_rejection)\.rs$/u.test(p)),
-      [...generated].filter(p => p.endsWith(".py")), wheelSuite(trackedFiles, readText, generated)]), encoding: "utf8", timeout: 10_000, maxBuffer: MAX_SOURCE_BYTES,
+      [...generated].filter(p => p.endsWith(".py")), installed]), encoding: "utf8", timeout: 10_000, maxBuffer: MAX_SOURCE_BYTES,
   });
   if (result.status !== 0 || result.error) {
     const code = result.error && "code" in result.error && result.error.code;
@@ -144,7 +144,7 @@ export function pythonScopes({ trackedFiles, readText }, shapes, commands, input
     if (code === "ETIMEDOUT") return incompletePython(first, "Python analysis timed out. Retry with sufficient resources.");
     return incompletePython(first, "The isolated Python analyzer failed. Check the Python installation and analyzer files.");
   }
-  return compilerDescriptors({trackedFiles, readText, generatorInputs: inputs, generated}, decodePython(result.stdout, files, first));
+  return pythonOperations({ trackedFiles, readText, inputs, generated, installed }, decodePython(result.stdout, files, first));
 }
 /** @param {string} stdout @param {Array<[string, string]>} files @param {string} first
  * @returns {PythonAnalysis} */

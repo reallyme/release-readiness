@@ -5,9 +5,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { classSurface, constructorService, previewContracts } from "../scripts/preview-contracts.mjs";
-import { packageChecks } from "../scripts/preview-package.mjs";
+import { observedReleaseImports, packageChecks } from "../scripts/preview-package.mjs";
 import { compiledFiles } from "../scripts/preview-compiler.mjs";
-import { compiler } from "../scripts/typescript-compiler.mjs";
+import { compiler, parseTool } from "../scripts/typescript-compiler.mjs";
 
 test("a class needs both a fieldless handle and its own creation operation", () => {
   const schema = "message Engine {} message SessionCreation { string label = 1; } " +
@@ -67,4 +67,116 @@ test("both strict builds must actually compile every reviewed source in the isol
     list + "\n/tmp/ambient.d.ts", list + "\n" + root + "/../other.ts",
     list.replace(root, root + "-other"),
   ]) assert.equal(compiledFiles(change, root, required), false);
+});
+
+// Test the inner proof without the package digest. Otherwise any source
+// mutation would fail before checking the consumer's actual control flow.
+function exercise(source) {
+  const tool = parseTool(source, 128);
+  assert.ok(tool);
+  return [...observedReleaseImports(tool, "./mode.mjs")].sort();
+}
+
+test("only directly registered tests observe a release operation", () => {
+  const imports = `import test from "node:test";
+    import assert from "node:assert/strict";
+    import { use } from "./mode.mjs";`;
+  const run = body => imports + `\ntest("exercise", (t) => { ${body} });`;
+  const check = "assert.equal(use(), true);";
+  const direct = run(check);
+  assert.deepEqual(exercise(direct), ["use"]);
+  assert.deepEqual(exercise(run("assert.throws(() => use());")), ["use"]);
+  assert.deepEqual(exercise(run("assert.doesNotThrow(() => { use(); });")), ["use"]);
+  assert.deepEqual(exercise(direct.replace("import test", "import {test}")), ["use"]);
+  for (const altered of [
+    imports + "void use;", imports + "const unused = () => use();", imports + check,
+    direct.replace('test("exercise"', 'test.skip("exercise"'),
+    direct.replace('test("exercise"', 'test.todo("exercise"'),
+    direct.replace("(t) =>", "{ skip: true }, (t) =>"),
+    direct.replace('test("exercise"', 'if (false) test("exercise"'),
+    direct.replace("node:test", "./test.mjs"), direct.replace("node:assert/strict", "./assert.mjs"),
+    direct.replace("./mode.mjs", "./other.mjs"), direct.replace("{ use }", "{ other as use }"),
+    run("void use;"), run("const unused = () => use();"), run("const ignored = use();"),
+    run("const alias = use; assert.equal(alias(), true);"), run("assert.equal(use, use);"),
+    run("assert.equal(true, true, use());"), run("assert.equal(false && use(), false);"),
+    run("assert.equal(use?.(), true);"), run("assert.throws(() => () => use());"),
+    run("assert.throws(async () => use());"), run("assert.throws(() => { return; use(); });"),
+    run("const use = () => true; " + check), run("const assert = fake; " + check),
+    run("if (false) " + check), run("return; " + check), run("throw problem; " + check),
+    run("t.skip(); " + check), run("t.after(() => { " + check + " });"),
+  ]) assert.deepEqual(exercise(altered), [], altered);
+});
+
+test("mode, sequence and typed error evidence requires an observed operand", () => {
+  const imports = `import test from "node:test";
+    import assert from "node:assert/strict";
+    import { shouldRunArtifactChecks, ReleaseReadinessMode, validatePublishInventory,
+      APPROVED_PUBLISH_SEQUENCE, CratesReleaseError } from "./mode.mjs";`;
+  const source = imports + `
+    test("mode", () => {
+      assert.equal(shouldRunArtifactChecks(ReleaseReadinessMode.full), true);
+      assert.deepEqual(validatePublishInventory([]), APPROVED_PUBLISH_SEQUENCE.map(x => x.name));
+      assert.throws(() => validatePublishInventory(null),
+        e => e instanceof CratesReleaseError && e.code === "invalid");
+    });`;
+  assert.deepEqual(exercise(source), [
+    "APPROVED_PUBLISH_SEQUENCE", "CratesReleaseError", "ReleaseReadinessMode",
+    "shouldRunArtifactChecks", "validatePublishInventory",
+  ]);
+  for (const [expression, replacement, missing] of [
+    ["ReleaseReadinessMode.full", "ReleaseReadinessMode.other", "ReleaseReadinessMode"],
+    ["shouldRunArtifactChecks(", "unrelated(", "ReleaseReadinessMode"],
+    ["validatePublishInventory([])", "[]", "APPROVED_PUBLISH_SEQUENCE"],
+    ["e instanceof", "other instanceof", "CratesReleaseError"],
+    ["e.code", "other.code", "CratesReleaseError"],
+    ["validatePublishInventory(null)", "null", "CratesReleaseError"],
+  ]) assert.ok(!exercise(source.replace(expression, replacement)).includes(missing));
+});
+
+test("a release test context can register cleanup but cannot skip, escape or be captured", () => {
+  const imports = `import { test } from "node:test";
+    import assert from "node:assert/strict";
+    import { use } from "./mode.mjs";`;
+  const run = body => imports + `\ntest("observe", t => { ${body} assert.equal(use(), true); });`;
+  const cleanup = "t.after(() => remove());";
+  const fixture = `function fixture(t) { ${cleanup} return 1; }\n`;
+  const withFixture = fixture + run("const root = fixture(t);");
+  assert.deepEqual(exercise(run(cleanup)), ["use"]);
+  assert.deepEqual(exercise(withFixture), ["use"]);
+  for (const source of [
+    run("const unused = t.skip();"), run("const unused = t.todo();"),
+    run("const unused = () => t.skip();"), run("const alias = t;"),
+    run("const value = t['after'](() => {});"), run("const value = { t };"),
+    run("const {skip} = t;"), run("const ignored = consume(t);"),
+    run("const probe = Reflect.get(t, 'skip');"), run('const result = eval("t.skip()");'),
+    run("t.after(() => t.todo());"), run("t.after?.(() => {});"),
+    run("").replace("true);", "true); t.skip();"),
+    withFixture.replace(cleanup, "t.skip();"), withFixture.replace(cleanup, "t.todo();"),
+    withFixture.replace(cleanup, cleanup + " const alias = t;"),
+    withFixture.replace(cleanup, cleanup + " arguments[0].skip();"),
+    withFixture.replace(cleanup, cleanup + " t = fake;"),
+    withFixture.replace(cleanup, cleanup + " const fn = () => t.todo();"),
+    withFixture.replace(cleanup, "returnValue(t);"),
+    withFixture.replace("fixture(t);", "(() => fixture(t))();"),
+    withFixture + "const copy = fixture;", withFixture + "fixture = replacement;",
+    withFixture + "function leak(t) { fixture(t); }", withFixture + "fixture(fake);",
+    "function second(t) { " + cleanup + " }" + withFixture.replace(cleanup, "second(t);"),
+  ]) assert.deepEqual(exercise(source), [], source);
+});
+
+test("a throw from an argument expression cannot prove the operation ran", () => {
+  const run = argument => `import test from "node:test";
+    import assert from "node:assert/strict";
+    import { use } from "./mode.mjs";
+    const stable = getInput();
+    test("observe", () => {
+      const local = fixture();
+      assert.throws(() => use(${argument}));
+    });`;
+  assert.deepEqual(exercise(run('stable, local, [1, { name: "value", flag: true }], null')), ["use"]);
+  for (const argument of [
+    "(() => {throw 1})()", "throwing()", "stable.value", "local['key']", "missing",
+    "...stable", "[...local]", "{ ...local }", "{ [throwing()]: 1 }", "{ n: [throwing()] }",
+    "stable && throwing()", "new Error()", "1n / 0n",
+  ]) assert.deepEqual(exercise(run(argument)), [], argument);
 });

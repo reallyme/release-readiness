@@ -51,7 +51,9 @@ OBSERVED_METHODS = {
     "test_sdk": {"_CredentialSigningProvider.invoke"},
     "test_verifier": {"_ValidationResultExecutor.execute"},
     "test_wallet_creation": {"_Host.wallet"},
-    "test_wallet_credential_request": {"SubmissionFixture.record_credential_request", "SubmissionFixture.submit_credential_request", "PollingFixture.poll_credential_request"},
+    "test_wallet_credential_request": {"SubmissionFixture.record_credential_request", "SubmissionFixture.submit_credential_request", "PollingFixture.poll_credential_request",
+        "WalletSubmissionPipe.record_credential_request", "WalletSubmissionPipe.submit_credential_request",
+        "WalletSubmissionPipe.poll_credential_request", "WalletSubmissionPipe.close"},
 }
 
 
@@ -196,7 +198,7 @@ def qualify_programs(modules, users, collected, references, reachable):
                      for path, lines in evidence.items() for fn in module_nodes(modules[path])
                      if isinstance(fn, (ast.FunctionDef, ast.ClassDef)) and fn.lineno in lines)
     digest = hashlib.sha256(json.dumps(records).encode()).hexdigest()
-    if digest == "0d39b095c9e5341df7746e5498f0bce8929450cea70f3701ea33f986f1653cdb":
+    if digest == "faf18c0f8200439f79f1c38534f443cd16653f4d1f46175d8b16356d142032d0":
         for path, lines in evidence.items():
             collected[path].update(lines)
     collected.update(local_programs(modules, users, references, reachable))

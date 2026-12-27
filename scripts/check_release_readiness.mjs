@@ -102,6 +102,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/npm-declarations.mjs", "scripts/borrowed-json.mjs",
     "scripts/jose-json.mjs", "scripts/jose-views.mjs",
     "scripts/protobuf-declarations.mjs", "scripts/protobuf-package-surface.mjs",
+    "scripts/protobuf-python-operations.mjs",
     "scripts/protobuf-python.py", "scripts/protobuf_python_calls.py",
     "scripts/protobuf_python_commands.py", "scripts/protobuf_python_entry.py",
     "scripts/protobuf_python_errors.py", "scripts/protobuf_python_generators.py",

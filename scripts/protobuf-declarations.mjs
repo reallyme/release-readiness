@@ -7,7 +7,8 @@ import {
 } from "./protobuf-lex.mjs";
 import { distinctNativeState, matchingOwners, privateTransport } from "./rust-native-state.mjs";
 import { localModuleNames, roleExport } from "./javascript-roles.mjs";
-import { checkRecordShapes, distinctRequestInputs, runtimeEnum, pythonCodecSites, rpcBindingCandidate } from "./protobuf-ownership.mjs";
+import { pythonOperationFinding } from "./protobuf-python-operations.mjs";
+import { checkRecordShapes, runtimeEnum, pythonCodecSites, rpcBindingCandidate } from "./protobuf-ownership.mjs";
 export { indexContracts } from "./protobuf-schema.mjs";
 export { addSchema, ownershipEvidence, outputEvidence } from "./protobuf-ownership.mjs";
 import { nextApplicationFile, nextStaticRoute, nextFrameworkExport, runtimeNamespace } from "./protobuf-framework.mjs";
@@ -412,16 +413,7 @@ function reportPublicApi({ contract, language, path, rejectAt }, token, index) {
  * @param {ReturnType<typeof operationConflict>} conflict */
 function operationFinding({ path, language, contract }, operation, token, name, conflict) {
   if (!conflict && contract.references.catalog?.operation(path, token, name)) return;
-  const line = token.line;
-  if (language === "py") {
-    const scope = contract.python.scopes.get(path);
-    const parameters = scope?.parameters.get(line);
-    const inputs = scope?.localInputs.get(line);
-    if (!parameters && inputs && distinctRequestInputs(contract, operation, inputs)) return;
-    if (!parameters || ![...parameters].some(type => contract.requests.has(operation + ":" + type))) {
-      return "insufficient evidence to exclude a parallel protobuf operation";
-    }
-  }
+  if (language === "py") return pythonOperationFinding(contract, path, token.line, operation, name);
   return "parallel protobuf operation";
 }
 
