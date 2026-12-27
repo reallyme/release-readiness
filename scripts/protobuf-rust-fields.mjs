@@ -125,20 +125,36 @@ function authoredTraits(inputs) {
 }
 
 /** @param {Tokens} tokens @param {number} index @param {ReadonlySet<string>} traits */
-function localProvider(tokens, index, traits) {
-  if (tokens[index]?.value !== ":" || tokens[index + 1]?.value !== "&") return false;
-  let i = index + 2;
-  if (tokens[i]?.value === "'") i += 2;
-  if (tokens[i]?.value === "mut") i++;
-  if (!["impl", "dyn"].includes(tokens[i]?.value ?? "")) return false;
-  const root = tokens[++i]?.value;
-  const first = i;
+function localTrait(tokens, index, traits) {
+  let i = index;
+  const root = tokens[i]?.value;
   while (tokens[i + 1]?.value === ":" && tokens[i + 2]?.value === ":") i += 3;
   const name = tokens[i]?.value;
-  if (i !== first && !["crate", "self", "super"].includes(root ?? "")) {
+  if (i !== index && !["crate", "self", "super"].includes(root ?? "")) {
     return traits.has(tokens[i - 3]?.value + "::" + name);
   }
   return traits.has(name ?? "");
+}
+
+// Check one field or parameter type. Ownership, optionality and array
+// cardinality do not turn a live trait object into a protocol value.
+// Stop at the declaration boundary so private fields, initializers and
+// callback signatures cannot supply evidence for an adjacent public field.
+/** @param {Tokens} tokens @param {number} index @param {ReadonlySet<string>} traits */
+function localProvider(tokens, index, traits) {
+  if (tokens[index]?.value !== ":" || tokens[index - 1]?.value === ":") return false;
+  // A field separator may itself be followed by an absolute path.
+  if (tokens[index + 1]?.value === ":" && tokens[index + 2]?.value !== ":") return false;
+  let depth = 0;
+  for (let i = index + 1; i < tokens.length; i++) {
+    const word = tokens[i]?.value;
+    if (word === "dyn" || word === "impl") return localTrait(tokens, i + 1, traits);
+    if (word === "<" || word === "[" || word === "(") depth++;
+    if (word === ">" || word === "]" || word === ")") depth--;
+    if (depth < 0 || (word === "," && depth === 0) ||
+        [";", "{", "}", "=", "!", "fn", "extern", "pub"].includes(word ?? "")) break;
+  }
+  return false;
 }
 
 /** @param {Tokens} tokens @param {Map<number, number>} groups @param {number} index @param {ReadonlySet<string>} traits */
@@ -172,8 +188,8 @@ export function checkProviderDeclarations(inputs, report) {
   for (const file of inputs.trackedFiles) {
     if (!file.endsWith(".rs")) continue;
     const source = inputs.readText(file);
-    if (!/:\s*&\s*(?:'\w+\s+)?(?:mut\s+)?(?:dyn|impl)\b/u.test(source) ||
-        !GENERATED.test(file) && !hasGeneratorHeader(source, true)) continue;
+    if (!GENERATED.test(file) && !hasGeneratorHeader(source, true)) continue;
+    if (!/\b(?:dyn|impl)\b/u.test(source)) continue;
     traits ??= authoredTraits(inputs);
     if (!traits.size || Buffer.byteLength(source) > MAX_SOURCE_BYTES) continue;
     const tokens = rustTokens(source);
