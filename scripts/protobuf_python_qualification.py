@@ -45,6 +45,7 @@ OBSERVED_METHODS = {
     "test_credential_update": {"_ReplacementProvider.invoke"},
     "test_did_service_update": {"_Transition.invoke", "_Transition.client"},
     "test_dids_deactivate": {"_WebProvider.invoke"},
+    "test_did_key_inputs": {"_DispatchProbe.execute"},
     "test_dids_parse": {"_ParseExecutor.execute"},
     "test_dids_resolve": {"ResolveOperations.execute"},
     "test_dids_selected_rotation": {"_RotationProvider.invoke", "_RotationProvider.environment"},
@@ -374,7 +375,7 @@ def qualify_programs(modules, users, collected, references, reachable):
                      for path, lines in evidence.items() for fn in module_nodes(modules[path])
                      if isinstance(fn, (ast.FunctionDef, ast.ClassDef)) and fn.lineno in lines)
     digest = hashlib.sha256(json.dumps(records).encode()).hexdigest()
-    if digest == "3bc614586fd2a6f8e6dc194ea0066764dbf9adee78d3be9a2f45fca176f9dca5":
+    if digest == "9c6485cc9e0e384aa454813dca1a2496b98ff30413fecc6fa0e7ba8f516b025e":
         for path, lines in evidence.items():
             collected[path].update(lines)
         for path, lines in wheel_hooks(modules, users, collected).items():

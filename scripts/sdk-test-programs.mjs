@@ -12,7 +12,7 @@ import { importedFunction } from "./typescript-compiler.mjs";
 // Both installed-package suites rely on the reviewed build roots, package
 // selection, workflow and all potential test importers. Pin unfamiliar
 // source types too. The independent generator checks still apply to data.
-const graph = "eccf23db830e78ffc674e7b52bd3aa0cae15995ca8782deca924c0db44d31f5c";
+const graph = "24d17bd4fab8b703cf2fd9abab45c96d87c1265e198bb08f04de80b244a6500b";
 const projections = "b766644dcf2299db6addedab438c666b2a4946fb81bf3524c444ee62f00931c2";
 
 /** @param {ReadonlySet<string>} files @param {(file:string)=>string} readText @param {ReadonlySet<string>} generated */

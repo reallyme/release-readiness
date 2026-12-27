@@ -340,6 +340,32 @@ for other in ["globals()", "getattr(dids, fn)", "getattr = other", "publish(Crea
     assert not exercises(provider + other)
 assert not exercises(provider.replace("getattr(dids,", "getattr(foreign,"))
 assert not exercises(provider.replace("CreateOperations().execute()", "pass"))
+
+# The installed trace only exercised execute. The other method and all
+# names visible through other modules must remain under review.
+path = path.with_name("test_did_key_inputs.py")
+probe = """
+class _DispatchProbe:
+    def execute(self, request_bytes): pass
+    def serialize(self): pass
+def test_dispatch_only_uses_the_validated_snapshot():
+    provider = _DispatchProbe()
+    provider.execute(b"request")
+"""
+assert exercises(probe) == {path: {2, 3}}
+for changed in [
+    probe.replace("test_dispatch", "unused_dispatch"),
+    probe.replace("provider = _DispatchProbe()", "provider = object()"),
+    probe + "registered = _DispatchProbe",
+    probe + "__all__ = ['_DispatchProbe']",
+    probe + "getattr(provider, method)",
+]:
+    assert not exercises(changed)
+assert exercises(probe.replace("def execute(", "def encode(")) == {path: {2}}
+path = path.with_name("test_elsewhere.py")
+assert exercises(probe) == {path: {2}}
+path = PurePosixPath("packages/python/src/test_did_key_inputs.py")
+assert not exercises(probe)
 `;
   execFileSync("python3", ["-I", "-S", "-B", "-c", script], {
     cwd: new URL("../", import.meta.url), timeout: 10_000,
