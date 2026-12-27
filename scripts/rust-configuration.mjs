@@ -227,16 +227,19 @@ function nativeFeatureGroup(tokens, start) {
     return false;
   }
   if (!take("all") || !take("(")) return false;
-  // A leading positive test conjunct is sometimes combined with several
-  // required features. It grants no test-only exclusion here.
-  if (take("test")) {
-    if (!take(",") || !native() || !take(",") || !feature()) return false;
-    while (take(",")) if (!feature()) return false;
-    return take(")") && take(")") && take("]");
-  }
-  const firstNative = tokens[i]?.value === "not";
-  if (!(firstNative ? native() : group()) || !take(",")) return false;
-  if (!(firstNative ? group() : native())) return false;
+  // Moving a test into a module may split out #[cfg(test)]. A native
+  // conjunction still needs every feature checked, and both targets.
+  const test = take("test");
+  if (test && !take(",")) return false;
+  if (test || tokens[i]?.value === "not") {
+    if (!native() || !take(",")) return false;
+    if (!test && tokens[i]?.value === "any") {
+      if (!group()) return false;
+    } else {
+      if (!feature()) return false;
+      while (take(",")) if (!feature()) return false;
+    }
+  } else if (!group() || !take(",") || !native()) return false;
   return take(")") && take(")") && take("]");
 }
 

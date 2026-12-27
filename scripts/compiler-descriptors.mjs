@@ -4,6 +4,7 @@
 
 import { createHash } from "node:crypto";
 import { rustTokens } from "./rust-native-declarations.mjs";
+import { cloudCommandGraph } from "./cloud-command-graph.mjs";
 import { calledByTest } from "./sdk-test-programs.mjs";
 import { parseTool } from "./typescript-compiler.mjs";
 
@@ -11,6 +12,7 @@ import { parseTool } from "./typescript-compiler.mjs";
 // and codecs must all be independently reproduced before classifying the
 // intermediate compiler I/O. Applications consuming the catalog are outside
 // this proof, as are JSON strings in code templates.
+const transportCatalog = "dedb79d58a2c3e0111e0ebfb19ea232f0e7ae6933398aa919576bbb88e57b111";
 const currentCatalog = "98f408b3c5f881044b67659d410e7995c8c051e13d78501e71a5a7224f57ae9f";
 const catalogVersions = new Map([
   ["809fc2c1080d34c5984ab02beac8c4462e581f9372e7b6a4ea8941b384989915",
@@ -30,6 +32,7 @@ const outputs = [
 const driver = "scripts/generate-contracts.sh";
 const tools = new Map([
   ["generate-revision-codec", ["loads(data.decode("]],
+  ["generate-host-api", ["loads(data.decode("]],
   ["generate-hosted-codecs", ["loads(data.decode("]],
   ["generate-mcp-inputs", ["loads(data.decode("]],
   ["check-trust-tool-enums", ["loads(path.read_text("]],
@@ -49,8 +52,12 @@ function sameCatalog(trackedFiles, readText, generatorInputs, generated) {
   const outputSet = createHash("sha256").update([...generated].sort().join("\0")).digest("hex");
   // Keep the prior profile usable while the new guarded bindings roll out.
   // Pair each output inventory with its own reviewed inputs and consumers.
-  const catalogDigest = catalogVersions.get(outputSet);
-  if (inputSet !== "9a15966944b7e15c146a74437c1e8cc018b698bd42edba2d61524bb97ae42563" ||
+  // The split test module is a formatting input, never a generated output.
+  const split = inputSet === "389fba021f0af5074aee29264a6558f140f200351adca2f2ee1985726bf639be" && outputSet === currentCatalog;
+  const transport = inputSet === "af18890666fbd203bb8bf15b4993164cf1da86e13d3aea94efaaa04e3c100bf5" && outputSet === transportCatalog;
+  const catalogDigest = transport ? "4e181e039306feb60395f70a37f20dadf5686777648a2d0efe811dee67f4e553" :
+    split ? "8352459ac9d8185dc9989ad4b7603b92cecfed744c9ac941ddddcdbd7d58758c" : catalogVersions.get(outputSet);
+  if (!transport && !split && inputSet !== "9a15966944b7e15c146a74437c1e8cc018b698bd42edba2d61524bb97ae42563" ||
       !catalogDigest) return false;
   const digest = createHash("sha256");
   for (const file of [...trackedFiles].sort()) {
@@ -73,6 +80,7 @@ export function compilerDescriptors({trackedFiles, readText, generated, generato
   if (!sameCatalog(trackedFiles, readText, generatorInputs, generated)) return analysis;
   const scopes = new Map(analysis.scopes);
   for (const tool of tools.keys()) {
+    if (tool === "generate-host-api" && !generated.has("crates/proto/src/generated/transport.rs")) continue;
     const file = "scripts/" + tool + ".py";
     const scope = scopes.get(file);
     if (!scope || scope.source !== readText(file) || !generatorInputs.has(file) || !readText(driver).includes(file)) return analysis;
@@ -130,6 +138,11 @@ export function loopbackHelpers({trackedFiles, readText, generated, generatorInp
     const sites = helperExports(source, suite, "./" + name + ".ts", helpers);
     if (sites.size !== helpers.length) return new Map();
     result.set(path + ".ts", sites);
+  }
+  if (generatorInputs.has("crates/proto/src/generated_issuer_lifecycle_tests.rs")) {
+    const commands = cloudCommandGraph(trackedFiles, readText);
+    if (!commands) return new Map();
+    for (const [file, sites] of commands) result.set(file, sites);
   }
   return result;
 }
@@ -363,7 +376,8 @@ export function catalogRoles(files, read, inputs, generated) {
   // The earlier inventory certifies the service adapters alone. A
   // different catalog must never inherit this host and caller review.
   if (!inputs || !generated) return;
-  if (createHash("sha256").update([...generated].sort().join("\0")).digest("hex") !== currentCatalog) return;
+  const inventory = createHash("sha256").update([...generated].sort().join("\0")).digest("hex");
+  if (inventory !== currentCatalog && inventory !== transportCatalog) return;
   const claims = "crates/loopback/src/provision/presentation_claims.rs";
   const template = "scripts/generate-hosted-codecs.py";
   if (!inputs.has(template) || !generated.has(claims) || !generated.has("conformance/connect-request.ts") ||

@@ -316,12 +316,18 @@ test("native feature groups require both targets and retain all feature names", 
   assert.deepEqual(checkGroup(`all(test,${native},feature="a",feature="b")`), {
     names: ["a", "b"], wasm: true, reason: undefined,
   });
+  assert.deepEqual(checkGroup(`all(${native},feature="a",feature="b",feature="c")`), {
+    names: ["a", "b", "c"], wasm: true, reason: undefined,
+  });
   for (const clause of [`all(${native},${group})`, `all(${group},${native})`]) {
     assert.deepEqual(checkGroup(clause), {
       names: ["issuer-sqlite", "tenant-read", "verifier-read"], wasm: true, reason: undefined,
     });
   }
   for (const clause of [
+    `all(${native},feature="a",unix)`, `all(${native},feature="a",feature="")`,
+    `all(${native},feature="a",not(feature="b"))`, `all(${native},feature="a",${group})`,
+    `all(${native},feature="a",test)`, `all(${native},feature="a",target_os="macos")`,
     `all(not(test),${native},feature="a")`, `all(test,${native},feature="a",unix)`,
     `any(${native},${group})`, `all(${native},any())`, `all(${native},${group},unix)`,
     `all(${group},not(target_arch="arm"))`, `all(${native},any(feature="a",unix))`,

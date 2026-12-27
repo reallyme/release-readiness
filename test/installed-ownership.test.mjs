@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { reviewedIdentitySiblings } from "../scripts/rust-cargo-siblings.mjs";
+import { reviewedIdentitySiblings, siblingFiles } from "../scripts/rust-cargo-siblings.mjs";
 import { identityPatches } from "../scripts/rust-cargo-visibility.mjs";
 import { exampleFunction } from "../scripts/rust-targets.mjs";
 import { unsupportedSource } from "../scripts/rust-configuration.mjs";
@@ -71,4 +71,20 @@ test("platform metadata predicates cannot admit public, decorated or nested item
   for (const body of ["mod hidden;", "fn hidden() {}", "other!();", "pub type A = u8;", "impl X {}"]) {
     assert.match(inspect(signature + " { " + body + " true }"), /unverified conditional/u);
   }
+});
+
+test("compiler documentation is bound to the reviewed Identity sibling, path and Git blob", () => {
+  const path = "crates/codec/README.md";
+  const id = "d67ecf39ca48fe8542dbc132b9a207c6c379c70e";
+  const row = "100644 blob " + id + "\t" + path + "\0";
+  const listing = row + row.replace("README.md", "NOTES.md");
+  assert.deepEqual(siblingFiles(listing, false, "codec"), new Map([[path, id]]));
+  for (const altered of ["", row + row, row.replace("codec", "other"), row.replace(id, "0".repeat(40)),
+    row.replace("100644", "120000"), row.replace("README", "../README")]) {
+    assert.equal(siblingFiles(altered, false, "codec"), undefined);
+  }
+  assert.equal(siblingFiles(row, false, "crypto"), undefined);
+  assert.equal(siblingFiles(row, false, "buffa")?.size, 0);
+  assert.equal(siblingFiles(row, false)?.size, 0);
+  assert.equal(siblingFiles(row, true)?.size, 0);
 });

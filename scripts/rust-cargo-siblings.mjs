@@ -19,8 +19,8 @@ function record(input) {
 // launcher selects the repository, immutable commit and subtrees. Read
 // objects directly so local edits, filters and untracked build scripts
 // cannot contribute to the staged compiler inputs.
-/** @param {string} dir @param {unknown} input @param {boolean} workers @param {boolean} identity */
-function stageSibling(dir, input, workers, identity) {
+/** @param {string} dir @param {unknown} input @param {boolean} workers @param {string | undefined} identityRepo */
+function stageSibling(dir, input, workers, identityRepo) {
   if (!record(input) || typeof input.root !== "string" || !posix.isAbsolute(input.root) ||
       typeof input.commit !== "string" || !/^[0-9a-f]{40}$/u.test(input.commit) ||
       !Array.isArray(input.paths) || !input.paths.length || !input.paths.every(isSafeRepoPath)) return false;
@@ -29,30 +29,60 @@ function stageSibling(dir, input, workers, identity) {
     timeout: 30_000, maxBuffer: 64 * 1024 * 1024,
   };
   const git = ["--literal-pathspecs"];
-  if (workers || identity) {
+  if (workers || identityRepo) {
     const object = spawnSync("git", [...git, "cat-file", "-t", input.commit], { ...options, encoding: "utf8" });
     if (object.error || object.status !== 0 || object.stdout !== "commit\n") return false;
   }
   const listing = spawnSync("git", [...git, "ls-tree", "-rz", "--full-tree", input.commit, "--", ...input.paths],
     { ...options, encoding: "utf8" });
   if (listing.status !== 0 || listing.error) return false;
-  const files = siblingFiles(listing.stdout, workers);
+  const files = siblingFiles(listing.stdout, workers, identityRepo);
   if (!files?.size || !input.paths.every(path => [...files.keys()].some(f => f === path || f.startsWith(path + "/")))) return false;
   const batch = spawnSync("git", ["cat-file", "--batch"], { ...options, input: [...files.values()].join("\n") + "\n" });
   return batch.status === 0 && !batch.error && writeBlobs(dir, files, batch.stdout);
 }
 
-/** @param {string} listing @param {boolean} workers */
-function siblingFiles(listing, workers) {
+// These five crate roots embed documentation with include_str!. Accept
+// only the blobs from the reviewed Identity dependency plan. No checkout
+// content or other files alongside a manifest are compiler inputs.
+const embeddedDocs = new Map([
+  ["codec/crates/codec/README.md", "d67ecf39ca48fe8542dbc132b9a207c6c379c70e"],
+  ["crypto/crates/crypto/README.md", "0dac1ff1d3fd1e354411ef621add1de7965282bb"],
+  ["crypto/crates/crypto/dispatch/README.md", "512b9572c0893f2096fc7b7d860c54e03f3eda9a"],
+  ["crypto/crates/ffi/README.md", "03d4144cab2ade5eb6f80f46964935887e93ea89"],
+  ["crypto/crates/hpke/README.md", "dd252d74f58752e05feb3191f6ce808f147fdc38"],
+]);
+
+/** @param {string | undefined} identityRepo */
+function requiredDocs(identityRepo) {
+  /** @type {Map<string, string>} */
+  const required = new Map();
+  if (identityRepo) {
+    for (const [path, blob] of embeddedDocs) {
+      if (path.startsWith(identityRepo + "/")) required.set(path.slice(identityRepo.length + 1), blob);
+    }
+  }
+  return required;
+}
+
+/** @param {string} listing @param {boolean} workers @param {string} [identityRepo] */
+export function siblingFiles(listing, workers, identityRepo) {
   /** @type {Map<string,string>} */
   const files = new Map();
+  const required = requiredDocs(workers ? undefined : identityRepo);
   for (const line of listing.split("\0")) {
     if (!line) continue;
     const match = /^100(?:644|755) blob ([a-f0-9]{40})\t(.+)$/u.exec(line);
     const file = match?.[2];
     if (!match?.[1] || !file || file.includes("\uFFFD") || !isSafeRepoPath(file) || file.split("/").includes(".cargo")) return;
+    if (required.has(file)) {
+      if (required.get(file) !== match[1] || files.has(file)) return;
+      files.set(file, match[1]);
+      continue;
+    }
     if (/(?:^|\/)Cargo\.(?:toml|lock)$|\.rs$/u.test(file) || cargoResource(file) || workers && workerCertificate(file)) files.set(file, match[1]);
   }
+  for (const path of required.keys()) if (!files.has(path)) return;
   return files;
 }
 
@@ -107,7 +137,7 @@ export function consumerDirectory(base, workers, identity = false) {
   const dir = join(base, input.consumer);
   mkdirSync(dir);
   for (const [key, spec] of Object.entries(input.repositories)) {
-    if (!name.test(key) || key === input.consumer || !stageSibling(join(base, key), spec, workers, identity)) return;
+    if (!name.test(key) || key === input.consumer || !stageSibling(join(base, key), spec, workers, identity ? key : undefined)) return;
   }
   return dir;
 }

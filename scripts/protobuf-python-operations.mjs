@@ -47,7 +47,7 @@ function verifierRoutes(analysis, trackedFiles, inputs, generated, readText) {
     if (!trackedFiles.has(file)) return;
     digest.update(file).update("\0").update(createHash("sha256").update(readText(file)).digest());
   }
-  if (digest.digest("hex") !== "7fa099c40394f2751dab3c6c997f25dc7f6d52e26102b177e7a5a6264d32b8d1") return;
+  if (digest.digest("hex") !== "d248cb6cb88d216cd98be02deb29e1829f1d246342dac5e0d22a871bde0371af") return;
   const path = sdk + "verifier.py";
   const scope = analysis.scopes.get(path);
   if (!scope || scope.source !== readText(path)) return;

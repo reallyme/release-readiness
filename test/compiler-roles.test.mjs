@@ -7,6 +7,7 @@ import test from "node:test";
 import { execFileSync } from "node:child_process";
 import { catalogHost, catalogRoles, compilerDescriptors, descriptorOffsets, hostDeclaration, presetAssertion, trustBorrow } from "../scripts/compiler-descriptors.mjs";
 import { installedExercises, previewCompilations, previewFixtureSites } from "../scripts/javascript-test-programs.mjs";
+import { cloudCommandGraph, commandImportUses, validatedImports } from "../scripts/cloud-command-graph.mjs";
 import { calledByTest, fixtureTest, requiredWasmSuites, snippetSites, wheelSuite } from "../scripts/sdk-test-programs.mjs";
 import { parseTool } from "../scripts/typescript-compiler.mjs";
 import { compilerSites, operationExports, projectionModules } from "../scripts/typescript-overlay.mjs";
@@ -432,4 +433,69 @@ test("Wallet fixture context permits only direct provider cleanup", () => {
     body.replace("fixtureProviders(context)", "foreign.fixtureProviders(context)"),
     body.replace("fixtureProviders(context)", "fixtureProviders(context, other)"),
   ]) assert.equal(accepts(change), false);
+});
+
+test("a command import must resolve to the same declaration and preserve its usage kind", () => {
+  function uses(statement, binding = "{ run }") {
+    const tool = parseTool(`import ${binding} from "./helper.ts"; ${statement}`, 128, true);
+    assert.ok(tool);
+    const specifier = tool.file.statements[0].importClause.namedBindings.elements[0];
+    return commandImportUses(tool, specifier)?.map(([, kind]) => kind);
+  }
+  assert.deepEqual(uses("run();"), ["call"]);
+  assert.deepEqual(uses("new run();"), ["class"]);
+  assert.deepEqual(uses("use(run);"), ["value"]);
+  assert.deepEqual(uses("type T = typeof run;"), ["type"]);
+  assert.deepEqual(uses("run();", "type { run }"), []);
+  assert.deepEqual(uses("run();", "{ type run }"), []);
+  assert.deepEqual(uses("function hidden(run) { run(); }"), []);
+  assert.deepEqual(uses("void run;"), []);
+  assert.equal(uses("run();", "{ other as run }"), undefined);
+});
+
+test("an external probe namespace goes straight into validation", () => {
+  const load = "await import(pathToFileURL(settings.sdk).href)";
+  const source = `import { pathToFileURL } from "node:url"; parse(schema, ${load}, "CONFIGURATION");`;
+  function accepts(text) {
+    const tool = parseTool(text, 128, true);
+    return !!tool && validatedImports(tool);
+  }
+  assert.equal(accepts(source), true);
+  for (const changed of [
+    source.replace("node:url", "./redirect.ts"), source.replace("parse(", "log("),
+    source.replace(load, "wrap(" + load + ")"), source.replace("await ", ""),
+    source.replace(".href", ".pathname"), source + "\n" + load + ";",
+  ]) assert.equal(accepts(changed), false);
+});
+
+test("copies of private command layouts cannot supply the reviewed source graph", () => {
+  const files = new Map();
+  const scripts = {};
+  const fixture = "crates/application/src/adapters/issuer_credential_status_tests.rs";
+  const manifest = "conformance/package.json";
+  files.set(fixture, 'let probe = dir.join("../../conformance/issuer-status-localhost.ts"); Command::new("node").arg(&probe);');
+  const clients = {
+    credential: ["credential-client", "credential-input"],
+    presentation: ["presentation-input"],
+    "issuer-status": ["issuer-status-input"],
+    "issuer-trust": ["issuer-trust-input"],
+    "verification-session": ["verification-resources", "verification-client", "verification-input"],
+  };
+  for (const [name, helpers] of Object.entries(clients)) {
+    const command = name + "-localhost.ts";
+    if (name !== "issuer-status") scripts["smoke:" + name] = "node " + command;
+    const caller = helpers.map((child, index) => {
+      const role = "check" + index;
+      files.set("conformance/" + child + ".ts", "export const " + role + " = () => true;");
+      return 'import { ' + role + ' } from "./' + child + '.ts"; ' + role + "();";
+    });
+    files.set("conformance/" + command, caller.join("\n"));
+  }
+  const pkg = { private: true, type: "module", scripts };
+  files.set(manifest, JSON.stringify(pkg));
+  const inspect = (target, value) => cloudCommandGraph(new Set(files.keys()), path => path === target ? value : files.get(path));
+  // A copied command layout is not the byte-reviewed program.
+  assert.equal(inspect(), undefined);
+  assert.equal(inspect(manifest, JSON.stringify({ ...pkg, exports: {} })), undefined);
+  assert.equal(inspect(fixture, ""), undefined);
 });

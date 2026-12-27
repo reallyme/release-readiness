@@ -12,8 +12,8 @@ import { importedFunction } from "./typescript-compiler.mjs";
 // Both installed-package suites rely on the reviewed build roots, package
 // selection, workflow and all potential test importers. Pin unfamiliar
 // source types too. The independent generator checks still apply to data.
-const graph = "2f334d3bbebc8604fa8f90ced4bbd0ae9063f86cf95709a4660846b0be1ebeb7";
-const projections = "9494803d6fea13f63f320d732ebf7b792c78ebcef6c5012ddf9ebf372ce7c944";
+const graph = "6ed616f6716ab860d5c7e7795c280a26cb878734e95978d08b6e42da9ce06aa0";
+const projections = "b766644dcf2299db6addedab438c666b2a4946fb81bf3524c444ee62f00931c2";
 
 /** @param {ReadonlySet<string>} files @param {(file:string)=>string} readText @param {ReadonlySet<string>} generated */
 export function wheelSuite(files, readText, generated) {
@@ -48,7 +48,7 @@ export function installedPackage(sources) {
   const projected = [...generated].filter(f => /\.(?:ts|m?js)$/u.test(f)).sort();
   if (projected.some(p => !trackedFiles.has(p)) ||
       createHash("sha256").update(projected.join("\0")).digest("hex") !==
-        "d0d8e7a21ab1652c3cab68a6891d5ef48077d76ca8bec462070a5a7ec0dfa556") return false;
+        "ea612e3b66b91ab8cc74f4d430adeffad6132db065205e91de40612271388817") return false;
   return installedGraph(trackedFiles, readText);
 }
 
