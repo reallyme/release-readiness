@@ -390,6 +390,7 @@ export function descriptorCommand(path, source) {
   return path === "scripts/generate-consent-views.mjs" && [
     "3ee6df2aaa682ce7151a7f9435376eb39a6ff4156cbf83fe5fed91876c69ffd8",
     "3ae76b3c8806a429875219138fe82c5b4e74ce9c3eb310d0a081a65212fd9551",
+    "1c7b7d2b82eaf05042889ffb204ab465d2e4f0052993c93b8f67846d92759bca",
   ].includes(digest(source));
 }
 

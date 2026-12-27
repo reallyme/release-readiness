@@ -27,7 +27,7 @@ const body = "pub struct Receipt { sequence: u32, limit: u32 }\n" +
 const access = 'syntax="proto3"; package reallyme.wallet.native.v1; message NativeAccess { ' +
   "message U32 {} message ReceiptView { U32 sequence = 1; U32 limit = 2; } }";
 const selector = 'syntax="proto3"; package reallyme.wallet.native.v1; message NativeOperations { ' +
-  "message Types { message Owner {} } message Receipt { message Handle {} message New { Types.Owner returns = 1; } } }";
+  "message Receipt { message Handle {} } }";
 
 function inspect({ source = body, input = access, marker = selector, items = [handle, getter("sequence"), getter("limit")],
   inputs = [schema, operations], generated = true, extra = [] } = {}) {
@@ -47,7 +47,7 @@ test("only verified getter and opaque handle inventories distinguish selector gr
     { source: body.replace("sequence: u32", "pub sequence: u32") },
     { source: "#[derive(Serialize)] " + body },
     { marker: selector.replace("message Handle {}", "bytes token = 1;") },
-    { marker: selector.replace("Types.Owner returns", "Types.Owner payload") },
+    { marker: selector.replace("message Handle {}", "message New { bytes payload = 1; }") },
     { items: [handle, getter("sequence")] },
     { items: [getter("sequence"), getter("limit")] },
     { items: [handle, getter("sequence"), { ...getter("limit"), guard: '#[cfg(feature = "never")]' }] },

@@ -1,19 +1,36 @@
 // SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { POLICY_ERROR_CODES, PolicyError } from "../../../scripts/diagnostics.mjs";
+
+// The reviewed template runs the same compiler twice. Replace only its
+// executable so the configuration schema keeps its own options and output.
+export function isolatedAuthzTemplate(config) {
+  const compiler = "protoc-gen-reallyme-connect-owned";
+  const args = ["cargo", "run", "--quiet", "--locked", "--offline", "--manifest-path",
+    "../tools/connect-owned-codegen/Cargo.toml", "--bin", compiler];
+  const command = "  - local:\n" + args.map(arg => "      - " + arg + "\n").join("");
+  const parts = config.split(command);
+  if (parts.length !== 3 || !parts[1].startsWith("    out: src/generated/buffa\n") ||
+      !parts[2].startsWith("    out: src/generated/connect\n") || parts.some(part => part.includes("  - local:\n"))) {
+    throw new PolicyError(POLICY_ERROR_CODES.INVALID_POLICY_CONFIG, "invalid Connect plugin");
+  }
+  return parts.join("  - local: " + compiler + "\n");
+}
+
 export const authentication = {
   authn: {
     wasmNative: { "crates/authn-webauthn/Cargo.toml": "native-postgres" },
     buf: "contract/buf.gen.yaml",
-    buffa: "0.1.6",
-    digest: "8de5b85e89989f16b059e0a80b45b1144cfda7329cf0a5f31c8f5de0da6ce182",
+    buffa: "0.1.7",
+    digest: "3a82bd66a89786e8e431690e04fec448a110c88b949840d7a09dd0182ef21d1d",
     generators: [
       "contract/buf.gen.yaml",
       "contract/buf.yaml",
       "contract/buf.gen.vault.yaml",
       "scripts/protoc-gen-authn.py", "scripts/worker_exports.py", "scripts/worker_api.py",
       "scripts/account_ports.py", "scripts/challenge_lifecycle.py", "scripts/challenge_storage.py",
-      "scripts/ceremony_records.py", "scripts/credential_api.py", "scripts/host_routes.py",
+      "scripts/ceremony_records.py", "scripts/host_routes.py",
       "scripts/credential_values.py", "scripts/domain_errors.py",
       "scripts/host_config.py", "scripts/managed_assertion.py",
       "scripts/native_core.py", "scripts/core_policy.py",
@@ -22,9 +39,9 @@ export const authentication = {
       "scripts/oauth_records.py",
       "scripts/oauth_roles.py", "scripts/token_readers.py",
       "scripts/oidc_text.py", "scripts/operator_registry.py",
-      "scripts/vault_session.py", "scripts/session_jwt.py", "scripts/signing_ports.py",
+      "scripts/vault_session.py", "scripts/session_jwt.py",
       "scripts/logout.py", "scripts/renewal.py", "scripts/device_ports.py", "scripts/oidc_api.py",
-      "scripts/oidc_validation.py", "scripts/oidc_policy.py", "scripts/ceremony_verification.py", "scripts/ceremony_settings.py",
+      "scripts/oidc_policy.py", "scripts/ceremony_verification.py", "scripts/ceremony_settings.py",
       "scripts/oauth_ports.py", "scripts/oauth_grants.py",
       "scripts/native_host.py", "scripts/delegation_api.py", "scripts/operation_grants.py",
       "scripts/client_assertion.py", "scripts/managed_store.py", "scripts/registration_projection.py",
@@ -66,17 +83,14 @@ export const authentication = {
   },
   authz: {
     buf: "contract/buf.gen.yaml",
-    buffa: "0.1.6",
-    digest: "da44f812aeec5d752f285b6be9b952108a37b369ad80aeb1ed31b23f0655db00",
+    buffa: "0.1.7",
+    digest: "7eb9235cf7ced8a9803dc30f703bf35aea4c2c106d4715fe674158e13f78557a",
     generators: ["contract/buf.gen.yaml", "contract/buf.yaml"],
     driver: [
       "tools/connect-owned-codegen/Cargo.toml",
       "tools/connect-owned-codegen/Cargo.lock",
       "tools/connect-owned-codegen/src/emit_config.rs",
-      "tools/connect-owned-codegen/src/emit_conformance.rs",
-      "tools/connect-owned-codegen/src/emit_dependencies.rs",
       "tools/connect-owned-codegen/src/emit_fixtures.rs",
-      "tools/connect-owned-codegen/src/emit_host.rs",
       "tools/connect-owned-codegen/src/emit_native.rs",
       "tools/connect-owned-codegen/src/emit_object_ref.rs",
       "tools/connect-owned-codegen/src/emit_operations.rs",

@@ -414,3 +414,84 @@ export function rustOutputQuotes(tool, sources, path, sites, uncertain) {
 export function rustPatternOutput(tool, sources, path, line, outputs) {
   return outputLine({ tool, formatters: formatterBindings(tool, sources, path), outputs, seen: new Set() }, line);
 }
+
+// Track the predicate through its lexical binding. Two emitters can both
+// have a local "view" variable and make independent ownership decisions.
+/** @param {TS} ts @param {Node} node */
+function rustReference(ts, node) {
+  while (ts.isParenthesizedExpression(node)) node = node.expression;
+  return ts.isStringLiteralLike(node) && /^(?:&'\w+\s|<'\w+>)/u.test(node.text);
+}
+
+/** @param {TS} ts @param {Node} node @returns {boolean} */
+function assignsReference(ts, node) {
+  if (ts.isBlock(node)) return node.statements.some(statement => assignsReference(ts, statement));
+  if (ts.isReturnStatement(node)) return !!node.expression && rustReference(ts, node.expression);
+  if (!ts.isExpressionStatement(node)) return false;
+  const expression = node.expression;
+  return ts.isBinaryExpression(expression) && expression.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+    rustReference(ts, expression.right);
+}
+
+/** @param {TS} ts @param {Node} parent @param {Node} input */
+function selectsReference(ts, parent, input) {
+  if (ts.isConditionalExpression(parent) && parent.condition === input) {
+    return rustReference(ts, parent.whenTrue) || rustReference(ts, parent.whenFalse);
+  }
+  return ts.isIfStatement(parent) && parent.expression === input &&
+    (assignsReference(ts, parent.thenStatement) || !!parent.elseStatement && assignsReference(ts, parent.elseStatement));
+}
+
+/** @param {Tool} tool @param {Node} node @param {Node[]} queue */
+function followPredicate(tool, node, queue) {
+  const { ts } = tool;
+  const parent = node.parent;
+  if (ts.isVariableDeclaration(parent) && parent.initializer === node && ts.isIdentifier(parent.name)) {
+    for (const reader of readers(tool, parent.name)) queue.push(reader);
+  } else if (ts.isParenthesizedExpression(parent) ||
+      ts.isPrefixUnaryExpression(parent) && parent.operator === ts.SyntaxKind.ExclamationToken ||
+      ts.isBinaryExpression(parent) && [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken].includes(parent.operatorToken.kind)) {
+    queue.push(parent);
+  }
+}
+
+// Preserve the direct literal check for source fragments without bindings.
+/** @param {import("./protobuf-lex.mjs").Tokens} tokens */
+function unboundChoice(tokens) {
+  const inferredNames = new Set();
+  for (const [i, token] of tokens.entries()) {
+    if (/^(?:startsWith|endsWith)$/u.test(token.value) && tokens[i - 3]?.value === "=" &&
+        tokens[i + 1]?.value === "(" && tokens[i + 2]?.literal) {
+      const flag = tokens[i - 4]?.value;
+      if (flag) inferredNames.add(flag);
+    }
+    if (inferredNames.has(token.value) && tokens[i + 1]?.value === "?" &&
+        tokens[i + 3]?.value === ":" && [i + 2, i + 4].some(j => /^&'\w+\s|^<'\w+>$/u.test(tokens[j]?.literal ?? ""))) {
+      return token;
+    }
+  }
+}
+
+/** @param {string} source @param {boolean} typed @param {import("./protobuf-lex.mjs").Tokens} tokens */
+export function rustNameBorrow(source, typed, tokens) {
+  const tool = parseTool(source, MAX_DEPTH, typed);
+  if (!tool) return unboundChoice(tokens);
+  const { ts, file } = tool;
+  /** @type {Set<Node>} */
+  const seen = new Set();
+  /** @type {Node[]} */
+  const queue = [];
+  for (const name of tool.names) {
+    if (name.text !== "startsWith" && name.text !== "endsWith") continue;
+    const call = methodCall(ts, name.parent, name.text);
+    if (call) queue.push(call);
+  }
+  for (const node of queue) {
+    if (seen.has(node)) continue;
+    seen.add(node);
+    if (selectsReference(ts, node.parent, node)) {
+      return { line: file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1 };
+    }
+    followPredicate(tool, node, queue);
+  }
+}

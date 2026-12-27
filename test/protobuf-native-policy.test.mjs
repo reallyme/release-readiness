@@ -251,3 +251,275 @@ test("the shared runner blocks file option DSLs before a consumer checker and re
   assert.match(report.stdout, /rust-file-options/u);
   assert.match(report.stdout, /schema\.proto/u);
 });
+
+test("file extensions cannot select receiver semantics or encode a native method table", () => {
+  const extension = "extend google.protobuf.FileOptions { repeated Binding selected = 53001; }";
+  for (const declaration of [
+    "enum Binding { REQUEST_BORROWED_ENV = 0; }",
+    "enum Binding { RECEIVER_SHARED = 0; }",
+    "message Binding { string name = 1; Output result = 2; Owner owner = 3; Input input = 4; }",
+    "message Binding { repeated NativeOperationSignature methods = 1; }",
+  ]) {
+    assert.equal(schema(extension + declaration)[0]?.rootCause, "rust-file-options", declaration);
+    assert.deepEqual(schema(declaration), []);
+  }
+  assert.deepEqual(schema(extension + "message Binding { string name = 1; Owner owner = 2; uint32 limit = 3; }"), []);
+});
+
+test("generated Rust forwarding functions are detected in macro arms and method implementations", () => {
+  const file = "src/generated/module.rs";
+  for (const source of [
+    "macro_rules! bind { (read) => { pub fn read(x: X) -> Y { read_impl(x) } }; }",
+    "impl Store { pub async fn load(&self) -> Result<()> { self.load_impl().await } }",
+    "impl Store { pub const fn new() -> Self { return Self::new_impl(); } }",
+  ]) {
+    assert.equal(inspect([[file, source]])[0]?.rootCause, "generated-rust-forwarder", source);
+    assert.deepEqual(inspect([["src/module.rs", source]]), []);
+  }
+  for (const source of [
+    'pub extern "C" fn load() { load_impl() }',
+    "pub fn load() -> String { load_impl().to_string() }",
+    "pub fn load() { read_impl() }",
+    "pub fn load() { let result = load_impl(); consume(result) }",
+    "// pub fn load() { load_impl() }",
+  ]) assert.deepEqual(inspect([[file, source]]), []);
+});
+
+test("descriptor projections do not excuse Rust method generation or borrow inference", () => {
+  const emitter = "scripts/generate-views.mjs";
+  const wire = [
+    "const records = schemaMessages(schema);",
+    "const view = borrowed ? \"<'a>\" : \"\";",
+    'const getter = "pub const fn {key}(&self) -> u32 {{ self.{key} }}";',
+    'const accessor = "pub fn as_str(self) -> &\'static str { self.wire_label() }";',
+  ].join("\n");
+  assert.deepEqual(inspect([[emitter, wire]]), []);
+  for (const suffix of [
+    'const caller = "pub fn go() { go_impl() }";',
+    'const api = "pub fn " + method.name + "(...)";',
+    'const result = borrowedResult ? "&\'view str" : "String";',
+    'const borrowed = rustType.startsWith("&");',
+  ]) assert.equal(inspect([[emitter, wire + "\n" + suffix]]).length, 1, suffix);
+  assert.equal(inspect([["generated/sdk.rs", "pub fn get<T>() -> T { Self::get_impl::<T>() }"]])[0]?.rootCause,
+    "generated-rust-forwarder");
+});
+
+test("a wire descriptor does not authorize selecting borrows from Rust field types", () => {
+  const file = "scripts/native-records.mjs";
+  const wire = 'const records = schemaMessages(schema); const borrowed = new Set(["Request"]);\n';
+  const conversion = 'if (borrowed.has(owner) && type === "String") type = "&\'a str";';
+  for (const source of [
+    conversion,
+    'if (type == "Vec<u8>" && borrowed.has(owner)) { type = "&\'data [u8]"; }',
+  ]) {
+    const [issue] = inspect([[file, wire + source]]);
+    assert.equal(issue?.rootCause, "rust-borrow-inference");
+    assert.equal(issue.line, 2);
+  }
+  for (const source of [
+    'if (borrowed.has(owner)) type = "&\'a str";',
+    'if (borrowed.has(owner) && type === "String") type = "BoundedText";',
+    'if (borrowed.has(owner) && type === "String") check(); type = "&\'a str";',
+  ]) assert.deepEqual(inspect([[file, wire + source]]), []);
+});
+
+test("a nested Rust call table cannot replace a FileOptions signature", () => {
+  const body = "message Operations { message Store { message Load { Types.RefBytes returns = 1; } } }";
+  const types = "message Types { message RefBytes {} }";
+  for (const order of [types + body, body + types]) {
+    const source = "package service; message NativeOperations {" + order + "}";
+    assert.equal(schema(source)[0]?.rootCause, "rust-signature-markers");
+    assert.deepEqual(schema(source.replace("NativeOperations", "Receipt")), []);
+    assert.deepEqual(schema(source.replace("returns", "payload")), []);
+  }
+});
+
+test("an explicit higher-ranked FFI assertion is distinct from inferring an output borrow", () => {
+  const file = "scripts/generate-native-abi.mjs";
+  const probe = 'checks.push("const _: " + (lifetime ? "for<\'local> " : "") + abi + "fn(" + args + ") = crate::call;");';
+  assert.deepEqual(inspect([[file, probe]]), []);
+  assert.equal(inspect([[file, probe + 'const borrowedResult = output.includes("&");']])[0]?.rootCause,
+    "rust-borrow-inference");
+});
+
+test("Rust callback directives require a path followed by a call signature", () => {
+  const signature = "//   read(record: &[u8]) -> Result<Record, Failure>";
+  for (const kind of ["callbacks", "signatures"]) {
+    const directive = "// Rust " + kind + ": storage/port.rs#Store";
+    const [issue] = schema(["syntax = \"proto3\";", directive, signature].join("\n"));
+    assert.equal(issue?.rootCause, "rust-signature-markers");
+    assert.equal(issue?.line, 2);
+    assert.equal(schema(directive + "\n//   [wire] Storage::get(&self) -> u32")[0]?.rootCause, "rust-signature-markers");
+    assert.deepEqual(schema(directive + "\n// The operation reads an existing record."), []);
+    assert.deepEqual(schema("// Rust " + kind + ": wire compatibility\n" + signature), []);
+  }
+});
+
+test("receiver dictionaries and Rust-only access views cannot encode ownership in nested messages", () => {
+  const cases = [
+    "package native; message ExclusiveReceiver {} message FillCall { ExclusiveReceiver receiver = 1; }",
+    "message CoreOperations { message BoolType {} message OwnedReceiver {} " +
+      "message ValueMethods { message Read { BoolType returns = 1; OwnedReceiver receiver = 2; } } }",
+    "message StorageOperations { message ResultRecord {} message ReadStore {} " +
+      "message Fetch { ResultRecord returns = 1; ReadStore receiver = 2; } }",
+    "message NativeAccess { message BorrowedStr {} message User { BorrowedStr as_str = 1; } }",
+    "message NativeRecords { message BorrowedBytes {} message Input { BorrowedBytes data = 1; } }",
+    "extend .google.protobuf.MethodOptions { optional bool borrow_key = 51017; }",
+  ];
+  for (const src of cases) assert.equal(schema(src)[0]?.rootCause, "rust-signature-markers", src);
+  assert.deepEqual(schema("message BookOperations { message Loan { string returns = 1; } }"), []);
+  assert.deepEqual(schema("message Catalog { message BorrowedStr {} message Loan { BorrowedStr value = 1; } }"), []);
+  assert.deepEqual(schema("extend google.protobuf.MethodOptions { optional bool requires_key = 51017; }"), []);
+});
+
+test("wire views and sealed codecs do not grant authority for Rust signature templates", () => {
+  const file = "scripts/generate-sdk.mjs";
+  const src = [
+    "const fields = descriptor.messageType.map(messageFields);",
+    'const readers = "mod sealed { pub trait Read {} pub trait Write {} }";',
+    'const allowed = "pub trait Wire: Message + sealed::Read + serde::Serialize {}";',
+    'const wasm = ["#[wasm_bindgen(js_name = read)]", "pub fn " + name + "(input: &[u8]) -> u32 { decode(input) }"];',
+  ].join("\n");
+  assert.deepEqual(inspect([[file, src]]), []);
+  for (const code of [
+    'lines.push("pub fn " + signature + " {");',
+    'lines.push("pub fn " + method.name + "(" + parameters + ")");',
+    'const closure = "pub fn with_stack<R>(operation: impl FnOnce() -> R) -> R {";',
+    'const port = "pub trait Provider { fn load(&self); }";',
+    'const shim = "pub fn sign() { sign_impl() }";',
+    'const lifetime = fields.some(type => type.includes("\'a")) ? "<\'a>" : "";',
+  ]) assert.equal(inspect([[file, src + "\n" + code]]).length, 1, code);
+});
+
+test("a descriptor driver must still reject local signature generation", () => {
+  const file = "scripts/generate_native.py";
+  const buf = 'subprocess.run(["buf", "build", "--as-file-descriptor-set", "-o", descriptor], check=True)';
+  assert.deepEqual(inspect([[file, buf]]), []);
+  for (const extra of ['lines.append("pub fn " + method)', 'write("core.native-api.json", api)']) {
+    assert.equal(inspect([[file, buf + "\n" + extra]])[0]?.rootCause, "repository-native-generator");
+  }
+});
+
+test("a local option definition cannot impersonate a shared wire view", () => {
+  const definition = 'package buffa.ext; extend google.protobuf.FileOptions { repeated string borrowed = 50001; }';
+  const source = 'import "buffa/ext/options.proto"; enum Kind { NONE = 0; } ' +
+    'option (buffa.ext.file).adapters = { borrowed { file: "kind.rs" name: "Kind" ' +
+    'source { kind: NATIVE_BORROWED_SOURCE_ENUM source: ".Kind" } } };';
+  const findings = inspect([["buffa/ext/options.proto", definition], ["data.proto", source]]);
+  assert.deepEqual(findings.map(f => f.file).sort(), ["buffa/ext/options.proto", "data.proto"]);
+});
+
+test("only option-backed selector enums describe Rust calling conventions", () => {
+  for (const name of ["CALL_RECEIVER_SHARED", "GRANT_RECEIVER_BORROW", "OIDC_SIGNATURE_BORROWED_FLAG"]) {
+    const values = "enum Role { ROLE_UNKNOWN = 0; " + name + " = 1; }";
+    const extension = "extend google.protobuf.EnumValueOptions { Role role = 50177; }";
+    assert.equal(schema(values + extension)[0]?.rootCause, "rust-signature-markers", name);
+    assert.deepEqual(schema(values + "message Label { Role role = 1; }"), []);
+  }
+  const identifier = "message Id { enum Op { TEXT_OPERATION_AS_STR = 0; } repeated Op operation = 1; }";
+  assert.equal(schema(identifier + "extend google.protobuf.FileOptions { Id id = 51123; }")[0]?.rootCause, "rust-file-options");
+});
+
+test("a generated mirror cannot duplicate a distributed Rust source tree", () => {
+  const files = [["crates/store/src/read.rs", "pub mod read;"], ["crates/log/src/log.rs", "pub mod log;"]];
+  const copy = files.map(([path, content]) => ["native/generated/" + path, content]);
+  const [issue] = inspect([...files, ...copy]);
+  assert.equal(issue?.rootCause, "duplicate-generated-tree");
+  assert.equal(issue.authoritativeSource, "crates/log/src/log.rs");
+  assert.deepEqual(inspect([...files, copy[0], [copy[1][0], "pub mod write;"]]), []);
+  assert.deepEqual(inspect([files[0], ...copy]), []);
+});
+
+test("qualified Rust shims include generic calls but exclude real wrappers and ABI entry points", () => {
+  const generated = code => inspect([["src/generated/view.rs", code]]);
+  assert.equal(generated("pub fn read<T>() { crate::inner::read_impl::<T>() }")[0]?.rootCause, "generated-rust-forwarder");
+  assert.equal(generated("pub fn read() { super::read_impl() }")[0]?.rootCause, "generated-rust-forwarder");
+  assert.deepEqual(generated("pub fn read() { crate::inner::read_impl().validate() }"), []);
+  assert.deepEqual(generated('pub extern "C" fn read() { super::read_impl() }'), []);
+});
+
+test("type name heuristics cannot decide Rust ownership across emitter statements", () => {
+  const check = source => inspect([["generate-fields.mjs", "const input = schemaMessages(schema);\n" + source]]);
+  for (const predicate of ['owner.startsWith("Proof")', 'owner.endsWith("Fields")']) {
+    const decision = "const asView = " + predicate + ";\n";
+    for (const choice of ['"String" : "&\'a str"', '"&\'a Value" : "Value"', '"<\'a>" : ""']) {
+      assert.equal(check(decision + "type = asView ? " + choice + ";")[0]?.rootCause, "rust-borrow-inference");
+    }
+    assert.deepEqual(check(decision + 'attr = asView ? "borrow, " : "";'), []);
+    assert.deepEqual(check(decision + 'type = "&\'a str";'), []);
+  }
+  assert.deepEqual(check('const view = field.isView; type = view ? "&\'a str" : "String";'), []);
+});
+
+test("empty native selectors require both a resolved field and a matching Rust mapping", () => {
+  const source = "package sdk.native.v1; message Types { message Loan {} message State { Loan value = 1; } }";
+  const emit = 'const schema = "sdk/views.proto"; const output = "view.rs"; const types = { Loan: "&\'a str" };';
+  const check = (schema, generator) => inspect([["proto/sdk/views.proto", schema], ["tools/views.mjs", generator]]);
+  assert.equal(check(source, emit)[0]?.rootCause, "rust-signature-markers");
+  assert.deepEqual(check(source, emit.replace("sdk/views.proto", "other/views.proto")), []);
+  assert.deepEqual(check(source, emit.replace("Loan:", "Another:")), []);
+  assert.deepEqual(check(source, emit.replace("&'a str", "String")), []);
+  assert.deepEqual(check(source.replace("Loan {}", "Loan { string id = 1; }"), emit), []);
+  assert.deepEqual(check(source.replace("Loan value", "string value"), emit), []);
+  assert.deepEqual(check(source.replace("sdk.native", "sdk.transport"), emit), []);
+  const imported = "package sdk.native.v1; message Loan {}";
+  assert.deepEqual(inspect([["proto/sdk/views.proto", source.replace("message Loan {}", "")],
+    ["proto/sdk/other.proto", imported], ["tools/views.mjs", emit]]), []);
+});
+
+test("native marker checks follow Python tuple mappings, result aliases and facade exports", () => {
+  const check = (file, schema, table) => inspect([["local.proto", "package native.v1; " + schema],
+    [file, 'schema = "local.proto"; output = "api.rs"; ' + table]]);
+  const view = "message Owner { message Context {} oneof input { Context context = 1; } }";
+  const mapping = 'bindings = [("context", ".Owner.Context", "&\'a mut dyn Provider")]';
+  assert.equal(check("tools/create_views.py", view, mapping)[0]?.rootCause, "rust-signature-markers");
+  assert.deepEqual(check("tools/create_views.py", view, mapping.replace(".Owner.", ".Other.")), []);
+  const aliases = "message Types { message ResultOf { message Error {} } } message Read { Types.ResultOf.Error target = 1; }";
+  const alias = 'target = "ResultOf.Error"; code = "pub type " + name + "<T> = Result<T, Error>";';
+  assert.equal(check("tools/views.mjs", aliases, alias)[0]?.rootCause, "rust-signature-markers");
+  const facade = "message FacadeExports { message FromStore {} FromStore store = 1; }";
+  const emit = 'owner = "FacadeExports"; key = "From" + symbol; body = "pub use " + target;';
+  assert.equal(check("tools/views.mjs", facade, emit)[0]?.rootCause, "rust-signature-markers");
+  assert.deepEqual(check("tools/views.mjs", facade, emit.replace("From", "To")), []);
+});
+
+test("a generic storage parameter is native when selected by a fieldless type", () => {
+  const schema = "package sdk.native.v1; message StorageRecord {} message Versioned { StorageRecord record = 1; }";
+  const code = 'schema = "owners.proto"; output = "owner.rs"; types = [["StorageRecord", "T"]]; ' +
+    'generic = "<T>"; body = "pub struct Versioned" + generic;';
+  const check = source => inspect([["owners.proto", schema], ["scripts/generate-owners.mjs", source]]);
+  assert.equal(check(code)[0]?.rootCause, "rust-signature-markers");
+  assert.deepEqual(check(code.replace('"<T>"', '"<U>"')), []);
+  assert.deepEqual(check(code.replace('"T"', '"StorageRecord"')), []);
+});
+
+test("name-based Rust borrow checks follow lexical bindings and inline choices", () => {
+  const check = (body, file = "scripts/generate-records.mjs") =>
+    inspect([[file, "const wire = schemaMessages(input);\n" + body]]);
+  for (const code of [
+    'const type = owner.name.endsWith("Fields") ? "&\'a str" : "String";',
+    'const flag = owner.name.endsWith("Fields"); const view = flag; type = view ? "&\'a str" : "String";',
+    'const flag = isLocal && type.name.startsWith("Proof"); if (flag) { output = "&\'key Key"; }',
+    'if (!name.endsWith("Fields")) type = "Value"; else type = "&\'a Value";',
+    'const flag = name.endsWith("Fields"); fields.map(f => flag ? "<\'a>" : "");',
+  ]) assert.equal(check(code)[0]?.rootCause, "rust-borrow-inference", code);
+  assert.equal(check(
+    'const mode: boolean = type.name.startsWith("Proof");\nconst output = mode ? "&\'a Value" : "Value";',
+    "generate-records.ts")[0]?.line, 3);
+  const route = 'function route(name) { const view = name.endsWith("Fields"); return view; }\n';
+  assert.deepEqual(check(route + 'function render(view) { return view ? "&\'a str" : "String"; }'), []);
+  assert.deepEqual(check('const flag = name.endsWith("Fields"); fields.map(flag => flag ? "&\'a str" : "String");'), []);
+  assert.deepEqual(check('if (name.endsWith("Fields")) log("seen"); type = "&\'a str";'), []);
+});
+
+test("an empty selector cannot choose a Rust generic alias or wrapped parameter", () => {
+  const schema = "package native.v1; message Item {} message Choice { Item value = 1; }";
+  const check = source => inspect([["selector.proto", schema], ["scripts/generate-choices.mjs",
+    'const file = "selector.proto"; const output = "choice.rs"; const records = schemaMessages(file); ' + source]]);
+  const generic = 'const parameters = "<T>"; const fields = { Item: "Receipt<T>" };';
+  const alias = 'const map = [["Item", ["<T>", "Result<T, Failure>"]]]; const code = "pub type " + name;';
+  for (const source of [generic, alias]) assert.equal(check(source)[0]?.rootCause, "rust-signature-markers");
+  assert.deepEqual(check(generic.replace("Receipt<T>", "Receipt<Wire>")), []);
+  assert.deepEqual(check(generic.replace("<T>", "<U>")), []);
+  assert.deepEqual(check(alias.replace("pub type ", "wire ")), []);
+});

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { MAX_DEPTH, MAX_SOURCE_BYTES, reject, tokenize } from "./protobuf-lex.mjs";
+import { sha256String } from "./provenance-inventory.mjs";
 import { addSchema } from "./protobuf-ownership.mjs";
 import { checkNativeGeneration, reportNativeViolation } from "./protobuf-native-policy.mjs";
 
@@ -48,26 +49,27 @@ function positiveEnumDiscriminators(tokens, name) {
 // A file option can point at a message in a different package, including a
 // recursively defined type. Keep those edges until all schemas are indexed.
 // An unrelated wire message with the same short name must stay independent.
-/** @typedef {{file: string, scope: string, references: Set<string>, violation?: number}} Declaration
+/** @typedef {{file: string, scope: string, emptyLine?: number, references: Set<string>, signature: Set<string>, markerLine?: number, markerType?: string, convention?: number, violation?: number}} Declaration
  * @typedef {Readonly<{scope: string, declaration?: Declaration}>} Scope
  * @typedef {Map<string, Declaration[]>} Declarations
  */
 
 /** @param {string} file @param {string} scope @returns {Declaration} */
 function declaration(file, scope) {
-  return { file, scope, references: new Set() };
+  return { file, scope, references: new Set(), signature: new Set() };
 }
 
 // Name lookup strips package and enclosing types one component at a time.
 // Bound both the prefix length and the number of candidate scopes.
 const MAX_QUALIFIED_NAME = 4096;
+const VALUE_OPTIONS = /^\.?google\.protobuf\.EnumValueOptions$/u;
 const FILE_OPTIONS = /^\.?google\.protobuf\.FileOptions$/u;
 const CONVENTIONS = new Set([
   "trait", "traits", "traitname", "traitbound", "traitbounds", "supertrait", "supertraits", "outlives",
   "borrow", "borrows", "borrowing", "borrowed", "borrowmut", "borrowmode", "borrowkind", "borrowfield",
   "borrowself", "borrowreceiver", "borrowinput", "borrowoutput", "borrowresult", "borrowreturn",
   "borrowedreceiver", "mutablereceiver", "whereclause", "pubfn", "pubfnimpl", "fnimpl", "methodimpl",
-  "fnsignature", "functionsignature", "methodsignature", "traitimpl", "traitmethod", "traitmethods",
+  "fnsignature", "functionsignature", "methodsignature", "operationsignature", "traitimpl", "traitmethod", "traitmethods",
   "lifetimeparam", "lifetimeparams", "lifetimeparameter", "lifetimeparameters", "lifetimebounds",
   "functionimpl", "implfn", "implname", "implfunction", "implmethod", "impltarget", "implsymbol", "shim", "shims",
 ]);
@@ -99,16 +101,63 @@ function decodeEscapes(literal) {
   return literal.replace(/\\(x[\da-f]{1,2}|[0-7]{1,3}|u[\da-f]{4}|U[\da-f]{8}|.)/gu, decode);
 }
 
+// The published Buffa options declare capabilities for several languages.
+// Only the exact upstream definition is trusted. Consumer settings, including
+// port traits, still undergo the ordinary option checks.
+const BUFFA_OPTIONS = "544906883afa7fa900628393cf191a2a77ce17f4b5a8a71f445c59d6beb227da";
+
+/** @param {Tokens} tokens */
+function wireViews(tokens) {
+  const views = new Set();
+  let pkg = "";
+  let depth = 0;
+  let message;
+  for (let i = 0; i < tokens.length; i++) {
+    const word = tokens[i]?.value;
+    if (word === "{") depth++;
+    else if (word === "}") depth--;
+    if (!depth && word === "package") {
+      pkg = ".";
+      while (++i < tokens.length && tokens[i]?.value !== ";") pkg += tokens[i]?.value;
+      pkg += ".";
+    }
+    if (!depth && word === "enum") views.add(pkg + tokens[i + 1]?.value);
+    if (!depth && word === "message") message = pkg + tokens[i + 1]?.value;
+    if (message && depth === 1 && word === "oneof") views.add(message + "." + tokens[i + 1]?.value);
+    if (!depth && word === "}") message = undefined;
+  }
+  return views;
+}
+
+// A shared view must point directly to an enum or oneof in this schema.
+// Check only the group name here. Its members are scanned independently.
+/** @param {Tokens} statement @param {number} i @param {ReadonlySet<string>} views */
+function viewSource(statement, i, views) {
+  if (!views.size || statement.slice(0, 12).map(t => t.value).join("") !== "option(buffa.ext.file).adapters={") return false;
+  const block = statement.slice(i, i + 23);
+  if (block.map(t => t.literal === undefined ? t.value : "_").slice(0, 12).join(" ") !==
+      "borrowed { file : _ name : _ source { kind :") return false;
+  const key = block[15]?.literal;
+  if (!key || block[14]?.value !== ":") return false;
+  if (block[12]?.value === "NATIVE_BORROWED_SOURCE_ENUM") {
+    return block[13]?.value === "source" && block[16]?.value === "}" && views.has(key);
+  }
+  return block[12]?.value === "NATIVE_BORROWED_SOURCE_ONEOF" && block[13]?.value === "message" &&
+    block[16]?.value === "name" && block[17]?.value === ":" && block[19]?.value === "}" &&
+    views.has(key + "." + block[18]?.literal);
+}
+
 // Protobuf concatenates adjacent literals even across comments. Restrict the
 // scan to custom file options so imports and field-level options cannot match.
-/** @param {Tokens} statement @returns {number | undefined} */
-function optionViolation(statement) {
+/** @param {Tokens} statement @param {ReadonlySet<string>} [views] @returns {number | undefined} */
+function optionViolation(statement, views = new Set()) {
   for (let i = 0; i < statement.length; i++) {
     const token = statement[i];
     if (!token) continue;
     if (token.literal === undefined) {
       // Namespace segments and enum values can share names with the DSL.
       const after = statement[i + 1]?.value;
+      if (token.value === "borrowed" && viewSource(statement, i, views)) continue;
       if (after && [")", "=", ":", "{", "<"].includes(after) && nativeName(token.value)) return token.line;
       continue;
     }
@@ -118,11 +167,31 @@ function optionViolation(statement) {
   }
 }
 
+/** @param {Declaration} owner @param {Tokens[number]} field @param {boolean} enumValue */
+function checkSignature(owner, field, enumValue) {
+  // An enum can encode dispatch and borrowing just as a string can.
+  // Keep ordinary service selectors and resource limits independent.
+  if (enumValue && /(?:^|_)(?:BORROWED_(?:ENV|CONTENTS_RESULT)|BORROW_RECEIVER|RECEIVER_SHARED|RECEIVER_MUTABLE)$/u.test(field.value)) {
+    owner.violation ??= field.line;
+  }
+  if (enumValue && /_(?:RECEIVER_(?:SHARED|BORROW|MUTABLE)|(?:SIGNATURE|RETURN)_BORROWED_\w+)$/u.test(field.value)) {
+    owner.convention ??= field.line;
+  }
+  if (enumValue && /_OPERATION_(?:AS_STR|NEW_FOR_FIELD)$/u.test(field.value)) owner.violation ??= field.line;
+  const role = field.value.toLowerCase();
+  if (["name", "owner", "input", "arguments", "result", "output"].includes(role)) owner.signature.add(role);
+  const shape = owner.signature;
+  if (shape.has("owner") && shape.has("name") && (shape.has("input") || shape.has("arguments")) &&
+      (shape.has("result") || shape.has("output"))) owner.violation ??= field.line;
+}
+
 /** @param {Declaration} owner @param {Tokens} statement */
 function addField(owner, statement) {
+  delete owner.emptyLine;
   const equals = statement.findIndex(token => token.value === "=");
   const field = statement[equals - 1];
   if (!field || statement[0]?.value === "option") return;
+  checkSignature(owner, field, equals === 1);
   const first = /^(?:repeated|required|optional)$/u.test(statement[0]?.value ?? "") ? 1 : 0;
   const map = statement[first]?.value === "map" && statement[first + 1]?.value === "<";
   const type = statement.slice(map ? first + 4 : first, equals - (map ? 2 : 1)).map(t => t.value).join("");
@@ -135,19 +204,23 @@ function addField(owner, statement) {
 }
 
 /** @param {string} file @param {Scope} parent @param {Tokens} header
- * @param {Declarations} types @param {Declaration[]} extensions @returns {Scope} */
-function openScope(file, parent, header, types, extensions) {
+ * @param {Declarations} types @param {Declaration[]} extensions @param {Declaration[]} values @returns {Scope} */
+function openScope(file, parent, header, types, extensions, values) {
   const kind = header[0]?.value;
+  if (parent.declaration) delete parent.declaration.emptyLine;
   if (kind === "oneof") return parent;
-  if (kind === "extend" && FILE_OPTIONS.test(header.slice(1).map(t => t.value).join(""))) {
+  const target = kind === "extend" ? header.slice(1).map(t => t.value).join("") : "";
+  if (FILE_OPTIONS.test(target) || VALUE_OPTIONS.test(target)) {
     const option = declaration(file, parent.scope);
-    extensions.push(option);
+    if (VALUE_OPTIONS.test(target)) values.push(option);
+    else extensions.push(option);
     return { scope: parent.scope, declaration: option };
   }
   const name = header[1]?.value;
   if (!name || (kind !== "message" && kind !== "enum")) return { scope: parent.scope };
   const scope = parent.scope ? parent.scope + "." + name : name;
   const item = declaration(file, scope);
+  if (kind === "message") item.emptyLine = header[1]?.line;
   const entries = types.get(scope) ?? [];
   entries.push(item);
   types.set(scope, entries);
@@ -206,23 +279,132 @@ function* statements(tokens, invalid) {
   }
 }
 
+// Some native tables split the call and the receiver into sibling types.
+/** @param {Declaration} table @param {Tokens} header */
+function markReceiver(table, header) {
+  const [type, field, eq, number] = header;
+  if (type && /Call$/u.test(table.scope) && /^(?:Shared|Exclusive|Owned)Receiver$/u.test(type.value) &&
+      field?.value === "receiver" && eq?.value === "=" && number?.value === "1") {
+    table.markerLine = type.line;
+    table.markerType = type.value;
+  }
+}
+
+/** @param {readonly Scope[]} stack @param {Tokens} header */
+function markReturnSlot(stack, header) {
+  const table = stack[0]?.declaration;
+  if (!table || table.markerLine) return;
+  const [type, field, eq, number] = header;
+  if (!type || !field) return;
+  if (stack.length === 1) return markReceiver(table, header);
+  if (/(?:^|\.)NativeOperations$/u.test(table.scope) && type.value === "Types" &&
+      field.value === "." && header[3]?.value === "returns" && header[4]?.value === "=" &&
+      header[5]?.value === "1") {
+    table.markerType = "Types";
+  } else if (eq?.value === "=" && /(?:^|\.)\w+Operations$/u.test(table.scope) &&
+      field.value === "returns" && number?.value === "1") {
+    table.markerType = type.value;
+  } else if (eq?.value === "=" && /(?:^|\.)\w+(?:Access|Records)$/u.test(table.scope) &&
+      /^Borrowed[A-Z]/u.test(type.value)) {
+    table.markerType = type.value;
+  } else return;
+  table.markerLine = type.line;
+}
+
+// Resolve the field before consulting an emitter. An imported wire type,
+// an unused empty declaration or a similarly named record carrying data
+// cannot establish a Rust ownership convention.
+/** @typedef {ReturnType<typeof checkNativeGeneration>} Bindings */
+/** @param {Declaration} owner @param {Declarations} types @param {Bindings} bindings */
+function mappedMarker(owner, types, bindings) {
+  if (!bindings.size || !owner.scope.split(".").includes("native")) return;
+  for (const type of owner.references) {
+    const matches = resolveType(types, owner.scope, type);
+    const target = matches?.[0];
+    if (!target?.emptyLine || matches?.length !== 1 || target.file !== owner.file) continue;
+    const parts = target.scope.split(".");
+    const leaf = parts.at(-1) ?? "";
+    const qualified = parts.slice(-2).join(".");
+    const from = /^From[A-Z]/u.test(leaf) ? parts.at(-2) + ".From*" : "";
+    // Descriptor paths are relative to the generator's protobuf import root.
+    for (let path = owner.file; path; path = path.slice(path.indexOf("/") + 1)) {
+      if (bindings.get(path)?.some(keys => keys.has(leaf) || keys.has(qualified) || keys.has(from))) return target.emptyLine;
+      if (!path.includes("/")) break;
+    }
+  }
+}
+
+// Only a locally declared type dictionary can turn a return slot or a
+// borrowed getter into a call table. Imported wire records stay independent.
+/** @param {Inputs} inputs @param {Declarations} types @param {Bindings} bindings */
+function checkMarkerTables(inputs, types, bindings) {
+  const reported = new Set();
+  for (const [name, entries] of types) {
+    for (const entry of entries) {
+      if (reported.has(entry.file)) continue;
+      const marker = mappedMarker(entry, types, bindings);
+      const at = marker ?? entry.markerLine;
+      if (!at) continue;
+      const scope = name.endsWith("Call") ? name.slice(0, name.lastIndexOf(".") + 1) : name + ".";
+      if (!marker && !types.get(scope + entry.markerType)?.some(t => t.file === entry.file)) continue;
+      reported.add(entry.file);
+      reportNativeViolation(inputs, entry.file, at, "markers");
+    }
+  }
+}
+
+// A method-level key ownership switch is still a Rust borrowing convention.
+// Leave unrelated method options (including wire signatures) alone.
+/** @param {Inputs} inputs @param {string} file @param {Tokens} tokens */
+function methodOptions(inputs, file, tokens) {
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i]?.value !== "extend") continue;
+    const name = tokens.slice(i + 1, i + 8).map(t => t.value).join("");
+    if (!/^\.?google\.protobuf\.MethodOptions\{/u.test(name)) continue;
+    for (; i < tokens.length && tokens[i]?.value !== "}"; i++) {
+      const token = tokens[i];
+      if (token?.value === "borrow_key" && tokens[i + 1]?.value === "=") {
+        reportNativeViolation(inputs, file, token.line, "markers");
+      }
+    }
+  }
+}
+
+// Only Rust-specific convention values are significant on enum options.
+// General enums may carry service selectors or wire-level resource policies.
+/** @param {Inputs} inputs @param {Declarations} types @param {Declaration[]} values */
+function checkConventionOptions(inputs, types, values) {
+  for (const option of values) {
+    for (const name of option.references) {
+      for (const target of resolveType(types, option.scope, name) ?? []) {
+        if (target.convention) reportNativeViolation(inputs, target.file, target.convention, "markers");
+      }
+    }
+  }
+}
+
 /** @param {Inputs} inputs */
 function fileOptions(inputs) {
   /** @type {Declarations} */
   const types = new Map();
   /** @type {Declaration[]} */
   const extensions = [];
+  /** @type {Declaration[]} */
+  const values = [];
+  const shared = [...inputs.trackedFiles].some(path => /(?:^|\/)buffa\/ext\/options\.proto$/u.test(path) &&
+    sha256String(inputs.readText(path)) === BUFFA_OPTIONS);
   /** @param {string} file @param {Tokens} tokens @param {import("./protobuf-lex.mjs").RejectAt} invalid */
   function index(file, tokens, invalid) {
     /** @type {Scope[]} */
     const stack = [];
+    const views = shared && tokens.some(t => t.literal === "buffa/ext/options.proto") ? wireViews(tokens) : undefined;
     let pkg = "";
     for (const { value, line, header } of statements(tokens, invalid)) {
       const parent = stack.at(-1) ?? { scope: pkg };
       const kind = header[0]?.value;
       if (value === "{") {
         if (stack.length >= MAX_DEPTH) return invalid(line, "schema nesting limit exceeded");
-        const scope = openScope(file, parent, header, types, extensions);
+        const scope = openScope(file, parent, header, types, extensions, values);
         if (scope.scope.length > MAX_QUALIFIED_NAME) return invalid(line, "schema name limit exceeded");
         stack.push(scope);
       } else if (value === "}") {
@@ -231,13 +413,19 @@ function fileOptions(inputs) {
         pkg = header.slice(1).map(t => t.value).join("");
         if (pkg.length > MAX_QUALIFIED_NAME || pkg.split(".").length > MAX_DEPTH) return invalid(line, "schema name limit exceeded");
       } else if (kind === "option" && !stack.length && header[1]?.value === "(") {
-        const violation = optionViolation(header);
+        const violation = optionViolation(header, views);
         if (violation) reportNativeViolation(inputs, file, violation, "options");
-      } else if (parent.declaration) addField(parent.declaration, header);
+      } else if (parent.declaration) {
+        addField(parent.declaration, header);
+        markReturnSlot(stack, header);
+      }
     }
     if (stack.length) invalid(tokens.at(-1)?.line ?? 1, "unclosed schema declaration");
   }
-  function check() {
+  /** @param {Bindings} bindings */
+  function check(bindings) {
+    checkMarkerTables(inputs, types, bindings);
+    checkConventionOptions(inputs, types, values);
     const reachable = new Set(extensions);
     for (const item of reachable) {
       if (item.violation) reportNativeViolation(inputs, item.file, item.violation, "options");
@@ -268,13 +456,17 @@ export function indexContracts(inputs) {
       continue;
     }
     const schemaTokens = tokenize(source, "proto", rejectAt);
-    options.index(path, schemaTokens, rejectAt);
+    const directive = /^([ \t]*\/\/[ \t]*Rust (?:signatures|callbacks):[^\n]+\.rs[^\n]*\n)[ \t]*\/\/[ \t]+(?:\[[\w-]+\] )?(?:[A-Z]\w*::)?[a-z_]\w*\([^\n]*\)[ \t]*->/mu.exec(source);
+    if (directive) reportNativeViolation(inputs, path, source.slice(0, directive.index).split("\n").length, "markers");
+    methodOptions(inputs, path, schemaTokens);
+    if (!/(?:^|\/)buffa\/ext\/options\.proto$/u.test(path) || sha256String(source) !== BUFFA_OPTIONS) {
+      options.index(path, schemaTokens, rejectAt);
+    }
     addSchema(path, schemaTokens, contract);
     if (path === "crates/proto/proto/reallyme/jose/v1/jose.proto") {
       contract.joseSdkCodes = positiveEnumDiscriminators(schemaTokens, "JoseSdkErrorCode");
     }
   }
-  options.check();
-  checkNativeGeneration(inputs, schemas.length > 0);
+  options.check(checkNativeGeneration(inputs, schemas.length > 0));
   return contract;
 }

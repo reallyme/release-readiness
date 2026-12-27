@@ -2,90 +2,133 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { crateRoot } from "./cose-native.mjs";
-import { callbackFile, native, envelope } from "./cose-projections.mjs";
+import { crateRoot, reviewedTokens, reviewDigest } from "./cose-native.mjs";
+import { envelope } from "./cose-projections.mjs";
+import { topLevel } from "./rust-signatures.mjs";
 
-// The default provider has no authority. Keep its negative outcomes and the
-// existing MAC-key adapter explicit so a new fallback cannot be added silently.
-function callbackDefault(owner, name) {
-  if (owner === "CoseSigner" && name === "cose_algorithm") {
-    return "{ CoseSignatureAlgorithm::from_crypto_algorithm(self.algorithm()).map_err(|_| CoseSignerError::UnsupportedAlgorithm) }";
-  }
-  if (owner !== "OperationProviders") return ";";
-  if (name === "resolve_sign1_key") return "{ None }";
-  if (name === "resolve_x5chain_key") return "{ Err(crate::CoseError::KeyNotResolved) }";
-  if (name === "mac_verifier") return "{ Ok(self.mac_key(handle)?) }";
-  return "{ Err(ContainerErrorReason::Provider.into()) }";
+// A provider review covers the complete trait, including all default bodies,
+// its unconditional Rust assertions and the corresponding protobuf fields.
+// Keep the approvals outside the repository that supplies those assertions.
+const reviewedCallbacks = new Map([
+  ["mac0/key.rs#CoseMacVerifier", "aa9fff140102483799452e581fdf80899b8d9cc8e746955815205d5ff0534e82"],
+  ["containers/peer_key.rs#PeerKeyValidator", "7afdf1730be013e4e7f09594d9153d85b4042bb41f5274736923ff8ba50a61ed"],
+  ["containers/agreement_key.rs#AgreementKeyProvider", "0704063532c75eef0d9a8c125790a3e9348baa91abbf97185b66a2d731af1752"],
+  ["containers/provider.rs#VerificationKey", "16a0472dcc8e7f018811aa2734f2ee817df6b0d586096e5a2372fc59824c7194"],
+  ["containers/provider.rs#CertificateValidator", "5ab5c4bf69063b8c66aeaada697542b321cec44c3da9a20a91efa45da985d67e"],
+  ["containers/signer.rs#ContainerSigner", "91eed2259bec275f0d3ffcb280c9ec22ccdf6deb37bbc46cb9288d01d9cccdce"],
+  ["iso18013/provider.rs#Iso18013Verifier", "f9d0ee64f957923e82eb6fa62005bad6a02b13c1f040aed9e875f70b8e79912f"],
+  ["sign1/provider.rs#CoseSigner", "87621b36b38bdbf7a439bff08de41e101075f608b9675546257bc6b828a010a1"],
+  ["operation_contract/provider_transport/transport.rs#ProviderTransport", "4aaa28960fe6b4a63cb4eeefed24f5133329944f24ec0d74a3f2ce5b7c6ff53f"],
+  ["operation_contract/providers.rs#OperationProviders", "6fd42553f1870785b898a78fb904db4d9e5af37d7bf7b315bbee866b4adb1700"],
+]);
+
+function callbackCheck(tokens, index, prefix) {
+  if (tokens[index].value === "type") return tokens[index + 1]?.value.startsWith(prefix);
+  return tokens[index].value === "const" && tokens[index + 1]?.value === "_" &&
+    tokens[index + 2]?.value === ":" && tokens[index + 3]?.value.startsWith(prefix);
 }
 
-function bindCallbacks(source, unique, matches, bindings, lex, readText) {
-  if (!source.includes("// Rust callbacks:")) return true;
-  if (source.includes("/*")) return false;
-  const lines = source.split("\n");
-  const ports = new Set();
-  const methods = new Set();
-  const messages = new Map([...source.matchAll(/^message (\w+) \{([\s\S]*?)^\}/gmu)].map(([, name, body]) => [name, body]));
-  for (const line of lines) {
-    if (line.startsWith("// Rust port: ")) ports.add(line.slice("// Rust port: ".length));
-    if (!line.startsWith("// Rust port method: ")) continue;
-    const method = /^\/\/ Rust port method: ([\w/]+\.rs#\w+\.\w+) => (CoseProvider\w+)(?:\.(\w+))?$/u.exec(line);
-    if (!method || methods.has(method[1]) || methods.size >= 128 || !messages.has(method[2])) return false;
-    const [, id, message, field] = method;
-    if (field) {
-      const number = new RegExp("^ +\\w+ " + field + " = (\\d+);$", "mu").exec(messages.get(message))?.[1];
-      if (!number || (message === "CoseProviderCallRequest" &&
-          !new RegExp("^    \\w+ " + field + " = " + number + ";$", "mu").test(messages.get("CoseProviderCallResult") ?? ""))) return false;
-    }
-    methods.add(id);
+function callbackEvidence(id, tokens, methods) {
+  const owner = id.split("#")[1];
+  const prefix = "Check" + owner;
+  const starts = [];
+  if (!topLevel(tokens, i => starts.push(i))) return undefined;
+  const evidence = [];
+  let declaration;
+  for (const [position, i] of starts.entries()) {
+    const kind = tokens[i].value;
+    if (kind === "pub" && tokens[i + 1]?.value === "trait" && tokens[i + 2]?.value === owner) {
+      if (declaration !== undefined) return undefined;
+      declaration = i;
+    } else if (!callbackCheck(tokens, i, prefix)) continue;
+    evidence.push(reviewedTokens(tokens.slice(i, starts[position + 1])));
   }
-  for (let i = 0; i < lines.length; i++) {
-    if (!lines[i].startsWith("// Rust callbacks:")) continue;
-    const header = /^\/\/ Rust callbacks: ([a-z_0-9/]+\.rs)#([A-Z]\w*)$/u.exec(lines[i]);
-    if (!header || !ports.delete(header[1] + "#" + header[2])) return false;
-    const [, file, owner] = header;
+  if (declaration === undefined || !methods.length) return undefined;
+  return { declaration, digest: reviewDigest(id, [methods, evidence]) };
+}
+
+// Resolve selectors within their enclosing oneof. A field with the same
+// spelling elsewhere in the message cannot authorize a provider callback.
+function providerContracts(source) {
+  const messages = new Map();
+  const branches = new Map([
+    ["CoseProviderCallRequest", "call"], ["CoseProviderCallResult", "result"],
+    ["CoseProviderDescription", "description"],
+  ]);
+  const declarations = /^message (CoseProvider\w+) \{([\s\S]*?)^\}/gmu;
+  for (const [, message, body] of source.matchAll(declarations)) {
+    if (messages.has(message)) return undefined;
+    const rows = branches.has(message) ? envelope(source, message, branches.get(message)) : body;
+    const fields = new Map();
+    const numbers = new Set();
+    for (const [, type, name, number] of rows.matchAll(/^ +(\w+) (\w+) = (\d+);$/gmu)) {
+      if (fields.has(name) || numbers.has(number)) return undefined;
+      fields.set(name, { type, number });
+      numbers.add(number);
+    }
+    messages.set(message, fields);
+  }
+  return messages;
+}
+
+function providerField(messages, message, field) {
+  if (!messages.has(message)) return undefined;
+  if (!field) return [message];
+  const row = messages.get(message).get(field);
+  if (!row) return undefined;
+  const origin = [message, field, row.type, row.number];
+  if (message !== "CoseProviderCallRequest") return origin;
+  const reply = messages.get("CoseProviderCallResult")?.get(field);
+  return reply?.number === row.number ? [...origin, reply.type] : undefined;
+}
+
+function providerPorts(source) {
+  const ports = new Map();
+  const messages = providerContracts(source);
+  if (!messages) return undefined;
+  const methods = new Set();
+  for (const line of source.split("\n")) {
+    if (line.startsWith("// Rust port: ")) {
+      const id = line.slice("// Rust port: ".length);
+      if (!reviewedCallbacks.has(id) || ports.has(id)) return undefined;
+      ports.set(id, []);
+    }
+    if (!line.startsWith("// Rust port method:")) continue;
+    const method = /^\/\/ Rust port method: ([\w/]+\.rs#\w+)\.(\w+) => (CoseProvider\w+)(?:\.(\w+))?$/u.exec(line);
+    if (!method || line.length > 1024 || methods.size >= 128) return undefined;
+    const [, id, name, message, field] = method;
+    const origin = providerField(messages, message, field);
+    if (!origin || !ports.has(id) || methods.has(id + "." + name)) return undefined;
+    methods.add(id + "." + name);
+    ports.get(id).push([name, origin]);
+  }
+  return ports;
+}
+
+function bindCallbacks(source, unique, bindings, lex, readText) {
+  const ports = providerPorts(source);
+  if (!ports) return false;
+  for (const [id, methods] of ports) {
+    const [file, owner] = id.split("#");
     const path = crateRoot + file;
-    const proof = callbackFile(owner);
-    const relative = "../".repeat(file.split("/").length - 1) + "generated_contract/" + proof;
-    const declaration = "pub trait " + owner + " {";
-    const index = unique(path, declaration);
-    if (unique(path, 'include!("' + relative + '");') === undefined) return false;
-    let trait = declaration;
-    let code = "";
-    while (lines[i + 1]?.startsWith("//   ")) {
-      const entry = /^\/\/   ([a-z]\w*)\(([^()]*)\) -> ([\w&' :,<>[\]();]+)$/u.exec(lines[++i]);
-      if (!entry || entry[0].length > 1024 || !methods.delete(file + "#" + owner + "." + entry[1])) return false;
-      const [, name, args, result] = entry;
-      if (result.replaceAll("[u8; 32]", "").includes(";")) return false;
-      trait += "fn " + name + "(&self" + (args ? ", " + args : "") + ") -> " + result + callbackDefault(owner, name);
-      const alias = "Check" + owner + name.split("_").map(part => part.charAt(0).toUpperCase() + part.slice(1)).join("");
-      const types = ["&'a dyn " + owner];
-      const names = [];
-      for (const argument of args ? args.split(", ") : []) {
-        const parameter = /^_?([a-z]\w*): ([\w&' :<>[\]]+)$/u.exec(argument);
-        if (!parameter) return false;
-        names.push(parameter[1]);
-        types.push(parameter[2]);
-      }
-      code += "type " + alias + " = for<'a> fn(" + types.join(", ") + ") -> " +
-        result.replaceAll("&", "&'a ").replaceAll("'_", "'a") + "; const _: " + alias + " = |" +
-        ["provider", ...names].join(", ") + "| provider." + name + "(" + names.join(", ") + ");\n";
-    }
-    if (owner === "CoseSigner") {
-      if (file !== "sign1/provider.rs" || index !== undefined || !code ||
-          !matches(native + proof, trait + "}" + code)) return false;
-      continue;
-    }
-    if (index === undefined || !code || !matches(native + proof, code)) return false;
-    const tokens = lex(readText(path));
-    let cursor = index;
-    for (const token of lex(trait + "}")) {
-      if (token.value === ")" && tokens[cursor]?.value === ",") cursor++;
-      if (token.value !== tokens[cursor++]?.value) return false;
-    }
+    const index = unique(path, "pub trait " + owner + " {");
+    if (index === undefined) return false;
+    const result = callbackEvidence(id, lex(readText(path)), methods);
+    if (!result || result.declaration !== index || result.digest !== reviewedCallbacks.get(id)) return false;
     if (!bindings.has(path)) bindings.set(path, new Set());
     bindings.get(path).add(index);
   }
-  return !ports.size && !methods.size;
+  // An explicit key and a certificate validator carry different authority.
+  // Neither branch can be constructed by decoding untrusted wire bytes.
+  const module = "containers/provider.rs";
+  if (ports.has(module + "#VerificationKey") && ports.has(module + "#CertificateValidator")) {
+    const path = crateRoot + module;
+    const index = unique(path, "pub enum VerificationSource<'a> { Key(&'a dyn VerificationKey), Certificates(&'a dyn CertificateValidator), }");
+    if (index === undefined) return false;
+    bindings.get(path).add(index);
+    bindings.get(path).add(index + 1);
+  }
+  return true;
 }
 
 // Exact registration and kid are one authorization decision. The certificate

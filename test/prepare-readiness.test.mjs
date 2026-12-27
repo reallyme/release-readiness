@@ -10,6 +10,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { approvals } from "../.github/actions/prepare-readiness/approvals.mjs";
+import { isolatedAuthzTemplate } from "../.github/actions/prepare-readiness/auth.mjs";
 import { pluginVersion, checkoutRoot, stageDidSchema, verifySsiSchemas, environmentText, review, stageCompiler, verifyBufProfile, verifyInputs, verifyPlan, verifySdkSchemas } from "../.github/actions/prepare-readiness/prepare.mjs";
 import { isSafeRepoPath } from "../scripts/isolated-regeneration.mjs";
 import { PolicyError } from "../scripts/diagnostics.mjs";
@@ -43,10 +44,10 @@ test("the action accepts only supported repositories and disjoint generator and 
 });
 
 test("plugin installation and regeneration require an exact reviewed Buffa version", () => {
-  for (const [name, approval] of Object.entries(approvals)) {
-    assert.equal(pluginVersion(approval), ["platform", "ssi", "rmdoc", "wallet", "openid4vp", "openid4vci"].includes(name) ? "0.1.7" : "0.1.6");
+  for (const approval of Object.values(approvals)) {
+    assert.equal(pluginVersion(approval), "0.1.7");
   }
-  for (const buffa of [undefined, null, 7, "0.1.5", "0.2.0", "^0.1.6", "0.1.7-rc.1", "0.1.7+dev", "0.1.7\n"]) {
+  for (const buffa of [undefined, null, 7, "0.1.6", "0.2.0", "^0.1.7", "0.1.7-rc.1", "0.1.7+dev", "0.1.7\n"]) {
     assert.throws(() => pluginVersion({ buffa }), PolicyError);
   }
 });
@@ -79,6 +80,30 @@ test("review binds tracked paths, configuration, code and staged driver bytes", 
   symlinkSync(join(root, "driver.py"), join(staging, "linked.py"));
   assert.throws(() => verifyInputs(root, new Set([...files, "linked.py"]),
     { ...approval, driver: ["linked.py"] }, staging), /regular in-tree input/u);
+});
+
+test("isolated Authz generation preserves both the strict envelope and Connect projections", () => {
+  const local = "  - local: protoc-gen-reallyme-connect-owned\n";
+  const command = `  - local:
+      - cargo
+      - run
+      - --quiet
+      - --locked
+      - --offline
+      - --manifest-path
+      - ../tools/connect-owned-codegen/Cargo.toml
+      - --bin
+      - protoc-gen-reallyme-connect-owned
+`;
+  const prefix = "version: v2\nplugins:\n  - local: protoc-gen-reallyme-buffa\n";
+  const envelope = "    out: src/generated/buffa\n    opt: [platform_envelope=reallyme.authz.config.v1.AppConfig]\n";
+  const connect = "    out: src/generated/connect\n    strategy: all\n";
+  const config = prefix + command + envelope + command + connect;
+  assert.equal(isolatedAuthzTemplate(config), prefix + local + envelope + local + connect);
+  for (const invalid of [
+    prefix + command + connect, config.replace("--offline", "--release"),
+    config.replace(envelope, connect), config + command + connect, config + "  - local:\n      - cargo\n",
+  ]) assert.throws(() => isolatedAuthzTemplate(invalid), PolicyError);
 });
 
 test("generator settings are single assignments within the Linux environment limit", () => {

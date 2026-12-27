@@ -27,15 +27,15 @@ const vpInputs = {
   [facade]: "46b1d71623102d73fb9767a6840939e904fa30752c86e62d49f5c5e53a287de8",
   [verifier]: "86e800d7c71254ac3aa1e49899f88597072fd2dbe54596202bab102ae86f4cbb",
   "crates/formats/Cargo.toml": "4529d7156a538a8a75e537bf3de9de13505d4c11c32d594abcdd5d6ef9729153",
-  "crates/openid4vp/src/lib.rs": "8ce8ceca15d9e9003a325d954e3c341a907f3696e931494797a0a3a8ed217f0f",
-  "crates/openid4vp/src/sdk.rs": "fbc06179a97fff3bf1f54d236d4c547d39287c022b3ba6c46f003295c0e90510",
-  "crates/verifier/src/lib.rs": "2da8ad95db51521b4ff67a60cc188912c70505f4cb6b0132729c37d9435ccea1",
+  "crates/openid4vp/src/lib.rs": "9ea8581d487f80b54ec8aa8a5be4103960654974feb583bf7c0e79bad8594757",
+  "crates/openid4vp/src/sdk.rs": "dc02ea8cf2925abd7392f29d83bf9940bb80141842b92c308d3b874d745852df",
+  "crates/verifier/src/lib.rs": "0fe753990b6d61b33aec3f36cb19b3392f888b578f5caa4afb211c5cb371978d",
   "crates/verifier/src/response.rs": "9519f93d2b6666561ad5c934e6dbfa2ff41724ee1043295e67f7a6da7af82395",
 };
 const httpInputs = {
   "Cargo.toml": "ca846ccb85c024d7adafe3fd9feaa05347e0205657bf6349b053fa1acb31a4d4",
   [http]: "2d6eedd8fb90c3711040fe6892a794607b65bca6f657cd28ada55e0c0a206111",
-  "crates/http/src/lib.rs": "a18810304374d8808936f416015cde67066aae1fa9e6d3192bd991f7cca64bf5",
+  "crates/http/src/lib.rs": "c2d6ce287edbd3d40b844fe28e157bf81d288dd056a8fb7caf712089eb35ab0c",
 };
 
 /** @param {Sources} sources @param {Record<string,string>} inputs */

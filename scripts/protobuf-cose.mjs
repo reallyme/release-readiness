@@ -64,18 +64,6 @@ export function coseRustBindings(files, generated, readText, lex, reject) {
   const matches = (path, code) => {
     const tokens = text => lex(text).filter((token, i, all) => token.value !== "," || all[i + 1]?.value !== ")");
     const actual = tokens(readText(path));
-    // Rustfmt encloses long single-expression closures in a block. Accept
-    // only the braces around one simple provider call with identifier arguments.
-    if (path.startsWith(native + "callback_")) {
-      for (let i = 1; i < actual.length; i++) {
-        if (actual[i - 1].value !== "|" || actual[i].value !== "{" || actual[i + 1]?.value !== "provider") continue;
-        let end = i + 2;
-        while (end < actual.length && /^[a-z0-9_.,()]+$/u.test(actual[end].value)) end++;
-        if (actual[end]?.value !== "}" || actual[end + 1]?.value !== ";") return false;
-        actual.splice(end, 1);
-        actual.splice(i, 1);
-      }
-    }
     const wanted = tokens(code);
     return actual.length === wanted.length && wanted.every((token, i) => token.value === actual[i].value && token.literal === actual[i].literal);
   };
@@ -84,7 +72,7 @@ export function coseRustBindings(files, generated, readText, lex, reject) {
     reject("invalid COSE alias or compiler identity check");
     return new Map();
   }
-  if (!bindSignatures(source, files, readText, unique, matches, bindings, lex)) {
+  if (!bindSignatures(source, files, readText, bindings, lex)) {
     reject("invalid COSE Rust signatures or compiler checks");
     return new Map();
   }
@@ -121,7 +109,7 @@ export function coseRustBindings(files, generated, readText, lex, reject) {
       bindings.set(path, new Set([index]));
     }
   }
-  if (!bindCallbacks(source, unique, matches, bindings, lex, readText)) {
+  if (!bindCallbacks(source, unique, bindings, lex, readText)) {
     reject("invalid COSE provider callback, default or compiler binding");
     return new Map();
   }

@@ -15,6 +15,9 @@ import {
   workflow,
   header,
   nativeFixture,
+  providerFixture,
+  signatureFixture,
+  verificationFixture,
 } from "./cose-fixtures.mjs";
 import assert from "node:assert/strict";
 
@@ -262,47 +265,41 @@ test("COSE alias checks require the exported identity, feature and closed reason
   }
 });
 
-function signatureFixture(mutate = () => {}) {
-  const data = fixture();
-  data.inputs.set(schema, data.inputs.get(schema) +
-    "\n// Rust value methods: keys/read.rs#KeyInfo => KeyInfo: size, update\n" +
-    "message CoseOperationRequest {\n  oneof operation {\n    // Rust adapter: keys/read.rs#read\n    KeyInfo read = 1;\n  }\n}\n" +
-    "message CoseOperationResult {\n  oneof result {\n    KeyInfo read = 1;\n  }\n}\n" +
-    "// Rust signatures: keys/read.rs\n//   KeyInfo::size(&self) -> usize\n" +
-    "//   [wire] KeyInfo::update(mut self, value: bool) -> Self\n" +
-    "//   read(key: &[u8], data: &[u8]) -> KeyInfo\n");
-  data.outputs.set(root + "check_keys_read.rs", header +
-    "const _: fn(&KeyInfo) -> usize = KeyInfo::size;\n" +
-    '#[cfg(feature = "wire")] const _: fn(KeyInfo, bool) -> KeyInfo = KeyInfo::update;\n' +
-    "const _: fn(&[u8], &[u8]) -> KeyInfo = self::read;");
-  mutate(data);
-  const files = candidate(data);
-  files.set("crates/cose/src/keys/read.rs", 'include!("../generated_contract/check_keys_read.rs");\n' +
-    'impl KeyInfo { pub const fn size(&self) -> usize { 0 } #[cfg(feature = "wire")] ' +
-    "pub fn update(mut self, value: bool) -> Self { self } }\n" +
-    "pub fn read(key: &[u8], data: &[u8],) -> KeyInfo { KeyInfo {} }");
-  return files;
-}
-
-test("COSE function and method assignments must reach the exact source and ordered signature", () => {
+test("COSE Rust assertions require the approved module, ordered signature and matching wire pair", () => {
   check(signatureFixture());
-  for (const [from, to] of [["include!", "#[cfg(test)] include!"], ["impl KeyInfo", "impl Other"],
-    ["&self", "&mut self"], ["usize", "u32"], ["wire", "other"], ["mut self", "self"],
-    ["key: &[u8], data:", "data: &[u8], key:"], ["pub fn read", "pub fn rogue() {} pub fn read"]]) {
+  const missing = signatureFixture();
+  missing.delete("crates/cose/src/algorithm/signature.rs");
+  assert.throws(() => check(missing), /invalid COSE Rust signatures/u);
+  const method = "algorithm/signature.rs";
+  const free = "sign1/build_sign1_signature_structure.rs";
+  for (const [file, from, to] of [[method, "impl CoseSignatureAlgorithm", "impl Other"],
+    [method, "is_iso(self)", "is_iso(&self)"], [method, "pub const fn", "pub fn"],
+    [method, "cose-crypto", "other"], [method, "bool", "u32"],
+    [free, "external_aad: &[u8],\n    payload:", "payload: &[u8], external_aad:"],
+    [free, "const _:", "#[cfg(test)] const _:"], [free, "type Check", "#[cfg(test)] type Check"],
+    [free, "const _:", "#[cfg_attr(test, ignore)] const _:"],
+    [free, "usize", "u64"], [free, "self::", "other::"], [free, "pub fn", "pub fn rogue() {} pub fn"]]) {
     const files = signatureFixture();
-    const path = "crates/cose/src/keys/read.rs";
-    files.set(path, files.get(path).replace(from, to));
+    const path = "crates/cose/src/" + file;
+    files.set(path, files.get(path).replaceAll(from, to));
     assert.throws(() => check(files), /invalid COSE Rust signatures|handwritten public API/u);
   }
-  for (const [path, from, to] of [[schema, "KeyInfo read = 1;", "KeyInfo read = 2;"],
-    [schema, "KeyInfo: size, update", "KeyInfo: size"], [schema, "=> KeyInfo:", "=> Absent:"],
-    [root + "check_keys_read.rs", "KeyInfo::size", "Other::size"],
-    [root + "check_keys_read.rs", "self::read;", "self::read; pub fn rogue() {}"]]) {
-    const files = signatureFixture(({ inputs, outputs }) => {
-      const map = path === schema ? inputs : outputs;
-      map.set(path, map.get(path).replace(from, to));
-    });
-    assert.throws(() => check(files), /invalid COSE Rust signatures/u);
+  for (const [from, to] of [["= 1018;", "= 1019;"], ["CoseSign1SignatureStructureResult", "OtherResult"],
+    ["crypto_algorithm, is_iso", "crypto_algorithm"], ["=> CoseSignatureAlgorithm:", "=> KeyInfo:"]]) {
+    assert.throws(() => check(signatureFixture(text => text.replaceAll(from, to))), /invalid COSE Rust signatures/u);
+  }
+});
+
+test("COSE signature directives and regenerated proof files cannot authorize a Rust API", () => {
+  for (const file of ["callback_cose_signer.rs", "check_algorithm_signature.rs"]) {
+    const data = fixture();
+    data.inputs.set(schema, data.inputs.get(schema).replace("kind.rs", file));
+    data.outputs.set(root + file, data.outputs.get(root + "kind.rs"));
+    data.outputs.delete(root + "kind.rs");
+    assert.throws(() => check(candidate(data)), /projection inventory/u);
+  }
+  for (const directive of ["signatures: algorithm/signature.rs", "callbacks: sign1/provider.rs#CoseSigner"]) {
+    assert.throws(() => check(signatureFixture(text => text + "// Rust " + directive + "\n")), /projection inventory|protobuf marker/u);
   }
 });
 
@@ -346,39 +343,39 @@ test("policy owners may expose exactly the generated policy and checked iterator
 });
 
 test("capability ports bind calls to fields, matching results and fail-closed defaults", () => {
-  function providerFixture(change = () => {}) {
-    const data = fixture();
-    data.inputs.set(schema, data.inputs.get(schema) +
-      "\nmessage CoseProviderCallRequest {\n    Request verify = 102;\n}\n" +
-      "message CoseProviderCallResult {\n    Result verify = 102;\n}\n" +
-      "// Rust port: operation_contract/providers.rs#OperationProviders\n" +
-      "// Rust port method: operation_contract/providers.rs#OperationProviders.verification_key => CoseProviderCallRequest.verify\n" +
-      "// Rust callbacks: operation_contract/providers.rs#OperationProviders\n" +
-      "//   verification_key(_handle: u64) -> Result<&dyn VerificationKey, ContainerError>\n");
-    data.outputs.set(root + "callback_operation_providers.rs", header +
-      "type CheckOperationProvidersVerificationKey = for<'a> fn(&'a dyn OperationProviders, u64) -> Result<&'a dyn VerificationKey, ContainerError>; " +
-      "const _: CheckOperationProvidersVerificationKey = |provider, handle| { provider.verification_key(handle) };");
-    change(data);
-    const files = candidate(data);
-    files.set(path, 'include!("../generated_contract/callback_operation_providers.rs"); pub trait OperationProviders { ' +
-      "fn verification_key(&self, _handle: u64) -> Result<&dyn VerificationKey, ContainerError> { Err(ContainerErrorReason::Provider.into()) } }");
-    return files;
-  }
   const path = "crates/cose/src/operation_contract/providers.rs";
   check(providerFixture());
   for (const [from, to] of [["u64", "u32"], ["fn verification_key", "fn hidden(); fn verification_key"],
-    ["Err(ContainerErrorReason::Provider.into())", "Ok(&fallback)"], ["include!", "#[cfg(test)] include!"]]) {
+    ["Err(ContainerErrorReason::Provider.into())", "Ok(&fallback)"], ["None", "Some(key)"],
+    ["Ok(self.mac_key(handle)?)", "Ok(self.mac_key(0)?)"], ["verification_key(handle)", "verification_key(other)"],
+    ["type Check", "#[cfg(test)] type Check"], ["const _:", "#[cfg(test)] const _:"]]) {
     const files = providerFixture();
-    files.set(path, files.get(path).replace(from, to));
+    files.set(path, files.get(path).replaceAll(from, to));
     assert.throws(() => check(files), /invalid COSE provider/u);
   }
-  for (const [key, from, to] of [[schema, "Result verify = 102", "Result verify = 103"],
-    [schema, "CoseProviderCallRequest.verify", "CoseProviderCallRequest.sign"],
-    [root + "callback_operation_providers.rs", "verification_key(handle)", "verification_key(other)"]]) {
-    const files = providerFixture(({ inputs, outputs }) => {
-      const map = key === schema ? inputs : outputs;
-      map.set(key, map.get(key).replace(from, to));
-    });
+  for (const [from, to] of [["CoseValidationResult verify = 102", "CoseValidationResult verify = 103"],
+    ["CoseProviderCallRequest.verify_mac", "CoseProviderCallRequest.sign"], ["CoseProviderVerifyRequest", "OtherRequest"],
+    [" = 102;", " = 108;"], ["Rust port:", "Rust port method:"],
+    ["oneof call", "oneof unrelated"], ["oneof result", "oneof other"],
+    ["CoseOpaqueBytes sign = 101;", "CoseOpaqueBytes sign = 101;\n    Other duplicate = 101;"]]) {
+    assert.throws(() => check(providerFixture(text => text.replaceAll(from, to))), /invalid COSE provider/u);
+  }
+});
+
+test("an explicit verification key cannot be substituted for a certificate validator", () => {
+  const path = "crates/cose/src/containers/provider.rs";
+  check(verificationFixture());
+  for (const [from, to] of [
+    ["Certificates(&'a dyn CertificateValidator)", "Certificates(&'a dyn VerificationKey)"],
+    ["pub enum VerificationSource", "#[cfg(test)] pub enum VerificationSource"],
+    ["provider.verify(message, signature)", "provider.verify(signature, message)"],
+    ["fn public_key(", "fn injected(); fn public_key("],
+    ["pub trait CertificateValidator", "#[cfg(test)] pub trait CertificateValidator"],
+    ["type CheckVerificationKeySuite", "#[cfg(test)] type CheckVerificationKeySuite"],
+    ["CheckCertificateValidatorResolve =", "CheckOtherResolve ="],
+  ]) {
+    const files = verificationFixture();
+    files.set(path, files.get(path).replace(from, to));
     assert.throws(() => check(files), /invalid COSE provider/u);
   }
 });
@@ -432,30 +429,29 @@ test("Sign1 verification keeps payload, AAD, trust and resolver registration dis
   }
 });
 
-test("generated signer binds the default registration, callback and unconditional include", () => {
+test("Rust signer binds the default registration and unconditional callback checks", () => {
   const path = "crates/cose/src/sign1/provider.rs";
-  const output = root + "callback_cose_signer.rs";
   const data = fixture();
   data.inputs.set(schema, data.inputs.get(schema) + `
 message CoseProviderSignerDescription {
   CoseWorkingKey key = 1;
 }
 message CoseProviderCallRequest {
-    CoseSigningInput sign = 2;
+  oneof call {
+    CoseSigningInput sign = 101;
+  }
 }
 message CoseProviderCallResult {
-    CoseOpaqueBytes sign = 2;
+  oneof result {
+    CoseOpaqueBytes sign = 101;
+  }
 }
 // Rust port: sign1/provider.rs#CoseSigner
 // Rust port method: sign1/provider.rs#CoseSigner.algorithm => CoseProviderSignerDescription.key
 // Rust port method: sign1/provider.rs#CoseSigner.cose_algorithm => CoseProviderSignerDescription.key
 // Rust port method: sign1/provider.rs#CoseSigner.sign => CoseProviderCallRequest.sign
-// Rust callbacks: sign1/provider.rs#CoseSigner
-//   algorithm() -> Algorithm
-//   cose_algorithm() -> Result<CoseSignatureAlgorithm, CoseSignerError>
-//   sign(sig_structure: &[u8]) -> Result<Zeroizing<Vec<u8>>, CoseSignerError>
 `);
-  const code = header + `
+  const code = `
 pub trait CoseSigner {
   fn algorithm(&self) -> Algorithm;
   fn cose_algorithm(&self) -> Result<CoseSignatureAlgorithm, CoseSignerError> {
@@ -469,15 +465,10 @@ type CheckCoseSignerCoseAlgorithm = for<'a> fn(&'a dyn CoseSigner) -> Result<Cos
 const _: CheckCoseSignerCoseAlgorithm = |provider| provider.cose_algorithm();
 type CheckCoseSignerSign = for<'a> fn(&'a dyn CoseSigner, &[u8]) -> Result<Zeroizing<Vec<u8>>, CoseSignerError>;
 const _: CheckCoseSignerSign = |provider, sig_structure| provider.sign(sig_structure);`;
-  const include = 'include!("../generated_contract/callback_cose_signer.rs");';
-  function signer(source, declaration) {
-    data.outputs.set(output, source);
-    return candidate(data).set(path, declaration);
-  }
-  check(signer(code, include));
+  check(candidate(data).set(path, code));
   for (const source of [code.replace("self.algorithm()", "other()"), code.replace("fn sign", "fn extra(); fn sign"),
-    code.replace("provider.sign(sig_structure)", "provider.sign(&[])")]) {
-    assert.throws(() => check(signer(source, include)), /invalid COSE provider/u);
+    code.replace("provider.sign(sig_structure)", "provider.sign(&[])"), code.replaceAll("Algorithm;", "Other;"),
+    code.replace("pub trait", "#[cfg(test)] pub trait"), code.replace("const _:", "#[cfg(test)] const _:")]) {
+    assert.throws(() => check(candidate(data).set(path, source)), /invalid COSE provider/u);
   }
-  assert.throws(() => check(signer(code, "#[cfg(test)] " + include)), /invalid COSE provider/u);
 });

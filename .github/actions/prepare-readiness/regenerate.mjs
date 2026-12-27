@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import { lstatSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { approvals } from "./approvals.mjs";
+import { isolatedAuthzTemplate } from "./auth.mjs";
 import { POLICY_ERROR_CODES, PolicyError } from "../../../scripts/diagnostics.mjs";
 
 // The runner provides an empty workspace containing only approved inputs.
@@ -102,13 +103,8 @@ function generateAuth(project) {
   const buf = (...args) => execFileSync("buf", args, options);
   buf("lint");
   if (project === "authz") {
-    // The reviewed wrapper was built outside the checkout. Replace Cargo
-    // invocation with that exact executable, never a build from staged input.
     const config = readFileSync(approvals.authz.buf, "utf8");
-    const start = config.indexOf("  - local:\n      - cargo\n");
-    const end = config.indexOf("    out: src/generated/connect\n", start);
-    if (start < 0 || end <= start) throw new PolicyError(POLICY_ERROR_CODES.INVALID_POLICY_CONFIG, "invalid Connect plugin");
-    buf("generate", "--template", config.slice(0, start) + "  - local: protoc-gen-reallyme-connect-owned\n" + config.slice(end));
+    buf("generate", "--template", isolatedAuthzTemplate(config));
     return;
   }
   env.PYTHONPATH = join(tools, "python");

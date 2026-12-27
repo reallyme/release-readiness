@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { native } from "./cose-projections.mjs";
+import { createHash } from "node:crypto";
+import { envelope, native } from "./cose-projections.mjs";
 import { bindFunctions, indexFunctionChecks } from "./protobuf-rust.mjs";
 
 const proto = "reallyme_cose_proto::generated::proto::reallyme::cose::v1::";
@@ -84,94 +85,150 @@ function bindReasonOwner(source, unique, allow, lex) {
   return true;
 }
 
-// COSE companion files have an authenticated inventory separate from Buf's
-// output roots. Only the exact set of schema assignments may enter the shared
-// Rust signature checker. In particular an include cannot authorize siblings.
-function bindSignatures(source, files, readText, unique, matches, bindings, lex) {
-  if (!source.includes("// Rust signatures:")) return true;
+// These approvals belong to release-readiness. Updating a consumer's Rust
+// assertion and its function together must still require an independent review.
+// Each digest covers one file's typed assignments, named signatures and wire
+// bindings. Function bodies and formatting are intentionally outside the review.
+const reviewedSignatures = new Map([
+  ["algorithm/signature.rs", "fd5981427173fc6afaf5c8cdd5030aab499546b2da14d9d858e6c95f84d24621"],
+  ["containers/agreement_key.rs", "2d1096b6d5748a8a363ee320069dc3a30344311f13cb42fc63dc8f9cc263915f"],
+  ["containers/construct_agreement_key.rs", "cc4fe45e6e4e799a02507bac62de357e8e227ce7061fd927d392e03659864654"],
+  ["containers/inspect_key.rs", "b2e441988ac801b99d74d88ee836bf3f909936d6e5e6d38d2df42c25c95e9aef"],
+  ["containers/peer_curve.rs", "ad63f147172e8b59d7a6c186c4ff1ca15c24bf0c7243688eefc137a539d29f7e"],
+  ["containers/peer_key.rs", "eeae82726a265cc6e2d6edca444b2aa19aaae4c1dfe6c1d1f58865d39014f694"],
+  ["containers/preflight.rs", "e1d93b52d9b315003525e7fdbfd2a163087af1baf6b818db18a7b86b3bd5ffd5"],
+  ["containers/provider.rs", "a2c4256b5f40ccbe3f14e45a9cfc106abf50e1862ef9710be3605e620cf3361d"],
+  ["containers/sign.rs", "319e305baa666dd65714032f7717578b10c251f71f7eb8aa93b813f892b262d8"],
+  ["containers/signature.rs", "37b13f0845551b2b2346bd0a4324ac070b26cfdf9b0f31f8b00e71221da36698"],
+  ["containers/suite.rs", "6f2674839f2cbb17ff801d9e33ad7261bc21945447bb180367425d9a189fbc6b"],
+  ["containers/verify.rs", "faf15562399383a1091c45d1a8c954e836befc5db1423e1f0dd8ac91f0de8de1"],
+  ["encrypt/create.rs", "7ae1453983621cdb33ea42463e09339927a4195c60dea038343e663aac985851"],
+  ["encrypt/decrypt.rs", "c6beccf2840077261b067a875c52f02ebf6783b7fed8cb883038b4c96895278a"],
+  ["iso18013/curve.rs", "3ae852306a23017b8e0fa4f4f0a56f77ec33d7c787b71a1b644b3267a13edac5"],
+  ["iso18013/provider.rs", "3b1551cad23e1aad6220fe96d4f7b1e7573ab24313b5c1178ba158b407af73f1"],
+  ["iso18013/verify.rs", "71951b4c93bbf4a3c08a0443a460d16c4fe37323fc4486945b6f55e4f22a8975"],
+  ["key/derive_kid.rs", "64d41df7dbcf0439bc32d39d3f01979484a47660f060c4c4d92e9aff51845f7e"],
+  ["key/facade.rs", "54cfc1ef0fc055f5ebfab5719f94c6e20129d3deff83b5ef57275b083e3269d6"],
+  ["key/parse.rs", "2c02499ab149bcaa5cd012f320887cf736fef5b3ef8f0ab590c8f4587fddb86f"],
+  ["key/profile.rs", "ac0521d942084e7186d041cf7c4e42bd917c47581d04e2c375711881cd1a90a0"],
+  ["mac0/algorithm.rs", "50d63a01543877bbf902b69f0f5b8d4f7b7322db53408a4485a6f0b414d9a6e5"],
+  ["mac0/key.rs", "97bb5978f1db107238b27ed67b3ac12670da0344faa8e03665530c3e4c989104"],
+  ["mac0/verify.rs", "9870005f7113f5d7e6cc6672e2ecfd7fd99e64669857f7057d096bb381e82c3c"],
+  ["multikey/convert.rs", "b17d61c4d8f610991fa343693d66a07d0d5e053c4a86d0d0bbc11911b65d61bf"],
+  ["policy/validate.rs", "ecd46eb26f21235a97b8a0aee8a0ad5d141a3eac78ea0980f4962586ff98643d"],
+  ["sign1/build_sign1_signature_structure.rs", "066c712d1acb96d6bbd4d92bd58d537e2fef86a518d145fe25aaef505605eac7"],
+  ["sign1/encode_options.rs", "8b2ecf6cba8f60a11f038a9ef4da3b9f3901da0d6af1e5f4f86212dc15dab1d8"],
+]);
+
+function reviewDigest(key, evidence) {
+  return createHash("sha256").update(JSON.stringify([key, evidence])).digest("hex");
+}
+
+function reviewedTokens(tokens) {
+  return tokens.map(token => token.literal === undefined ? token.value : [token.value, token.literal]);
+}
+
+// Follow each adapter only to the immediately associated operation. Index the
+// reply envelope once so a large schema cannot trigger a scan per annotation.
+function operationOrigins(source, origins) {
+  const requests = envelope(source, "CoseOperationRequest", "operation");
+  const results = envelope(source, "CoseOperationResult", "result");
+  const replies = new Map();
+  for (const [, type, field] of results.matchAll(/^    (\w+) (\w+ = \d+;)$/gmu)) {
+    replies.set(field, replies.has(field) ? undefined : type);
+  }
+  const pending = [];
+  for (const line of requests.split("\n")) {
+    if (line.startsWith("    //")) {
+      const adapter = /^    \/\/ Rust adapter: ([\w/]+\.rs)#(\w+)$/u.exec(line);
+      if (adapter && reviewedSignatures.has(adapter[1])) pending.push(adapter[1] + "#" + adapter[2]);
+      if (pending.length > 128) return false;
+      continue;
+    }
+    if (!pending.length) continue;
+    const row = /^    (\w+) (\w+ = \d+;)$/u.exec(line);
+    if (!row || !replies.get(row[2])) return false;
+    for (const id of pending) {
+      if (origins.has(id) || origins.size >= 512) return false;
+      origins.set(id, [row[1], row[2], replies.get(row[2])]);
+    }
+    pending.length = 0;
+  }
+  return pending.length === 0;
+}
+
+function functionOrigins(source) {
+  const origins = new Map();
+  const declared = new Set([...source.matchAll(/^(?:message|enum) (\w+) \{/gmu)].map(match => match[1]));
+  for (const [, file, owner, message, names] of source.matchAll(/^\/\/ Rust value methods: ([\w/]+\.rs)#(\w+) => (\w+): ([\w, ]+)$/gmu)) {
+    if (!declared.has(message) || names.length > 2048) return undefined;
+    for (const name of names.split(", ")) {
+      const id = file + "#" + owner + "::" + name;
+      if (origins.has(id) || origins.size >= 512) return undefined;
+      origins.set(id, message);
+    }
+  }
+  return operationOrigins(source, origins) ? origins : undefined;
+}
+
+// The iterator builders use generic callbacks. Their complete bodies have a
+// separate check below and cannot be authorized by a concrete function pointer.
+const iteratorBuilders = new Set([
+  "policy/validate.rs#CosePolicy::with_allowed_algorithms",
+  "policy/validate.rs#CosePolicy::with_allowed_cose_algorithms",
+]);
+
+function signatureEvidence(file, tokens, origins) {
+  const entries = indexFunctionChecks(tokens).filter(({ owner, name }) =>
+    !iteratorBuilders.has(file + "#" + owner + "::" + name));
+  if (entries.length > 128) return undefined;
+  const methods = new Map();
+  const functions = new Map();
+  const byName = new Map();
+  for (const entry of entries) {
+    const { name, owner } = entry;
+    if (byName.has(name) || (!owner && entry.module !== "self")) return undefined;
+    const target = owner ? owner + "::" + name : name;
+    const origin = origins.get(file + "#" + target) ?? origins.get(file + "#" + name);
+    if (!origin) return undefined;
+    byName.set(name, [target, entry.type, entry.guard, origin]);
+    (owner ? methods : functions).set(target, entry);
+  }
+  const verified = new Set();
+  bindFunctions(tokens, functions, verified, methods);
+  if (verified.size !== entries.length * 2) return undefined;
+  const indices = new Set();
+  const evidence = [];
+  for (const index of verified) {
+    if (tokens[index].value !== "pub") continue;
+    const name = tokens[index + 1].value === "const" ? index + 3 : index + 2;
+    let end = name;
+    while (end < tokens.length && tokens[end].value !== "{") end++;
+    // A function pointer alone cannot detect reordered same-typed parameters.
+    evidence.push([byName.get(tokens[name].value), reviewedTokens(tokens.slice(index, end))]);
+    indices.add(index);
+  }
+  return { indices, digest: reviewDigest(file, evidence) };
+}
+
+function bindSignatures(source, files, readText, bindings, lex) {
   if (source.includes("/*")) return false;
-  const values = new Set();
-  for (const [, path, owner, message, names] of source.matchAll(/^\/\/ Rust value methods: ([\w/]+\.rs)#(\w+) => (\w+): ([\w, ]+)$/gmu)) {
-    if (!new RegExp("^(?:message|enum) " + message + " \\{", "mu").test(source)) return false;
-    for (const name of names.split(", ")) values.add(path + "#" + owner + "::" + name);
+  const origins = functionOrigins(source);
+  if (!origins) return false;
+  const required = new Set();
+  for (const id of origins.keys()) {
+    if (!iteratorBuilders.has(id)) required.add(id.split("#")[0]);
   }
-  const requests = /^message CoseOperationRequest \{([\s\S]*?)^\}/mu.exec(source)?.[1] ?? "";
-  const results = /^message CoseOperationResult \{([\s\S]*?)^\}/mu.exec(source)?.[1] ?? "";
-  const paired = new Set([...results.matchAll(/^    \w+ (\w+ = \d+;)$/gmu)].map(match => match[1]));
-  const operations = new Set();
-  for (const [, comments, field] of requests.matchAll(/^((?:    \/\/[^\n]*\n)+)    \w+ (\w+ = \d+;)$/gmu)) {
-    if (!paired.has(field)) continue;
-    for (const [, entry] of comments.matchAll(/^    \/\/ Rust adapter: ([\w/]+\.rs#\w+)$/gmu)) operations.add(entry);
-  }
-  let count = 0;
-  const lines = source.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    if (!lines[i].startsWith("// Rust signatures:")) continue;
-    const file = /^\/\/ Rust signatures: ([a-z0-9_]+\/[a-z0-9_]+\.rs)$/u.exec(lines[i])?.[1];
-    if (!file) return false;
+  for (const [file, approved] of reviewedSignatures) {
     const path = crateRoot + file;
-    const proof = "check_" + file.replace("/", "_");
-    if (!files.has(path) || unique(path, 'include!("../generated_contract/' + proof + '");') === undefined) return false;
-    const signatures = new Map();
-    const aliases = new Map();
-    let code = "";
-    while (lines[i + 1]?.startsWith("//   ")) {
-      const row = /^\/\/   (?:\[(wire|cose-crypto)\] )?(?:([A-Z]\w*)::)?([a-z]\w*)\(([^()]*)\) -> (.+)$/u.exec(lines[++i]);
-      if (!row || ++count > 512 || row[0].length > 1024) return false;
-      const [, feature, owner, name, inputs, result] = row;
-      const target = (owner ?? "self") + "::" + name;
-      if (signatures.has(target) || (!operations.has(file + "#" + name) && !values.has(file + "#" + target))) return false;
-      const parameters = inputs ? inputs.split(", ") : [];
-      const types = [];
-      for (const parameter of parameters) {
-        if (owner && !types.length && /^(?:mut |&)?self$/u.test(parameter)) {
-          types.push((parameter.startsWith("&") ? "&" : "") + owner);
-        } else {
-          const type = /^(?:mut )?[a-z]\w*: (.+)$/u.exec(parameter)?.[1];
-          if (!type) return false;
-          types.push(type);
-        }
-      }
-      if ([...types, result].some(type => !/^[\w&' :,<>[\]()]+$/u.test(type.replaceAll("[u8; 32]", "[u8]")))) return false;
-      if (feature) code += '#[cfg(feature = "' + feature + '")] ';
-      const signature = "fn(" + types.join(", ") + ") -> " + (owner ? result.replace(/\bSelf\b/gu, owner) : result);
-      if (!feature && types.length >= 2 && result.startsWith("Result<") && !aliases.has(signature)) {
-        const alias = "Check" + (owner ?? "") + name.split("_").map(part => part.charAt(0).toUpperCase() + part.slice(1)).join("");
-        aliases.set(signature, alias);
-        code += "type " + alias + " = " + signature + ";\n";
-      }
-      code += "const _: " + (aliases.get(signature) ?? signature) + " = " + target + ";\n";
-      signatures.set(target, lex(name + "(" + inputs + ") -> " + result + " {"));
-    }
-    if (!code || !matches(native + proof, code)) return false;
-    const types = new Map();
-    const methods = new Map();
-    const entries = indexFunctionChecks(lex(readText(native + proof)));
-    if (entries.length !== signatures.size) return false;
-    for (const entry of entries) {
-      if (entry.owner) methods.set(entry.owner + "::" + entry.name, entry);
-      else types.set(entry.name, entry);
-    }
-    const tokens = lex(readText(path));
-    const verified = new Set();
-    bindFunctions(tokens, types, verified, methods);
+    if (!required.has(file)) continue;
+    if (!files.has(path)) return false;
+    const text = readText(path);
+    if (Buffer.byteLength(text) > 8 * 1024 * 1024) return false;
+    const result = signatureEvidence(file, lex(text), origins);
+    if (!result || result.digest !== approved) return false;
     const indices = bindings.get(path) ?? new Set();
-    for (const index of verified) {
-      if (tokens[index].value !== "fn") continue;
-      const name = tokens[index + 1].value;
-      // Type equality alone cannot detect permutations of same-typed arguments.
-      const candidates = [...signatures].filter(([key]) => key.endsWith("::" + name));
-      if (candidates.length !== 1) return false;
-      const [key, expected] = candidates[0];
-      let cursor = index + 1;
-      for (const part of expected) {
-        if (part.value === ")" && tokens[cursor]?.value === ",") cursor++;
-        if (part.value !== tokens[cursor++]?.value) return false;
-      }
-      signatures.delete(key);
-      indices.add(tokens[index - 1].value === "const" ? index - 2 : index - 1);
-    }
-    if (signatures.size) return false;
+    for (const index of result.indices) indices.add(index);
     bindings.set(path, indices);
   }
   return true;
@@ -271,4 +328,4 @@ function bindPolicyIterators(source, unique, bindings, lex, readText) {
   }
 }
 
-export { bindAliases, bindSignatures, bindOwners, crateRoot };
+export { bindAliases, bindSignatures, bindOwners, crateRoot, reviewedTokens, reviewDigest };

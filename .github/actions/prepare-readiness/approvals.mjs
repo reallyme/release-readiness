@@ -20,7 +20,7 @@ export const approvals = {
     buffa: "0.1.7",
     wasmNative: { "kits/mcp/Cargo.toml": "native" },
     config: "scripts/generation/generate-rust-contracts.sh",
-    digest: "702f3084e38e6eae674365b55e75a53e90cb984649c44a33248c41a4b3994325",
+    digest: "9407d08c8f82a8bf44c731c30f4a8cb18150d312c4ea9f186bb5293664c1b7c6",
     generators: [
       "apps/example/contract/buf.gen.yaml",
       "apps/example/contract/buf.yaml",
@@ -46,11 +46,9 @@ export const approvals = {
       "kits/mcp/worker/tsconfig.json",
       "kits/mcp/worker/tsconfig.package.json",
       "kits/mcp/worker/tsconfig.test.json",
-      "scripts/generation/binding_types.py",
       "scripts/generation/buf_descriptors.py",
-      "scripts/generation/generate-bindings.py",
       "scripts/generation/generate-documents.py",
-      "scripts/generation/generate-native.py",
+      "scripts/generation/generate-contract-views.py",
       "scripts/generation/generate-rpc-metadata.py",
       "scripts/generation/generate-rust-contracts.sh",
       "scripts/generation/generate-sdk.py",
@@ -100,8 +98,8 @@ export const approvals = {
     data: [],
   },
   crypto: {
-    buffa: "0.1.6",
-    digest: "59faf97b00754ecbab57c992173f60c743cc3c1129bcb4b4f215f47d6db08ed4",
+    buffa: "0.1.7",
+    digest: "c96e54c08cf6f9ca6a45a2bbfa6a8455a12c03e5f4a273759eb7a4bf1b81270a",
     generators: [
       "buf.gen.yaml",
       "buf.yaml",
@@ -204,7 +202,6 @@ export const approvals = {
       "crates/constant-time/src/gen",
       "crates/crypto/core/src/gen",
       "crates/crypto/dispatch/src/gen",
-      "crates/crypto/signer/src/gen",
       "crates/crypto/src/gen",
       "crates/csprng/src/gen",
       "crates/ed25519/src/gen",
@@ -255,8 +252,8 @@ export const approvals = {
     ],
   },
   cose: {
-    buffa: "0.1.6",
-    digest: "8946e898aaad17df79a479694b2836234537d62797c04caca012be15acd2925b",
+    buffa: "0.1.7",
+    digest: "bb0263a45f40c8b1eea6dfd73ae54ed6b7e310269889714ed339fe7c9b2f13bc",
     generators: [
       "buf.gen.yaml",
       "buf.yaml",
@@ -311,7 +308,7 @@ export const approvals = {
     ],
   },
   jose: {
-    buffa: "0.1.6",
+    buffa: "0.1.7",
     digest: "573c3947ae718a61397152ef4d22dfa654ee2b3496224e27ce78862ef865a4b1",
     generators: [
       "buf.gen.yaml",

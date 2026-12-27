@@ -25,10 +25,8 @@ scripts/core-workflow-jobs.mjs	extractWorkflowStepsFromLines	33	6
 scripts/core-workflow-paths.mjs	assertNodeWorkflowJobsPinNode	26	5
 scripts/core-workflow-paths.mjs	assertWorkflowChangePathCovered	39	3
 scripts/core-workflow-tools.mjs	assertCargoFuzzWorkflowPolicy	41	3
-scripts/cose-callbacks.mjs	bindCallbacks	42	4
 scripts/cose-callbacks.mjs	sign1Verification	22	4
 scripts/cose-native.mjs	bindAliases	27	3
-scripts/cose-native.mjs	bindSignatures	49	5
 scripts/dependency-compatibility.mjs	swiftFindings	32	3
 scripts/dependency-compatibility.mjs	mavenFindings	49	5
 scripts/dependency-holds.mjs	validateVersionHolds	26	3

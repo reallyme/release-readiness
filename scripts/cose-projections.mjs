@@ -17,16 +17,8 @@ function destinations(source) {
     outputs.add("packages/ts/src/wasm-loader.d.ts");
     for (const lane of ["ffi", "wasm"]) outputs.add("crates/" + lane + "/src/generated_contract/abi.rs");
   }
-  for (const [, owner] of source.matchAll(/^\/\/ Rust callbacks: [a-z_0-9/]+\.rs#([A-Z]\w*)$/gmu)) {
-    const path = native + callbackFile(owner);
-    if (outputs.has(path)) return undefined;
-    outputs.add(path);
-  }
-  for (const [, file] of source.matchAll(/^\/\/ Rust signatures: ([a-z0-9_]+\/[a-z0-9_]+\.rs)$/gmu)) {
-    const path = native + "check_" + file.replace("/", "_");
-    if (outputs.has(path)) return undefined;
-    outputs.add(path);
-  }
+  // Rust-owned assertions must never confer generated status on a source file.
+  if (/\/\/\s*Rust\s+(?:callbacks|signatures)\s*:/iu.test(source)) return undefined;
   if (/^\/\/ Rust alias:/mu.test(source)) outputs.add(native + "alias_checks.rs");
   if (source.includes("// Rust adapter: generated_contract/sign1_verify.rs#")) outputs.add(native + "sign1_verify.rs");
   if (source.includes("// Rust adapter: generated_contract/sign1_create.rs#")) outputs.add(native + "sign1_create.rs");
@@ -56,6 +48,7 @@ function destinations(source) {
     if (outputs.has(file)) return undefined;
     outputs.add(file);
   }
+  if ([...outputs].some(path => /^crates\/cose\/src\/generated_contract\/(?:callback|check)_/u.test(path))) return undefined;
   return outputs;
 }
 
@@ -136,8 +129,4 @@ function sdkBranches(source) {
     number(outcome, "CoseOperationResult", "result") === "1" && number(outcome, "CoseError", "error") === "2";
 }
 
-function callbackFile(owner) {
-  return "callback_" + owner.replace(/([a-z0-9])([A-Z])/gu, "$1_$2").toLowerCase() + ".rs";
-}
-
-export { companion, schema, native, envelope, callbackFile };
+export { companion, schema, native, envelope };
