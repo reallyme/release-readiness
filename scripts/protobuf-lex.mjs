@@ -119,13 +119,12 @@ function sourceRule(reason) {
  * @param {keyof typeof import("./diagnostics.mjs").RULE_CATALOG} [rule]
  */
 function reject(fail, path, line, reason, collector = null, rule = sourceRule(reason)) {
-  if (collector !== null) {
-    collector.add({
-      rule, file: path, line, message: `${path}:${line} ${reason}`,
-      classification: rule === "EVIDENCE-004" ? "insufficient-verification-evidence" : "policy-violation",
-    });
-  }
+  const finding = collector?.add({
+    rule, file: path, line, message: `${path}:${line} ${reason}`,
+    classification: rule === "EVIDENCE-004" ? "insufficient-verification-evidence" : "policy-violation",
+  });
   fail(`${JSON.stringify(path)}:${line} violates protobuf-first policy: ${reason}`);
+  return finding;
 }
 
 /** @param {string} source @param {number} start */

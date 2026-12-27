@@ -390,14 +390,15 @@ function publicApi(source, evidence, state, site) {
   }
 }
 
-/** @param {Source} source @param {Token} token */
-function reportPublicApi({ contract, language, path, rejectAt }, token) {
+/** @param {Source} source @param {Token} token @param {number} index */
+function reportPublicApi({ contract, language, path, rejectAt }, token, index) {
   if (contract.visibility.unknown.has(path)) return contract.recordUnknownVisibility(path, token);
   if (language === "py" && contract.python.failure) {
     contract.python.failure.sites.push({ file: path, line: token.line, column: token.column ?? 1 });
     return;
   }
-  rejectAt(token.line, PUBLIC_API);
+  if (language === "ts") rejectAt(token.line, PUBLIC_API, undefined, index);
+  else rejectAt(token.line, PUBLIC_API);
 }
 
 // A common verb alone cannot identify a Python RPC. Keep unresolved
@@ -481,7 +482,7 @@ export function checkSource(path, tokens, language, contract, rejectAt) {
     if (language === "rs" && !rustScope(source, state, site)) continue;
     if (classLiteral(source, site)) continue;
     if (!evidence.rust?.emitted?.records.has(i)) inspectType(source, evidence, state, site);
-    if (publicApi(source, evidence, state, site)) reportPublicApi(source, token);
+    if (publicApi(source, evidence, state, site)) reportPublicApi(source, token, i);
     inspectOperation(source, evidence, state, site);
     if (language === "kt" && KOTLIN_DECLARATIONS.has(value)) {
       state.restricted = false;

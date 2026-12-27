@@ -413,6 +413,8 @@ export function analyzeProtobufBindings(inputs,
   contract.recordUnknownVisibility = visibilityTracker.record;
   contract.rustProbes = isolatedRustProbes(trackedFiles, readText, graph, python.scopes);
   const checkLabels = rustEnumLabels(generated, readText);
+  const links = contract.typescript.exportLinks;
+  const exportScan = links && collector?.exportScan(links);
   for (const path of authored) {
     const source = python.scopes.get(path)?.source ?? readText(path);
     const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);
@@ -422,7 +424,13 @@ export function analyzeProtobufBindings(inputs,
     // Keep structural validation and duplicate ownership checks independent.
     // A pending artifact never establishes the origin of any declaration.
     const unresolved = graph.unverified?.candidates.has(path) ? graph.unverified : undefined;
-    const report = (line, reason, conflict) => {
+    const reportSource = (line, reason, index) => {
+      const finding = rejectAt(line, reason);
+      if (exportScan && finding && language === "ts" && reason === "handwritten public API") {
+        exportScan.record(finding, tokens[index]?.offset);
+      }
+    };
+    const report = (line, reason, conflict, index) => {
       const rule = sourceRule(reason);
       if (pending.has(path) && (rule === "CONTRACT-003" || reason === "handwritten public API")) return;
       const roleDependent = rule === "CONTRACT-003" || rule === "CONTRACT-002";
@@ -449,7 +457,7 @@ export function analyzeProtobufBindings(inputs,
         collector?.add({ rule, file: path, line, message, remediation: "verify-rust-contract-boundary" });
         return reject(fail, path, line, message, null, rule);
       }
-      if (!evidence) return rejectAt(line, reason);
+      if (!evidence) return reportSource(line, reason, index);
       collector?.add({
         rule, file: path, line, ...evidence, classification: "insufficient-verification-evidence",
       });
@@ -468,6 +476,7 @@ export function analyzeProtobufBindings(inputs,
     collector?.add(finding);
     reject(fail, finding.file, finding.line, finding.message);
   }
+  exportScan?.finish();
   visibilityTracker.flush(collector, (file, line, message) => reject(fail, file, line, message));
   if (pending.size && !reported) reportPrerequisite(pending, provenanceManifestPath, collector, fail, generationFailure);
   return reviewed.proof;

@@ -261,6 +261,7 @@ export function typescriptBindings(sources) {
   const fixtures = compiledFixtures(sources);
   const overlay = compiledOverlay(sources);
   return {
+    exportLinks: overlay?.links,
     fixture(path, tokens, i) {
       return fixtures.get(path)?.has(tokens[i]?.offset) ?? false;
     },
@@ -279,7 +280,7 @@ export function typescriptBindings(sources) {
       return waiting ? { dependency: descriptor } : true;
     },
     module(path, specifier, offset) {
-      if (overlay?.get(path)?.has(offset)) return true;
+      if (overlay?.sites.get(path)?.has(offset)) return true;
       if (!specifier?.startsWith(".")) return;
       const target = posix.join(posix.dirname(path), specifier);
       for (const file of new Set([target, target.replace(/\.js$/u, ".ts")])) {

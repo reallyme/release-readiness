@@ -192,15 +192,72 @@ export function createDiagnostic(input) {
   });
 }
 
-/** @param {ReadonlyArray<ReturnType<typeof createDiagnostic>>} diagnostics */
-export function groupDiagnosticsByRootCause(diagnostics) {
+/** @typedef {ReturnType<typeof createDiagnostic>} Diagnostic
+ * @typedef {Readonly<{file:string, line:number}>} SourceLine
+ * @typedef {SourceLine & {declarations: SourceLine[]}} ReExport
+ * @typedef {Map<Diagnostic, {file:string, link:ReExport}>} ExportOrigins */
+
+// Only the exact export tokens reported by this scan can participate.
+// A line shared by multiple findings is ambiguous after line deduplication.
+/** @param {ReadonlyMap<string, readonly string[]>} links @param {ExportOrigins} origins @param {readonly Diagnostic[]} items */
+function exportScan(links, origins, items) {
+  const start = items.length;
+  /** @type {Map<string, Diagnostic>} */
+  const reports = new Map();
+  const seen = new Set();
+  const ambiguous = new Set();
+  /** @param {Diagnostic} item @param {number | undefined} offset */
+  function record(item, offset) {
+    const line = item.file + ":" + item.line;
+    if (seen.has(line)) ambiguous.add(line);
+    seen.add(line);
+    if (offset !== undefined && item.rule === "CONTRACT-002" && item.classification === "policy-violation" &&
+        item.symbol === null && item.authoritativeSource === null && item.relatedFindings === 1 &&
+        item.message === `${item.file}:${item.line} handwritten public API`) {
+      reports.set(item.file + ":" + offset, item);
+    }
+  }
+  /** @param {string} key */
+  function reported(key) {
+    const item = reports.get(key);
+    if (item && !ambiguous.has(item.file + ":" + item.line)) return item;
+  }
+  function finish() {
+    const current = new Set(items.slice(start));
+    for (const [key, targets] of links) {
+      const item = reported(key);
+      const declarations = targets.map(reported);
+      const first = declarations[0];
+      if (!item?.file || !item.line || !first?.file || item.file === first.file || !current.has(item)) continue;
+      // One diagnostic covers the whole list. Never move a partial
+      // match or a list spread across multiple source files.
+      const hosts = [];
+      for (const d of declarations) {
+        if (!d?.line || d.file !== first.file || !current.has(d) || d.severity !== item.severity ||
+            d.rootCause !== item.rootCause || d.remediation !== item.remediation) break;
+        hosts.push({ file: first.file, line: d.line });
+      }
+      if (hosts.length === targets.length) {
+        origins.set(item, { file: first.file, link: { file: item.file, line: item.line, declarations: hosts } });
+      }
+    }
+  }
+  return { record, finish };
+}
+
+/** @param {readonly Diagnostic[]} diagnostics @param {ExportOrigins} [origins] */
+export function groupDiagnosticsByRootCause(diagnostics, origins) {
   /** @type {Map<string, {
    * rule: string, category: string, requirement: string, severity: string, symbol: string | null, authoritativeSource: string | null,
    * rootCause: string, classification: string, remediation: string, relatedFindings: number,
-   * locations: Array<{file: string, line: number | null, column?: number}>, message: string
+   * locations: Array<{file: string, line: number | null, column?: number}>, reexports?: ReExport[], message: string
    * }>} */
   const groups = new Map();
-  for (const item of diagnostics) {
+  // Put host messages and locations first regardless of scan order.
+  // Raw diagnostics, failure counts and SARIF never use these links.
+  const ordered = origins?.size ? [...diagnostics.filter(item => !origins.has(item)),
+    ...diagnostics.filter(item => origins.has(item))] : diagnostics;
+  for (const item of ordered) {
     const key = JSON.stringify([
       item.rule,
       item.rootCause,
@@ -208,7 +265,7 @@ export function groupDiagnosticsByRootCause(diagnostics) {
       item.symbol,
       // A short name can belong to unrelated modules. Only a verified
       // source can connect occurrences in different files.
-      item.authoritativeSource?.trim() ? null : item.file,
+      item.authoritativeSource?.trim() ? null : origins?.get(item)?.file ?? item.file,
       item.severity,
       item.classification,
       item.remediation,
@@ -231,6 +288,8 @@ export function groupDiagnosticsByRootCause(diagnostics) {
       };
       groups.set(key, group);
     }
+    const origin = origins?.get(item);
+    if (origin) (group.reexports ??= []).push(origin.link);
     const total = group.relatedFindings + item.relatedFindings;
     if (!positiveInteger(total)) {
       throw new PolicyError(POLICY_ERROR_CODES.INVALID_DIAGNOSTIC_FIELD, "diagnostic count overflow");
@@ -248,6 +307,8 @@ export function groupDiagnosticsByRootCause(diagnostics) {
 export function createDiagnosticCollector({ version = "0.10.0" } = {}) {
   /** @type {Array<ReturnType<typeof createDiagnostic>>} */
   const items = [];
+  /** @type {ExportOrigins} */
+  const origins = new Map();
   const dedupe = new Set();
   /** @param {Readonly<Record<string, unknown>>} input */
   const add = (input) => {
@@ -261,7 +322,7 @@ export function createDiagnosticCollector({ version = "0.10.0" } = {}) {
     return diagnostic;
   };
   const toJsonReport = () => {
-    const rootCauses = groupDiagnosticsByRootCause(items);
+    const rootCauses = groupDiagnosticsByRootCause(items, origins);
     return {
       schema: POLICY_SCHEMA_VERSION,
       tool: "@reallyme/release-readiness",
@@ -281,10 +342,12 @@ export function createDiagnosticCollector({ version = "0.10.0" } = {}) {
     add,
     all: () => [...items],
     hasErrors: () => items.some((entry) => entry.severity === "error"),
-    grouped: () => groupDiagnosticsByRootCause(items),
+    /** @param {ReadonlyMap<string, readonly string[]>} links */
+    exportScan: links => exportScan(links, origins, items),
+    grouped: () => groupDiagnosticsByRootCause(items, origins),
     toJsonReport,
     toSarifReport: () => toSarifReport(items, version),
-    formatHuman: () => formatHumanDiagnostics(items),
+    formatHuman: () => formatHumanDiagnostics(items, origins),
   };
 }
 
@@ -338,11 +401,11 @@ export function toSarifReport(diagnostics, version = "0.10.0") {
   };
 }
 
-/** @param {ReadonlyArray<ReturnType<typeof createDiagnostic>>} diagnostics */
-export function formatHumanDiagnostics(diagnostics) {
+/** @param {readonly Diagnostic[]} diagnostics @param {ExportOrigins} [origins] */
+export function formatHumanDiagnostics(diagnostics, origins) {
   if (diagnostics.length === 0) return "No architectural diagnostics reported.";
   const lines = [];
-  for (const group of groupDiagnosticsByRootCause(diagnostics)) {
+  for (const group of groupDiagnosticsByRootCause(diagnostics, origins)) {
     lines.push(`[${group.rule}] (${group.severity}/${group.category}) requirement=${group.requirement} rootCause=${group.rootCause} findings=${group.relatedFindings}`);
     lines.push(`  message: ${group.message}`);
     if (group.symbol !== null) lines.push(`  symbol: ${group.symbol}`);
@@ -352,6 +415,7 @@ export function formatHumanDiagnostics(diagnostics) {
       const position = loc.line === null ? "" : ":" + loc.line + (loc.column ? ":" + loc.column : "");
       lines.push(`  at ${loc.file}${position}`);
     }
+    if (group.reexports) lines.push(`  Includes ${group.reexports.length} direct re-export(s). Review the original declarations once.`);
     if (group.locations.length > 5) {
       lines.push(`  ... and ${group.locations.length - 5} more location(s)`);
     }

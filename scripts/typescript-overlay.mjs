@@ -35,7 +35,59 @@ export function compiledOverlay({ trackedFiles, generated, readText }) {
     if (file.startsWith(src) || file.startsWith(gen)) files.set(file, text);
   }
   if (hash.digest("hex") !== reviewed) return;
-  return namedOverlayExports(files, generated);
+  /** @type {ExportLinks} */
+  const links = new Map();
+  const sites = namedOverlayExports(files, generated, links);
+  if (sites) return { sites, links };
+}
+
+// A handwritten export is still a violation. Keep its possible reporting
+// relationship separate from the set of approved generated exports.
+/** @typedef {Map<string, readonly string[]>} ExportLinks
+ * @typedef {import("typescript-compiler-api").Declaration} Declaration */
+
+/** @param {Declaration} declaration */
+function exportedStatement(declaration) {
+  const ts = compiler();
+  if (ts.isVariableDeclaration(declaration)) {
+    const list = declaration.parent;
+    if (!ts.isIdentifier(declaration.name) || !ts.isVariableDeclarationList(list) ||
+        list.declarations.length !== 1 || !ts.isVariableStatement(list.parent)) return;
+    return list.parent;
+  }
+  if (ts.isInterfaceDeclaration(declaration) || ts.isTypeAliasDeclaration(declaration) ||
+      ts.isEnumDeclaration(declaration) || ts.isClassDeclaration(declaration) ||
+      (ts.isFunctionDeclaration(declaration) && declaration.body)) return declaration;
+}
+
+// After a duplicate binding error the compiler may expose only the first
+// symbol. Check for competing declarations before using that identity.
+/** @param {import("typescript-compiler-api").SourceFile} tree @param {string} name
+ * @param {import("typescript-compiler-api").Statement} [owner] */
+function competingDeclaration(tree, name, owner) {
+  const ts = compiler();
+  for (const node of tree.statements) {
+    if (node === owner) continue;
+    if (ts.isExportDeclaration(node) && !node.exportClause) return true;
+    if (ts.isVariableStatement(node)) {
+      for (const binding of node.declarationList.declarations) {
+        if (!ts.isIdentifier(binding.name) || binding.name.text === name) return true;
+      }
+    }
+    if (ts.isDeclarationStatement(node) && node.name && ts.isIdentifier(node.name) && node.name.text === name) return true;
+  }
+  return false;
+}
+
+/** @param {Declaration} declaration @param {string} target @param {string} name */
+function declarationSite(declaration, target, name) {
+  const ts = compiler();
+  const statement = exportedStatement(declaration);
+  if (!statement || !ts.isSourceFile(statement.parent) || statement.parent.fileName !== "/" + target) return;
+  if (competingDeclaration(statement.parent, name, statement)) return;
+  if (statement.modifiers?.some(m => m.kind === ts.SyntaxKind.DefaultKeyword || m.kind === ts.SyntaxKind.DeclareKeyword)) return;
+  const token = statement.modifiers?.find(item => item.kind === ts.SyntaxKind.ExportKeyword);
+  if (token) return target + ":" + token.getStart(statement.parent);
 }
 
 /**
@@ -43,8 +95,9 @@ export function compiledOverlay({ trackedFiles, generated, readText }) {
  * tree. Never consult checkout dist files, ambient typings or node_modules.
  * @param {ReadonlyMap<string,string>} files
  * @param {ReadonlySet<string>} generated
+ * @param {ExportLinks} [links]
  */
-export function namedOverlayExports(files, generated) {
+export function namedOverlayExports(files, generated, links) {
   const ts = compiler();
   const options = {
     strict: true, noLib: true, types: [], noEmit: true,
@@ -106,6 +159,33 @@ export function namedOverlayExports(files, generated) {
     const next = resolveOverlay(file, link.spec);
     return next ? directOwner(next, name, depth + 1, hasValue, link.value) : undefined;
   }
+  // Only group a complete list from a single immediate source. The
+  // compiler follows aliases through other files, so check the syntax
+  // and declaration file as well as the resolved symbol.
+  /** @param {string} file @param {import("typescript-compiler-api").NamedExports} clause */
+  function declarations(file, clause) {
+    const origins = [];
+    for (const item of clause.elements) {
+      const name = item.name.text;
+      if (competingDeclaration(clause.getSourceFile(), name)) return;
+      const link = uniqueForward(clause.getSourceFile(), name);
+      if (!link || item.propertyName || !ts.isIdentifier(item.name)) return;
+      const target = resolveOverlay(file, link.spec);
+      if (!target?.startsWith(src) || generated.has(target) || target === file) return;
+      const alias = checker.getSymbolAtLocation(item.name);
+      if (!alias || !(alias.flags & ts.SymbolFlags.Alias) ||
+          alias.declarations?.length !== 1 || alias.declarations[0] !== item) return;
+      const owner = checker.getAliasedSymbol(alias);
+      if (owner.name !== name || owner.declarations?.length !== 1 ||
+          (link.value && !(owner.flags & ts.SymbolFlags.Value))) return;
+      const declaration = owner.declarations[0];
+      const site = declaration && declarationSite(declaration, target, name);
+      if (!site) return;
+      origins.push(site);
+    }
+    return origins;
+  }
+
   const sites = new Map();
   for (const tree of program.getSourceFiles()) {
     const file = tree.fileName.slice(1);
@@ -124,7 +204,11 @@ export function namedOverlayExports(files, generated) {
         const path = owner.declarations[0]?.getSourceFile().fileName.slice(1);
         return !!path && directOwner(file, item.name.text, 0, !!(owner.flags & ts.SymbolFlags.Value)) === path;
       });
-      if (!verified) continue;
+      if (!verified) {
+        const origins = links && declarations(file, node.exportClause);
+        if (origins) links?.set(file + ":" + node.getStart(tree), origins);
+        continue;
+      }
       const offsets = sites.get(file) ?? new Set();
       offsets.add(node.getStart(tree));
       sites.set(file, offsets);
