@@ -1,0 +1,100 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { featureBuilds } from "../scripts/rust-cargo-visibility.mjs";
+import { verifyPartition } from "../scripts/rust-feature-batches.mjs";
+
+// Brute-force the exact powerset, without using the compiler planner.
+function combinations(graph) {
+  const keys = Object.keys(graph);
+  const expected = new Set();
+  for (let mask = 0; mask < 2 ** keys.length; mask++) {
+    const closure = new Set(keys.filter((_, i) => mask & (1 << i)));
+    for (const name of closure) {
+      for (const edge of graph[name]) if (keys.includes(edge)) closure.add(edge);
+    }
+    expected.add(JSON.stringify([...closure].sort()));
+  }
+  return expected;
+}
+
+for (const [name, crate, digest, count, batches] of [
+  ["cloud", "application", "52523c0da65b92dd8870e53670dce49ce95206adfc49d6d14cb928c612834f8a", 8088, 32],
+  ["identity", "runtime", "fd88e265fe614a2d9c33ea55c35c415e30d02a95ed7a4fca8ea5af1a68d351c4", 2884, 16],
+]) {
+  const path = "crates/" + crate + "/Cargo.toml";
+  const graph = JSON.parse(readFileSync(new URL("./fixtures/feature-graphs/" + name + ".json", import.meta.url)));
+  const verify = run => verifyPartition(path, digest, graph, run, true);
+  const refuses = (path, digest, graph, authorized = true) =>
+    assert.equal(verifyPartition(path, digest, graph, () => assert.fail("unauthorized build"), authorized).sites, null);
+
+  test(name + " covers the exact closure twice, once on each target", () => {
+    assert.equal(featureBuilds(Object.keys(graph), graph), null);
+    const expected = combinations(graph);
+    assert.equal(expected.size, count);
+    let seen = 0;
+    const result = verify((rows, { observe }) => {
+      assert.ok(rows.length && 2 * rows.length <= 768);
+      for (const row of rows) {
+        assert.ok(expected.delete(JSON.stringify(row)));
+        observe(row, false);
+        observe(row, true);
+      }
+      seen++;
+      return { sites: new Set(["private", seen === batches ? "late" : "early"]), reason: null };
+    });
+    assert.equal(expected.size, 0);
+    assert.equal(seen, batches);
+    assert.deepEqual(result, { sites: new Set(["private"]), reason: null });
+  });
+
+  test(name + " requires exact feature edges, manifest, path and complete compiler evidence", () => {
+    refuses(path, digest, graph, false);
+    refuses(path, digest, { ...graph, default: [null] });
+    refuses(path, digest, { ...graph, default: undefined });
+    refuses(path, digest, { ...graph, "extra-feature": [] });
+    refuses(path, "unknown", graph);
+    refuses("other/" + path, digest, graph);
+    for (const key of Object.keys(graph)) {
+      const changed = { ...graph, [key]: [...graph[key], "other"] };
+      refuses(path, digest, changed);
+    }
+    for (const fault of ["omit", "repeat", "wrong", "failure", "late"]) {
+      let index = 0;
+      const result = verify((rows, { observe }) => {
+        for (const row of rows) {
+          observe(row, false);
+          if (fault !== "omit") observe(fault === "wrong" ? ["invalid"] : row, true);
+          if (fault === "repeat") observe(row, true);
+        }
+        index++;
+        if (fault === "failure" || (fault === "late" && index === batches)) {
+          return { sites: null, reason: "failed compiler" };
+        }
+        return { sites: new Set(["private"]), reason: null };
+      });
+      assert.equal(result.sites, null, fault);
+    }
+  });
+
+  test(name + " keeps a single deadline and rejects an overrun in the final batch", t => {
+    let now = 10;
+    t.mock.method(performance, "now", () => now);
+    let index = 0;
+    const result = verify((rows, { observe, deadline }) => {
+      assert.equal(deadline, 3_600_010);
+      for (const row of rows) {
+        observe(row, true);
+        observe(row, false);
+      }
+      now = ++index === batches ? deadline + 1 : now + 1;
+      return { sites: new Set(["private"]), reason: null };
+    });
+    assert.equal(index, batches);
+    assert.equal(result.sites, null);
+  });
+}

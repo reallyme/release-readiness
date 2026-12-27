@@ -1,0 +1,115 @@
+{
+  "certified-sd-jwt-presentation": [
+    "pinned-issuer-trust",
+    "dep:reallyme-jose",
+    "dep:reallyme-openid4vp-dcql",
+    "dep:reallyme-openid4vp-formats"
+  ],
+  "connect": [
+    "dep:connectrpc",
+    "reallyme-cloud-contract/connect"
+  ],
+  "credential-configuration-operator": [
+    "native-server",
+    "dep:openid4vci-profiles",
+    "dep:openid4vci-proto",
+    "dep:openid4vci-proto-codec"
+  ],
+  "credential-configuration-validation": [
+    "credential-configuration-operator"
+  ],
+  "default": [],
+  "eudi-registrar-read": [
+    "native-server"
+  ],
+  "issuer-holder-refresh-sqlite": [
+    "issuer-revocable-issuance-sqlite",
+    "dep:openid4vci-issuer",
+    "dep:openid4vci-proto",
+    "dep:openid4vci-proto-codec",
+    "reallyme-crypto/hmac"
+  ],
+  "issuer-revocable-issuance-sqlite": [
+    "issuer-status-sqlite",
+    "reallyme-identity-runtime/sqlite-issuer-issuance",
+    "reallyme-crypto/ed25519"
+  ],
+  "issuer-status-sqlite": [
+    "native-server",
+    "dep:reallyme-identity-runtime",
+    "reallyme-identity-runtime/sqlite-issuer-status",
+    "reallyme-crypto/dispatch",
+    "reallyme-crypto/aes-gcm-siv"
+  ],
+  "issuer-suspension-issuance-sqlite": [
+    "issuer-status-sqlite",
+    "reallyme-identity-runtime/sqlite-issuer-issuance",
+    "reallyme-crypto/aes-gcm-siv"
+  ],
+  "native-server": [
+    "connect",
+    "connectrpc/axum",
+    "dep:axum",
+    "dep:reallyme-server-kit",
+    "reallyme-server-kit/mcp-oauth",
+    "dep:reallyme-mcp-kit",
+    "dep:rmcp",
+    "dep:serde_ignored",
+    "dep:tokio",
+    "reallyme-crypto/csprng",
+    "dep:reallyme-codec-base64url",
+    "dep:reallyme-cose",
+    "reallyme-crypto/aes-gcm-siv",
+    "reallyme-crypto/p256",
+    "reallyme-crypto/native",
+    "reallyme-crypto/ed25519",
+    "dep:time",
+    "time/formatting",
+    "dep:getrandom",
+    "dep:hmac",
+    "dep:rusqlite",
+    "dep:secrecy",
+    "dep:sha2"
+  ],
+  "pinned-issuer-trust": [
+    "dep:reallyme-identity-runtime",
+    "dep:time",
+    "dep:web-time"
+  ],
+  "registrar-bindings-sqlite": [
+    "dep:rusqlite",
+    "dep:tokio"
+  ],
+  "tenant-read": [
+    "native-server",
+    "reallyme-crypto/hmac",
+    "reallyme-crypto/native"
+  ],
+  "trust-list-operator": [
+    "native-server",
+    "dep:reallyme-identity-runtime",
+    "reallyme-identity-runtime/sqlite-trust-list"
+  ],
+  "verifier-read": [
+    "native-server",
+    "reallyme-crypto/hmac",
+    "reallyme-crypto/native"
+  ],
+  "wallet-session": [
+    "dep:openid4vci-proto",
+    "dep:reallyme-identity-runtime",
+    "reallyme-identity-runtime/sqlite-wallet-import",
+    "dep:reallyme-wallet-consent",
+    "dep:reallyme-openid4vp-dcql",
+    "dep:reallyme-identity-openid4vp-product",
+    "native-server",
+    "dep:reallyme-wallet-proto",
+    "dep:reallyme-wallet-proto-codec",
+    "dep:reallyme-wallet-flows",
+    "dep:reallyme-wallet-types",
+    "dep:reallyme-wallet-storage",
+    "dep:reallyme-wallet-lifecycle",
+    "dep:reallyme-wallet-log",
+    "dep:reallyme-openid4vp-wallet"
+  ]
+}

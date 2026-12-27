@@ -145,6 +145,22 @@ function functions(program, roots, generated, reachable) {
   return candidates;
 }
 
+// A reference through a different facade can have the same final symbol.
+// Require the named value import to point straight to the declaring file.
+/** @param {TSymbol} binding @param {TName} owner @param {TChecker} checker */
+function directImport(binding, owner, checker) {
+  const ts = compiler();
+  const [item] = binding.declarations ?? [];
+  if (!item || binding.declarations?.length !== 1 || !ts.isImportSpecifier(item) ||
+      item.propertyName || item.isTypeOnly || item.parent.parent.isTypeOnly ||
+      item.name.text !== owner.text) return false;
+  const statement = item.parent.parent.parent;
+  if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) ||
+      !statement.moduleSpecifier.text.startsWith(".")) return false;
+  const targets = checker.getSymbolAtLocation(statement.moduleSpecifier)?.declarations;
+  return targets?.length === 1 && targets[0] === owner.getSourceFile();
+}
+
 /** @param {TName} node @param {boolean} used @param {Candidates} candidates @param {TChecker} checker */
 function reference(node, used, candidates, checker) {
   const ts = compiler();
@@ -169,10 +185,13 @@ function reference(node, used, candidates, checker) {
     ts.isCallExpression(parent) &&
     parent.expression === node &&
     !parent.questionDotToken &&
-    node.text === candidate.name.text &&
-    node.getSourceFile().fileName !== candidate.name.getSourceFile().fileName
+    node.text === candidate.name.text
   ) {
-    if (used) candidate.calls++;
+    // Calling a helper in its own module neither exports the function
+    // nor proves it has a caller elsewhere in the installed package.
+    if (node.getSourceFile() === candidate.name.getSourceFile() && binding === symbol) return;
+    if (!directImport(binding, candidate.name, checker)) candidates.delete(symbol);
+    else if (used) candidate.calls++;
   } else {
     candidates.delete(symbol);
   }

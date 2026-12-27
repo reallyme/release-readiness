@@ -405,3 +405,44 @@ test("only the pinned loader may dynamically import the external codec", () => {
     init + 'const rows = await import("./facade.js");',
   ]) assert.equal(inspect(source), undefined, source);
 });
+
+test("local calls neither disqualify a private helper nor establish an external consumer", () => {
+  const helper = "export function parseRow() { return 1; }\nfunction validate() { return parseRow(); }";
+  const entry = 'import { parseRow } from "./facade.js";';
+  const caller = entry + " export function run() { return parseRow(); }";
+  const expected = new Map([[0, "parseRow"]]);
+  assert.deepEqual(helperSites({ helper, caller }), expected);
+  assert.deepEqual(helperSites({ helper: helper + "\nconst example = parseRow();", caller }), expected);
+  for (const source of [
+    entry,
+    'import "./facade.js";',
+    entry + " export function run(parseRow: () => number) { return parseRow(); }",
+    'import type { parseRow } from "./facade.js"; export const result = parseRow();',
+    'import { parseRow as read } from "./facade.js"; export const result = read();',
+    caller + " export { parseRow };",
+    caller + " export const copy = { parseRow };",
+  ]) assert.equal(helperSites({ helper, caller: source }), undefined, source);
+  for (const suffix of [
+    "export const saved = parseRow;", "const another = { parseRow };",
+    "register(parseRow);", "parseRow?.();", "parseRow.call(null);",
+    "export function select() { return parseRow; }", "export type Callback = typeof parseRow;",
+  ]) assert.equal(helperSites({ helper: helper + "\n" + suffix, caller }), undefined, suffix);
+  assert.equal(helperSites({
+    helper, caller: 'import "./facade.js";',
+    extras: [["packages/ts/src/unreachable.ts", caller]],
+  }), undefined);
+});
+
+test("a value forwarded through a type-only edge cannot prove a direct package call", () => {
+  const body = 'import { parseRow } from "./relay.js"; export const result = parseRow();';
+  for (const relay of [
+    'export type { parseRow } from "./facade.js";',
+    'export { parseRow } from "./facade.js";',
+    'import { parseRow } from "./facade.js"; export { parseRow };',
+  ]) {
+    assert.equal(helperSites({
+      caller: 'import "./facade.js"; ' + body,
+      extras: [["packages/ts/src/relay.ts", relay]],
+    }), undefined, relay);
+  }
+});

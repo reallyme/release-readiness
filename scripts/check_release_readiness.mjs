@@ -129,6 +129,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/protobuf-runtime.mjs", "scripts/release-config.mjs",
     "scripts/release-evidence.mjs", "scripts/release-workflows.mjs",
     "scripts/rust-exports.mjs", "scripts/rust-build-evidence.mjs",
+    "scripts/rust-feature-batches.mjs",
     "scripts/rust-cargo-visibility.mjs", "scripts/rust-worker-profile.mjs",
     "scripts/rust-cargo-siblings.mjs", "scripts/rust-configuration.mjs",
     "scripts/rust-fixture-readers.mjs", "scripts/rust-fixtures.mjs",

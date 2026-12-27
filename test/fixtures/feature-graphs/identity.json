@@ -1,0 +1,88 @@
+{
+  "bundled-wallet-import": [
+    "sqlite-wallet-import",
+    "rusqlite/bundled"
+  ],
+  "default": [
+    "native"
+  ],
+  "native": [
+    "reallyme-identity-dispatch/native",
+    "reallyme-identity-provider/native",
+    "crypto-signer/native",
+    "reallyme-crypto/native",
+    "reallyme-wallet-runtime/native",
+    "reallyme-wallet-provider/native",
+    "reallyme-wallet-proto-codec/native",
+    "reallyme-sd-jwt/native",
+    "reallyme-credential-status/native",
+    "reallyme-trust/native",
+    "dep:reallyme-trust-core",
+    "dep:envelopes-x509",
+    "dep:time"
+  ],
+  "native-zk-verifier": [
+    "native",
+    "dep:reallyme-zk-api",
+    "dep:reallyme-zk-artifacts",
+    "dep:reallyme-zk-backend-bb"
+  ],
+  "reallyme-trust": [
+    "dep:reallyme-trust"
+  ],
+  "sqlite-did-updates": [
+    "native",
+    "dep:rusqlite"
+  ],
+  "sqlite-issuer-issuance": [
+    "sqlite-issuer-status",
+    "reallyme-crypto/aes-gcm-siv"
+  ],
+  "sqlite-issuer-revocation": [
+    "sqlite-issuer-status"
+  ],
+  "sqlite-issuer-status": [
+    "native",
+    "dep:rusqlite"
+  ],
+  "sqlite-trust-list": [
+    "native",
+    "dep:rusqlite"
+  ],
+  "sqlite-wallet-import": [
+    "native",
+    "dep:rusqlite",
+    "dep:secrecy",
+    "reallyme-crypto/aes-gcm-siv",
+    "reallyme-crypto/ed25519",
+    "reallyme-crypto/hkdf"
+  ],
+  "wallet-attestation-revocation": [
+    "wallet-attestation-status",
+    "dep:reallyme-wallet"
+  ],
+  "wallet-attestation-status": [
+    "native",
+    "dep:reallyme-openid-oauth",
+    "dep:reallyme-wallet-attestation"
+  ],
+  "wasm": [
+    "dep:secrecy",
+    "reallyme-crypto/aes-gcm-siv",
+    "reallyme-crypto/ed25519",
+    "reallyme-crypto/hkdf",
+    "reallyme-identity-dispatch/wasm",
+    "reallyme-identity-provider/wasm",
+    "crypto-signer/wasm",
+    "reallyme-crypto/wasm",
+    "reallyme-wallet-runtime/wasm",
+    "reallyme-wallet-provider/wasm",
+    "reallyme-wallet-proto-codec/wasm",
+    "reallyme-sd-jwt/wasm",
+    "reallyme-credential-status/wasm",
+    "reallyme-trust/wasm",
+    "dep:reallyme-trust-core",
+    "dep:envelopes-x509",
+    "dep:time"
+  ]
+}

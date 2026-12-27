@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import test from "node:test";
 import { pythonScopes } from "../scripts/protobuf-package-surface.mjs";
 
@@ -241,4 +242,106 @@ test("Cargo manifest quoting is confined to a private unpublished probe director
   ]) assert.equal(approved(changed).size, 0, changed);
   const leak = manifest.replace("    return \"\\n\"", "    publish(result)\n    return \"\\n\"");
   assert.ok(!approved(leak).has(leak.indexOf("dumps")));
+});
+
+test("installed wheel roles require the reviewed setup commands and an observed test binding", () => {
+  const script = String.raw`
+import ast
+from pathlib import PurePosixPath
+import runpy
+
+worker = runpy.run_path("scripts/protobuf-python.py")
+from protobuf_python_qualification import exercise_helpers, wheel_hooks, qualify_programs
+
+setup = PurePosixPath("packages/python/setup.py")
+tag = setup.parent / "tests/test_wheel_tag.py"
+build = """
+from setuptools import setup
+from setuptools.command.bdist_wheel import bdist_wheel
+from setuptools.command.build_py import build_py
+def native_path(base): return native_filename()
+def native_filename(): return "native"
+def macos_platform_tag(arch, commands): return "platform"
+class BuildPythonWithNativeEngine(build_py):
+    def run(self): native_path(self.base); native_filename()
+class PlatformWheel(bdist_wheel):
+    def finalize_options(self): pass
+    def get_tag(self): native_path(self.base); macos_platform_tag(arch, commands)
+setup(cmdclass={"build_py": BuildPythonWithNativeEngine, "bdist_wheel": PlatformWheel})
+"""
+suite = """
+import pathlib, pytest, runpy
+from unittest.mock import patch
+@pytest.fixture(scope="module")
+def wheel_tag() -> WheelTag:
+    with patch("setuptools.setup"):
+        module = runpy.run_path(str(pathlib.Path(__file__).parents[1] / "setup.py"))
+        tag: WheelTag = module["macos_platform_tag"]
+        assert callable(tag)
+        return tag
+
+def test_tag(wheel_tag: WheelTag): wheel_tag("arm64", commands)
+"""
+def roles(command=build, test=suite, extra="", collected=True):
+    modules = {setup: ast.parse(command), tag: ast.parse(test), PurePosixPath("app.py"): ast.parse(extra)}
+    users = worker["dependents"](modules)
+    cases = {tag: {12} if collected else set()}
+    proof = wheel_hooks(modules, users, cases)
+    qualify_programs(modules, users, cases, worker["references"], worker["reachable"])
+    # A structural proof without the installed wheel's trace cannot grant evidence.
+    assert setup not in cases and 5 not in cases[tag]
+    return proof
+
+assert roles() == {setup: set(range(5, 13)), tag: {5}}
+assert not roles(collected=False)
+for extra in ("import setup", "from test_wheel_tag import wheel_tag", "__import__(source)"):
+    assert not roles(extra=extra)
+for old, new in [
+    ("from setuptools import", "from plugin import"),
+    ("native_path(self.base); native_filename()", "native_path(); native_filename()"),
+    ("def finalize_options(self): pass", "async def extra(self): pass;"),
+    ("native_path(self.base); native_filename()", "native_path(self.base); capture(native_filename)"),
+    ("setup(cmdclass", "send(PlatformWheel); setup(cmdclass"),
+    ("BuildPythonWithNativeEngine(build_py)", "BuildPythonWithNativeEngine(plugin)"),
+    ("get_tag(self)", "get_tag(self, data)"),
+    ("class PlatformWheel", "native_path = alias;\nclass PlatformWheel"),
+    ("native_path(self.base); macos_platform_tag(arch, commands)", "pass"),
+    ('"bdist_wheel": PlatformWheel', '"bdist_wheel": Custom'),
+]:
+    assert not roles(command=build.replace(old, new))
+swapped = build.replace("run(self)", "temporary(self)").replace("get_tag(self)", "run(self)")
+assert not roles(command=swapped.replace("temporary(self)", "get_tag(self)"))
+for old, new in [
+    ("unittest.mock", "local"),
+    ("import pathlib, pytest, runpy", "import pathlib, pytest, alternate as runpy"),
+    ("def wheel_tag()", "def wheel_tag(runpy)"),
+    ("test_tag(wheel_tag: WheelTag)", "test_tag(wheel_tag: WheelTag = alternate)"),
+    ("module", "function"), ("setup.py", "helper.py"), ("return tag", "return module"),
+    ('module["macos_platform_tag"]', 'module["new_tag"]'),
+    ('wheel_tag("arm64", commands)', 'send(wheel_tag)'),
+]:
+    assert not roles(test=suite.replace(old, new))
+
+path = tag.with_name("test_dids_create.py")
+provider = """
+class CreateOperations(Operations):
+    def execute(self): pass
+    def never_called(self): pass
+def test_native_profile_and_request_defaults():
+    CreateOperations().execute()
+    assert getattr(dids, record.__name__) is record
+"""
+def exercises(source):
+    modules = {path: ast.parse(source)}
+    return exercise_helpers(modules, worker["dependents"](modules), {path: {5}},
+                            worker["references"], worker["reachable"])
+assert exercises(provider) == {path: {2, 3}}
+for other in ["globals()", "getattr(dids, fn)", "getattr = other", "publish(CreateOperations)"]:
+    assert not exercises(provider + other)
+assert not exercises(provider.replace("getattr(dids,", "getattr(foreign,"))
+assert not exercises(provider.replace("CreateOperations().execute()", "pass"))
+`;
+  execFileSync("python3", ["-I", "-S", "-B", "-c", script], {
+    cwd: new URL("../", import.meta.url), timeout: 10_000,
+  });
 });
