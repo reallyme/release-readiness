@@ -13,6 +13,7 @@
     "scripts/architecture-graph.mjs",
     "scripts/cargo-manifests.mjs",
     "scripts/cargo-resolution.mjs",
+    "scripts/compiler-descriptors.mjs",
     "scripts/contract-primitives.mjs",
     "scripts/core-repository-io.mjs",
     "scripts/core-scrub.mjs",
@@ -70,6 +71,7 @@
     "scripts/source-complexity.mjs",
     "scripts/typescript-api.mjs",
     "scripts/typescript-compiler.mjs",
+    "scripts/typescript-overlay.mjs",
     "test/diagnostics.test.mjs",
     "test/ecosystem-regression.test.mjs",
     "test/semantic-ownership.test.mjs"

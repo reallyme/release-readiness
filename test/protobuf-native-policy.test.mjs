@@ -731,3 +731,20 @@ test("provider checks distinguish wire traits, local variables, ABI exports and 
     ["src/generated/codec.rs", source],
   ]), []);
 });
+
+test("Ruby selector patterns preserve subsequent Rust generator evidence", () => {
+  const file = "scripts/coverage/wire_selectors.rb";
+  const pattern = String.raw`selectors = ["src/*.rs", /["'](\w+)["']\s*,/]`;
+  const check = source => inspect([["data.proto", "message Empty {}"], [file, source]]);
+  assert.deepEqual(check(pattern + '\nputs "checked"'), []);
+  const emit = 'File.write("src/api.rs", "pub fn bind() {}")';
+  for (const ruby of [pattern, 'count = (total / width) # "quoted"', 'row = /a\\/b/']) {
+    const [issue] = check(ruby + "\n" + emit);
+    assert.equal(issue?.rootCause, "repository-native-generator");
+    assert.equal(issue?.line, 2);
+  }
+  assert.deepEqual(check("selector = /abc/im"), []);
+  for (const invalid of ["/#{emit}/", "/#@source/", "/x/unknown", "/[/]/", "/missing"]) {
+    assert.ok(check('path = "src/*.rs"\npattern = ' + invalid).length > 0);
+  }
+});

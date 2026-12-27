@@ -260,7 +260,7 @@ function directReExport({ path, tokens, contract }, index) {
     while (j < tokens.length && !["}", "as", "export", ";"].includes(tokens[j]?.value ?? "")) j++;
     if (tokens[j]?.value !== "}") return false;
   } else if (tokens[j]?.value !== "*") return false;
-  return tokens[j + 1]?.value === "from" && contract.typescript.module(path, tokens[j + 2]?.literal);
+  return tokens[j + 1]?.value === "from" && contract.typescript.module(path, tokens[j + 2]?.literal, tokens[index]?.offset);
 }
 
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {number} i */

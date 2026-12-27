@@ -452,7 +452,7 @@ function checkGenerator(inputs, file, bindings) {
   if (Buffer.byteLength(source) > MAX_SOURCE_BYTES) {
     return reject(inputs.fail, file, 1, "oversized generator source", inputs.collector);
   }
-  const tokens = tokenize(source, language === "sh" || language === "rb" ? "py" : language,
+  const tokens = tokenize(source, language === "sh" ? "py" : language,
     (line, reason) => reject(inputs.fail, file, line, reason, inputs.collector));
   if (entry && !descriptorDriver(tokens)) return reportNativeViolation(inputs, file, 1, "generator");
   if (projection) checkForwarders(inputs, file, tokens);

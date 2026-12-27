@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { PolicyError, POLICY_ERROR_CODES } from "./diagnostics.mjs";
 import { MAX_DEPTH, MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
-import { importedFunction, parseTool } from "./typescript-compiler.mjs";
+import { compiler, packageHost, importedFunction, parseTool } from "./typescript-compiler.mjs";
 import { fixedUrlImports } from "./javascript-evidence.mjs";
 
 /** @typedef {NonNullable<ReturnType<typeof parseTool>>} Tool
@@ -325,4 +325,82 @@ export function branchConfiguration(sources) {
   const tokens = lex(source), policy = lex(expected);
   return !invalid && tokens.length === policy.length &&
     tokens.every((t, i) => policy[i]?.value === t.value && policy[i]?.literal === t.literal);
+}
+
+// The private preview runs the fixture in eleven Node tests and in a
+// separate archive verifier. The latter is outside the test glob. Bind both
+// commands, their callers and the actual fixture inputs before checking the
+// package compilation. A .test suffix or absence from exports is insufficient.
+/** @param {Sources} sources @param {string} path @param {readonly Token[]} tokens */
+export function previewFixtureSites({ trackedFiles, readText }, path, tokens) {
+  if (path !== "integrations/mcp/test-vectors.ts" || !trackedFiles.has("tsconfig.package.json")) return;
+  const digest = createHash("sha256");
+  const metadata = new Set([".gitignore", "LICENSE-APACHE", "LICENSE-MIT", "NOTICE"]);
+  for (const file of [...trackedFiles].sort()) {
+    if (metadata.has(file) || file.endsWith(".md")) continue;
+    const text = readText(file);
+    if (Buffer.byteLength(text) > MAX_SOURCE_BYTES) return;
+    digest.update(file).update("\0").update(createHash("sha256").update(text).digest());
+  }
+  if (digest.digest("hex") !== "e28a927479fc83f461fafce6f4b62edc4ccf56bf959ceae417b52abd58d95f76") return;
+
+  if (!previewCompilations({ trackedFiles, readText }, path)) return;
+  return vectorOffsets(tokens);
+}
+
+/** @param {Sources} sources @param {string} path */
+export function previewCompilations({ trackedFiles, readText }, path) {
+  const ts = compiler();
+  const host = packageHost(ts, readText, "", trackedFiles, false);
+  const config = ts.readConfigFile("/pkg/tsconfig.package.json", host.readFile);
+  if (config.error || !Array.isArray(config.config.include)) return;
+  const files = [...trackedFiles].filter(file => file.startsWith("integrations/mcp/"));
+  const roots = [];
+  for (const item of config.config.include) {
+    if (item === "integrations/mcp/generated/**/*.js") {
+      roots.push(...files.filter(file => file.startsWith("integrations/mcp/generated/") && file.endsWith(".js")));
+    } else if (files.includes(item)) roots.push(item);
+    else return;
+  }
+  /** @param {string[]} entries */
+  function compile(entries) {
+    return ts.createProgram(entries.map(file => "/pkg/" + file), {
+      allowJs: true, noLib: true, noEmit: true, strict: true, types: [],
+      module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext,
+      target: ts.ScriptTarget.ES2024, allowImportingTsExtensions: true,
+    }, host);
+  }
+  if (!roots.length) return;
+  const published = compile(roots);
+  if (published.getSyntacticDiagnostics().length || published.getSourceFile("/pkg/" + path) ||
+      published.getSourceFiles().some(file => file.fileName.endsWith(".test.ts")) ||
+      !roots.every(file => published.getSourceFile("/pkg/" + file))) return;
+  const tests = files.filter(file => /^integrations\/mcp\/[^/]+\.test\.ts$/u.test(file));
+  const checked = compile(tests);
+  const archive = compile(["scripts/check-package.mjs"]);
+  for (const program of [checked, archive]) {
+    if (program.getSyntacticDiagnostics().length || !program.getSourceFile("/pkg/" + path)) return;
+  }
+
+  return true;
+}
+
+/** @param {readonly Token[]} tokens */
+function vectorOffsets(tokens) {
+  const exports = new Set(["vectors", "roleIssuanceVector", "credentialVerificationVector",
+    "credentialStatusVector", "rpcResult", "initializeReply", "initializedNotification", "text", "success", "refusal"]);
+  const inputs = new Set(["fixtureBytes", "roleFixtureBytes", "verificationFixtureBytes", "statusFixtureBytes"]);
+  const independent = new Set();
+  const sites = new Set();
+  for (const [i, token] of tokens.entries()) {
+    if (token.offset === undefined) continue;
+    if (token.value === "JSON" && tokens.slice(i + 1, i + 6).map(t => t.value).join("") === ".stringify(content)") {
+      sites.add(token.offset);
+    }
+    if (token.value === "export" && exports.delete(tokens[i + 2]?.value ?? "")) independent.add(token.offset);
+    if (token.value === "JSON" && tokens.slice(i + 1, i + 4).map(t => t.value).join("") === ".parse(" &&
+        inputs.delete(tokens[i + 4]?.value ?? "") && tokens[i + 5]?.value === ")") sites.add(token.offset);
+  }
+  if (exports.size || inputs.size || sites.size !== 5) return;
+  return { independent, sites, uncertain: new Set() };
 }

@@ -17,13 +17,14 @@ import {
   referencesWriter,
 } from "./typescript-entrypoints.mjs";
 import { connectExports } from "./javascript-connect.mjs";
-import { independentSites } from "./javascript-test-programs.mjs";
+import { independentSites, previewFixtureSites } from "./javascript-test-programs.mjs";
 import { generatorDataExport } from "./javascript-generator-data.mjs";
 import { toolEvidence } from "./javascript-evidence.mjs";
 import { dedicatedTest } from "./protobuf-package-surface.mjs";
 import { exposedModules, javascriptRoles } from "./javascript-roles.mjs";
 import { importedFunction, parseTool } from "./typescript-compiler.mjs";
 import { MAX_DEPTH, nameKey, CONTRACT_SUFFIX, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
+import { compiledOverlay } from "./typescript-overlay.mjs";
 import { posix } from "node:path";
 export { workflowCommands } from "./core-workflow-steps.mjs";
 export { writerPath } from "./typescript-entrypoints.mjs";
@@ -257,6 +258,7 @@ export function typescriptBindings(sources) {
   const inventory = waiting ? { ...sources, generated: new Set([...generated, ...pending]) } : sources;
   const helpers = privateHelpers(inventory);
   const fixtures = compiledFixtures(sources);
+  const overlay = compiledOverlay(sources);
   return {
     fixture(path, tokens, i) {
       return fixtures.get(path)?.has(tokens[i]?.offset) ?? false;
@@ -275,7 +277,8 @@ export function typescriptBindings(sources) {
       if (writer !== i && !privateHelperExport(tokens, i, helpers.get(path), operations)) return;
       return waiting ? { dependency: descriptor } : true;
     },
-    module(path, specifier) {
+    module(path, specifier, offset) {
+      if (overlay?.get(path)?.has(offset)) return true;
       if (!specifier?.startsWith(".")) return;
       const target = posix.join(posix.dirname(path), specifier);
       for (const file of new Set([target, target.replace(/\.js$/u, ".ts")])) {
@@ -295,6 +298,8 @@ export function privateScriptHelpers(sources) {
   return {
     roles,
     assertions(path, tokens) {
+      const preview = previewFixtureSites(sources, path, tokens);
+      if (preview) return preview;
       const adapter = connect(path, tokens);
       if (adapter) return { sites: new Set(), uncertain: new Set(), independent: adapter };
       if (!graph || !roles.has(path)) return;

@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { compilerDescriptors } from "./compiler-descriptors.mjs";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -143,9 +144,8 @@ export function pythonScopes({ trackedFiles, readText }, shapes, commands, input
     if (code === "ETIMEDOUT") return incompletePython(first, "Python analysis timed out. Retry with sufficient resources.");
     return incompletePython(first, "The isolated Python analyzer failed. Check the Python installation and analyzer files.");
   }
-  return decodePython(result.stdout, files, first);
+  return compilerDescriptors({trackedFiles, readText, generatorInputs: inputs, generated}, decodePython(result.stdout, files, first));
 }
-
 /** @param {string} stdout @param {Array<[string, string]>} files @param {string} first
  * @returns {PythonAnalysis} */
 function decodePython(stdout, files, first) {

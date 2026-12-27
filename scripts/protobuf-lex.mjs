@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { patternEnd } from "./protobuf-patterns.mjs";
 import { javascriptTemplateEnd, scrubJavaScriptCommentsAndStrings } from "./core-scrub.mjs";
 
 /** @typedef {Readonly<{ value: string, line: number, column?: number, offset?: number, literal?: string, quote?: string }>} Token
@@ -127,44 +128,6 @@ function reject(fail, path, line, reason, collector = null, rule = sourceRule(re
   fail(`${JSON.stringify(path)}:${line} violates protobuf-first policy: ${reason}`);
 }
 
-const EXPRESSION_PREFIX = new Set(["(", "[", "{", ",", ":", ";", "=", "?", "|", "&", "return", "throw", "case"]);
-
-// A slash is a regexp delimiter only at an unambiguous expression start.
-// A postfix TypeScript non-null assertion followed by division must leave
-// the divisor visible to the policy scanner.
-/** @param {Tokens} tokens */
-function regexpStart(tokens) {
-  let previous = tokens.length - 1;
-  while (tokens[previous]?.value === "!") previous--;
-  if (previous < 0) return true;
-  const value = tokens[previous]?.value ?? "";
-  const before = tokens[previous - 1]?.value;
-  return (value === ">" && before === "=") ||
-    (EXPRESSION_PREFIX.has(value) && before !== "." && !(value === "=" && before === "/"));
-}
-
-/** @param {string} source @param {number} slash */
-function regexpEnd(source, slash) {
-  let inClass = false;
-  for (let i = slash + 1; i < source.length; i++) {
-    const ch = source[i];
-    if (ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029") return undefined;
-    if (ch === "\\") {
-      const escaped = source[++i];
-      if (!escaped || /[\r\n\u2028\u2029]/u.test(escaped)) return undefined;
-    } else if (ch === "[" && !inClass) {
-      inClass = true;
-    } else if (ch === "]") {
-      inClass = false;
-    } else if (ch === "/" && !inClass) {
-      WORD.lastIndex = i + 1;
-      WORD.exec(source);
-      return WORD.lastIndex || i + 1;
-    }
-  }
-  return undefined;
-}
-
 /** @param {string} source @param {number} start */
 function lifetime(source, start) {
   // A Rust character may span two UTF-16 code units. Its closing apostrophe
@@ -218,6 +181,7 @@ function tokenize(source, language, rejectAt, rustItems) {
   let line = 1;
   let lineStart = 0;
   const javascript = /^[cm]?[jt]sx?$/u.test(language);
+  const hashComments = language === "py" || language === "rb";
   const nested = ["rs", "swift", "kt"].includes(language);
   /** @param {number} end */
   function advance(end) {
@@ -280,8 +244,12 @@ function tokenize(source, language, rejectAt, rustItems) {
       advance(end);
       return true;
     }
-    if (javascript && source[i] === "/" && regexpStart(tokens)) {
-      const end = regexpEnd(source, i);
+    if (source[i] === "/") {
+      const end = patternEnd(source, i, tokens, language);
+      if (typeof end === "string") {
+        rejectAt(line, end);
+        return false;
+      }
       if (end !== undefined) {
         tokens.push({ value: "<regexp>", line });
         advance(end);
@@ -314,10 +282,10 @@ function tokenize(source, language, rejectAt, rustItems) {
       return [];
     }
     if (/\s/u.test(source.charAt(i))) advance(i + 1);
-    else if (language === "py" ? source[i] === "#" : source.startsWith("//", i)) {
+    else if (hashComments ? source[i] === "#" : source.startsWith("//", i)) {
       LINE_END.lastIndex = i;
       advance(LINE_END.exec(source)?.index ?? source.length);
-    } else if (language !== "py" && source.startsWith("/*", i)) {
+    } else if (!hashComments && source.startsWith("/*", i)) {
       const problem = blockComment();
       if (problem) {
         rejectAt(line, problem);
