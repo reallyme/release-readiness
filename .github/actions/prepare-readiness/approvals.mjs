@@ -98,7 +98,7 @@ export const approvals = {
   },
   crypto: {
     buffa: "0.1.7",
-    digest: "c96e54c08cf6f9ca6a45a2bbfa6a8455a12c03e5f4a273759eb7a4bf1b81270a",
+    digest: "475ad27945dbbc77d0b40f72a0ee2b85bbad748f64cf8eba00c11d6745515d9a",
     generators: [
       "buf.gen.yaml",
       "buf.yaml",
@@ -252,7 +252,7 @@ export const approvals = {
   },
   cose: {
     buffa: "0.1.7",
-    digest: "bb0263a45f40c8b1eea6dfd73ae54ed6b7e310269889714ed339fe7c9b2f13bc",
+    digest: "9c39e02bcb018d8955a66e26c4d35090037cc09abdc995d9714c6c5d2c22c819",
     generators: [
       "buf.gen.yaml",
       "buf.yaml",

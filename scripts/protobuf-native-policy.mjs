@@ -6,7 +6,7 @@ import { posix } from "node:path";
 import { MAX_SOURCE_BYTES, hasGeneratorHeader, reject, tokenize } from "./protobuf-lex.mjs";
 import { rustNameBorrow } from "./javascript-rust-output.mjs";
 import { rustTokenGroups } from "./rust-native-declarations.mjs";
-import { collectBindings, runtimeBinding } from "./protobuf-rust-fields.mjs";
+import { checkProviderDeclarations, collectBindings, runtimeBinding, splicesParameters } from "./protobuf-rust-fields.mjs";
 import { dedicatedTest } from "./protobuf-package-surface.mjs";
 import { sha256Buffer } from "./provenance-inventory.mjs";
 
@@ -244,6 +244,7 @@ function wireTemplate(literal, signals) {
 /** @param {Tokens} tokens @param {number} i */
 function signatureFragment(tokens, i) {
   const literal = tokens[i]?.literal ?? "";
+  if (splicesParameters(tokens, i)) return true;
   if (!DYNAMIC_FN.test(literal)) return false;
   if (/\$\{(?:method\.|\w*(?:signature|lifetime)\w*)/iu.test(literal)) return true;
   const next = tokens[i + 2]?.value;
@@ -475,6 +476,7 @@ export function checkNativeGeneration(inputs, hasSchemas) {
     if (hasSchemas || GENERATOR.test(file) || NATIVE_MODULE.test(posix.basename(file)) ||
         /(?:^|\/)generated\/.*\.rs$/u.test(file)) checkGenerator(inputs, file, bindings);
   }
+  checkProviderDeclarations(inputs, (file, line) => reportNativeViolation(inputs, file, line, "generator"));
   checkDuplicates(inputs);
   return bindings;
 }

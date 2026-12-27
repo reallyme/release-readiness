@@ -2,6 +2,10 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { posix } from "node:path";
+import { hasGeneratorHeader, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
+import { rustTokenGroups, rustTokens } from "./rust-native-declarations.mjs";
+
 // A local emitter may live in a helper with no generator-specific name.
 // Require both a descriptor field projection and a concrete binding to
 // a Rust trait object. A provider in an operation body or an ABI function
@@ -90,4 +94,135 @@ export function collectBindings(bindings, tokens) {
     if (!bindings.has(literal)) bindings.set(literal, []);
     bindings.get(literal)?.push(selectors);
   }
+}
+
+// Inspect the emitted Rust as well as the driver. The public signature is
+// available even when several helpers assemble the Rust text. Wire serializers
+// and FFI callbacks do not prove that the generator chose a local provider.
+/** @typedef {import("./protobuf-native-policy.mjs").Inputs} Inputs */
+
+/** @param {Inputs} inputs */
+function authoredTraits(inputs) {
+  /** @type {Set<string>} */
+  const traits = new Set();
+  for (const path of inputs.trackedFiles) {
+    if (!path.endsWith(".rs") || GENERATED.test(path) || /(?:^|\/)(?:tests?|fixtures)\//u.test(path)) continue;
+    const source = inputs.readText(path);
+    if (!source.includes("trait") || hasGeneratorHeader(source, true) || Buffer.byteLength(source) > MAX_SOURCE_BYTES) continue;
+    const module = posix.basename(path, ".rs");
+    const owner = module === "mod" ? posix.basename(posix.dirname(path)) : module;
+    const tokens = rustTokens(source);
+    for (const [i, token] of tokens.entries()) {
+      if (token.value !== "trait") continue;
+      const name = tokens[i + 1]?.value;
+      if (name && /^\w+$/u.test(name)) {
+        traits.add(name);
+        traits.add(owner + "::" + name);
+      }
+    }
+  }
+  return traits;
+}
+
+/** @param {Tokens} tokens @param {number} index @param {ReadonlySet<string>} traits */
+function localProvider(tokens, index, traits) {
+  if (tokens[index]?.value !== ":" || tokens[index + 1]?.value !== "&") return false;
+  let i = index + 2;
+  if (tokens[i]?.value === "'") i += 2;
+  if (tokens[i]?.value === "mut") i++;
+  if (!["impl", "dyn"].includes(tokens[i]?.value ?? "")) return false;
+  const root = tokens[++i]?.value;
+  const first = i;
+  while (tokens[i + 1]?.value === ":" && tokens[i + 2]?.value === ":") i += 3;
+  const name = tokens[i]?.value;
+  if (i !== first && !["crate", "self", "super"].includes(root ?? "")) {
+    return traits.has(tokens[i - 3]?.value + "::" + name);
+  }
+  return traits.has(name ?? "");
+}
+
+/** @param {Tokens} tokens @param {Map<number, number>} groups @param {number} index @param {ReadonlySet<string>} traits */
+function providerDeclaration(tokens, groups, index, traits) {
+  let cursor = index + 1;
+  if (tokens[cursor]?.value === "(") cursor = (groups.get(cursor) ?? cursor) + 1;
+  if (localProvider(tokens, cursor + 1, traits)) return true;
+  while (["const", "async", "unsafe"].includes(tokens[cursor]?.value ?? "")) cursor++;
+  if (tokens[cursor]?.value !== "fn") return false;
+  // Only inspect formal arguments. An implementation may use a provider
+  // internally without exposing it to a caller.
+  for (cursor += 2; cursor < tokens.length; cursor++) {
+    const word = tokens[cursor]?.value;
+    if (word === "(") break;
+    if (word === "{" || word === ";" || word === "pub" || word === "}") return false;
+  }
+  const end = groups.get(cursor);
+  if (!end) return false;
+  for (let i = cursor + 1; i < end; i++) {
+    if (localProvider(tokens, i, traits)) return true;
+    i = groups.get(i) ?? i;
+  }
+  return false;
+}
+
+const GENERATED = /(?:^|\/)(?:generated(?:_\w+)?|gen)\//u;
+
+/** @param {Inputs} inputs @param {(file:string, line:number) => void} report */
+export function checkProviderDeclarations(inputs, report) {
+  let traits;
+  for (const file of inputs.trackedFiles) {
+    if (!file.endsWith(".rs")) continue;
+    const source = inputs.readText(file);
+    if (!/:\s*&\s*(?:'\w+\s+)?(?:mut\s+)?(?:dyn|impl)\b/u.test(source) ||
+        !GENERATED.test(file) && !hasGeneratorHeader(source, true)) continue;
+    traits ??= authoredTraits(inputs);
+    if (!traits.size || Buffer.byteLength(source) > MAX_SOURCE_BYTES) continue;
+    const tokens = rustTokens(source);
+    const groups = rustTokenGroups(tokens);
+    if (!groups) continue;
+    for (const [index, token] of tokens.entries()) {
+      if (token.value === "pub" && providerDeclaration(tokens, groups, index, traits)) {
+        report(file, token.line);
+        break;
+      }
+    }
+  }
+}
+
+// A complete parameter list taken from an operation record carries more
+// than a wire name or field type. An unqualified variable alone can also
+// be a list of ABI arguments or a fixed mapping of fields to byte slices.
+const CALL_TABLE = /\bpub\s+(?:(?:const|async|unsafe)\s+)*fn\s+(?:\w+|\$?\{[\w.]+\})\s*\(\s*\$?\{(?:\w+\.)+(?:args|arguments|params|parameters)\}\s*\)/u;
+
+/** @param {Tokens} tokens @param {number} index */
+export function splicesParameters(tokens, index) {
+  const start = tokens[index]?.literal ?? "";
+  if (CALL_TABLE.test(start)) return true;
+  if (!/\bfn\s/u.test(start)) return false;
+  // Reconstruct only a name and a parameter slot joined by direct string
+  // concatenation. Never search the function body for an argument list.
+  let header = start;
+  let cursor = index;
+  for (let part = 0; part < 2; part++) {
+    if (tokens[cursor + 1]?.value !== "+") return false;
+    cursor += 2;
+    const begin = cursor;
+    while (tokens[cursor + 1]?.value === ".") cursor += 2;
+    const after = tokens[cursor + 2]?.literal;
+    if (tokens[cursor + 1]?.value !== "+" || after === undefined) return false;
+    header += "{" + tokens.slice(begin, cursor + 1).map(t => t.value).join("") + "}" + after;
+    if (CALL_TABLE.test(header)) return true;
+    cursor += 2;
+  }
+  return false;
+}
+
+// Type-only option values can carry Rust calling conventions without a
+// named function. Keep an ordinary RPC arrow or an ampersand in prose valid.
+/** @param {string} text */
+export function rustTypeOption(text) {
+  if (/\)\s*->/u.test(text) && /(?:\bfn\s*\(|[(,:]\s*&\s*(?:\w|\[))/u.test(text)) return true;
+  if (/^\s*&mut\s+(?:\w|\[)/u.test(text)) return true;
+  if (/\bimpl\s+(?:\w+::)*[A-Z]\w*/u.test(text)) return true;
+  if (/\bwhere\s+\w+\s*:\s*(?:\w+::)*[A-Z]\w*/u.test(text)) return true;
+  return /^\s*[A-Z]\w*\s*:\s*(?:\w+::)*[A-Z]\w*\s*\+\s*[A-Z]\w*/u.test(text);
 }

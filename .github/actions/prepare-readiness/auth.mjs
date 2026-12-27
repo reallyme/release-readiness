@@ -23,7 +23,7 @@ export const authentication = {
     wasmNative: { "crates/authn-webauthn/Cargo.toml": "native-postgres" },
     buf: "contract/buf.gen.yaml",
     buffa: "0.1.7",
-    digest: "0ee33e726aafa6315b89fda407185befb41411580544f6849ce7db5f52721c11",
+    digest: "fad1cade050dc874902699c5555ab7f27c79699e8d16384248b52e805a363325",
     generators: [
       "contract/buf.gen.yaml",
       "contract/buf.yaml",

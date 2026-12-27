@@ -5,6 +5,7 @@
 import { MAX_DEPTH, MAX_SOURCE_BYTES, reject, tokenize } from "./protobuf-lex.mjs";
 import { sha256String } from "./provenance-inventory.mjs";
 import { addSchema } from "./protobuf-ownership.mjs";
+import { rustTypeOption } from "./protobuf-rust-fields.mjs";
 import { checkNativeGeneration, reportNativeViolation } from "./protobuf-native-policy.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
@@ -164,7 +165,7 @@ function optionViolation(statement, views = new Set()) {
     const field = statement[i - 2]?.value;
     let text = decodeEscapes(token.literal);
     while (statement[i + 1]?.literal !== undefined) text += decodeEscapes(statement[++i]?.literal ?? "");
-    if (RUST_SYNTAX.test(text)) return token.line;
+    if (RUST_SYNTAX.test(text) || rustTypeOption(text)) return token.line;
     if (field === "generics" && /^<\s*[A-Z]\w*\b/u.test(text)) return token.line;
   }
 }
