@@ -24,7 +24,7 @@ from protobuf_python_process import entry
 from protobuf_python_probes import probe_sources, static_text_sites
 from protobuf_python_generators import generator_roles, descriptor_sites, inventory_sites
 from protobuf_python_roles import command_scope, test_cases
-from protobuf_python_tools import fixture_literals, regex_positions
+from protobuf_python_tools import collected_cases, fixture_literals, regex_positions
 from protobuf_python_build import descriptor_indexes, private_build_sites
 
 
@@ -421,7 +421,7 @@ def utf16_sites(source, positions):
 
 
 def main():
-    sources, closed, shapes, commands, reviewed, inventories, generated = json.load(sys.stdin)
+    sources, closed, shapes, commands, reviewed, inventories, generated, installed = json.load(sys.stdin)
     generated = set(map(PurePosixPath, generated))
     modules = {}
     for index, (filename, source) in enumerate(sources):
@@ -433,6 +433,7 @@ def main():
             json.dump({"invalid": index}, sys.stdout)
             return
     tests, plugins, drivers = {}, set(), set()
+    collected = collected_cases(modules) if installed else {}
     users = dependents(modules)
     for path, tree in modules.items():
         isolated = closed and not users["*"] and not (users[path.stem] - {path}) and not exposes_names(tree)
@@ -454,6 +455,7 @@ def main():
             evidence.append([[], [], [], [], [], [], [], [], utf16_sites(source, json_consumers(tree, []))])
             continue
         ignored, private, quotes = classify(path, modules, tests, plugins, drivers, users, shapes, closed, internal, source)
+        private.extend(collected.get(path, ()))
         if path in approved:
             private.extend(n.lineno for n in approved[path])
             quotes.extend(descriptor_sites(tree, approved[path]))

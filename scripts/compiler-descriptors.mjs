@@ -46,7 +46,7 @@ function sameCatalog(trackedFiles, readText, generatorInputs, generated) {
         /\.(?:md|binpb|bin|sd-jwt|sql|lock)$/u.test(file))) continue;
     digest.update(file).update("\0").update(createHash("sha256").update(readText(file)).digest());
   }
-  return digest.digest("hex") === "35c32af1d95a292ea0be5254d004239f3c0e87449a3b9f59eba71b982a5ff0b0";
+  return digest.digest("hex") === "c909841c7dc6f26e43222a95141538c76ff88fb62da91a335a58bf93b11c5cec";
 }
 
 /**

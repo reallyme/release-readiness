@@ -14,6 +14,7 @@
     "scripts/cargo-manifests.mjs",
     "scripts/cargo-resolution.mjs",
     "scripts/compiler-descriptors.mjs",
+    "scripts/sdk-test-programs.mjs",
     "scripts/contract-primitives.mjs",
     "scripts/core-repository-io.mjs",
     "scripts/core-scrub.mjs",

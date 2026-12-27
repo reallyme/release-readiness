@@ -17,14 +17,14 @@ import {
   referencesWriter,
 } from "./typescript-entrypoints.mjs";
 import { connectExports } from "./javascript-connect.mjs";
-import { independentSites, previewFixtureSites } from "./javascript-test-programs.mjs";
+import { independentSites, installedExercises, previewFixtureSites } from "./javascript-test-programs.mjs";
 import { generatorDataExport } from "./javascript-generator-data.mjs";
 import { toolEvidence } from "./javascript-evidence.mjs";
 import { dedicatedTest } from "./protobuf-package-surface.mjs";
 import { exposedModules, javascriptRoles } from "./javascript-roles.mjs";
 import { importedFunction, parseTool } from "./typescript-compiler.mjs";
 import { MAX_DEPTH, nameKey, CONTRACT_SUFFIX, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
-import { compiledOverlay } from "./typescript-overlay.mjs";
+import { compiledOverlay, operationExports, projectionModules } from "./typescript-overlay.mjs";
 import { posix } from "node:path";
 export { workflowCommands } from "./core-workflow-steps.mjs";
 export { writerPath } from "./typescript-entrypoints.mjs";
@@ -295,12 +295,16 @@ export function privateScriptHelpers(sources) {
   const roles = graph?.roles ?? new Map();
   const evidence = toolEvidence(sources, roles, graph?.edges);
   const connect = connectExports(sources);
+  const bindings = operationExports(sources);
+  const projections = projectionModules(sources);
+  const exercises = installedExercises(sources);
   return {
     roles,
     assertions(path, tokens) {
+      if (projections.has(path)) return projections.get(path);
       const preview = previewFixtureSites(sources, path, tokens);
       if (preview) return preview;
-      const adapter = connect(path, tokens);
+      const adapter = exercises.get(path) ?? bindings.get(path) ?? connect(path, tokens);
       if (adapter) return { sites: new Set(), uncertain: new Set(), independent: adapter };
       if (!graph || !roles.has(path)) return;
       const result = evidence(path, tokens);

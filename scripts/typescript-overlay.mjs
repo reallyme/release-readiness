@@ -4,7 +4,8 @@
 
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
-import { compiler } from "./typescript-compiler.mjs";
+import { verifiedPreview } from "./javascript-test-programs.mjs";
+import { compiler, parseTool } from "./typescript-compiler.mjs";
 
 // These two compilations share an output directory. A name can therefore
 // resolve through a declaration emitted by the first compilation. Keep the
@@ -129,4 +130,200 @@ export function namedOverlayExports(files, generated) {
     }
   }
   return sites;
+}
+
+// These names identify existing reviewed adapters. A binder does not
+// establish ownership of other exports or of the handler implementation.
+/** @typedef {Readonly<{mode:"record"|"positional", fields:readonly (readonly [string,string])[]}>} Binding
+ * @typedef {NonNullable<ReturnType<typeof parseTool>>} Tool
+ * @typedef {Parameters<typeof compiledOverlay>[0] & {generatorInputs?: ReadonlySet<string>}} Sources
+ * @type {readonly [string, string, string, Binding][]} */
+const operations = [
+  ["advertised-schema.ts", "advertised.ts", "bindSchema", { mode: "positional", fields: [
+    ["boundAdvertisedSchema", "expandAdvertised"], ["closeMessageObjects", "closeObjects"],
+  ] }],
+  ["issuer-trust-workflow.ts", "issuer-trust.ts", "bindIssuerTrust", { mode: "record", fields: [
+    ["discoverIssuerTrust", "discoverWorkflow"], ["evaluateIssuerTrust", "evaluateWorkflow"],
+  ] }],
+  ["run-local-capabilities.ts", "capabilities.ts", "bindCapabilities", { mode: "record", fields: [
+    ["discoverCapabilities", "discover"], ["runLocalCapabilitiesCommand", "commandHandler"],
+  ] }],
+  ["run-local-did.ts", "commands.ts", "bindDidCommand", command("runLocalDidCommand")],
+  ["run-local-issuance.ts", "commands.ts", "bindIssuanceCommand", command("runLocalIssuanceCommand")],
+  ["run-local-issuer-trust.ts", "commands.ts", "bindTrustCommand", command("runLocalIssuerTrustCommand")],
+  ["run-local-presentation.ts", "commands.ts", "bindPresentationCommand", command("runLocalPresentation")],
+  ["run-local-wallet.ts", "commands.ts", "bindWalletCommand", command("runLocalWalletCommand")],
+];
+
+/** @param {string} member @returns {Binding} */
+function command(member) {
+  return { mode: "record", fields: [[member, "commandHandler"]] };
+}
+
+/** @param {Sources} sources */
+export function operationExports(sources) {
+  const root = "integrations/mcp/";
+  /** @type {Map<string, Set<number>>} */
+  const result = new Map();
+  if (!reviewedCompiler(sources)) return result;
+  for (const [caller, file, name, contract] of operations) {
+    const owner = root + "generated/" + file;
+    if (!sources.generated.has(owner)) continue;
+    const tool = parseTool(sources.readText(root + caller), 128, true);
+    if (!tool) continue;
+    const offset = boundExport(tool, "./generated/" + file, name, contract);
+    if (offset !== undefined) result.set(root + caller, new Set([offset]));
+  }
+  return result;
+}
+
+/** @param {Tool} tool @param {import("typescript-compiler-api").Expression} expression @param {string} name */
+function localHandler({ ts, checker, file, references }, expression, name) {
+  if (!ts.isIdentifier(expression) || expression.text !== name) return false;
+  const declarations = checker.getSymbolAtLocation(expression)?.declarations;
+  const fn = declarations?.[0];
+  return declarations?.length === 1 && !!fn && ts.isFunctionDeclaration(fn) &&
+    fn.parent === file && !!fn.body && !fn.asteriskToken &&
+    references(expression)?.every(use => use === fn.name || use === expression) === true &&
+    !fn.modifiers?.some(modifier => modifier.kind !== ts.SyntaxKind.AsyncKeyword);
+}
+
+// Inspect the expressions themselves. Stripping assertions or unwrapping
+// arbitrary expressions would lose evidence about the actual handler.
+/** @param {Tool} tool @param {import("typescript-compiler-api").CallExpression} call @param {Binding} contract */
+function handlerArguments(tool, call, { mode, fields }) {
+  const { ts } = tool;
+  const args = call.arguments;
+  if (mode === "positional") {
+    return args.length === fields.length && fields.every(([, handler], i) => {
+      const arg = args[i];
+      return !!arg && localHandler(tool, arg, handler);
+    });
+  }
+  const record = args[0];
+  if (mode !== "record" || args.length !== 1 || !record || !ts.isObjectLiteralExpression(record) ||
+      record.properties.length !== fields.length) return false;
+  return fields.every(([key, handler], i) => {
+    const field = record.properties[i];
+    return !!field && ts.isPropertyAssignment(field) && ts.isIdentifier(field.name) &&
+      field.name.text === key && localHandler(tool, field.initializer, handler);
+  });
+}
+
+/** @param {Tool} tool @param {import("typescript-compiler-api").CallExpression} call
+ * @param {string} specifier @param {string} name */
+function directBinder({ts, checker}, call, specifier, name) {
+  if (call.questionDotToken || call.typeArguments || !ts.isIdentifier(call.expression) || call.expression.text !== name) return false;
+  const declarations = checker.getSymbolAtLocation(call.expression)?.declarations;
+  const origin = declarations?.[0];
+  if (declarations?.length !== 1 || !origin || !ts.isImportSpecifier(origin) || origin.propertyName ||
+      origin.isTypeOnly || origin.parent.parent.isTypeOnly) return false;
+  const source = origin.parent.parent.parent.moduleSpecifier;
+  return ts.isStringLiteral(source) && source.text === specifier;
+}
+
+/** @param {Tool} tool @param {string} specifier @param {string} name @param {Binding} contract */
+export function boundExport(tool, specifier, name, contract) {
+  const {ts, file} = tool;
+  const members = contract.fields.map(([key]) => key);
+  for (const node of file.statements) {
+    if (!ts.isVariableStatement(node) || node.modifiers?.length || !(node.declarationList.flags & ts.NodeFlags.Const)) continue;
+    const [binding] = node.declarationList.declarations;
+    if (!binding || node.declarationList.declarations.length !== 1 || binding.type || binding.exclamationToken ||
+        !ts.isObjectBindingPattern(binding.name) || binding.name.elements.length !== members.length) continue;
+    if (binding.name.elements.some(field => field.propertyName || field.initializer || field.dotDotDotToken)) continue;
+    const call = binding.initializer;
+    if (!call || !ts.isCallExpression(call) || !directBinder(tool, call, specifier, name)) continue;
+    if (!handlerArguments(tool, call, contract)) return;
+    return bindingSite(tool, binding.name.elements.map(entry => entry.name), members);
+  }
+}
+
+/** @param {NonNullable<ReturnType<typeof parseTool>>} tool
+ * @param {import("typescript-compiler-api").BindingName[]} names @param {string[]} members */
+function bindingSite({ts, file, checker}, names, members) {
+  for (const entry of file.statements) {
+    if (!ts.isExportDeclaration(entry) || entry.isTypeOnly || entry.moduleSpecifier || !entry.exportClause ||
+        !ts.isNamedExports(entry.exportClause) || entry.exportClause.elements.length !== names.length) continue;
+    if (entry.exportClause.elements.every((item, index) => {
+      const value = names[index];
+      return value && ts.isIdentifier(value) && value.text === members[index] &&
+        !item.isTypeOnly && !item.propertyName && item.name.text === value.text && checker.getSymbolAtLocation(value) !== undefined &&
+        checker.getExportSpecifierLocalTargetSymbol(item) === checker.getSymbolAtLocation(value);
+    })) return entry.getStart(file);
+  }
+}
+
+// Only the isolated descriptor compiler and its test imports have these
+// bindings. Require the full generation receipt as well as the reviewed
+// import graph. An executable added to the package invalidates the proof.
+const driver = "scripts/generate-identity.mjs";
+
+/** @param {Sources} sources */
+function reviewedCompiler(sources) {
+  const { generated, generatorInputs, trackedFiles } = sources;
+  if (!generatorInputs?.has(driver) || !verifiedPreview(sources)) return false;
+  if (createHash("sha256").update([...generatorInputs].sort().join("\0")).digest("hex") !==
+      "1298a749eb24a2bedde7960491a051df288e9309c1d773b50686af64bba9487d") return false;
+  if (createHash("sha256").update([...generated].sort().join("\0")).digest("hex") !==
+      "0228d34a05cbf514ff20d099d519ad2c5826d723495661505b1028beb60a6086") return false;
+  return [...generatorInputs, ...generated].every(file => trackedFiles.has(file));
+}
+
+/** @param {Sources} sources */
+export function projectionModules(sources) {
+  const {generatorInputs, readText} = sources;
+  /** @type {Map<string, ReturnType<typeof compilerSites>>} */
+  const empty = new Map();
+  if (!generatorInputs || !reviewedCompiler(sources)) return empty;
+  const tool = parseTool(readText(driver), 128);
+  if (!tool) return empty;
+  const modules = new Map([[driver, compilerSites(driver, tool)]]);
+  for (const item of tool.file.statements) {
+    if (!tool.ts.isImportDeclaration(item) || !tool.ts.isStringLiteral(item.moduleSpecifier)) continue;
+    const spec = item.moduleSpecifier.text;
+    if (!/^\.\/[a-z-]+\.mjs$/u.test(spec)) continue;
+    const path = posix.join("scripts", spec);
+    if (!generatorInputs.has(path)) return empty;
+    const child = parseTool(readText(path), 128);
+    if (!child) return empty;
+    modules.set(path, compilerSites(path, child));
+  }
+  return modules;
+}
+
+// A compiler can also contain application code. Only descriptor input,
+// fixture output and the reviewed enum projection use JSON here.
+const descriptorCalls = new Map([
+  [driver, new Set(["JSON.stringify(commandFixture(image))", "JSON.stringify(request)"])],
+  ["scripts/identity-descriptor.mjs", new Set(['JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))'])],
+  ["scripts/generate-inspection.mjs", new Set(["JSON.stringify([one(api.enumType, name).value[0].name, ...values])"])],
+]);
+
+/** @param {string} path @param {Tool} tool */
+export function compilerSites(path, {ts, file}) {
+  const sites = new Set();
+  const independent = new Set();
+  const allowed = descriptorCalls.get(path);
+  /** @param {import("typescript-compiler-api").Node} node */
+  function inspect(node) {
+    if (ts.isCallExpression(node) && allowed?.has(node.getText(file))) sites.add(node.getStart(file));
+    if (ts.isReturnStatement(node) && node.expression) {
+      const value = node.expression;
+      const template = ts.isTaggedTemplateExpression(value) && value.tag.getText(file) === "String.raw" ? value.template : value;
+      if (ts.isTemplateExpression(template) && template.head.text.startsWith("// SPDX-FileCopyrightText:")) {
+        sites.add(template.getStart(file));
+      }
+    }
+    ts.forEachChild(node, inspect);
+  }
+  for (const item of file.statements) {
+    if (ts.isExportDeclaration(item) && !item.moduleSpecifier) independent.add(item.getStart(file));
+    if (ts.isFunctionDeclaration(item)) {
+      const binding = item.modifiers?.find(m => m.kind === ts.SyntaxKind.ExportKeyword);
+      if (binding) independent.add(binding.getStart(file));
+    }
+    inspect(item);
+  }
+  return {sites, independent, uncertain: new Set()};
 }

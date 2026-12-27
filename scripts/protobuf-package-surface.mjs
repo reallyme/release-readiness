@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { compilerDescriptors } from "./compiler-descriptors.mjs";
+import { wheelSuite } from "./sdk-test-programs.mjs";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -16,8 +17,7 @@ import { privateLocalImports } from "./javascript-module-scope.mjs";
  * @typedef {(path: string) => string} ReadText
  * @typedef {(path: string, directory: string, files: ReadonlyArray<string>) => string | undefined} ReadModule
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readText: ReadText}>} Sources
- * @typedef {Map<string, Set<string>>} PublicNames
- */
+ * @typedef {Map<string, Set<string>>} PublicNames */
 
 /** @param {unknown} value @returns {value is Metadata} */
 function record(value) {
@@ -136,7 +136,7 @@ export function pythonScopes({ trackedFiles, readText }, shapes, commands, input
   const result = spawnSync("python3", ["-I", "-S", "-B", worker], {
     input: JSON.stringify([files, closed, [...shapes], [...commands], [...inputs].filter(p => p.endsWith(".py")),
       [...generated].filter(p => p.endsWith(".native-api.json") || /\/(?:binding_failure|challenge_rejection)\.rs$/u.test(p)),
-      [...generated].filter(p => p.endsWith(".py"))]), encoding: "utf8", timeout: 10_000, maxBuffer: MAX_SOURCE_BYTES,
+      [...generated].filter(p => p.endsWith(".py")), wheelSuite(trackedFiles, readText, generated)]), encoding: "utf8", timeout: 10_000, maxBuffer: MAX_SOURCE_BYTES,
   });
   if (result.status !== 0 || result.error) {
     const code = result.error && "code" in result.error && result.error.code;

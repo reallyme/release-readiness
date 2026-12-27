@@ -5,7 +5,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { compilerDescriptors, descriptorOffsets } from "../scripts/compiler-descriptors.mjs";
-import { previewCompilations, previewFixtureSites } from "../scripts/javascript-test-programs.mjs";
+import { installedExercises, previewCompilations, previewFixtureSites } from "../scripts/javascript-test-programs.mjs";
+import { wheelSuite } from "../scripts/sdk-test-programs.mjs";
+import { parseTool } from "../scripts/typescript-compiler.mjs";
+import { compilerSites, operationExports, projectionModules } from "../scripts/typescript-overlay.mjs";
 
 const path = "integrations/mcp/test-vectors.ts";
 const entry = "integrations/mcp/index.ts";
@@ -57,4 +60,40 @@ test("descriptor roles require both the reviewed compiler calls and authenticate
   const inputs = new Set([file, "scripts/generate-contracts.sh"]);
   assert.equal(compilerDescriptors({ trackedFiles: inputs, readText: () => source,
     generatorInputs: inputs, generated: new Set() }, analysis), analysis);
+});
+
+test("a descriptor tool can still have unverified application reads and writes", () => {
+  const read = 'JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))';
+  const fixture = "JSON.stringify(commandFixture(image))";
+  const source = [
+    read, fixture, "JSON.parse(payload)", "JSON.stringify(response)",
+    read.replace("true", "false"), fixture.replace("image", "input"),
+    "const note = `// SPDX-FileCopyrightText: ${name}`",
+  ].join(";\n");
+  const tool = parseTool(source, 128);
+  assert.ok(tool);
+  assert.deepEqual(compilerSites("scripts/identity-descriptor.mjs", tool).sites, new Set([0]));
+  assert.deepEqual(compilerSites("scripts/generate-identity.mjs", tool).sites, new Set([source.indexOf(fixture)]));
+  assert.equal(compilerSites("scripts/application.mjs", tool).sites.size, 0);
+});
+
+test("test names, binder names and partial inventories cannot establish private or generated ownership", () => {
+  const files = new Map([
+    ["scripts/generate-identity.mjs", 'export function project() {}'],
+    ["integrations/mcp/test-vectors.ts", 'export const fixture = 1;'],
+    ["integrations/mcp/generated/commands.ts", 'export function bindDidCommand(x) { return x; }'],
+    ["packages/ts/package.json", "{}"],
+    ["packages/ts/test/tool.test.mjs", 'import "./helper.mjs";'],
+    ["packages/ts/test/helper.mjs", "export const response = 1;"],
+    ["packages/python/tests/test_tool.py", "def test_data(): pass"],
+    ["packages/python/pyproject.toml", ""],
+    [".github/workflows/python-package.yml", ""],
+  ]);
+  const sources = { trackedFiles: new Set(files.keys()), readText: path => files.get(path),
+    generatorInputs: new Set(["scripts/generate-identity.mjs"]),
+    generated: new Set(["integrations/mcp/generated/commands.ts"]) };
+  assert.equal(operationExports(sources).size, 0);
+  assert.equal(projectionModules(sources).size, 0);
+  assert.equal(installedExercises(sources).size, 0);
+  assert.equal(wheelSuite(sources.trackedFiles, sources.readText, sources.generated), false);
 });

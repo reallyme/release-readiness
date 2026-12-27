@@ -160,6 +160,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/provenance.mjs",
     "scripts/semantic-analysis.mjs",
     "scripts/compiler-descriptors.mjs",
+    "scripts/sdk-test-programs.mjs",
     "scripts/contract-primitives.mjs",
     "scripts/architecture-capabilities.mjs",
     "scripts/architecture-graph.mjs",

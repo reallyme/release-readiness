@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createHash } from "node:crypto";
+import { installedGraph } from "./sdk-test-programs.mjs";
 import { posix } from "node:path";
 import { PolicyError, POLICY_ERROR_CODES } from "./diagnostics.mjs";
 import { MAX_DEPTH, MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
@@ -334,16 +335,7 @@ export function branchConfiguration(sources) {
 /** @param {Sources} sources @param {string} path @param {readonly Token[]} tokens */
 export function previewFixtureSites({ trackedFiles, readText }, path, tokens) {
   if (path !== "integrations/mcp/test-vectors.ts" || !trackedFiles.has("tsconfig.package.json")) return;
-  const digest = createHash("sha256");
-  const metadata = new Set([".gitignore", "LICENSE-APACHE", "LICENSE-MIT", "NOTICE"]);
-  for (const file of [...trackedFiles].sort()) {
-    if (metadata.has(file) || file.endsWith(".md")) continue;
-    const text = readText(file);
-    if (Buffer.byteLength(text) > MAX_SOURCE_BYTES) return;
-    digest.update(file).update("\0").update(createHash("sha256").update(text).digest());
-  }
-  if (digest.digest("hex") !== "e28a927479fc83f461fafce6f4b62edc4ccf56bf959ceae417b52abd58d95f76") return;
-
+  if (!verifiedPreview({ trackedFiles, readText })) return;
   if (!previewCompilations({ trackedFiles, readText }, path)) return;
   return vectorOffsets(tokens);
 }
@@ -403,4 +395,76 @@ function vectorOffsets(tokens) {
   }
   if (exports.size || inputs.size || sites.size !== 5) return;
   return { independent, sites, uncertain: new Set() };
+}
+
+/** @param {Sources} sources */
+export function verifiedPreview({trackedFiles, readText}) {
+  if (!trackedFiles.has("integrations/mcp/test-vectors.ts")) return false;
+  const digest = createHash("sha256");
+  const metadata = new Set([".gitignore", "LICENSE-APACHE", "LICENSE-MIT", "NOTICE"]);
+  for (const file of [...trackedFiles].sort()) {
+    if (metadata.has(file) || file.endsWith(".md")) continue;
+    const text = readText(file);
+    if (Buffer.byteLength(text) > MAX_SOURCE_BYTES) return false;
+    digest.update(file).update("\0").update(createHash("sha256").update(text).digest());
+  }
+  return digest.digest("hex") === "e28a927479fc83f461fafce6f4b62edc4ccf56bf959ceae417b52abd58d95f76";
+}
+
+// An installed SDK and its Node exercises can share a repository. Check
+// the reviewed production roots, packed file selection and callers before
+// following static imports out of the actual test cases. Importing a helper
+// does not give its implementation permission to encode messages.
+/** @param {Sources & {generated?:ReadonlySet<string>}} sources */
+function installedPackage(sources) {
+  const { trackedFiles, readText, generated } = sources;
+  if (!generated || !trackedFiles.has("packages/ts/package.json")) return false;
+  const projected = [...generated].filter(f => /\.(?:ts|m?js)$/u.test(f)).sort();
+  if (projected.some(p => !trackedFiles.has(p)) ||
+      createHash("sha256").update(projected.join("\0")).digest("hex") !==
+        "7ed4256ec79e46103e214ac226b7167991f7c43663b83413fc37763388248003") return false;
+  return installedGraph(trackedFiles, readText);
+}
+
+/** @param {Tool} tool */
+function exerciseExports(tool) {
+  const { ts } = tool;
+  const sites = new Set();
+  for (const statement of tool.file.statements) {
+    if (!ts.isFunctionDeclaration(statement) && !ts.isVariableStatement(statement)) continue;
+    if (ts.isVariableStatement(statement) && !(statement.declarationList.flags & ts.NodeFlags.Const)) continue;
+    const token = statement.modifiers?.find(m => m.kind === ts.SyntaxKind.ExportKeyword);
+    if (token) sites.add(token.getStart(tool.file));
+  }
+  return sites;
+}
+
+/** @param {Sources & {generated?:ReadonlySet<string>}} sources */
+export function installedExercises(sources) {
+  /** @type {Map<string, Set<number>>} */
+  const result = new Map();
+  if (!installedPackage(sources)) return result;
+  const suite = "packages/ts/test/";
+  /** @type {Set<string>} */
+  const active = new Set();
+  /** @type {Map<string, Tool>} */
+  const modules = new Map();
+  for (const file of sources.trackedFiles) {
+    if (!file.startsWith(suite) || !/^[^/]+\.mjs$/u.test(file.slice(suite.length))) continue;
+    const tool = parseTool(sources.readText(file), MAX_DEPTH);
+    if (!tool) return result;
+    modules.set(file, tool);
+    if (file.endsWith(".test.mjs") && testCall(tool)) active.add(file);
+  }
+  for (const file of active) {
+    const tool = modules.get(file);
+    if (!tool) return new Map();
+    for (const item of tool.file.statements) {
+      if (!tool.ts.isImportDeclaration(item) || !tool.ts.isStringLiteral(item.moduleSpecifier)) continue;
+      const specifier = item.moduleSpecifier.text;
+      if (/^\.\/[\w-]+\.mjs$/u.test(specifier)) active.add(suite + specifier.slice(2));
+    }
+    if (!file.endsWith(".test.mjs")) result.set(file, exerciseExports(tool));
+  }
+  return result;
 }
