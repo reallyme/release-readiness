@@ -13,8 +13,7 @@ export { addSchema, ownershipEvidence, outputEvidence } from "./protobuf-ownersh
 import { nextApplicationFile, nextStaticRoute, nextFrameworkExport, runtimeNamespace } from "./protobuf-framework.mjs";
 import {
   kotlinJoseExceptions, kotlinBase64Calls, fuzzJsonUse, fixtureJson,
-  hasRestrictedRustVisibility, isPrivateRustStructField,
-  privateRuntimeState, tracingFormat,
+  hasRestrictedRustVisibility, isPrivateRustStructField, privateRuntimeState, tracingFormat,
   smokePath, launcher, joseActivity,
 } from "./protobuf-runtime.mjs";
 import { rustTestFixtureIndices, stagedCallback } from "./rust-fixtures.mjs";
@@ -32,6 +31,7 @@ import { privateCryptoHelperExport } from "./protobuf-typescript.mjs";
  * @typedef {Readonly<{
  *   operations: ReadonlySet<string>, requests: ReadonlySet<string>, rpcPairs: ReadonlySet<string>,
  *   nextApplications: unknown, joseSdkCodes: ReadonlySet<string>, rustProjections: FileIndices,
+ *   nativeExercises?: FileIndices,
  *   sdkBindings: FileIndices, verifiedCapabilities?: unknown, packagePrivate: ReadonlyMap<string, ReadonlySet<string>>,
  *   localState?: ReadonlySet<string>, generatorInputs?: ReadonlySet<string>, fuzzManifest?: string, schemaNative: ReadonlyMap<string, unknown>, native: unknown,
  *   checks: {sources: ReadonlyMap<string, unknown>, methods?: ReadonlyMap<string, unknown>},
@@ -40,7 +40,7 @@ import { privateCryptoHelperExport } from "./protobuf-typescript.mjs";
  *   cryptoHelpers?: ReadonlyMap<string, unknown>, reviewedRust: FileIndices,
  *   primitiveSites: FileIndices, scriptHelpers?: Readonly<{
  *     roles: ReadonlyMap<string, "test" | "tool">,
- *     assertions: (path: string, tokens: Tokens) => {sites: Indices, uncertain: Indices, independent?: Indices, assertions?: Indices, compilerUnavailable?: boolean} | undefined
+ *     assertions: (path: string, tokens: Tokens) => {sites: Indices, uncertain: Indices, independent?: Indices, host?: number | undefined, assertions?: Indices, compilerUnavailable?: boolean} | undefined
  *   }>, proofs?: ReadonlySet<string>,
  *   stringData: ReturnType<typeof import("./rust-string-data.mjs").rustStringData>,
  *   visibility: {internal: FileIndices, oracles?: FileIndices, native: import("./rust-native-evidence.mjs").NativeBindings,
@@ -221,13 +221,15 @@ function inspectType(source, evidence, state, site) {
   const record = evidence.records.get(i);
   if (match === "schema" && language === "rs" && state.pending === "privateStruct" &&
       privateRuntimeState(runtime, i, record, source.contract.proofs?.has(source.path))) return;
-  if (match) reportContract(match, record, source, token, after);
+  if (match) reportContract(match, record, source, token, after, evidence.assertions?.host);
   if (language === "kt" || language === "swift") state.pending = state.restricted ? "private" : "type";
 }
 /** @param {NonNullable<ReturnType<typeof contractMatch>>} match
  * @param {import("./protobuf-ownership.mjs").RecordEvidence | undefined} record
- * @param {Source} source @param {Token} token @param {string} name */
-function reportContract(match, record, { path, contract, rejectAt }, token, name) {
+ * @param {Source} source @param {Token} token @param {string} name @param {number | undefined} host */
+function reportContract(match, record, { path, contract, language, rejectAt }, token, name, host) {
+  if (match === "schema" && language === "ts" && token.value === "class" && !record &&
+      host !== undefined && host === token.offset) return;
   if (!record && contract.references.catalog?.type(path, token, name, match)) return;
   const line = token.line;
   const uncertain = match === "service" || match === "options";
@@ -488,7 +490,7 @@ export function checkSource(path, tokens, language, contract, rejectAt) {
     if (language === "rs" && !rustScope(source, state, site)) continue;
     if (classLiteral(source, site)) continue;
     if (!evidence.rust?.emitted?.records.has(i)) inspectType(source, evidence, state, site);
-    if (publicApi(source, evidence, state, site)) reportPublicApi(source, token, i);
+    if (publicApi(source, evidence, state, site) && !contract.nativeExercises?.get(path)?.has(i)) reportPublicApi(source, token, i);
     inspectOperation(source, evidence, state, site);
     if (language === "kt" && KOTLIN_DECLARATIONS.has(value)) {
       state.restricted = false;

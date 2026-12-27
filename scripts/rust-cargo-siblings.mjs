@@ -19,8 +19,8 @@ function record(input) {
 // launcher selects the repository, immutable commit and subtrees. Read
 // objects directly so local edits, filters and untracked build scripts
 // cannot contribute to the staged compiler inputs.
-/** @param {string} dir @param {unknown} input @param {boolean} workers */
-function stageSibling(dir, input, workers) {
+/** @param {string} dir @param {unknown} input @param {boolean} workers @param {boolean} identity */
+function stageSibling(dir, input, workers, identity) {
   if (!record(input) || typeof input.root !== "string" || !posix.isAbsolute(input.root) ||
       typeof input.commit !== "string" || !/^[0-9a-f]{40}$/u.test(input.commit) ||
       !Array.isArray(input.paths) || !input.paths.length || !input.paths.every(isSafeRepoPath)) return false;
@@ -29,7 +29,7 @@ function stageSibling(dir, input, workers) {
     timeout: 30_000, maxBuffer: 64 * 1024 * 1024,
   };
   const git = ["--literal-pathspecs"];
-  if (workers) {
+  if (workers || identity) {
     const object = spawnSync("git", [...git, "cat-file", "-t", input.commit], { ...options, encoding: "utf8" });
     if (object.error || object.status !== 0 || object.stdout !== "commit\n") return false;
   }
@@ -76,12 +76,30 @@ function writeBlobs(dir, files, data) {
   return start === data.length;
 }
 
-/** @param {string} base @param {boolean} workers */
-export function consumerDirectory(base, workers) {
+// The installation directory is machine-specific. Only the approved Git
+// commit and path set for each sibling may supply local Cargo patches.
+/** @param {unknown} input */
+export function reviewedIdentitySiblings(input) {
+  if (!record(input) || Object.keys(input).length !== 2 || input.consumer !== "identity" || !record(input.repositories)) return false;
+  const plan = [];
+  for (const name of Object.keys(input.repositories).sort()) {
+    const entry = input.repositories[name];
+    if (!record(entry) || Object.keys(entry).length !== 3 || typeof entry.root !== "string" ||
+        !posix.isAbsolute(entry.root) || typeof entry.commit !== "string" || !Array.isArray(entry.paths) ||
+        !entry.paths.every(isSafeRepoPath)) return false;
+    plan.push([name, entry.commit, entry.paths]);
+  }
+  return createHash("sha256").update(JSON.stringify(plan)).digest("hex") ===
+    "2e9bd35b7f15e11856fdd9c911969041c1a909e1a2a58ddced844d0fa0c50ebb";
+}
+
+/** @param {string} base @param {boolean} workers @param {boolean} [identity] */
+export function consumerDirectory(base, workers, identity = false) {
   const raw = process.env.RELEASE_READINESS_CI_CARGO_SIBLINGS;
-  if (raw === undefined) return workers ? undefined : base;
+  if (raw === undefined) return workers || identity ? undefined : base;
   /** @type {unknown} */
   const input = JSON.parse(raw);
+  if (identity && (workers || !reviewedIdentitySiblings(input))) return;
   if (workers && !reviewedWorkers(input, process.env.RELEASE_READINESS_CI_AUTHN_WORKER_LOCK_SHA256)) return;
   const name = /^[a-zA-Z0-9][\w.-]*$/u;
   if (!record(input) || typeof input.consumer !== "string" || !name.test(input.consumer) ||
@@ -89,7 +107,7 @@ export function consumerDirectory(base, workers) {
   const dir = join(base, input.consumer);
   mkdirSync(dir);
   for (const [key, spec] of Object.entries(input.repositories)) {
-    if (!name.test(key) || key === input.consumer || !stageSibling(join(base, key), spec, workers)) return;
+    if (!name.test(key) || key === input.consumer || !stageSibling(join(base, key), spec, workers, identity)) return;
   }
   return dir;
 }

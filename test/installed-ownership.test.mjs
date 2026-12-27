@@ -1,0 +1,74 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import assert from "node:assert/strict";
+import test from "node:test";
+import { reviewedIdentitySiblings } from "../scripts/rust-cargo-siblings.mjs";
+import { identityPatches } from "../scripts/rust-cargo-visibility.mjs";
+import { exampleFunction } from "../scripts/rust-targets.mjs";
+import { unsupportedSource } from "../scripts/rust-configuration.mjs";
+import { sdkCompilerCalls } from "../scripts/sdk-compiler-calls.mjs";
+import { nativeExercises } from "../scripts/sdk-native-exercises.mjs";
+
+test("documentation callers cannot authorize additional public Rust declarations", () => {
+  const inspect = text => exampleFunction(text, "fixture::verify");
+  const fn = "pub fn verify() {}";
+  assert.equal(inspect(fn), 0);
+  for (const source of [
+    "// " + fn, 'const S: &str = "pub fn verify() {}";', fn + fn,
+    fn + "pub fn other() {}", "pub(crate) fn verify() {}", "pub struct Verify;",
+    "pub fn verify_more() {}", fn + 'const S: &str = "',
+  ]) assert.equal(inspect(source), undefined, source);
+});
+
+test("sibling staging requires the entire reviewed path and commit set", () => {
+  const entry = { root: "/source", commit: "2".repeat(40), paths: ["Cargo.toml"] };
+  for (const plan of [
+    null, {}, { consumer: "identity", repositories: {} },
+    { consumer: "identity", repositories: { platform: entry } },
+    { consumer: "identity", repositories: { platform: { ...entry, paths: ["../Cargo.toml"] } } },
+    { consumer: "identity", repositories: { platform: { ...entry, root: "./relative" } } },
+  ]) assert.equal(reviewedIdentitySiblings(plan), false);
+  const trackedFiles = new Set(["Cargo.lock", ".cargo/config.toml"]);
+  const readText = file => file === "Cargo.lock" ? "version = 4" : "[build]";
+  assert.equal(identityPatches({ trackedFiles, readText }), undefined);
+});
+
+test("unverified installed exercises and generator imports confer no source roles", () => {
+  const trackedFiles = new Set(["scripts/generation/generate-sdk-views.mjs",
+    "packages/kotlin/src/installedExamplesTest/kotlin/me/really/identity/ConsumerOpenedWalletTest.kt"]);
+  const sources = { trackedFiles, generated: new Set(), readText: () => "public fun run() {}" };
+  assert.equal(nativeExercises(sources).size, 0);
+  assert.equal(sdkCompilerCalls({ ...sources, generatorInputs: trackedFiles }).size, 0);
+});
+
+test("a reviewed harness condition always requires both targets and the native feature", () => {
+  const condition = 'all(feature = "native", not(target_arch = "wasm32"))';
+  for (const clause of ["#![cfg(" + condition + ")]", "#[cfg(not(" + condition + "))]"]) {
+    const targets = { wasm: false };
+    const features = new Set();
+    const inspect = code => unsupportedSource(code + " pub fn run() {}", false,
+      features, "src/lib.rs", new Set(), () => new Set(), targets);
+    assert.equal(inspect(clause), undefined);
+    assert.equal(targets.wasm, true);
+    assert.deepEqual([...features], ["native"]);
+    for (const change of [clause.replace("native", "other"), clause.replace("wasm32", "wasm64"),
+      clause.replace("all(", "any("), clause.replace("target_arch", "target_os")]) {
+      assert.match(inspect(change), /unverified conditional/u, change);
+    }
+  }
+});
+
+test("platform metadata predicates cannot admit public, decorated or nested items", () => {
+  const signature = "fn owner_only(metadata: &std::fs::Metadata) -> bool";
+  const inspect = code => unsupportedSource("#[cfg(unix)] " + code, false, new Set(),
+    "src/lib.rs", new Set(), () => new Set(), { wasm: false });
+  assert.equal(inspect(signature + " { true }"), undefined);
+  for (const prefix of ["pub ", "pub(crate) ", "#[inline] ", "unsafe "]) {
+    assert.match(inspect(prefix + signature + " { true }"), /unverified conditional/u);
+  }
+  for (const body of ["mod hidden;", "fn hidden() {}", "other!();", "pub type A = u8;", "impl X {}"]) {
+    assert.match(inspect(signature + " { " + body + " true }"), /unverified conditional/u);
+  }
+});

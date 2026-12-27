@@ -18,7 +18,7 @@ import { coseInventory, coseProjections, coseRustBindings } from "./protobuf-cos
 export { coseInventory, projectionInventory };
 import { requiresGeneration, generatorPolicy } from "./isolated-regeneration.mjs";
 export { requiresGeneration, generatorPolicy };
-import { sdkBindings } from "./protobuf-sdk-bindings.mjs";
+import { nativeExercises, sdkBindings } from "./protobuf-sdk-bindings.mjs";
 import {
   checkedFunctions, compiledRoles, stagedTestBuilds, rustEnumLabels,
   createUnknownVisibilityTracker, indexFunctionChecks, indexGeneratedRust,
@@ -390,7 +390,9 @@ export function analyzeProtobufBindings(inputs,
   });
   const commands = workflowCommands(trackedFiles, readText);
   contract.scriptHelpers = privateScriptHelpers({ trackedFiles, generated, generatorInputs, readText, commands, rustTests: contract.rustTests });
-  Object.assign(contract, index ?? indexContracts(inputs));
+  Object.assign(contract, index ?? indexContracts(inputs), {
+    nativeExercises: nativeExercises({ trackedFiles, readText, generated }),
+  });
   contract.kotlinTests = kotlinTestEvidence(trackedFiles, readText, commands);
   contract.typescript = typescriptBindings({ trackedFiles, generated, pending, readText, isVerificationSource, operations: contract.operations, surfaces: contract.packagePrivate });
   const python = pythonScopes({ trackedFiles, readText }, new Set(contract.shapes.keys()), commands, generatorInputs, generated);

@@ -15,7 +15,7 @@ import { join, posix } from "node:path";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 import { tokenize, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
 import { commandOptions, proofOperations, stagedInputs } from "./rust-fixtures.mjs";
-import { metadataDepth, testModule } from "./rust-targets.mjs";
+import { documentedFixtures, metadataDepth, testModule } from "./rust-targets.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
  * @typedef {ReadonlyMap<string,string>} Files
@@ -440,7 +440,7 @@ export function rustVisibility(sources, authored, graph, scopes, builds = []) {
     cargoProof.close();
   }
   if (reachable?.size && !unverified && sources.cargo().size) {
-    addMissingTargets(unknown, authored, roots, reachable, tests);
+    addMissingTargets(unknown, authored, roots, reachable, documentedFixtures(sources, graph, internal));
     locateStaging(unknown, scopes);
   }
   const staged = stagedInputs(sources, graph, scopes, builds, unknown);

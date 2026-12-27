@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { installedGraph } from "./sdk-test-programs.mjs";
 import { presetAssertion } from "./compiler-descriptors.mjs";
+import { internalCalls, sdkCompilerCalls } from "./sdk-compiler-calls.mjs";
 import { operations } from "./preview-bindings.mjs";
 import { verifiedPreview } from "./javascript-test-programs.mjs";
 import { compiler, parseTool } from "./typescript-compiler.mjs";
@@ -17,7 +18,7 @@ const sdk = "packages/ts/";
 const src = sdk + "src/";
 const gen = "gen/typescript/";
 const build = ["package.json", "package-lock.json", "tsconfig.json", "tsconfig.generated.json", "scripts/clean-dist.mjs"];
-const reviewed = "a7b39817f64b9422d5243090e5fdf76233865baa8116d2b3c203e6a139bf6175";
+const reviewed = "1783ed582d1c8a406bf38536b1421aa76c14830d8b8b4e4fac411e4f44c2b8b3";
 
 /** @param {{trackedFiles: ReadonlySet<string>, generated: ReadonlySet<string>, readText: (file: string) => string}} sources */
 export function compiledOverlay({ trackedFiles, generated, readText }) {
@@ -39,8 +40,14 @@ export function compiledOverlay({ trackedFiles, generated, readText }) {
   if (hash.digest("hex") !== reviewed) return;
   /** @type {ExportLinks} */
   const links = new Map();
-  const sites = namedOverlayExports(files, generated, links);
-  if (sites) return { sites, links };
+  const entries = new Set(["index", "web", "node", "identityContract", "openid4vp", "openid4vci",
+    "wallet", "zk", "issuerHistory"].map(name => src + name + ".ts"));
+  /** @type {ReturnType<typeof internalCalls>} */
+  let calls = new Map();
+  const sites = namedOverlayExports(files, generated, links, program => {
+    calls = internalCalls(program, entries, generated, true);
+  });
+  if (sites) return { sites, links, calls };
 }
 
 // A handwritten export is still a violation. Keep its possible reporting
@@ -98,8 +105,9 @@ function declarationSite(declaration, target, name) {
  * @param {ReadonlyMap<string,string>} files
  * @param {ReadonlySet<string>} generated
  * @param {ExportLinks} [links]
+ * @param {(program:import("typescript-compiler-api").Program) => void} [inspect]
  */
-export function namedOverlayExports(files, generated, links) {
+export function namedOverlayExports(files, generated, links, inspect) {
   const ts = compiler();
   const options = {
     strict: true, noLib: true, types: [], noEmit: true,
@@ -119,6 +127,7 @@ export function namedOverlayExports(files, generated, links) {
   };
   const program = ts.createProgram([...files.keys()].map(file => "/" + file), options, host);
   if (program.getSyntacticDiagnostics().length) return;
+  inspect?.(program);
   const checker = program.getTypeChecker();
   /** @param {string} file @param {string} spec */
   function resolveOverlay(file, spec) {
@@ -347,7 +356,7 @@ function bindingSite({ts, file, checker}, names, members) {
 const driver = "scripts/generate-identity.mjs";
 
 /** @param {Sources} sources */
-function reviewedCompiler(sources) {
+export function reviewedCompiler(sources) {
   const { generated, generatorInputs, trackedFiles } = sources;
   if (!generatorInputs?.has(driver) || !verifiedPreview(sources)) return false;
   if (createHash("sha256").update([...generatorInputs].sort().join("\0")).digest("hex") !==
@@ -454,17 +463,18 @@ function templateCompiler({trackedFiles, generated, generatorInputs, readText}) 
   const lock = "contracts/sources/schemas.lock";
   if (!trackedFiles.has(templates) || !trackedFiles.has(lock) || !generatorInputs?.has(lock)) return result;
   if (createHash("sha256").update(readText(lock)).digest("hex") !==
-      "1da1ad6bcaf65ba37157594dc24b16e2f88acb10d4351d6714a4422a351115b2") return result;
+      "2141408da2feefd6cc2c1c34b610a839815dcdeec490cb4f0e6ce3e6716f0601") return result;
   if (!installedGraph(trackedFiles, readText)) return result;
   for (const file of catalogFiles) {
     if (!generated.has(file) || !trackedFiles.has(file)) return result;
     const lines = readText(file).split("\n", 8);
-    if (!lines.some(line => line.endsWith("SSI source revision: b07e0f051b3c59302a3075501cfacd9e94636184")) ||
+    if (!lines.some(line => line.endsWith("SSI source revision: 75be0cd361fe6764dcd07d1b344680d01b890dea")) ||
         !lines.some(line => line.endsWith("Source SHA-256: 5f2b7d8d472ce39eb5b7d15941de9547d41864ce1e762b5d090b3e3dc4c596cd"))) return result;
   }
   const tool = parseTool(readText(templates), 128);
   if (!tool) return result;
   const evidence = compilerSites(templates, tool);
   if (evidence.sites.size === 16 && !evidence.independent.size) result.set(templates, evidence);
+  for (const [path, proof] of sdkCompilerCalls({trackedFiles, generated, generatorInputs, readText})) result.set(path, proof);
   return result;
 }

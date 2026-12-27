@@ -7,6 +7,7 @@ import { metadataDepth, proofOperations, detachedHarnesses, guardedHarnesses } f
 export { rustItemAttributes };
 export { metadataDepth, isolatedRustProbes } from "./rust-fixtures.mjs";
 import { posix } from "node:path";
+import { installedGraph } from "./sdk-test-programs.mjs";
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
@@ -444,4 +445,54 @@ export function swiftTestExecutables({ trackedFiles, readText, cargo }, tests) {
     }
   }
   return candidates;
+}
+
+// The published examples are documentation copied into a packaged unit
+// test. Require byte identity, the compiled fixture edge, its real test
+// consumer and the CI comparison. No implementation or codec is exempt.
+/** @param {Sources} sources @param {ReturnType<typeof rustSourceGraph>} graph
+ * @param {Map<string,Set<number>>} internal */
+export function documentedFixtures(sources, graph, internal) {
+  const { trackedFiles, readText } = sources;
+  const workflow = ".github/workflows/crates-package-preflight.yml";
+  if (!trackedFiles.has("examples/quickstart/snippets.json") || graph.unverified ||
+      !installedGraph(trackedFiles, readText)) return graph.tests;
+  const checks = readText(workflow);
+  const runtime = "crates/runtime/src/";
+  const commands = ['cmp "examples/quickstart/rust/src/$file" "$fixtures/$file"', "cargo test --locked", "-p reallyme-identity-runtime"];
+  if (!commands.every(term => checks.includes(term))) return graph.tests;
+  const tested = new Set(graph.tests);
+  for (const [name, parent, caller, call] of /** @type {const} */ ([
+    ["import_wallet_credential", "durable_wallet_import", "durable_wallet_import", "store_example::import_received_credential"],
+    ["ingest_signed_trust_list", "ingest_trust_list", "trust_list_admission_floor", "ingest_example::ingest_signed_trust_list"],
+  ])) {
+    const path = "examples/quickstart/rust/src/" + name + ".rs";
+    const fixture = "crates/runtime/tests/fixtures/" + name + ".rs";
+    const source = runtime + parent + "_tests.rs";
+    const consumer = runtime + caller + "_tests.rs";
+    const imports = graph.inclusions.get(fixture);
+    if (graph.inclusions.get(path)?.length !== 0 || graph.reachable.has(path) ||
+        imports?.length !== 1 || imports[0]?.parent !== source || !imports[0].relocated ||
+        ![source, fixture, consumer].every(file => graph.tests.has(file) && !graph.reachable.has(file)) ||
+        !readText(consumer).includes(call + "(") || !checks.includes(name + ".rs") ||
+        !readText("crates/runtime/Cargo.toml").includes('"/tests/fixtures/' + name + '.rs"') ||
+        !readText("examples/quickstart/snippets.json").includes('"sourcePath": "' + path + '"') ||
+        readText(path) !== readText(fixture)) continue;
+    const index = exampleFunction(readText(path), call);
+    if (index === undefined || internal.has(path)) continue;
+    tested.add(path);
+    internal.set(path, new Set([index]));
+  }
+  return tested;
+}
+
+/** @param {string} text @param {string} call */
+export function exampleFunction(text, call) {
+  let valid = true;
+  const tokens = tokenize(text, "rs", () => { valid = false; });
+  const index = tokens.findIndex(token => token.value === "pub");
+  if (!valid || index < 0 || tokens[index + 1]?.value !== "fn" ||
+      tokens[index + 2]?.value !== call.split("::")[1] ||
+      tokens.some((token, i) => i !== index && token.value === "pub")) return;
+  return index;
 }

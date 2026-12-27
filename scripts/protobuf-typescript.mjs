@@ -25,12 +25,13 @@ import { dedicatedTest } from "./protobuf-package-surface.mjs";
 import { exposedModules, javascriptRoles } from "./javascript-roles.mjs";
 import { importedFunction, parseTool } from "./typescript-compiler.mjs";
 import { MAX_DEPTH, nameKey, CONTRACT_SUFFIX, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
+import { previewContracts } from "./preview-contracts.mjs";
+import { packageChecks } from "./preview-package.mjs";
 import { compiledOverlay, operationExports, projectionModules } from "./typescript-overlay.mjs";
 import { posix } from "node:path";
 export { workflowCommands } from "./core-workflow-steps.mjs";
 export { writerPath } from "./typescript-entrypoints.mjs";
 export { privateCryptoHelpers, privateCryptoHelperExport } from "./typescript-private.mjs";
-
 // Verification scripts compare source text and hash the writer file. A
 // literal used as a module specifier, computed property, or executable
 // template is still a reference, even in a repository check.
@@ -102,7 +103,6 @@ export function privateWriterExport({ tokens, trackedFiles, generated, readText,
   }
   return matches[0];
 }
-
 // These helpers move or validate already-typed values across implementation
 // modules. No provider, DTO, serializer, operation or package entry point belongs
 // here. Authorize the export token only, never the declaration or its body.
@@ -137,7 +137,6 @@ const internalHelpers = new Map([
   ["validateDagCbor", ["invalidCborInput", "isRecord", "wipeDagCborValueBytes", "validateCborInteger", "validateCborValue"]],
   ["validateDeterministicCbor", ["normalizeDeterministicCborValue"]],
 ]);
-
 // A generated barrel can expose an otherwise private module. Treat a reference
 // from any package entry or generated file as loss of evidence for that helper.
 export function privateHelpers({ trackedFiles, generated, readText }) {
@@ -276,6 +275,8 @@ export function typescriptBindings(sources) {
       return privateWriterExport({ ...inventory, tokens, lex });
     },
     helper(path, tokens, i, writer, operations) {
+      const helper = overlay?.calls.get(path)?.get(tokens[i]?.offset);
+      if (helper && !operations.has(nameKey(helper))) return true;
       if (writer !== i && !privateHelperExport(tokens, i, helpers.get(path), operations)) return;
       return waiting ? { dependency: descriptor } : true;
     },
@@ -298,6 +299,7 @@ export function privateScriptHelpers(sources) {
   const evidence = toolEvidence(sources, roles, graph?.edges);
   const connect = connectExports(sources);
   const bindings = operationExports(sources);
+  const hosts = previewContracts(sources, bindings);
   const projections = projectionModules(sources);
   const loopback = loopbackHelpers(sources);
   const exercises = installedExercises(sources);
@@ -305,10 +307,10 @@ export function privateScriptHelpers(sources) {
     roles,
     assertions(path, tokens) {
       if (projections.has(path)) return projections.get(path);
-      const preview = previewFixtureSites(sources, path, tokens);
+      const preview = previewFixtureSites(sources, path, tokens) ?? packageChecks(sources, path);
       if (preview) return preview;
       const adapter = loopback.get(path) ?? exercises.get(path) ?? bindings.get(path) ?? connect(path, tokens);
-      if (adapter) return { sites: new Set(), uncertain: new Set(), independent: adapter };
+      if (adapter) return { sites: new Set(), uncertain: new Set(), independent: adapter, host: hosts?.get(path) };
       if (!graph || !roles.has(path)) return;
       const result = evidence(path, tokens);
       const independent = independentSites(sources, graph, path, tokens) ??

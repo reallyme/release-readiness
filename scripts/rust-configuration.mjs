@@ -151,6 +151,9 @@ function updateScope(stack, value, i) {
 /** @param {Tokens} tokens @param {number} i @param {number[]} stack @param {{wasm:boolean}} targets */
 function verifiedCondition(tokens, i, stack, targets) {
   if (knownConfiguration(tokens, i + 1)) return true;
+  if (i === 3 && stack.length === 1 && tokens.slice(0, 3).map(t => t.value).join("") === "#![") {
+    return harnessCondition(tokens, i, targets);
+  }
   if (tokens[i - 1]?.value !== "[" || tokens[i - 2]?.value !== "#") return false;
   // These proof-only derives leave the declaration in every release build.
   // Do not skip the item's fields, visibility checks or other attributes.
@@ -162,22 +165,39 @@ function verifiedCondition(tokens, i, stack, targets) {
       prefix.startsWith(arbitrary + ") ] pub enum ") || prefix.startsWith(arbitrary + ", Zeroize ) ] pub enum ");
   }
   if (tokens[i]?.value !== "cfg") return false;
-  if (nativeFeatureGroup(tokens, i + 2)) {
-    targets.wasm = true;
-    return true;
-  }
-  const clause = tokens.slice(i, i + 24).map(t => t.literal === undefined ? t.value : JSON.stringify(t.literal)).join(" ");
-  if (/^cfg \( all \( feature = "native-transport" , not \( target_family = "wasm" \) \) \) \]/u.test(clause) ||
-      /^cfg \( all \( feature = "native" , not \( target_arch = "wasm32" \) \) \) \]/u.test(clause) ||
-      /^cfg \( not \( target_arch = "wasm32" \) \) \]/u.test(clause) ||
-      /^cfg \( all \( not \( target_arch = "wasm32" \) , feature = "[A-Za-z0-9_+.-]+" \) \) \]/u.test(clause) ||
-      /^cfg \( all \( target_arch = "wasm32" , feature = "[A-Za-z0-9_+.-]+" \) \) \]/u.test(clause) ||
-      /^cfg \( all \( feature = "[A-Za-z0-9_+.-]+" , target_arch = "wasm32" \) \) \]/u.test(clause) ||
-      /^cfg \( (?:not \( )?all \( target_arch = "wasm32" , target_os = "unknown" \) (?:\) )?\) \]/u.test(clause)) {
+  if (nativeFeatureGroup(tokens, i + 2) || pairedTarget(tokens, i)) {
     targets.wasm = true;
     return true;
   }
   return localPlatformCondition(tokens, i, stack.slice(0, -1));
+}
+
+/** @param {Tokens} tokens @param {number} i */
+function pairedTarget(tokens, i) {
+  const clause = tokens.slice(i, i + 24).map(t => t.literal === undefined ? t.value : JSON.stringify(t.literal)).join(" ");
+  return /^cfg \( all \( feature = "native-transport" , not \( target_family = "wasm" \) \) \) \]/u.test(clause) ||
+      /^cfg \( all \( feature = "native" , not \( target_arch = "wasm32" \) \) \) \]/u.test(clause) ||
+      /^cfg \( not \( all \( feature = "native" , not \( target_arch = "wasm32" \) \) \) \) \]/u.test(clause) ||
+      /^cfg \( not \( target_arch = "wasm32" \) \) \]/u.test(clause) ||
+      /^cfg \( all \( not \( target_arch = "wasm32" \) , feature = "[A-Za-z0-9_+.-]+" \) \) \]/u.test(clause) ||
+      /^cfg \( all \( target_arch = "wasm32" , feature = "[A-Za-z0-9_+.-]+" \) \) \]/u.test(clause) ||
+      /^cfg \( all \( feature = "[A-Za-z0-9_+.-]+" , target_arch = "wasm32" \) \) \]/u.test(clause) ||
+      /^cfg \( (?:not \( )?all \( target_arch = "wasm32" , target_os = "unknown" \) (?:\) )?\) \]/u.test(clause);
+}
+
+/** @param {Tokens} tokens @param {number} i @param {{wasm:boolean}} targets */
+function harnessCondition(tokens, i, targets) {
+  // The first inner attribute can guard a complete harness. Compile the
+  // ordinary features on the host and require the complementary wasm run.
+  const inner = tokens.slice(i, i + 40).map(t => t.literal === undefined ? t.value : JSON.stringify(t.literal)).join(" ");
+  if (inner.startsWith('cfg ( all ( feature = "native" , not ( target_arch = "wasm32" ) ) ) ] ')) {
+    targets.wasm = true;
+    return true;
+  }
+  // This test-only lint attribution cannot add, remove or export an item.
+  return inner.startsWith('cfg_attr ( all ( test , feature = "wasm" , feature = "sqlite-wallet-import" , not ( target_arch = "wasm32" ) ) , ') &&
+    /^expect \( clippy : : duplicate_mod , reason = <literal> \) \) \] /u.test(
+      tokens.slice(i + 22, i + 40).map(t => t.value).join(" "));
 }
 
 // A native-only feature group changes visibility on both targets. Match
@@ -245,6 +265,7 @@ function localPlatformCondition(tokens, i, stack) {
   const close = i + end;
   const condition = tokens.slice(i + 1, close).map(t => t.value).join("");
   if (!["(unix)", "(windows)", "(not(unix))", "(not(any(unix,windows)))"].includes(condition)) return false;
+  if (!stack.length) return metadataPredicate(tokens, i, close, condition);
   const item = enclosingItem(tokens, stack);
   if (!item) return false;
   const start = close + 1;
@@ -254,7 +275,28 @@ function localPlatformCondition(tokens, i, stack) {
   }
   if (/^\w+ : : \w+ \( _ \) = > (?:true|false) ,/u.test(after)) return true;
   if (/^Ok \( \w+ \{ \} \) \}/u.test(after)) return true;
-  return tokens[start]?.value === "{" && expressionBlock(tokens, start);
+  if (condition === "(not(unix))" && after.startsWith("let _ = policy ; Ok ( ( ) ) }")) return true;
+  const metadataCheck = condition === "(unix)" && after === "{ use std : : os : : unix : : fs : :";
+  return tokens[start]?.value === "{" && expressionBlock(tokens, start, metadataCheck);
+}
+
+/** @param {Tokens} tokens @param {number} i @param {number} close @param {string} condition */
+function metadataPredicate(tokens, i, close, condition) {
+  // A private file-metadata predicate has no exported type surface. Do not
+  // accept attributes on the function, generic signatures or nested items.
+  if ((condition === "(unix)" || condition === "(not(unix))") &&
+      (i === 2 || [";", "}"].includes(tokens[i - 3]?.value ?? ""))) {
+    const tokensAfter = tokens.slice(close + 1, close + 38);
+    const body = tokensAfter.findIndex(t => t.value === "{");
+    if (body < 0) return false;
+    const signature = tokensAfter.slice(0, body).map(t => t.value).join(" ");
+    const metadata = "& std : : fs : : Metadata";
+    const predicate = /^(?:const )?fn (?:integrity_protected|owner_only) \( _?metadata : & std : : fs : : Metadata \) - > bool$/u;
+    return (predicate.test(signature) ||
+      signature === "fn same_file_snapshot ( left : " + metadata + " , right : " + metadata + " ) - > bool") &&
+      expressionBlock(tokens, close + 1 + body);
+  }
+  return false;
 }
 
 /** @param {Tokens} tokens @param {number[]} stack */
@@ -277,14 +319,16 @@ function enclosingItem(tokens, stack) {
   }
 }
 
-/** @param {Tokens} tokens @param {number} start */
-function expressionBlock(tokens, start) {
+/** @param {Tokens} tokens @param {number} start @param {boolean} [metadataCheck] */
+function expressionBlock(tokens, start, metadataCheck = false) {
   let depth = 0;
   for (let i = start; i < tokens.length; i++) {
     const value = tokens[i]?.value;
     if (value === "{") depth++;
     if (value === "}" && !--depth) return true;
     if (["#", "pub", "impl", "mod", "fn", "extern", "trait", "struct", "enum", "type"].includes(value ?? "")) return false;
+    if (metadataCheck && value === "!" && tokens.slice(i - 1, i + 10).map(t => t.value).join(" ") ===
+        "matches ! ( policy , FileAccessPolicy : : OwnerOnly ) &") continue;
     // Rust inequality is tokenized as two punctuation marks. An actual
     // macro invocation needs a delimiter after the bang.
     if (value === "!" && tokens[i + 1]?.value !== "=" && tokens.slice(i - 4, i).map(t => t.value).join(" ") !== "tokio : : select") return false;

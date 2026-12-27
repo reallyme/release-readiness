@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import assert from "node:assert/strict";
+import { internalCalls } from "../scripts/sdk-compiler-calls.mjs";
 import test from "node:test";
 import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
 import { reject, tokenize } from "../scripts/protobuf-lex.mjs";
@@ -318,4 +319,89 @@ test("each preview adapter binds its declared handlers without aliases or substi
       source + "\nregister(" + contract.fields[0][1] + ");",
     ]) assert.equal(inspect(change), undefined, caller);
   }
+});
+
+function helperSites({
+  caller = 'import { parseRow } from "./facade.js"; export function run() { return parseRow(); }',
+  helper = 'export function parseRow() { return 1; }',
+  extras = [],
+  reviewedBuild = false,
+  roots = new Set([root]),
+} = {}) {
+  const files = new Map([[root, caller], [facade, helper], ...extras]);
+  let result;
+  namedOverlayExports(files, new Set(), undefined, program => { result = internalCalls(program, roots, new Set(), reviewedBuild); });
+  return result?.get(facade);
+}
+
+test("private function proof requires a concrete package call and a closed binding", () => {
+  const expected = new Map([[0, "parseRow"]]);
+  assert.deepEqual(helperSites(), expected);
+  assert.deepEqual(helperSites({ helper: "export async function parseRow() { return 1; }" }), expected);
+  assert.deepEqual(helperSites({ caller: 'import { parseRow } from "./facade.js"; ' +
+    'export async function run() { const fs: string = "node:fs/promises"; const mod = await import(fs); return parseRow(); }' }), expected);
+  const original = 'import { parseRow } from "./facade.js"; export const value = parseRow();';
+  for (const suffix of [
+    'export { parseRow };',
+    'export { parseRow as publicRow };',
+    'export { parseRow as row } from "./facade.js";',
+    'export * as rows from "./facade.js";',
+    'export * from "./facade.js";',
+    'export const result = { parseRow };',
+    'export const result = { reader: parseRow };',
+    'export const result = () => parseRow;',
+    'export type Reader = typeof parseRow;',
+    'export type Reader = typeof import("./facade.js");',
+    'export const method = parseRow.bind(null);',
+    'export const handlers = [parseRow];',
+    'parseRow.call(null);',
+    'import * as rows from "./facade.js"; export const entries = rows;',
+    'import * as rows from "@reallyme/other"; export const entries = rows;',
+    'import { hidden } from "./unresolved.js";',
+    'export { hidden } from "./missing.js";',
+    'export namespace Actions { export const invoke = parseRow; }',
+    'const fs = "node:fs/promises"; function load() { return import(fs); }',
+    'const fs = "node:fs/promises"; import(fs, {});',
+    'export async function load(module: string) { return import(module); }',
+    'const fs: string = "./facade.js"; import(fs);',
+    'let fs: string = "node:fs/promises"; import(fs);',
+    'const fs: string = "node:fs/promises"; function load(fs: string) { return import(fs); }',
+    'const entry = require("./facade.js");',
+    'eval("parseRow");',
+  ]) {
+    assert.equal(helperSites({ caller: original + suffix }), undefined, suffix);
+  }
+  for (const mutation of [
+    { caller: 'import { parseRow } from "./facade.js";' },
+    { caller: 'import type { parseRow } from "./facade.js"; export const result = parseRow();' },
+    { caller: 'import { parseRow as call } from "./facade.js"; export const value = call();' },
+    { caller: 'export const value = 1;', extras: [["packages/ts/src/unreachable.ts", original]] },
+    { roots: new Set([root, facade]) },
+    { roots: new Set([root, "missing.ts"]) },
+    { helper: "export declare function parseRow(): number;" },
+    { helper: "export default function parseRow() { return 1; }" },
+    { helper: "export function parseRow(): number; export function parseRow() {return 1;}" },
+    { helper: "export function parseRow() {return 1;} export const action = parseRow;" },
+  ]) assert.equal(helperSites(mutation), undefined, JSON.stringify(mutation));
+});
+
+test("only the pinned loader may dynamically import the external codec", () => {
+  const loader = "packages/ts/src/loadCodec.ts";
+  const init = 'const codecModule = await import("@reallyme/codec/wasm/reallyme_codec_wasm.js");';
+  function inspect(source, file = loader, reviewedBuild = true) {
+    return helperSites({ reviewedBuild, extras: [[file, "async function initialize() {" + source + "}"]] });
+  }
+  assert.deepEqual(inspect(init), new Map([[0, "parseRow"]]));
+  assert.equal(inspect(init, loader, false), undefined);
+  assert.equal(inspect(init, "packages/ts/src/other.ts"), undefined);
+  for (const source of [
+    init.replace("const", "let"),
+    init.replace("codecModule", "other"),
+    init.replace("@reallyme", "other"),
+    init.replaceAll('"', "`"),
+    init.replace("await ", ""),
+    init.replace(");", ", {});"),
+    init.replace("import(", "import(name + "),
+    init + 'const rows = await import("./facade.js");',
+  ]) assert.equal(inspect(source), undefined, source);
 });

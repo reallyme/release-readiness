@@ -50,8 +50,22 @@ function cargo(dir, args, profile, worker = false) {
   return result.error || result.status === null ? null : { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
-/** @param {string} dir @param {Sources} sources */
-function stage(dir, sources) {
+// Authorize exactly the reviewed getrandom backend and path patches. The
+// generator and builder checks remain independent, including each nested lock.
+/** @param {Sources} sources */
+export function identityPatches({ trackedFiles, readText }) {
+  if (!trackedFiles.has(".cargo/config.toml") || !trackedFiles.has("Cargo.lock") ||
+      process.env.RELEASE_READINESS_CI_CARGO_LOCKS === undefined) return;
+  const lock = createHash("sha256").update(readText("Cargo.lock")).digest("hex");
+  if (lock !== "5c7418e45d05615c9b7e0569e59769cc3c18c1698e5a62124229d19ae30b4bd4" ||
+      !approvedLock("Cargo.lock", lock, process.env)) return;
+  const config = readText(".cargo/config.toml");
+  if (createHash("sha256").update(config).digest("hex") ===
+      "d8f96a54f5eef3b260ce635a946222828afede75b94975138f4541d0368b060a") return config;
+}
+
+/** @param {string} dir @param {Sources} sources @param {string | undefined} config */
+function stage(dir, sources, config) {
   const { trackedFiles, readText, readBytes } = sources;
   let size = 0;
   /** @param {string} file @param {string | Uint8Array} source */
@@ -65,6 +79,10 @@ function stage(dir, sources) {
   }
   const resources = new Set();
   for (const file of trackedFiles) {
+    if (config && file === ".cargo/config.toml") {
+      if (!copy(file, config)) return false;
+      continue;
+    }
     if (/(?:^|\/)\.cargo\/config(?:\.toml)?$/u.test(file)) return false;
     if (!/(?:^|\/)Cargo\.(?:toml|lock)$|\.rs$/u.test(file)) continue;
     if (!isSafeRepoPath(file)) return false;
@@ -301,8 +319,9 @@ export function cargoVisibility(sources, verify, flags) {
       try {
         if (!base) {
           base = realpathSync(mkdtempSync(join(tmpdir(), "cargo-visibility-")));
-          dir = consumerDirectory(base, !!targets);
-          ready = !!dir && stage(dir, sources);
+          const config = identityPatches(sources);
+          dir = consumerDirectory(base, !!targets, !!config);
+          ready = !!dir && stage(dir, sources, config);
         }
         if (!dir) return unavailable("invalid or unavailable approved Cargo sibling snapshot");
         if (!ready) return unavailable("unsupported Cargo configuration or staging limit");
