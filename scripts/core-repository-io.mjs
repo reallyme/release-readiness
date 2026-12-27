@@ -8,6 +8,10 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 
+// Generated SDK trees and conformance inventories can exceed Node's default
+// pipe size. Match the documentation guard and reject oversized lists intact.
+const MAX_GIT_LIST_BYTES = 16 * 1024 * 1024;
+
 /** @param {Readonly<{root: string, failurePrefix: string, RELEASE_READINESS_VERSION?: string,
  *   requireTrackedFiles?: boolean, coreModuleUrl?: string}>} options */
 export function createRepositoryIo({
@@ -160,6 +164,7 @@ export function createRepositoryIo({
     }
     const result = spawnSync("git", ["ls-files", "-z"], {
       cwd: root,
+      maxBuffer: MAX_GIT_LIST_BYTES,
       encoding: "utf8",
       stdio: "pipe",
     });
@@ -336,6 +341,7 @@ export function createRepositoryIo({
       ["ls-files", "--others", "--exclude-standard", "-z"],
       {
         cwd: root,
+        maxBuffer: MAX_GIT_LIST_BYTES,
         encoding: "utf8",
         stdio: "pipe",
       },

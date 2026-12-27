@@ -16,6 +16,7 @@ import {
   header,
   nativeFixture,
   providerFixture,
+  executionFixture,
   signatureFixture,
   verificationFixture,
 } from "./cose-fixtures.mjs";
@@ -154,7 +155,7 @@ test("COSE transports require the active module, include and exact schema alias"
   assert.throws(() => check(files), /handwritten public API/u);
 });
 
-function signingFixture(mutate = () => {}) {
+function signingFixture(mutate = () => {}, nativeSigner = false) {
   const data = fixture();
   let requests = "";
   let results = "";
@@ -165,6 +166,7 @@ function signingFixture(mutate = () => {}) {
       const suffixes = profile ? ["_tagged", "_with_options", "_with_options_and_external_aad", "_with_signer",
         "_with_signature_algorithm", "_with_signature_algorithm_and_external_aad"] : [""];
       for (const suffix of suffixes) {
+        if (nativeSigner && suffix === "_with_signer") continue;
         const name = "cose_sign1" + mode + suffix;
         requests += "    // Rust adapter: generated_contract/sign1_create.rs#" + name + "\n";
         const signer = suffix === "_with_signer";
@@ -367,6 +369,9 @@ test("an explicit verification key cannot be substituted for a certificate valid
   check(verificationFixture());
   for (const [from, to] of [
     ["Certificates(&'a dyn CertificateValidator)", "Certificates(&'a dyn VerificationKey)"],
+    ["pub key: &'a dyn VerificationKey", "pub key: &'a dyn CertificateValidator"],
+    ["pub end_entity_der: &'a [u8]", "pub end_entity_der: &'static [u8]"],
+    ["pub struct CertificateSelection", "#[cfg(test)] pub struct CertificateSelection"],
     ["pub enum VerificationSource", "#[cfg(test)] pub enum VerificationSource"],
     ["provider.verify(message, signature)", "provider.verify(signature, message)"],
     ["fn public_key(", "fn injected(); fn public_key("],
@@ -429,9 +434,7 @@ test("Sign1 verification keeps payload, AAD, trust and resolver registration dis
   }
 });
 
-test("Rust signer binds the default registration and unconditional callback checks", () => {
-  const path = "crates/cose/src/sign1/provider.rs";
-  const data = fixture();
+function signerProvider(data) {
   data.inputs.set(schema, data.inputs.get(schema) + `
 message CoseProviderSignerDescription {
   CoseWorkingKey key = 1;
@@ -451,7 +454,7 @@ message CoseProviderCallResult {
 // Rust port method: sign1/provider.rs#CoseSigner.cose_algorithm => CoseProviderSignerDescription.key
 // Rust port method: sign1/provider.rs#CoseSigner.sign => CoseProviderCallRequest.sign
 `);
-  const code = `
+  return `
 pub trait CoseSigner {
   fn algorithm(&self) -> Algorithm;
   fn cose_algorithm(&self) -> Result<CoseSignatureAlgorithm, CoseSignerError> {
@@ -465,10 +468,78 @@ type CheckCoseSignerCoseAlgorithm = for<'a> fn(&'a dyn CoseSigner) -> Result<Cos
 const _: CheckCoseSignerCoseAlgorithm = |provider| provider.cose_algorithm();
 type CheckCoseSignerSign = for<'a> fn(&'a dyn CoseSigner, &[u8]) -> Result<Zeroizing<Vec<u8>>, CoseSignerError>;
 const _: CheckCoseSignerSign = |provider, sig_structure| provider.sign(sig_structure);`;
+}
+
+test("Rust signer binds the default registration and unconditional callback checks", () => {
+  const path = "crates/cose/src/sign1/provider.rs";
+  const data = fixture();
+  const code = signerProvider(data);
   check(candidate(data).set(path, code));
   for (const source of [code.replace("self.algorithm()", "other()"), code.replace("fn sign", "fn extra(); fn sign"),
     code.replace("provider.sign(sig_structure)", "provider.sign(&[])"), code.replaceAll("Algorithm;", "Other;"),
     code.replace("pub trait", "#[cfg(test)] pub trait"), code.replace("const _:", "#[cfg(test)] const _:")]) {
     assert.throws(() => check(candidate(data).set(path, source)), /invalid COSE provider/u);
+  }
+});
+
+test("local Sign1 providers retain both approved signatures, compiler checks and exact argument order", () => {
+  let provider;
+  const files = signingFixture(data => { provider = signerProvider(data); }, true);
+  files.set("crates/cose/src/sign1/provider.rs", provider);
+  const module = "crates/cose/src/sign1/mod.rs";
+  files.set(module, '#[cfg(feature = "cose-crypto")] mod provider; ' + files.get(module));
+  const path = "crates/cose/src/sign1/sign.rs";
+  let source = files.get(path) + `
+use super::provider::CoseSigner;
+type CheckProviderSign1 = fn(&dyn CoseSigner, &[u8], Option<&[u8]>, &[u8], CoseSign1EncodeOptions,)
+    -> Result<Zeroizing<Vec<u8>>, CoseError>;`;
+  for (const mode of ["", "_detached"]) {
+    source += `
+pub fn cose_sign1${mode}_with_signer(
+    signer: &dyn CoseSigner, payload: &[u8], kid: Option<&[u8]>, external_aad: &[u8], options: CoseSign1EncodeOptions,
+) -> Result<Zeroizing<Vec<u8>>, CoseError> {
+    create${mode}_cose_sign1(CoseSign1CreateInput::with_signer(signer, payload, kid, external_aad, options,)?)
+        .map(CoseSign1CreateOutput::into_zeroizing).map_err(CoseFailure::into_native_error)
+}
+const _: CheckProviderSign1 = self::cose_sign1${mode}_with_signer;`;
+  }
+  check(files.set(path, source));
+  for (const [from, to] of [
+    ["signer, payload, kid, external_aad", "signer, external_aad, kid, payload"],
+    ["create_detached_cose_sign1(", "create_cose_sign1("],
+    ["signer: &dyn CoseSigner", "signer: &mut dyn CoseSigner"],
+    ["const _: CheckProviderSign1", "#[cfg(test)] const _: CheckProviderSign1"],
+    ["self::cose_sign1_detached_with_signer", "self::cose_sign1_with_signer"],
+    ["use super::provider", "use crate::other"],
+  ]) assert.throws(() => check(files.set(path, source.replace(from, to))), /invalid COSE Sign1/u);
+});
+
+test("a borrowed verifier requires the exact, unique certificate result", () => {
+  for (const field of ["string end_entity_der = 2;", "bytes end_entity_der = 3;", "bytes chain = 2;"]) {
+    assert.throws(() => check(verificationFixture(source =>
+      source.replace("bytes end_entity_der = 2;", field))), /invalid COSE provider/u);
+  }
+  assert.throws(() => check(verificationFixture(source =>
+    source + "\nmessage Other { CoseWorkingKey key = 1; bytes end_entity_der = 2; }\n")), /duplicate contract field set/u);
+});
+
+test("provider execution preserves callback failure precedence, dispatch and independent borrows", () => {
+  const path = "crates/cose/src/api.rs";
+  const files = executionFixture();
+  const api = files.get(path);
+  check(files);
+  for (const [from, to] of [
+    ["execute_typed(request, providers)", "execute_typed(request, &BuiltinProviders)"],
+    ["execute_proto_with_providers(bytes, providers)", "execute_json_with_providers(bytes, providers)"],
+    ["Session::new(transport)", "Session::new(other)"],
+    ["Some(error) =>", "None =>"],
+    ["None => response", "None => default_response()"],
+    ["&dyn ProviderTransport", "&mut dyn ProviderTransport"],
+    ["self::execute_json_with_providers", "self::execute_protobuf_with_providers"],
+    ["const _: fn(", "#[cfg(test)] const _: fn("],
+    ["operation_contract::providers::", "other::providers::"],
+  ]) {
+    assert.ok(api.includes(from));
+    assert.throws(() => check(files.set(path, api.replace(from, to))), /invalid COSE transport/u);
   }
 });

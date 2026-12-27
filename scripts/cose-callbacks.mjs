@@ -127,6 +127,20 @@ function bindCallbacks(source, unique, bindings, lex, readText) {
     if (index === undefined) return false;
     bindings.get(path).add(index);
     bindings.get(path).add(index + 1);
+    // The validated key and the certificate bytes must borrow the same
+    // validator. Its reviewed resolution probe checks that relationship.
+    const declaration = "pub struct CertificateSelection<'a> { " +
+      "pub key: &'a dyn VerificationKey, pub end_entity_der: &'a [u8], }";
+    const reply = providerContracts(source)?.get("CoseProviderCertificateResult");
+    if (reply?.size !== 2 || reply.get("key")?.type !== "CoseWorkingKey" ||
+        reply.get("key")?.number !== "1" || reply.get("end_entity_der")?.type !== "bytes" ||
+        reply.get("end_entity_der")?.number !== "2") return false;
+    const selection = unique(path, declaration);
+    if (selection === undefined) return false;
+    // Bind the two public fields only inside the complete, matched record.
+    for (const [offset, token] of lex(declaration).entries()) {
+      if (token.value === "pub" || token.value === "struct") bindings.get(path).add(selection + offset);
+    }
   }
   return true;
 }

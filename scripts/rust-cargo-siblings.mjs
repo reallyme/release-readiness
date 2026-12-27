@@ -125,6 +125,49 @@ export function reviewedIdentitySiblings(input) {
     "2e9bd35b7f15e11856fdd9c911969041c1a909e1a2a58ddced844d0fa0c50ebb";
 }
 
+// Bind each offline SDK graph to its exact package-to-directory mapping,
+// sibling commits and staged subtrees. Only checkout locations vary by host.
+// Registry builds still require the separate, workspace-specific lock review.
+const sdkPlans = new Map([
+  ["rmdoc", "c3c03deb700a7f1a9ac83a1dce0c7a94e23dcc390dc4a30b71c7ad4de75c405e"],
+  ["openid4vp", "de395d7db46274374bf7aaccd179a15fbbdf9e8d87b4b81c92161060635773d1"],
+  ["openid4vci", "57810a26a750ee7067c4526cf4f63c380727233eb6ddd1d73e133c8e4124dcb9"],
+  ["wallet", "11a55314b0bd82ac02908344c8f788109409143edf7cdd622f0f45dbab826d9e"],
+]);
+
+/** @param {Record<string, unknown>} entries */
+function reviewedRepositories(entries) {
+  const repositories = [];
+  for (const name of Object.keys(entries).sort()) {
+    const entry = entries[name];
+    if (!record(entry) || Object.keys(entry).length !== 3 || typeof entry.root !== "string" ||
+        !posix.isAbsolute(entry.root) || typeof entry.commit !== "string" ||
+        !Array.isArray(entry.paths) || !entry.paths.every(isSafeRepoPath)) return;
+    repositories.push([name, entry.commit, entry.paths]);
+  }
+  return repositories;
+}
+
+/** @param {unknown} input */
+export function reviewedSdkConfig(input) {
+  if (!record(input) || Object.keys(input).length !== 3 || typeof input.consumer !== "string" ||
+      !sdkPlans.has(input.consumer) || !record(input.repositories) || !record(input.patches)) return;
+  const repositories = reviewedRepositories(input.repositories);
+  if (!repositories) return;
+  const packages = [];
+  const config = ["[patch.crates-io]"];
+  for (const name of Object.keys(input.patches).sort()) {
+    const path = input.patches[name];
+    if (!/^[a-z][a-z0-9-]*$/u.test(name) || typeof path !== "string" ||
+        !/^[a-z0-9_-]+(?:\/[a-z0-9_-]+)+$/u.test(path) || !isSafeRepoPath(path)) return;
+    packages.push([name, path]);
+    config.push(name + ' = { path = "../' + path + '" }');
+  }
+  const plan = JSON.stringify([input.consumer, repositories, packages]);
+  if (createHash("sha256").update(plan).digest("hex") !== sdkPlans.get(input.consumer)) return;
+  return config.join("\n") + "\n";
+}
+
 /** @param {string} base @param {boolean} workers @param {boolean} [identity] */
 export function consumerDirectory(base, workers, identity = false) {
   const raw = process.env.RELEASE_READINESS_CI_CARGO_SIBLINGS;
@@ -133,13 +176,26 @@ export function consumerDirectory(base, workers, identity = false) {
   const input = JSON.parse(raw);
   if (identity && (workers || !reviewedIdentitySiblings(input))) return;
   if (workers && !reviewedWorkers(input, process.env.RELEASE_READINESS_CI_AUTHN_WORKER_LOCK_SHA256)) return;
+  return stageConsumer(base, input, workers, identity);
+}
+
+/** @param {string} base @param {unknown} input @param {boolean} workers @param {boolean} identity */
+function stageConsumer(base, input, workers, identity) {
   const name = /^[a-zA-Z0-9][\w.-]*$/u;
   if (!record(input) || typeof input.consumer !== "string" || !name.test(input.consumer) ||
       !record(input.repositories) || !Object.keys(input.repositories).length) return;
+  const patched = Object.hasOwn(input, "patches");
+  const config = patched && !identity && !workers ? reviewedSdkConfig(input) : undefined;
+  if (patched && !config) return;
   const dir = join(base, input.consumer);
   mkdirSync(dir);
   for (const [key, spec] of Object.entries(input.repositories)) {
     if (!name.test(key) || key === input.consumer || !stageSibling(join(base, key), spec, workers, identity ? key : undefined)) return;
+  }
+  if (config) {
+    const folder = join(dir, ".cargo");
+    mkdirSync(folder);
+    writeFileSync(join(folder, "config.toml"), config, { flag: "wx" });
   }
   return dir;
 }

@@ -345,3 +345,51 @@ export function includedModuleRoutes(graph, guarded, sources, reject) {
     }
   }
 }
+
+// Some harnesses use the same tests under rustc and Kani. Both declarations
+// must be private, name the same child, and keep it out of production builds.
+// Graph ownership rules out a second, unguarded route to the same file.
+/** @param {Tokens} tokens @param {number} i @param {string} file
+ * @param {ReadonlySet<string>} proofs @param {Set<number>} indices */
+export function pairedHarness(tokens, i, file, proofs, indices) {
+  const test = "# [ cfg ( test ) ]";
+  const excludeProof = "# [ cfg ( not ( kani ) ) ]";
+  const path = "# [ path = <literal> ]";
+  const prefix = [test, excludeProof, path].join(" ");
+  const start = i - prefix.split(" ").length;
+  if (start < 0 || (start && ![";", "}"].includes(tokens[start - 1]?.value ?? ""))) return false;
+  if (tokens.slice(start, i).map(token => token.value).join(" ") !== prefix) return false;
+  const name = tokens[i + 1]?.value;
+  const child = tokens[i - 2]?.literal;
+  if (!name || !/^[a-z_][a-z0-9_]*$/u.test(name) || !child || !/^[a-z_][a-z0-9_]*\.rs$/u.test(child)) return false;
+  const proof = "# [ cfg ( kani ) ] " + path;
+  const next = i + 3;
+  const mod = next + proof.split(" ").length;
+  if (tokens.slice(next, mod).map(token => token.value).join(" ") !== proof ||
+      tokens[mod - 2]?.literal !== child || tokens[mod]?.value !== "mod" ||
+      tokens[mod + 1]?.value !== name || tokens[mod + 2]?.value !== ";" ||
+      !proofs.has(posix.join(posix.dirname(file), child))) return false;
+  // The existing positive Kani route must independently pass proofModule.
+  indices.add(start + 2);
+  indices.add(start + test.split(" ").length + 2);
+  indices.add(i - path.split(" ").length + 2);
+  return true;
+}
+
+/** @param {Tokens} tokens @param {number} i @param {string} file
+ * @param {ReadonlySet<string>} proofs @param {Set<number>} indices */
+export function privateProofChild(tokens, i, file, proofs, indices) {
+  // For an ordinary child module, use the same module directory as the
+  // source graph. Never infer ownership from a proof-like filename alone.
+  const startGuard = i - 7;
+  if (startGuard >= 0 && (!startGuard || [";", "}"].includes(tokens[startGuard - 1]?.value ?? "")) &&
+      tokens.slice(startGuard, i).map(t => t.value).join(" ") === "# [ cfg ( kani ) ]") {
+    const name = tokens[i + 1]?.value;
+    if (!name || !/^[a-z_][a-z0-9_]*$/u.test(name)) return true;
+    const dir = /(?:^|\/)(?:main|lib|mod)\.rs$/u.test(file) ? posix.dirname(file) : file.slice(0, -3);
+    const stem = posix.join(dir, name);
+    if (proofs.has(stem + ".rs") !== proofs.has(stem + "/mod.rs")) indices.add(startGuard + 2);
+    return true;
+  }
+  return false;
+}

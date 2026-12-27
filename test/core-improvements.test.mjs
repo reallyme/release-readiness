@@ -18,6 +18,29 @@ import { assertNoAiAttribution, installPrivacyHooks, RepositoryPrivacyError } fr
 import { dependencyUpdateProjects } from "../scripts/dependency-updates.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
 
+test("repository paths beyond the first megabyte stay in the policy inventory", t => {
+  const root = createTempRepo(t);
+  const git = (args, input) => {
+    const result = spawnSync("git", args, { cwd: root, input, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git(["init", "-q"]);
+  const blob = git(["hash-object", "-w", "--stdin"], "fixture");
+  const paths = Array.from({ length: 6000 }, (_, index) =>
+    "sdk/" + "model".repeat(36) + "-" + index + ".rs");
+  paths.push("zz/last\nentry.rs");
+  assert.ok(Buffer.byteLength(paths.join("\0")) > 1024 * 1024);
+  git(["update-index", "-z", "--index-info"], paths.map(path => "100644 " + blob + "\t" + path + "\0").join(""));
+  const result = runCoreSnippet(root, `
+    import { createHash } from "node:crypto";
+    const entries = [...context.loadTrackedFiles()].sort();
+    console.log(createHash("sha256").update(JSON.stringify(entries)).digest("hex"));
+  `);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), createHash("sha256").update(JSON.stringify(paths.sort())).digest("hex"));
+});
+
 test("assertProtoContract handles block comments and URLs inside string literals", (t) => {
   const root = createTempRepo(t);
   writeFileSync(

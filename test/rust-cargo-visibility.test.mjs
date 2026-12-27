@@ -45,6 +45,18 @@ test("missing dependencies, executable builds and compiler configuration cannot 
   ]) assert.throws(() => verify("", [file]), /insufficient compiler evidence/u);
 });
 
+test("an isolated Wasm shortcut never grants compiler options or changes API visibility", () => {
+  const path = ".cargo/config.toml";
+  const alias = '[alias]\ncheck-wasm = "check --workspace --target wasm32-unknown-unknown --no-default-features --features wasm"\n';
+  verify("", [[path, alias]]);
+  assert.throws(() => verify("pub use private::help;", [[path, alias]]), /handwritten public API/u);
+  for (const config of [alias + '[build]\nrustflags=["--cfg","hidden"]', alias.replace("check-wasm", "other"),
+    alias + '[env]\nRUSTC="other"', alias.replace("--workspace", "--config evil")]) {
+    assert.throws(() => verify("", [[path, config]]), /insufficient compiler evidence/u);
+  }
+  assert.throws(() => verify("", [["dep/.cargo/config.toml", alias]]), /insufficient compiler evidence/u);
+});
+
 test("workspace members resolve renamed dependencies without trusting an earlier build", () => {
   const files = [
     ["Cargo.toml", '[workspace]\nmembers=["lib","dep"]\nresolver="2"\n[workspace.dependencies]\nrenamed={package="helper",path="dep"}'],

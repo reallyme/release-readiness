@@ -5,6 +5,7 @@
 import {
   tokenize, MAX_DEPTH, hasUnreboundTomllib, checkJson, TYPE_KEYWORDS, nameKey, CONTRACT_SUFFIX,
 } from "./protobuf-lex.mjs";
+import { certificateView } from "./protobuf-cose.mjs";
 import { distinctNativeState, matchingOwners, privateTransport } from "./rust-native-state.mjs";
 import { localModuleNames, roleExport } from "./javascript-roles.mjs";
 import { pythonOperationFinding } from "./protobuf-python-operations.mjs";
@@ -135,7 +136,8 @@ function declarationEvidence(source) {
   const rust = language === "rs" ? rustEvidence(source) : undefined;
   const capabilities = authorizeCapabilityTokens(path, tokens, language, contract.verifiedCapabilities);
   return {
-    records: checkRecordShapes(tokens, contract, language, rejectAt, contract.proofs?.has(path), rust?.emitted?.records, (i, owners) => contract.visibility.native.accessorView(path, i, owners)),
+    records: checkRecordShapes(tokens, contract, language, rejectAt, contract.proofs?.has(path), rust?.emitted?.records, (i, owners) =>
+      contract.visibility.native.accessorView(path, i, owners) || certificateView(path, tokens, i, projected, owners)),
     writer: javascript ? contract.typescript.writer(path, tokens, (/** @type {string} */ text) => tokenize(text, "ts", rejectAt)) : undefined,
     locals: javascript && contract.scriptHelpers?.roles.has(path) ? localModuleNames(tokens) : undefined,
     assertions: javascript ? contract.scriptHelpers?.assertions(path, tokens) : undefined,

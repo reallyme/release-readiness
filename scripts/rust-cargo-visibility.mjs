@@ -84,8 +84,13 @@ function stage(dir, sources, config) {
   }
   const resources = new Set();
   for (const file of trackedFiles) {
-    if (config && file === ".cargo/config.toml") {
-      if (!copy(file, config)) return false;
+    if (file === ".cargo/config.toml") {
+      // The Wasm shortcut never participates in metadata or rustc. Omit
+      // the alias entirely and reject extra tables or compiler overrides.
+      if (config) {
+        if (!copy(file, config)) return false;
+      } else if (!/^\[alias\]\ncheck-wasm = "check --workspace --target wasm32-unknown-unknown --no-default-features --features wasm"\n?$/u
+        .test(readText(file))) return false;
       continue;
     }
     if (/(?:^|\/)\.cargo\/config(?:\.toml)?$/u.test(file)) return false;

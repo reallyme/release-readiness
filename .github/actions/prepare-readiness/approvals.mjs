@@ -308,7 +308,7 @@ export const approvals = {
   },
   jose: {
     buffa: "0.1.7",
-    digest: "573c3947ae718a61397152ef4d22dfa654ee2b3496224e27ce78862ef865a4b1",
+    digest: "f5a8cf73feb0e2d09b95ecdd03ac38c2dd5f6a90cc291a17d3aaa4b6cad2d84c",
     generators: [
       "buf.gen.yaml",
       "buf.yaml",

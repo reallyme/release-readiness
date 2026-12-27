@@ -19,6 +19,29 @@ function inspect(source, routes = []) {
   return { failure, features: [...features], wasm: targets.wasm };
 }
 
+test("ordinary Kani modules still require a unique private proof route", () => {
+  const guard = "#[cfg(kani)] mod proof_tests;";
+  const flat = "src/proof_tests.rs";
+  const nested = "src/proof_tests/mod.rs";
+  for (const path of [flat, nested]) assert.equal(inspect(guard, [path]).failure, undefined);
+  for (const paths of [[], [nested, flat], ["src/unrelated.rs"]]) assert.ok(inspect(guard, paths).failure);
+  for (const altered of [
+    guard.replace("kani", "not(kani)"), guard.replace("mod ", "pub mod "),
+    guard.replace("mod ", "pub(crate) mod "), guard.replace("kani", "any(kani, unix)"),
+    "wrap! { " + guard + " }", "#[path=\"other.rs\"] " + guard,
+  ]) assert.ok(inspect(altered, [flat]).failure, altered);
+});
+
+test("an arbitrary proof derive on an internal enum leaves its feature guards visible", () => {
+  const item = '#[derive(Clone, Copy)] #[cfg_attr(kani, derive(kani::Arbitrary))] pub(super) enum Role { #[cfg(feature="wire")] Key }';
+  assert.deepEqual(inspect(item), { failure: undefined, features: ["wire"], wasm: false });
+  for (const value of [
+    item.replace("super", "crate"), item.replace("kani::Arbitrary", "other::Arbitrary"),
+    item.replace("Arbitrary", "Arbitrary, Serialize"), item.replace("enum", "struct"),
+    item.replace("feature", "target_os"),
+  ]) assert.ok(inspect(value).failure, value);
+});
+
 test("a conjunctive proof route preserves Cargo feature verification and requires exclusive ownership", () => {
   const source = '#[cfg(all(kani, feature="jose"))] #[path="checks.rs"] mod proofs;';
   const routes = ["src/checks.rs"];
@@ -373,4 +396,18 @@ test("clock helpers need both targets even with a unit test caller", () => {
     });
   }
   assert.ok(inspect(`#[cfg_attr(any(${clock}), path="other.rs")] mod inner;`).failure);
+});
+
+test("paired Kani and test harnesses require the same exclusively owned child", () => {
+  const child = "src/validation_tests.rs";
+  const testRoute = '#[cfg(test)] #[cfg(not(kani))] #[path = "validation_tests.rs"] mod checks;';
+  const proof = '#[cfg(kani)] #[path = "validation_tests.rs"] mod checks;';
+  const both = testRoute + " " + proof;
+  assert.equal(inspect(both, [child]).failure, undefined);
+  assert.ok(inspect(both).failure);
+  for (const changed of [
+    testRoute, both.replace("cfg(test)", "cfg(unix)"), both.replace("not(kani)", "any(kani, unix)"),
+    both.replace("mod checks", "pub mod checks"), both.replace("validation_tests.rs", "other.rs"),
+    both.replace("mod checks", "mod other"), "wrap! { " + both + " }",
+  ]) assert.ok(inspect(changed, [child]).failure, changed);
 });

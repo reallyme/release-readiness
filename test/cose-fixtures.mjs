@@ -89,7 +89,7 @@ export {
 
 // This independent test consumer exercises negative defaults and the borrowed
 // return types on the real storage handles without invoking a provider.
-export function providerFixture(change = source => source) {
+export function providerFixture(change = source => source, configure = () => {}) {
   const data = fixture();
   data.inputs.set(schema, data.inputs.get(schema) + change(`
 message CoseProviderCallRequest {
@@ -127,6 +127,7 @@ message CoseProviderCallResult {
 // Rust port method: operation_contract/providers.rs#OperationProviders.peer_key_validator => CoseProviderCallRequest.validate_peer
 // Rust port method: operation_contract/providers.rs#OperationProviders.agreement_key_provider => CoseProviderCallRequest.normalize_agreement
 `));
+  configure(data);
   return candidate(data).set("crates/cose/src/operation_contract/providers.rs", `
 pub trait OperationProviders {
     fn resolve_sign1_key(
@@ -289,7 +290,7 @@ const _: CheckBuildSign1SignatureStructure = self::build_sign1_signature_structu
   return files;
 }
 
-export function verificationFixture() {
+export function verificationFixture(edit = source => source) {
   const data = fixture();
   data.inputs.set(schema, data.inputs.get(schema) + `
 message CoseProviderDescription {
@@ -317,6 +318,12 @@ message CoseProviderCallResult {
 // Rust port: containers/provider.rs#CertificateValidator
 // Rust port method: containers/provider.rs#CertificateValidator.resolve => CoseProviderCallRequest.resolve_certificate
 `);
+  data.inputs.set(schema, edit(data.inputs.get(schema) + `
+message CoseProviderCertificateResult {
+  CoseWorkingKey key = 1;
+  bytes end_entity_der = 2;
+}
+`));
   return candidate(data).set("crates/cose/src/containers/provider.rs", `
 pub trait VerificationKey {
     fn suite(&self) -> SignatureSuite;
@@ -330,6 +337,10 @@ pub trait CertificateValidator {
         headers: &CertificateHeaders<'_>,
         algorithm: i64,
     ) -> Result<CertificateSelection<'_>, ContainerError>;
+}
+pub struct CertificateSelection<'a> {
+    pub key: &'a dyn VerificationKey,
+    pub end_entity_der: &'a [u8],
 }
 pub enum VerificationSource<'a> {
     Key(&'a dyn VerificationKey),
@@ -354,4 +365,91 @@ type CheckCertificateValidatorResolve =
 const _: CheckCertificateValidatorResolve =
     |provider, headers, algorithm| provider.resolve(headers, algorithm);
 `);
+}
+
+export function executionFixture() {
+  const files = providerFixture(source => source + `
+message CoseOperationRequest {}
+message CoseOperationResponseV2 {}
+message CoseProviderRegistry {
+}
+message CoseProviderCallResponse {
+}
+// Rust transport adapter: api.rs#execute => CoseOperationRequest typed builtin
+// Rust port: operation_contract/provider_transport/transport.rs#ProviderTransport
+// Rust port method: operation_contract/provider_transport/transport.rs#ProviderTransport.registry => CoseProviderRegistry
+// Rust port method: operation_contract/provider_transport/transport.rs#ProviderTransport.call => CoseProviderCallRequest
+`, data => data.outputs.set(root + "api_transport.rs", header +
+    "#[must_use] pub fn execute(request: contract::CoseOperationRequest) -> contract::CoseOperationResponseV2 " +
+    "{ crate::operation_contract::execute::execute_typed(request, &crate::api::BuiltinProviders) }"));
+  files.set("crates/cose/src/lib.rs", '#[cfg(feature = "wire")] pub mod api;');
+  files.set("crates/cose/src/operation_contract/provider_transport/transport.rs", `
+pub trait ProviderTransport {
+    fn registry(&self) -> &contract::CoseProviderRegistry;
+    fn call(
+        &self,
+        request: contract::CoseProviderCallRequest,
+    ) -> contract::CoseProviderCallResponse;
+}
+type CheckProviderTransportRegistry =
+    for<'a> fn(&'a dyn ProviderTransport) -> &'a contract::CoseProviderRegistry;
+const _: CheckProviderTransportRegistry = |provider| provider.registry();
+type CheckProviderTransportCall = for<'a> fn(
+    &'a dyn ProviderTransport,
+    contract::CoseProviderCallRequest,
+) -> contract::CoseProviderCallResponse;
+const _: CheckProviderTransportCall = |provider, request| provider.call(request);`);
+  files.set("crates/cose/src/api.rs", `
+pub use crate::operation_contract::providers::{BuiltinProviders, OperationProviders};
+pub use reallyme_cose_proto::generated::proto::reallyme::cose::v1 as contract;
+pub use crate::operation_contract::provider_transport::ProviderTransport;
+include!("generated_contract/api_transport.rs");
+#[must_use]
+pub fn execute_with_providers(
+    request: contract::CoseOperationRequest,
+    providers: &dyn OperationProviders,
+) -> contract::CoseOperationResponseV2 {
+    crate::operation_contract::execute::execute_typed(request, providers)
+}
+#[must_use]
+pub fn execute_protobuf_with_providers(
+    bytes: &[u8],
+    providers: &dyn OperationProviders,
+) -> zeroize::Zeroizing<Vec<u8>> {
+    crate::operation_contract::execute::execute_proto_with_providers(bytes, providers)
+}
+#[must_use]
+pub fn execute_json_with_providers(
+    json: &str,
+    providers: &dyn OperationProviders,
+) -> zeroize::Zeroizing<Vec<u8>> {
+    crate::operation_contract::execute::execute_json_with_providers(json, providers)
+}
+#[must_use]
+pub fn execute_with_provider_transport(
+    request: contract::CoseOperationRequest,
+    transport: &dyn ProviderTransport,
+) -> contract::CoseOperationResponseV2 {
+    let session = crate::operation_contract::provider_transport::Session::new(transport);
+    let response = crate::operation_contract::execute::execute_typed(request, &session);
+    match session.take_failure() {
+        Some(error) => crate::operation_contract::response_v2::from_error(
+            crate::wire::CoseWireError::from_reason(error.reason()),
+        ),
+        None => response,
+    }
+}
+const _: fn(
+    contract::CoseOperationRequest,
+    &dyn OperationProviders,
+) -> contract::CoseOperationResponseV2 = self::execute_with_providers;
+const _: fn(&[u8], &dyn OperationProviders) -> zeroize::Zeroizing<Vec<u8>> =
+    self::execute_protobuf_with_providers;
+const _: fn(&str, &dyn OperationProviders) -> zeroize::Zeroizing<Vec<u8>> =
+    self::execute_json_with_providers;
+const _: fn(
+    contract::CoseOperationRequest,
+    &dyn ProviderTransport,
+) -> contract::CoseOperationResponseV2 = self::execute_with_provider_transport;`);
+  return files;
 }

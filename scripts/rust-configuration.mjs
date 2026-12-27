@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { pairedHarness, privateProofChild } from "./rust-verification-guards.mjs";
 import { workerManifest } from "./rust-worker-profile.mjs";
 import { posix } from "node:path";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
@@ -161,6 +162,7 @@ function verifiedCondition(tokens, i, stack, targets) {
     if (stack.length !== 1) return false;
     const arbitrary = "cfg_attr ( kani , derive ( kani : : Arbitrary ) ) ] # [ derive ( Debug , Clone , Copy , PartialEq , Eq ";
     const prefix = tokens.slice(i, i + 36).map(t => t.value).join(" ");
+    if (prefix.startsWith("cfg_attr ( kani , derive ( kani : : Arbitrary ) ) ] pub ( super ) enum ")) return true;
     return prefix.startsWith("cfg_attr ( kani , derive ( Debug , PartialEq , Eq ) ) ] enum ") ||
       prefix.startsWith(arbitrary + ") ] pub enum ") || prefix.startsWith(arbitrary + ", Zeroize ) ] pub enum ");
   }
@@ -371,6 +373,8 @@ export function proofModule(tokens, i, file, proofs, indices) {
   // Crate-visible proof modules can share harnesses, but an exported
   // module must never gain private evidence through its module guard.
   const end = tokens.slice(Math.max(0, i - 4), i).map(t => t.value).join(" ") === "pub ( crate )" ? i - 4 : i;
+  if (end === i && privateProofChild(tokens, i, file, proofs, indices)) return;
+  if (end === i && pairedHarness(tokens, i, file, proofs, indices)) return;
   const path = end - 6;
   if (path < 7 || tokens.slice(path, end).map(t => t.value).join(" ") !== "# [ path = <literal> ]") return;
   // A conjunctive feature narrows the proof route. Disjunction or negation
