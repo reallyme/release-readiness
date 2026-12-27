@@ -21,8 +21,8 @@ function inventory(files) {
 function verifiedReceipt(receipt) {
   return Object.isFrozen(receipt) && Object.isFrozen(receipt.inputs) &&
     Object.isFrozen(receipt.outputs) && Object.isFrozen(receipt.fragments) &&
-    inventory(receipt.inputs) === "d7917449ef7b645daa3f475ce058b7f27a8670061fe3469eabc1c37d80b054c3" &&
-    inventory(receipt.outputs) === "a8a949aa9383b1646074fd343f5ea9f6e848390d84b6ec289247d8577d878db4" &&
+    inventory(receipt.inputs) === "066ed1ef7df34761ae88231cb703220b3297b4f5a13b454b1f3a422e71722744" &&
+    inventory(receipt.outputs) === "f5f6113e8026dfbea95fbd09a9a3831e11fd21c18333beecaf679a401e451bad" &&
     inventory(receipt.fragments) === "33fcccd1ce407b28a578bf46b9af0be7ba6d62d8f42fd9d8a0e2992484dc788e";
 }
 
@@ -117,9 +117,9 @@ const reviews = [
       [93, 859, 93, "explainPresentationRequest", "690167983a51527a915bec98919a0e4fced0b31bae2ac4bcbc5f8f3b76b5a184"],
     ]],
   ["packages/ts/src/hostedVerification.ts",
-    "f6e72cd2044d5e49d7d3f810164571f4b6f2b6895b2d658f3b8703ca546bfd94",
+    "aa9004ff4375b7e61b5aec28574d7a456493eae9715d0231f540773777157f51",
     "200c62fa05db330a97a0b8c882ef25e775e6c461702c1f5c09a16710f00e6bbf",
-    4802, 1024, [
+    4578, 1024, [
       [0, 480, 0, "ReallyMeHostedVerificationResult", "b9c60ea85fa1676b075ab27d1b033fc89d83422b7fe69097078e849450746017"],
       [482, 1022, 482, "ReallyMeHostedVerificationWaitResult", "81f22f335a607fe408579ca828a14816b4d632fe3e311b2fe7ca7d16847d6206"],
     ]],

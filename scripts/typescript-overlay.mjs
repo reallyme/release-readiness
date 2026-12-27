@@ -18,7 +18,7 @@ const sdk = "packages/ts/";
 const src = sdk + "src/";
 const gen = "gen/typescript/";
 const build = ["package.json", "package-lock.json", "tsconfig.json", "tsconfig.generated.json", "scripts/clean-dist.mjs"];
-const reviewed = "7a61987c0b5c3263f3f8e7fef8fc406c89084eb5f0a2e6e2ec119f5f86df0301";
+const reviewed = "a7b9df5f1c2488474c0bf0e4b1afe3665d0030978f51d495645336862097c355";
 
 /** @param {{trackedFiles: ReadonlySet<string>, generated: ReadonlySet<string>, readText: (file: string) => string}} sources */
 export function compiledOverlay({ trackedFiles, generated, readText }) {
