@@ -165,16 +165,20 @@ function verifiedCondition(tokens, i, stack, targets) {
       prefix.startsWith(arbitrary + ") ] pub enum ") || prefix.startsWith(arbitrary + ", Zeroize ) ] pub enum ");
   }
   if (tokens[i]?.value !== "cfg") return false;
-  if (nativeFeatureGroup(tokens, i + 2) || pairedTarget(tokens, i)) {
+  if (nativeFeatureGroup(tokens, i + 2) || pairedTarget(tokens, i, stack.length === 1)) {
     targets.wasm = true;
     return true;
   }
   return localPlatformCondition(tokens, i, stack.slice(0, -1));
 }
 
-/** @param {Tokens} tokens @param {number} i */
-function pairedTarget(tokens, i) {
+/** @param {Tokens} tokens @param {number} i @param {boolean} topLevel */
+function pairedTarget(tokens, i, topLevel) {
   const clause = tokens.slice(i, i + 24).map(t => t.literal === undefined ? t.value : JSON.stringify(t.literal)).join(" ");
+  // The native clock and the explicit Wasm adapter share private helpers.
+  // A test arm may also use them. Keep the target pair mandatory and let
+  // the enclosing scan collect the feature and inspect the entire item.
+  if (topLevel && /^cfg \( any \( not \( target_arch = "wasm32" \) , feature = "wasm"(?: , test)? \) \) \] (?:fn|use) /u.test(clause)) return true;
   return /^cfg \( all \( feature = "native-transport" , not \( target_family = "wasm" \) \) \) \]/u.test(clause) ||
       /^cfg \( all \( feature = "native" , not \( target_arch = "wasm32" \) \) \) \]/u.test(clause) ||
       /^cfg \( not \( all \( feature = "native" , not \( target_arch = "wasm32" \) \) \) \) \]/u.test(clause) ||

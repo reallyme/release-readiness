@@ -344,3 +344,33 @@ test("local platform guards distinguish inequality from macro expansion", () => 
   }
   assert.ok(inspect(source.replace("return", "pub struct Hidden")).failure);
 });
+
+test("clock helpers need both targets even with a unit test caller", () => {
+  const clock = 'not(target_arch = "wasm32"), feature = "wasm"';
+  for (const arm of ["", ", test"]) {
+    for (const body of ["use crate::LocalRuntime;", "fn execute_with_host_time() {}"]) {
+      assert.deepEqual(inspect(`#[cfg(any(${clock}${arm}))] ${body}`), {
+        failure: undefined, features: ["wasm"], wasm: true,
+      });
+    }
+  }
+  for (const predicate of [
+    clock + ", unix", clock + ", test, unknown", clock + ", not(test)",
+    clock.replace("wasm32", "wasm64"), clock.replace("target_arch", "target_os"),
+    clock.replace('"wasm"', '"wasm2"'), clock.replace("not(", "any("),
+    clock.replace('"wasm32"', '"wasm32", unix'),
+  ]) assert.ok(inspect(`#[cfg(any(${predicate}))] fn run() {}`).failure);
+  for (const arm of ["", ", test"]) {
+    const attribute = `#[cfg(any(${clock}${arm}))]`;
+    for (const body of ["pub fn visible() {}", "pub use crate::Item;", "mod inner;", "struct Data;"]) {
+      assert.ok(inspect(attribute + body).failure);
+    }
+    assert.ok(inspect(`pub trait Port { ${attribute} fn run(); }`).failure);
+    assert.ok(inspect(`${attribute} fn helper() { include!(concat!(env!("OUT_DIR"), "/missing.rs")); }`).failure);
+    assert.ok(inspect(`${attribute} fn helper() { #[cfg(unix)] fn inner() {} }`).failure);
+    assert.deepEqual(inspect(`#[cfg(feature="extra")] ${attribute} fn helper() {}`), {
+      failure: undefined, features: ["extra", "wasm"], wasm: true,
+    });
+  }
+  assert.ok(inspect(`#[cfg_attr(any(${clock}), path="other.rs")] mod inner;`).failure);
+});

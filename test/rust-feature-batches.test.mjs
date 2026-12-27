@@ -24,7 +24,7 @@ function combinations(graph) {
 
 for (const [name, crate, digest, count, batches] of [
   ["cloud", "application", "52523c0da65b92dd8870e53670dce49ce95206adfc49d6d14cb928c612834f8a", 8088, 32],
-  ["identity", "runtime", "fd88e265fe614a2d9c33ea55c35c415e30d02a95ed7a4fca8ea5af1a68d351c4", 2884, 16],
+  ["identity", "runtime", "f8439a0743e2fdbdd280086ee3c885b6daa4e0216569f168ce7d09b5ca2d4f20", 2884, 16],
 ]) {
   const path = "crates/" + crate + "/Cargo.toml";
   const graph = JSON.parse(readFileSync(new URL("./fixtures/feature-graphs/" + name + ".json", import.meta.url)));

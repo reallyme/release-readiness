@@ -49,7 +49,7 @@ const plans = new Map([
     count: 8088,
   }],
   ["crates/runtime/Cargo.toml", {
-    manifest: "fd88e265fe614a2d9c33ea55c35c415e30d02a95ed7a4fca8ea5af1a68d351c4",
+    manifest: "f8439a0743e2fdbdd280086ee3c885b6daa4e0216569f168ce7d09b5ca2d4f20",
     features: "85a33570bb179c8e461bae871e0dd259e72c52471dac9fa9ee0f01bfe1e44fb5",
     switches: ["default", "native-zk-verifier", "sqlite-did-updates", "sqlite-trust-list"],
     count: 2884,
