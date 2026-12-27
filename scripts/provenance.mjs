@@ -26,7 +26,7 @@ import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
  *   manifestPath?: string, readBytes?: ReadBytes, collector?: {add: (entry: Diagnostic) => unknown} | null}>} Sources
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readBytes: ReadBytes, report: Report}>} Context
  * @typedef {Readonly<{rebuild?: Rebuild, manifestDigest: string, manifestPath: string, derived: string | null, verifiedArtifacts: ReadonlySet<string>,
- *   outputDirectories: readonly string[], descriptorBytes: Uint8Array | null, extraDigests: ReadonlyMap<string,string>}>} Proof
+ *   projection?:import("./regeneration-inventory.mjs").Receipt, outputDirectories: readonly string[], descriptorBytes: Uint8Array | null, extraDigests: ReadonlyMap<string,string>}>} Proof
  */
 
 /** @returns {Set<string>} */
@@ -379,6 +379,7 @@ export function verifyProvenanceManifest({
   const extraDigests = new Map();
   /** @type {Rebuild | undefined} */
   let rebuild;
+  /** @type {import("./regeneration-inventory.mjs").Receipt|undefined} */ let projection;
   if (isolatedRegeneration !== null && expectedGenerators !== null && diagnostics.length === 0) {
     const extras = isolatedRegeneration.extraInputs ?? [];
     if (typeof root !== "string" || root.length === 0) {
@@ -397,7 +398,7 @@ export function verifyProvenanceManifest({
         expectedArtifacts: manifest.artifacts,
         env: isolatedRegeneration.env,
       };
-      for (const msg of verifyIsolatedRegeneration(rebuild)) {
+      for (const msg of verifyIsolatedRegeneration(rebuild, receipt => { projection = receipt; })) {
         report("PROVENANCE-005", msg);
       }
     }
@@ -411,7 +412,7 @@ export function verifyProvenanceManifest({
   if (isolatedRegeneration !== null) {
     result.verifiedArtifacts = new Set(verifiedArtifacts);
     receipts.set(result, {
-      manifestDigest, verifiedArtifacts, manifestPath, extraDigests, rebuild: structuredClone(rebuild),
+      manifestDigest, verifiedArtifacts, manifestPath, extraDigests, projection, rebuild: structuredClone(rebuild),
       derived: trackedFiles.has(manifestPath) ? null : serialized,
       outputDirectories: [...isolatedRegeneration.outputDirectories],
       descriptorBytes: descriptorBytes === null ? null : Buffer.from(descriptorBytes),
@@ -423,6 +424,9 @@ export function verifyProvenanceManifest({
 // Bind a successful clean rebuild to the manifest and bytes read by the source gate.
 /** @type {WeakMap<object, Proof>} */
 const receipts = new WeakMap();
+/** @type {WeakMap<ReadonlySet<string>, import("./regeneration-inventory.mjs").Receipt>} */ const projections = new WeakMap();
+/** @param {ReadonlySet<string> | undefined} inputs */
+export function recheckedProjection(inputs) { return inputs && projections.get(inputs); }
 /** @type {WeakMap<object, Proof>} */
 const rechecked = new WeakMap();
 
@@ -474,13 +478,11 @@ export function recheckProvenance(evidence, inputs) {
   inputs.collector?.add(issue);
   return { ...current, diagnostics: [issue] };
 }
-
 /** @param {object | null} evidence @param {ReturnType<typeof recheckProvenance>} current */
 function currentProof(evidence, current) {
   const proof = evidence && receipts.get(evidence);
   if (proof && rechecked.get(current) === proof && current.diagnostics.length === 0) return proof;
 }
-
 /** @param {object | null} evidence @param {ReturnType<typeof recheckProvenance>} current */
 export function regeneratedPaths(evidence, current) {
   const proof = currentProof(evidence, current);
@@ -492,5 +494,7 @@ export function regeneratedPaths(evidence, current) {
 /** @param {object | null} evidence @param {ReturnType<typeof recheckProvenance>} current */
 export function regenerationInputs(evidence, current) {
   const proof = currentProof(evidence, current);
-  return proof ? verifiedInputs(proof.extraDigests, proof.rebuild) : emptyPaths();
+  const files = proof ? verifiedInputs(proof.extraDigests, proof.rebuild) : emptyPaths();
+  if (proof?.projection) projections.set(files, proof.projection);
+  return files;
 }

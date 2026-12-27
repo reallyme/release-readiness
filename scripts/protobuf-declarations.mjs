@@ -32,6 +32,7 @@ import { privateCryptoHelperExport } from "./protobuf-typescript.mjs";
  * @typedef {Readonly<{
  *   operations: ReadonlySet<string>, requests: ReadonlySet<string>, rpcPairs: ReadonlySet<string>,
  *   nextApplications: unknown, joseSdkCodes: ReadonlySet<string>, rustProjections: FileIndices,
+ *   projectedApi?: ReturnType<typeof import("./mixed-projections.mjs").projectedApi>,
  *   nativeExercises?: FileIndices,
  *   sdkBindings: FileIndices, verifiedCapabilities?: unknown, packagePrivate: ReadonlyMap<string, ReadonlySet<string>>,
  *   localState?: ReadonlySet<string>, generatorInputs?: ReadonlySet<string>, fuzzManifest?: string, schemaNative: ReadonlyMap<string, unknown>, native: unknown,
@@ -63,6 +64,7 @@ const KOTLIN_DECLARATIONS = new Set(["fun", "val", "var", "class", "interface", 
 const FUNCTION_KEYWORDS = new Set(["fn", "func", "fun", "function"]);
 const IDENTIFIER = /^[A-Za-z_]\w*$/u;
 const PUBLIC_API = "handwritten public API";
+export { projectedApi } from "./mixed-projections.mjs";
 
 /** @param {Source} source @param {Scope} state @param {number} i @param {string} name @param {boolean} hasRecord */
 function contractMatch(source, state, i, name, hasRecord) {
@@ -396,13 +398,14 @@ function publicApi(source, evidence, state, site) {
   }
 }
 
-/** @param {Source} source @param {Token} token @param {number} index */
-function reportPublicApi({ contract, language, path, rejectAt }, token, index) {
+/** @param {Source} source @param {Token} token @param {number} index @param {Indices|undefined} projections */
+function reportPublicApi({ contract, language, path, rejectAt }, token, index, projections) {
   if (contract.visibility.unknown.has(path)) return contract.recordUnknownVisibility(path, token);
   if (language === "py" && contract.python.failure) {
     contract.python.failure.sites.push({ file: path, line: token.line, column: token.column ?? 1 });
     return;
   }
+  if (projections?.has(index)) return;
   if (language === "ts") rejectAt(token.line, PUBLIC_API, undefined, index);
   else rejectAt(token.line, PUBLIC_API);
 }
@@ -459,11 +462,12 @@ function classLiteral({ language, tokens }, { value, i, before }) {
 }
 
 /** @param {string} path @param {Tokens} tokens @param {string} language @param {Contract} contract
- * @param {Reject} rejectAt
+ * @param {Reject} rejectAt @param {string} [text]
  */
-export function checkSource(path, tokens, language, contract, rejectAt) {
+export function checkSource(path, tokens, language, contract, rejectAt, text = "") {
   const source = { path, tokens, language, contract, rejectAt };
   const evidence = declarationEvidence(source);
+  const projections = contract.projectedApi?.get(path)?.(text, tokens);
   /** @type {Scope} */
   const state = { scopes: [], parens: 0, restricted: false, override: false };
   let rustImport = false;
@@ -482,7 +486,9 @@ export function checkSource(path, tokens, language, contract, rejectAt) {
     if (language === "rs" && !rustScope(source, state, site)) continue;
     if (classLiteral(source, site)) continue;
     if (!evidence.rust?.emitted?.records.has(i)) inspectType(source, evidence, state, site);
-    if (publicApi(source, evidence, state, site) && !contract.nativeExercises?.get(path)?.has(i)) reportPublicApi(source, token, i);
+    if (publicApi(source, evidence, state, site) && !contract.nativeExercises?.get(path)?.has(i)) {
+      reportPublicApi(source, token, i, projections);
+    }
     inspectOperation(source, evidence, state, site);
     if (language === "kt" && KOTLIN_DECLARATIONS.has(value)) {
       state.restricted = false;

@@ -23,6 +23,8 @@
     "scripts/diagnostics.mjs",
     "scripts/ecosystem-regression.mjs",
     "scripts/isolated-regeneration.mjs",
+    "scripts/regeneration-inventory.mjs",
+    "scripts/mixed-projections.mjs",
     "scripts/npm-declarations.mjs",
     "scripts/panic-safety.mjs",
     "scripts/javascript-evidence.mjs",

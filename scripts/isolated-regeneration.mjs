@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { capture, collectFragments, fragmentPins, invalidInventory, isSafeRepoPath } from "./regeneration-inventory.mjs";
+export { isSafeRepoPath };
 import { createHash } from "node:crypto";
 import {
   closeSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, openSync,
@@ -43,14 +45,6 @@ function digest(path) {
   } finally {
     closeSync(fd);
   }
-}
-
-/** @param {unknown} path
- * @returns {path is string}
- */
-export function isSafeRepoPath(path) {
-  return typeof path === "string" && !/[\\:\x00-\x1f\x7f]/u.test(path) &&
-    path.split("/").every(part => part && part !== "." && part !== "..");
 }
 
 /** @param {string} root @param {string} path */
@@ -187,7 +181,8 @@ export function generatorPolicy(root) {
       extraInputs: Object.keys(data.inputs), commands: data.commands, outputDirectories: data.outputDirectories,
     };
     if (!expectedGenerators.size || !data.commands.length || !data.outputDirectories.length) return null;
-    return { expectedGenerators, isolatedRegeneration, inputs: data.inputs };
+    if (data.fragments !== undefined && !fragmentPins(data.fragments)) return null;
+    return { expectedGenerators, isolatedRegeneration, inputs: data.inputs, fragments: data.fragments };
   } catch {
     return null;
   }
@@ -235,15 +230,15 @@ function hashPolicyInputs(root, extraInputs) {
  * generators: ReadonlyArray<Readonly<{id: string, version: string, executablePath: string, configPath: string}>>,
  * commands: ReadonlyArray<Command>,
  * outputDirectories: ReadonlyArray<string>,
- * extraInputs?: ReadonlyArray<string>,
+ * extraInputs?: ReadonlyArray<string>, fragments?: Readonly<Record<string,string>>,
  * }>} input
  */
-export function buildGeneratorPolicy({ root, generators, commands, outputDirectories, extraInputs = [] }) {
+export function buildGeneratorPolicy({ root, generators, commands, outputDirectories, extraInputs = [], fragments }) {
   const validSpec = typeof root === "string" && isAbsolute(root) && Array.isArray(generators) && generators.length > 0 &&
     Array.isArray(commands) && commands.every(validCommand) && Array.isArray(outputDirectories) &&
     outputDirectories.length > 0 && outputDirectories.every(isSafeRepoPath) &&
     Array.isArray(extraInputs) && extraInputs.every(isSafeRepoPath);
-  if (!validSpec) {
+  if (!validSpec || (fragments !== undefined && !fragmentPins(fragments))) {
     throw new PolicyError(POLICY_ERROR_CODES.INVALID_POLICY_CONFIG, "invalid generator policy specification");
   }
   /** @type {Record<string, Approval>} */
@@ -255,6 +250,7 @@ export function buildGeneratorPolicy({ root, generators, commands, outputDirecto
   }
   return Object.freeze({
     generators: Object.freeze(pinned),
+    ...(fragments ? { fragments: Object.freeze({ ...fragments }) } : {}),
     commands: [...commands],
     inputs: hashPolicyInputs(root, extraInputs),
     outputDirectories: [...outputDirectories],
@@ -320,7 +316,7 @@ function approvedCommands(root, commands, pins, inputs, outputs, extras) {
   }
   const used = invokedExecutables(approved.commands);
   if (!used || used.size !== allowed.size || [...used].some(path => !allowed.has(path))) return null;
-  return approved.commands;
+  return { commands: approved.commands, fragments: policy.fragments };
 }
 
 // A fresh working directory separates inputs from outputs. These commands
@@ -345,38 +341,6 @@ function runIsolatedCommands(scratch, commands, failures) {
     }
   }
   return true;
-}
-
-/** @param {ReadonlyArray<string>} inputPaths @param {ReadonlyArray<string>} outputDirectories
- * @param {ReadonlyArray<Artifact>} expectedArtifacts @param {ReadonlySet<string>} trackedFiles
- * @param {ReadonlyMap<string, string>} inputDigests
- */
-function invalidInventory(inputPaths, outputDirectories, expectedArtifacts, trackedFiles, inputDigests) {
-  if (!Array.isArray(outputDirectories) || outputDirectories.length === 0 ||
-      outputDirectories.some((dir) => !isSafeRepoPath(dir))) {
-    return "isolated regeneration requires non-empty repository-relative outputDirectories";
-  }
-  /** @param {string} path */
-  const insideOutput = path => outputDirectories.some(dir => path === dir || path.startsWith(dir + "/"));
-  if (!Array.isArray(inputPaths) || !inputPaths.length ||
-      inputPaths.some(path => !isSafeRepoPath(path) || !trackedFiles.has(path) || insideOutput(path))) {
-    return "regeneration inputs must be tracked and outside all output directories";
-  }
-  if (!Array.isArray(expectedArtifacts) || expectedArtifacts.some(entry =>
-    !record(entry) || !isSafeRepoPath(entry.path) || typeof entry.sha256 !== "string" ||
-    !/^[0-9a-f]{64}$/u.test(entry.sha256))) return "invalid generated artifact inventory";
-  const declared = new Set(expectedArtifacts.map(entry => entry.path));
-  if (!declared.size || declared.size !== expectedArtifacts.length ||
-      [...declared].some(path => !isSafeRepoPath(path) || !trackedFiles.has(path) || !insideOutput(path))) {
-    return "regeneration requires unique tracked artifacts inside output directories";
-  }
-  for (const path of trackedFiles) {
-    if (insideOutput(path) && !declared.has(path)) return "tracked output is missing from the manifest";
-  }
-  if (!(inputDigests instanceof Map) || [...inputDigests.keys()].some(path => !inputPaths.includes(path))) {
-    return "regeneration digest supplied for an undeclared input";
-  }
-  return null;
 }
 
 /** @typedef {Readonly<{
@@ -407,12 +371,13 @@ export function observedQuotes(files, file, pending) {
   return offsets.filter(site => pending.get(site)?.size === 0);
 }
 
-/** @param {Rebuild} input */
-export function verifyIsolatedRegeneration(input) {
-  return rebuild(input);
+/** @typedef {(receipt:import("./regeneration-inventory.mjs").Receipt) => void} Accept
+ * @param {Rebuild} input @param {Accept} [accept] */
+export function verifyIsolatedRegeneration(input, accept) {
+  return rebuild(input, undefined, accept);
 }
 
-/** @param {Rebuild} input @param {import("./javascript-output-probe.mjs").Probe} [probe] */
+/** @param {Rebuild} input @param {import("./javascript-output-probe.mjs").Probe} [probe] @param {Accept} [accept] */
 function rebuild({
   root,
   inputPaths,
@@ -423,7 +388,7 @@ function rebuild({
   expectedGenerators,
   env = {},
   extraInputs = [], inputDigests = new Map(),
-}, probe) {
+}, probe, accept) {
   /** @type {string[]} */
   const failures = [];
   const invalid = invalidInventory(inputPaths, outputDirectories, expectedArtifacts, trackedFiles, inputDigests);
@@ -440,7 +405,7 @@ function rebuild({
       if (!inputs.has(probe.file) || !markQuotes(file, probe)) return ["invalid source projection"];
       inputs.set(probe.file, digest(file));
     }
-    if (!runIsolatedCommands(scratch, approved, failures)) return failures;
+    if (!runIsolatedCommands(scratch, approved.commands, failures)) return failures;
     for (const [path, expected] of inputs) {
       const staged = checkedPath(scratch, path);
       if (!lstatSync(staged).isFile() || digest(staged) !== expected) {
@@ -448,7 +413,11 @@ function rebuild({
         return failures;
       }
     }
-    compareOutputs(scratch, outputDirectories, expectedArtifacts, inputs, failures, probe);
+    const produced = collectDirectoryFiles(scratch);
+    for (const path of inputs.keys()) produced.delete(path);
+    const fragments = collectFragments(approved.fragments, produced, trackedFiles, outputDirectories, inputs, failures);
+    compareOutputs(scratch, outputDirectories, expectedArtifacts, produced, failures, probe);
+    if (!failures.length && fragments && !probe) accept?.(capture(inputs, produced, fragments));
   } catch (error) {
     failures.push(error instanceof PolicyError ? error.message : "isolated regeneration failed unexpectedly");
   } finally {
@@ -459,14 +428,13 @@ function rebuild({
 
 
 /** @param {string} scratch @param {ReadonlyArray<string>} outputDirectories
- * @param {ReadonlyArray<Artifact>} expectedArtifacts @param {ReadonlyMap<string, string>} inputs
+ * @param {ReadonlyArray<Artifact>} expectedArtifacts @param {ReadonlyMap<string, string>} produced
  * @param {string[]} failures @param {import("./javascript-output-probe.mjs").Probe} [probe]
  */
-function compareOutputs(scratch, outputDirectories, expectedArtifacts, inputs, failures, probe) {
+function compareOutputs(scratch, outputDirectories, expectedArtifacts, produced, failures, probe) {
   // Account for the entire scratch tree. An unexpected side output outside
   // a declared directory must fail the same comparison as an extra sibling.
-  const produced = collectDirectoryFiles(scratch);
-  for (const path of inputs.keys()) produced.delete(path);
+
   for (const outputDir of outputDirectories) {
     const absOut = resolve(scratch, outputDir);
     let stat;

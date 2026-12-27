@@ -13,7 +13,7 @@ import {
   reject, MAX_SOURCE_BYTES, tokenize, hasNativeChecks, hasGeneratorHeader,
   bufPluginOutputs, sourceRule, MAX_DEPTH,
 } from "./protobuf-lex.mjs";
-import { regenerationInputs, regeneratedPaths, recheckProvenance, verifyProvenanceManifest } from "./provenance.mjs";
+import { recheckedProjection, regenerationInputs, regeneratedPaths, recheckProvenance, verifyProvenanceManifest } from "./provenance.mjs";
 import { coseInventory, coseProjections, coseRustBindings } from "./protobuf-cose.mjs";
 export { coseInventory, projectionInventory };
 import { requiresGeneration, generatorPolicy } from "./isolated-regeneration.mjs";
@@ -28,7 +28,7 @@ export { rustReviewEnabled } from "./protobuf-rust.mjs";
 import { posix } from "node:path";
 import { smokeRoot, joseFixture } from "./protobuf-runtime.mjs";
 import { privateCryptoHelpers, typescriptBindings, privateScriptHelpers, workflowCommands } from "./protobuf-typescript.mjs";
-import { indexContracts, checkSource, ownershipEvidence, outputEvidence } from "./protobuf-declarations.mjs";
+import { indexContracts, checkSource, ownershipEvidence, outputEvidence, projectedApi } from "./protobuf-declarations.mjs";
 import { isolatedRustProbes, rustSourceGraph, swiftTestExecutables } from "./rust-targets.mjs";
 import { cargoManifestReader } from "./cargo-manifests.mjs";
 import { kotlinTestEvidence, dedicatedTest, vendoredPolicyCore, pythonScopes, pythonRoleFinding,
@@ -377,6 +377,8 @@ export function analyzeProtobufBindings(inputs,
     const tokens = tokenize(source, "rs", (line, reason) => reject(fail, path, line, reason, collector));
     checkedFunctions(path, tokens, contract.checks, (relative) => posix.join(posix.dirname(path), relative));
   }
+  contract.projectedApi = projectedApi(
+    { trackedFiles, generatorInputs, generated }, recheckedProjection(generatorInputs));
   const manifest = smokeRoot + "AndroidManifest.xml";
   contract.launcher = trackedFiles.has(manifest) &&
     /<activity\s+android:name="\.ConsumerR8RuntimeActivity"\s+android:exported="true">/u.test(
@@ -470,7 +472,7 @@ export function analyzeProtobufBindings(inputs,
       checkLabels(path, tokens, report);
       serde = serdeReport(tokens, report);
     }
-    checkSource(path, tokens, language, contract, serde?.record ?? report);
+    checkSource(path, tokens, language, contract, serde?.record ?? report, source);
     serde?.flush();
   }
   if (python.failure) {

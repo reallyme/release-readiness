@@ -1,0 +1,136 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  generateProvenanceManifest, verifyProvenanceManifest, regenerationInputs,
+  recheckedProjection, regeneratedPaths, recheckProvenance,
+} from "../scripts/provenance.mjs";
+import { provisionGenerator } from "./generator-fixtures.mjs";
+import { tokenize } from "../scripts/protobuf-lex.mjs";
+import { verifiedIndices } from "../scripts/mixed-projections.mjs";
+
+const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+const fragment = 'fs.writeFileSync("fragment-output/host.ts", schema)';
+const approved = { "host.ts": digest("message Name {}") };
+
+function replay(t, emit = fragment, fragments = approved) {
+  const root = mkdtempSync(join(tmpdir(), "fragment-build-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const files = new Map([
+    ["schema.proto", "message Name {}"],
+    ["config", "edition=1"],
+    ["host.ts", "export interface Name {}"],
+    ["out/name.ts", "edition=1"],
+  ]);
+  const readBytes = path => Buffer.from(files.get(path));
+  const program = [
+    'if (fs.existsSync("host.ts")) process.exit(1)',
+    'fs.mkdirSync("out")',
+    'fs.writeFileSync("out/name.ts", config)',
+    'fs.mkdirSync("fragment-output")',
+    emit,
+  ].join(";\n");
+  const plan = provisionGenerator(t, files, "config", "out", program);
+  const path = process.env.RELEASE_READINESS_GENERATOR_POLICY;
+  const policy = JSON.parse(readFileSync(path, "utf8"));
+  writeFileSync(path, JSON.stringify({ ...policy, fragments }));
+  const manifest = generateProvenanceManifest({
+    generators: [plan.generator], schemas: ["schema.proto"], readBytes, artifacts: [{ path: "out/name.ts" }],
+  });
+  files.set("gen/provenance.json", JSON.stringify(manifest));
+  for (const key of ["schema.proto", "config"]) writeFileSync(join(root, key), readBytes(key));
+  const sources = { trackedFiles: new Set(files.keys()), readText: key => files.get(key), readBytes };
+  const evidence = verifyProvenanceManifest({ ...sources, root, ...plan });
+  const current = () => recheckProvenance(evidence, sources);
+  const receipt = () => recheckedProjection(regenerationInputs(evidence, current()));
+  return { files, evidence, receipt, current };
+}
+
+test("cold fragment evidence carries immutable digests only, never a host exclusion", t => {
+  const { files, evidence, receipt, current } = replay(t);
+  assert.deepEqual(evidence.diagnostics, []);
+  assert.deepEqual([...regeneratedPaths(evidence, current())], ["out/name.ts"]);
+  const proof = receipt();
+  assert.deepEqual(Object.keys(proof).sort(), ["fragments", "inputs", "outputs"]);
+  assert.deepEqual({ ...proof.fragments }, approved);
+  assert.deepEqual(proof.outputs, { "out/name.ts": digest(files.get("out/name.ts")) });
+  assert.deepEqual(proof.inputs, { "schema.proto": approved["host.ts"], config: digest(files.get("config")) });
+  for (const set of [proof, ...Object.values(proof)]) assert.ok(Object.isFrozen(set));
+  assert.equal(recheckedProjection(new Set(Object.keys(proof.inputs))), undefined);
+  for (const key of ["schema.proto", "config", "out/name.ts"]) {
+    const original = files.get(key);
+    files.set(key, "changed");
+    assert.equal(receipt(), undefined);
+    files.set(key, original);
+  }
+});
+
+test("missing, changed, conflicting, or unexpected fragment bytes invalidate the entire replay", t => {
+  for (const [emit, pins] of [
+    [""], [fragment.replace("schema", "config")], [fragment, {}], [fragment, null],
+    [fragment, { "../host.ts": approved["host.ts"] }], [fragment, { "out/name.ts": approved["host.ts"] }],
+    [fragment, { "untracked.ts": approved["host.ts"] }], [fragment, { "host.ts": "x" }],
+    ['fs.symlinkSync("../schema.proto", "fragment-output/host.ts")'],
+    [fragment + '; fs.writeFileSync("fragment-output/extra", "")'],
+    [fragment + '; fs.writeFileSync("out/name.ts", "changed")'],
+    [fragment + '; fs.writeFileSync("schema.proto", "")'],
+  ]) {
+    const { evidence, receipt } = replay(t, emit, pins);
+    assert.ok(evidence.diagnostics.length);
+    assert.equal(receipt(), undefined);
+  }
+});
+
+test("a matching fragment covers only its reviewed token inside an unchanged host", () => {
+  const before = "// documentation Δ🌍\n";
+  const marker = "// contract\n";
+  const body = "export interface Settings { nested: { value: string } }";
+  const suffix = " export interface Extra {}\n";
+  const fragment = marker + body;
+  const source = before + fragment + suffix;
+  const offset = Buffer.byteLength(before);
+  const start = Buffer.byteLength(marker);
+  const end = Buffer.byteLength(fragment);
+  const declaration = [start, end, start, "Settings", digest(body)];
+  const receipt = ["host.ts", digest(source), digest(fragment), offset, end, [declaration]];
+  const tokens = tokenize(source, "ts", assert.fail);
+  const verify = (change, live = tokens, text = source) =>
+    verifiedIndices(text, live, change);
+  const site = tokens.findIndex(token => token.value === "export");
+  assert.deepEqual(verify(receipt), new Set([site]));
+  assert.ok(tokens.some((token, index) => token.value === "export" && index > site));
+  assert.equal(verify(receipt, tokens, source.replace("Extra", "Other")), undefined);
+  assert.equal(verify(receipt, tokens, source.replace("value", "price")), undefined);
+  assert.equal(verify(receipt, tokens.slice(1)), undefined);
+  assert.equal(verify(receipt, tokens.toSpliced(site + 2, 1, tokens[site])), undefined);
+  for (const [index, replacement] of [
+    [1, digest(fragment)], [2, digest(source)], [3, before.length], [4, end + 1],
+    [5, [declaration, declaration]], [5, []],
+  ]) assert.equal(verify(receipt.with(index, replacement)), undefined);
+  for (const [index, replacement] of [
+    [0, -1], [0, start + 1], [1, end + 1], [2, start + 1],
+    [3, "Extra"], [4, digest(source)],
+  ]) assert.equal(verify(receipt.with(5, [declaration.with(index, replacement)])), undefined);
+  const prefix = "export interface Settings";
+  const partial = [start, start + prefix.length, start, "Settings", digest(prefix)];
+  assert.equal(verify(receipt.with(5, [partial])), undefined);
+});
+
+test("a nested method, a receiver or a sibling cannot inherit a projected method's site", () => {
+  const method = "func (s Service) Fetch() { done() }";
+  const source = method + "\nfunc (s Service) Other() {}";
+  const row = [0, method.length, 0, "Fetch", digest(method)];
+  const tokens = tokenize(source, "go", assert.fail);
+  const check = item => verifiedIndices(source, tokens,
+    ["service.go", digest(source), digest(method), 0, method.length, [item]]);
+  assert.deepEqual(check(row), new Set([0]));
+  for (const name of ["Service", "Other", "done"]) assert.equal(check(row.with(3, name)), undefined);
+});

@@ -99,6 +99,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/dependency-holds.mjs", "scripts/dependency-ranges.mjs",
     "scripts/dependency-selection.mjs", "scripts/gradle-inventory.mjs",
     "scripts/guarded-json.mjs", "scripts/isolated-regeneration.mjs",
+    "scripts/regeneration-inventory.mjs", "scripts/mixed-projections.mjs",
     "scripts/npm-declarations.mjs", "scripts/borrowed-json.mjs",
     "scripts/jose-json.mjs", "scripts/jose-views.mjs",
     "scripts/protobuf-declarations.mjs", "scripts/protobuf-package-surface.mjs",

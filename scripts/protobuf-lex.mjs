@@ -156,8 +156,8 @@ function literalDelimiter(source, start, language) {
 // A diagnostic sink may collect failures and return. Stop scanning at
 // structural limits even with such a sink, without handing out partial tokens.
 /** @param {string} source @param {string} language @param {RejectAt} rejectAt
- * @param {(items: Tokens) => void} [rustItems] @returns {Token[]} */
-function tokenize(source, language, rejectAt, rustItems) {
+ * @param {(items: Tokens) => void} [rustItems] @param {boolean} [positions] @returns {Token[]} */
+function tokenize(source, language, rejectAt, rustItems, positions = false) {
   /** @type {Token[]} */
   let tokens = [];
   const closing = new Map([["(", ")"], ["[", "]"], ["{", "}"]]);
@@ -228,9 +228,13 @@ function tokenize(source, language, rejectAt, rustItems) {
     const text = source.slice(begin, i);
     const identifier = quote === "`" && (language === "kt" || language === "swift");
     const token = { value: identifier ? text : "<literal>", literal: text, line: start, quote };
-    tokens.push(language === "py" || javascript ? { ...token, offset: begin - opening } : token);
+    tokens.push(positions || language === "py" || javascript ? { ...token, offset: begin - opening } : token);
     advance(i + end.length);
     return true;
+  }
+  /** @param {string} value */
+  function positioned(value) {
+    return positions || language === "py" || (language === "rs" && value === "pub") || javascript;
   }
   function atom() {
     if (javascript && source[i] === "`") {
@@ -250,7 +254,7 @@ function tokenize(source, language, rejectAt, rustItems) {
         return false;
       }
       if (end !== undefined) {
-        tokens.push({ value: "<regexp>", line });
+        tokens.push(positions ? { value: "<regexp>", line, offset: i } : { value: "<regexp>", line });
         advance(end);
         return true;
       }
@@ -270,8 +274,7 @@ function tokenize(source, language, rejectAt, rustItems) {
     const pattern = language === "proto" && /\d/u.test(source.charAt(i)) ? PROTO_INTEGER : WORD;
     pattern.lastIndex = i;
     const value = pattern.exec(source)?.[0] ?? source.charAt(i);
-    const positioned = language === "py" || (language === "rs" && value === "pub") || javascript;
-    tokens.push(positioned ? { value, line, offset: i, column: i - lineStart + 1 } : { value, line });
+    tokens.push(positioned(value) ? { value, line, offset: i, column: i - lineStart + 1 } : { value, line });
     i += value.length;
     return true;
   }
