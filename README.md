@@ -348,7 +348,12 @@ Use the public [archetype matrix](docs/archetype-matrix.md) to select a
 repository responsibility, then apply the exact lane and ownership rules in
 [the repository-shape contract](docs/repository-shapes.md).
 
-**Every contract type and API declaration must be generated from protobuf.**
+**Every contract type and contract API must be generated from protobuf.**
+Keep non-wire Rust signatures and borrowing rules in Rust. Check
+[Rust-only functions and methods against the approved API](docs/protobuf-first.md#reviewed-rust-only-methods).
+Follow the
+[org-wide generation rules](docs/protobuf-first.md#prohibited-implementations)
+for file options, generators, and checked-in outputs.
 Handwritten code may implement a generated interface or bind it to a runtime.
 It may never declare a parallel API, duplicate a contract type, or construct
 or parse JSON by hand. Calling something an adapter doesn’t exempt it.

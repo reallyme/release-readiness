@@ -10,7 +10,7 @@ import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 import { CONTRACT_SUFFIX, MAX_SOURCE_BYTES, nameKey } from "./protobuf-lex.mjs";
 import { consumerProbe, declarationIndex, matchingSite, projectionImport } from "./rust-native-declarations.mjs";
 
-/** @typedef {import("./rust-targets.mjs").Sources & {pinProject?:(file:string)=>boolean}} Sources
+/** @typedef {import("./rust-targets.mjs").Sources & {pinProject?:(file:string)=>boolean, reviewRoots?: ReadonlySet<string>}} Sources
  * @typedef {Readonly<Record<string,unknown>>} RecordValue
  * @typedef {Map<string,Set<number>>} Sites
  * @typedef {ReturnType<ReturnType<typeof nativeEvidence>["finish"]>} NativeBindings
@@ -217,7 +217,7 @@ export function nativeEvidence(sources, authored, roots) {
     /** @param {string} root */
     flags: root => checks.some(check => check.root === root) ? ["--force-warn=unknown-lints", "--force-warn=deprecated"] : [],
     /** @param {string} root */
-    required: root => checks.some(check => check.root === root),
+    required: root => sources.reviewRoots?.has(root) || checks.some(check => check.root === root),
     /** @param {ReadonlyMap<string,string>} files @param {string} output */
     observe(files, output) {
       if (!checks.length) return;

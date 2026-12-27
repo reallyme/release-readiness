@@ -7,9 +7,10 @@ import {
 } from "./protobuf-lex.mjs";
 import { distinctNativeState, matchingOwners, privateTransport } from "./rust-native-state.mjs";
 import { localModuleNames, roleExport } from "./javascript-roles.mjs";
-import { checkRecordShapes, distinctRequestInputs, runtimeEnum, rustStructRole, pythonCodecSites, rpcBindingCandidate } from "./protobuf-ownership.mjs";
+import { checkRecordShapes, distinctRequestInputs, runtimeEnum, pythonCodecSites, rpcBindingCandidate } from "./protobuf-ownership.mjs";
+export { indexContracts } from "./protobuf-schema.mjs";
 export { addSchema, ownershipEvidence, outputEvidence } from "./protobuf-ownership.mjs";
-import { nextApplicationFile, nextStaticRoute, nextFrameworkExport, workerRequestContext, runtimeNamespace } from "./protobuf-framework.mjs";
+import { nextApplicationFile, nextStaticRoute, nextFrameworkExport, runtimeNamespace } from "./protobuf-framework.mjs";
 import {
   kotlinJoseExceptions, kotlinBase64Calls, fuzzJsonUse, fixtureJson,
   hasRestrictedRustVisibility, isPrivateRustStructField,
@@ -20,7 +21,7 @@ import { rustTestFixtureIndices, stagedCallback } from "./rust-fixtures.mjs";
 import { authorizeCapabilityTokens } from "./architecture-capabilities.mjs";
 import { privatePackageDeclaration, verificationTool } from "./protobuf-package-surface.mjs";
 import { codecPrimitives, storageBindings } from "./protobuf-json.mjs";
-import { bindFunctions, errorVariantSites, nativeDeclarations } from "./protobuf-rust.mjs";
+import { bindFunctions, errorVariantSites, nativeDeclarations, rustRecordRole } from "./protobuf-rust.mjs";
 import { privateCryptoHelperExport } from "./protobuf-typescript.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Token} Token
@@ -36,7 +37,7 @@ import { privateCryptoHelperExport } from "./protobuf-typescript.mjs";
  *   checks: {sources: ReadonlyMap<string, unknown>, methods?: ReadonlyMap<string, unknown>},
  *   references: ReturnType<typeof import("./protobuf-bindings.mjs").generatedBindings>,
  *   typescript: ReturnType<typeof import("./protobuf-typescript.mjs").typescriptBindings>,
- *   cryptoHelpers?: ReadonlyMap<string, unknown>,
+ *   cryptoHelpers?: ReadonlyMap<string, unknown>, reviewedRust: FileIndices,
  *   primitiveSites: FileIndices, scriptHelpers?: Readonly<{
  *     roles: ReadonlyMap<string, "test" | "tool">,
  *     assertions: (path: string, tokens: Tokens) => {sites: Indices, uncertain: Indices, independent?: Indices, assertions?: Indices, compilerUnavailable?: boolean} | undefined
@@ -62,17 +63,8 @@ const FUNCTION_KEYWORDS = new Set(["fn", "func", "fun", "function"]);
 const IDENTIFIER = /^[A-Za-z_]\w*$/u;
 const PUBLIC_API = "handwritten public API";
 
-/** @param {Source} source @param {Scope} state @param {number} i @param {string} name */
-function structRole({ contract, path, tokens }, state, i, name) {
-  const views = contract.names.get(nameKey(name + "View"));
-  if (views && /(?:Request|Payload)$/u.test(name) && contract.visibility.native.accessorView(path, i, views)) return;
-  const internal = state.pending === "privateStruct";
-  if (internal && name.endsWith("Request") && workerRequestContext(tokens, i)) return;
-  return rustStructRole(name, { internal, options: contract.visibility.options.get(path) === name,
-    bound: contract.visibility.native.bindings.get(path)?.has(i - 1) ?? false });
-}
-/** @param {Source} source @param {Scope} state @param {number} i @param {string} name */
-function contractMatch(source, state, i, name) {
+/** @param {Source} source @param {Scope} state @param {number} i @param {string} name @param {boolean} hasRecord */
+function contractMatch(source, state, i, name, hasRecord) {
   const { contract, tokens, language, path } = source, { names } = contract;
   const key = nameKey(name);
   const base = key.replace(/(?:dto|model|wire|record|data)$/u, "");
@@ -83,7 +75,7 @@ function contractMatch(source, state, i, name) {
   if (!CONTRACT_SUFFIX.test(name) || privateTransport(source, i, name)) return;
   if (contract.typescript.disposition(path, tokens, i, name)) return;
   if (runtimeEnum(language, tokens, i, names, () => contract.references.parentTokens(path))) return;
-  if (language === "rs" && tokens[i]?.value === "struct") return structRole(source, state, i, name);
+  if (language === "rs" && tokens[i]?.value === "struct") return rustRecordRole(source, state, i, name, hasRecord);
   if (language === "py" && /(?:Policy|Contract)$/u.test(name) && contract.python.scopes.get(path)?.managed.has(tokens[i]?.line ?? 0)) return;
   if (!state.scopes.length && runtimeNamespace(language, tokens, i)) return;
   return "suffix";
@@ -222,7 +214,7 @@ function inspectType(source, evidence, state, site) {
   const { i, value, after, before, token } = site;
   if (site.authorized || !TYPE_KEYWORDS.has(value) || !after || before === "." || before === "import") return;
   if (value === "type" && evidence.javascript && !["=", "<"].includes(tokens[i + 2]?.value ?? "")) return;
-  const match = contractMatch(source, state, i, after);
+  const match = contractMatch(source, state, i, after, evidence.records.has(i));
   const runtime = evidence.rust?.runtime ?? tokens;
   if (match === "service" && (evidence.rust?.fixtures?.has(i) || source.contract.references.serviceAdapter(source.path, runtime, i))) return;
   const record = evidence.records.get(i);
@@ -245,7 +237,7 @@ function reportContract(match, record, rejectAt, line) {
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
 function rustApi({ path, tokens, contract }, { rust }, { scopes, parens }, { i, value, authorized, after }) {
   if (authorized || value !== "pub" || contract.visibility.internal.get(path)?.has(i)) return false;
-  if (contract.visibility.oracles?.get(path)?.has(i)) return false;
+  if (contract.visibility.oracles?.get(path)?.has(i) || contract.reviewedRust.get(path)?.has(i)) return false;
   if (rust?.bindings.has(i) || contract.primitiveSites.get(path)?.has(i) || contract.visibility.staged.has(path)) return false;
   if (after === "use") {
     // An unchanged re-export preserves the original declaration. Aliases

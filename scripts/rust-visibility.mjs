@@ -21,7 +21,7 @@ import { metadataDepth, testModule } from "./rust-targets.mjs";
  * @typedef {ReadonlyMap<string,string>} Files
  * @typedef {import("./rust-cargo-visibility.mjs").Compile} Compile
  * @typedef {Readonly<Record<string,unknown>>} RecordValue
- * @typedef {import("./rust-targets.mjs").Sources & {pinProject?:(file:string)=>boolean}} Sources
+ * @typedef {import("./rust-targets.mjs").Sources & {pinProject?:(file:string)=>boolean, reviewRoots?: ReadonlySet<string>}} Sources
  * @typedef {ReturnType<typeof nativeEvidence>} Native
  * @typedef {Map<string,Set<number>>} Sites
  * @typedef {Readonly<{crateRoot: string, crateName: string, reason: string, unresolved?: string, detached?: boolean, staging?: string}>} UnknownVisibility

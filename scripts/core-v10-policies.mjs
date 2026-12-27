@@ -16,7 +16,7 @@ import { dependencyJson } from "./dependency-selection.mjs";
 import { resolveNpmReexports } from "./npm-declarations.mjs";
 import { verifyPublishedPackagePolicy } from "./package-verification.mjs";
 import { verifyPanicSafetyPolicy } from "./panic-safety.mjs";
-import { assertProtobufSources, requiresGeneration, generatorPolicy } from "./protobuf-source.mjs";
+import { assertProtobufSources, requiresGeneration, generatorPolicy, rustReviewEnabled } from "./protobuf-source.mjs";
 import { recheckProvenance, regeneratedPaths, verifyProvenanceManifest } from "./provenance.mjs";
 import { verifyResourceGuaranteesPolicy } from "./resource-guarantees.mjs";
 import { verifySelfCompliance } from "./self-compliance.mjs";
@@ -140,6 +140,13 @@ export function createV10Policies({
     return resolveNpmReexports(api, manifest, readText(lockPath), dependencyJson);
   };
 
+  // Read the current proof at the point of use. Regeneration may have
+  // occurred since the consumer created its policy context.
+  const checkProtobufSources = () => assertProtobufSources({
+    root, trackedFiles: loadTrackedFiles(), readText, readBytes, readPackageModule, fail,
+    provenanceEvidence: sourceEvidence(), collector: diagnosticCollector,
+  });
+
   const assertSemanticContractPolicy = (policy = {}) => {
     assertPolicyObject("semantic contract", policy, [
       "descriptorSet", "descriptorSetPath", "compileWithBuf", "bufTarget",
@@ -172,6 +179,7 @@ export function createV10Policies({
     const result = verifySemanticContracts({
       protoContract,
       rustApis,
+      rustReview: rustReviewEnabled && rustApis.length ? checkProtobufSources() : undefined,
       typescriptApis,
       swiftApis,
       kotlinApis,
@@ -360,13 +368,7 @@ export function createV10Policies({
   };
 
   return {
-    // Read the current proof at the point of use. The source gate must see
-    // regeneration performed after the policy context was created.
-    checkProtobufSources: () => assertProtobufSources({
-      root,
-      trackedFiles: loadTrackedFiles(), readText, readBytes, readPackageModule, fail,
-      provenanceEvidence: sourceEvidence(), collector: diagnosticCollector,
-    }),
+    checkProtobufSources,
     diagnosticCollector,
     generatedPaths,
     assertGeneratedProvenancePolicy,

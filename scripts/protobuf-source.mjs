@@ -22,12 +22,13 @@ import { sdkBindings } from "./protobuf-sdk-bindings.mjs";
 import {
   checkedFunctions, compiledRoles, stagedTestBuilds, rustEnumLabels,
   createUnknownVisibilityTracker, indexFunctionChecks, indexGeneratedRust,
-  joseRustBindings, schemaNativeChecks, rustVisibility, rustStringData,
+  joseRustBindings, schemaNativeChecks, rustVisibility, rustStringData, reviewRustApi,
 } from "./protobuf-rust.mjs";
+export { rustReviewEnabled } from "./protobuf-rust.mjs";
 import { posix } from "node:path";
 import { smokeRoot, joseFixture } from "./protobuf-runtime.mjs";
 import { privateCryptoHelpers, typescriptBindings, privateScriptHelpers, workflowCommands } from "./protobuf-typescript.mjs";
-import { addSchema, checkSource, ownershipEvidence, outputEvidence } from "./protobuf-declarations.mjs";
+import { indexContracts, checkSource, ownershipEvidence, outputEvidence } from "./protobuf-declarations.mjs";
 import { isolatedRustProbes, rustSourceGraph, swiftTestExecutables } from "./rust-targets.mjs";
 import { cargoManifestReader } from "./cargo-manifests.mjs";
 import { kotlinTestEvidence, dedicatedTest, vendoredPolicyCore, pythonScopes, pythonRoleFinding,
@@ -227,37 +228,6 @@ function bindOwnedPrimitives(contract, mappings, manifests, readText, fail, coll
   }
 }
 
-// Only direct members of the top-level SDK enum can authorize a branch.
-// Option assignments and nested declarations are not discriminators.
-function positiveEnumDiscriminators(tokens, name) {
-  const codes = new Set();
-  const numbers = new Set();
-  let depth = 0;
-  let selected = false;
-  let found = false;
-  for (const [i, token] of tokens.entries()) {
-    if (token.value === "{") {
-      if (depth === 0 && tokens[i - 2]?.value === "enum" && tokens[i - 1]?.value === name) {
-        if (found) return new Set();
-        found = true;
-        selected = true;
-      }
-      depth++;
-    } else if (token.value === "}") {
-      if (--depth < 0) return new Set();
-      if (!depth) selected = false;
-    } else if (selected && depth === 1 && ["{", ";"].includes(tokens[i - 1]?.value)) {
-      if (tokens[i + 1]?.value !== "=" || ![";", "["].includes(tokens[i + 3]?.value)) continue;
-      const number = tokens[i + 2]?.value;
-      if (!/^[1-9]\d*$/u.test(number) || Number(number) > 2_147_483_647) continue;
-      if (codes.has(token.value) || numbers.has(number)) return new Set();
-      codes.add(token.value);
-      numbers.add(number);
-    }
-  }
-  return depth === 0 ? codes : new Set();
-}
-
 function checkProjectionInventories({ trackedFiles, readText, contract, generated, fail, collector,
   pending, provenanceManifestPath, generationFailure }) {
   // Only schema-bound JOSE projections may participate in the JOSE reader
@@ -331,8 +301,11 @@ export function assertProtobufSources({
     seen.add(diagnostic);
     report(diagnostic);
   };
-  const schemas = [...trackedFiles].filter((path) => path.endsWith(".proto"));
-  if (schemas.length === 0) {
+  // Approval establishes reproducibility only. Enforce ownership before a
+  // configured generator runs, even if the checkout has no local schema.
+  const inputs = { root, trackedFiles, readText, readBytes, readPackageModule, fail, collector };
+  const index = indexContracts(inputs);
+  if (index.schemas.length === 0) {
     const pending = pendingOutputs(trackedFiles, readText, new Set());
     if (provenanceEvidence !== null || requiresGeneration(trackedFiles, provenanceManifestPath) || pending.size ||
         trackedFiles.has(coseInventory) || trackedFiles.has(projectionInventory)) {
@@ -347,8 +320,8 @@ export function assertProtobufSources({
   verifySourceEvidence({ root, trackedFiles, readText, readBytes, contract, generated,
     provenanceEvidence, provenanceManifestPath, architectureContractPath, fail, collector });
   if (rustBuilds.length && readBytes) contract.rustRoles = compiledRoles({ trackedFiles, readBytes }, rustBuilds);
-  analyzeProtobufBindings({ trackedFiles, readText, readBytes, readPackageModule, fail, collector },
-    generated, contract);
+  const reviewed = analyzeProtobufBindings(inputs, generated, contract, index);
+  if (!seen.size) return reviewed;
 }
 
 function validSource(source, rejectAt) {
@@ -359,14 +332,12 @@ function validSource(source, rejectAt) {
 
 // Analyze the bound declarations separately from the proof of origin. The
 // public source gate above always obtains its inventory from a fresh receipt.
-export function analyzeProtobufBindings({ trackedFiles, readText, readBytes, readPackageModule, fail, collector },
+export function analyzeProtobufBindings(inputs,
   generated, { verifiedCapabilities = null, mappings, buffaVersion, generatorInputs, pending = new Set(),
-    provenanceManifestPath = "gen/provenance.json", generationFailure, rustRoles = [] } = {}) {
-  const schemas = [...trackedFiles].filter(path => path.endsWith(".proto"));
-  const contract = {
-    verifiedCapabilities, generatorInputs, joseSdkCodes: new Set(), names: new Map(), operations: new Set(),
-    requests: new Set(), rpcPairs: new Set(), shapes: new Map(), fieldsByName: new Set(), native: new Map(),
-  };
+    provenanceManifestPath = "gen/provenance.json", generationFailure, rustRoles = [] } = {}, index) {
+  const { trackedFiles, readText, readBytes, readPackageModule, fail, collector } = inputs;
+  const schemas = index?.schemas ?? [...trackedFiles].filter(path => path.endsWith(".proto"));
+  const contract = { verifiedCapabilities, generatorInputs, native: new Map() };
   if (trackedFiles.has("fuzz/Cargo.toml")) contract.fuzzManifest = readText("fuzz/Cargo.toml");
   contract.nextApplications = nextApplications(trackedFiles, readText);
   const cargo = cargoManifestReader(trackedFiles, readText);
@@ -419,21 +390,23 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readBytes, rea
   });
   const commands = workflowCommands(trackedFiles, readText);
   contract.scriptHelpers = privateScriptHelpers({ trackedFiles, generated, generatorInputs, readText, commands, rustTests: contract.rustTests });
-  for (const path of schemas) {
-    const source = readText(path);
-    const rejectAt = (line, reason) => reject(fail, path, line, reason, collector);
-    if (!validSource(source, rejectAt)) continue;
-    const schemaTokens = tokenize(source, "proto", rejectAt);
-    addSchema(path, schemaTokens, contract);
-    if (path === "crates/proto/proto/reallyme/jose/v1/jose.proto") {
-      contract.joseSdkCodes = positiveEnumDiscriminators(schemaTokens, "JoseSdkErrorCode");
-    }
-  }
+  Object.assign(contract, index ?? indexContracts(inputs));
   contract.kotlinTests = kotlinTestEvidence(trackedFiles, readText, commands);
   contract.typescript = typescriptBindings({ trackedFiles, generated, pending, readText, isVerificationSource, operations: contract.operations, surfaces: contract.packagePrivate });
   const python = pythonScopes({ trackedFiles, readText }, new Set(contract.shapes.keys()), commands, generatorInputs, generated);
   contract.python = python;
-  contract.visibility = rustVisibility({ trackedFiles, readText, readBytes, cargo, generated, generatorInputs, pinProject: contract.references.pinProject }, authored, graph, python.scopes, rustRoles);
+  const sources = { trackedFiles, readText, readBytes, cargo, generated, generatorInputs, pinProject: contract.references.pinProject };
+  const review = reviewRustApi(sources, graph, authored, contract, inputs.root);
+  if (review.invalid) reject(fail, "Cargo.toml", 1, "invalid independent Rust API reference", collector, "EVIDENCE-004");
+  for (const file of review.drift) {
+    const message = "Rust-only function or method removed or changed from the approved public signature";
+    collector?.add({ rule: "CONTRACT-002", file, line: 1, message, rootCause: "rust-signature-drift",
+      remediation: "verify-reviewed-rust-api" });
+    reject(fail, file, 1, message, null, "CONTRACT-002");
+  }
+  contract.visibility = rustVisibility({ ...sources, reviewRoots: review.required }, authored, graph, python.scopes, rustRoles);
+  const reviewed = review.finish(contract.visibility);
+  contract.reviewedRust = reviewed.sites;
   for (const [file, reason] of contract.visibility.native.failures) reject(fail, file, 1, reason, collector, "EVIDENCE-004");
   contract.stringData = rustStringData(graph, contract.visibility.roots, readText, contract.references.hasMime);
   const visibilityTracker = createUnknownVisibilityTracker(contract.visibility.unknown, pending);
@@ -470,6 +443,12 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readBytes, rea
       }
       const evidence = pending.has(path) ? outputEvidence(rule, reason, provenanceManifestPath) :
         conflict && ownershipEvidence(reason, conflict, contract.visibility.unknown.get(path));
+      if (!evidence && language === "rs" && reason === "handwritten public API") {
+        const message = reason + ". Verify the contract, compare Rust-only functions and methods with independently approved source, or restrict visibility. " +
+          "Keep non-wire Rust signatures out of protobuf and fix any local lint requiring them.";
+        collector?.add({ rule, file: path, line, message, remediation: "verify-rust-contract-boundary" });
+        return reject(fail, path, line, message, null, rule);
+      }
       if (!evidence) return rejectAt(line, reason);
       collector?.add({
         rule, file: path, line, ...evidence, classification: "insufficient-verification-evidence",
@@ -491,4 +470,5 @@ export function analyzeProtobufBindings({ trackedFiles, readText, readBytes, rea
   }
   visibilityTracker.flush(collector, (file, line, message) => reject(fail, file, line, message));
   if (pending.size && !reported) reportPrerequisite(pending, provenanceManifestPath, collector, fail, generationFailure);
+  return reviewed.proof;
 }

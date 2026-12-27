@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { resolveRustdocReexports } from "./rustdoc-api.mjs";
+import { reviewedRustSymbol } from "./rust-api-review.mjs";
 import { checkedDescriptorSet } from "./descriptor-set.mjs";
 export { compileProtoDescriptorSet } from "./descriptor-set.mjs";
 import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
@@ -13,7 +14,7 @@ import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
  * @typedef {ReturnType<typeof import("./rustdoc-api.mjs").extractRustdocPublicApi>} RustInventory
  * @typedef {Readonly<Record<string, unknown>>} Metadata
  * @typedef {Readonly<{name: string, kind: string, file?: string | null, line?: number | null,
- * originalName?: string, crateName?: string | null, fields?: ReadonlyArray<string>,
+ * originalName?: string, crateName?: string | null, fields?: ReadonlyArray<string>, inherentOwner?: string, moduleFunction?: boolean,
  * unresolvedExternal?: boolean, externalPackage?: string, externalVersion?: string}>} PublicSymbol
  * @typedef {Readonly<{symbols: ReadonlyArray<PublicSymbol>}>} Inventory
  * @typedef {Readonly<{file: string, fullName: string}>} Owner
@@ -259,6 +260,18 @@ function platformIdentity(lang, symbol) {
   return identity.join("#");
 }
 
+/** @param {string} lang @param {PublicSymbol} symbol @param {ReadonlySet<string>} platform
+ * @param {ReadonlySet<string>} operations @param {object | undefined} review */
+function approvedBinding(lang, symbol, platform, operations, review) {
+  if (!symbol.file) return false;
+  if (lang === "Rust") {
+    if (!operations.has(normalizeSymbolKey(symbol.name)) && reviewedRustSymbol(review, symbol, symbol.inherentOwner)) return true;
+    // Name-only waivers cannot establish the receiver, ABI or return type.
+    if (symbol.kind === "function") return false;
+  }
+  return platform.has(platformIdentity(lang, symbol));
+}
+
 /** @param {PublicSymbol} symbol @param {ReadonlyMap<string, Owner | null>} names
  * @param {ReadonlyMap<string, Owner | null>} shapes */
 function contractMatch(symbol, names, shapes) {
@@ -278,7 +291,7 @@ function contractMatch(symbol, names, shapes) {
  * rustApis?: ReadonlyArray<RustInventory>, typescriptApis?: ReadonlyArray<Inventory>,
  * swiftApis?: ReadonlyArray<Inventory>, kotlinApis?: ReadonlyArray<Inventory>,
  * generatedFiles?: ReadonlySet<string>, approvedPrimitives?: ReadonlySet<string>,
- * approvedPlatformSymbols?: ReadonlySet<string>, collector?: {add: (entry: Metadata) => unknown} | null}>} input
+ * approvedPlatformSymbols?: ReadonlySet<string>, rustReview?: object, collector?: {add: (entry: Metadata) => unknown} | null}>} input
  */
 export function verifySemanticContracts({
   protoContract,
@@ -289,6 +302,7 @@ export function verifySemanticContracts({
   generatedFiles = new Set(),
   approvedPrimitives = new Set(),
   approvedPlatformSymbols = new Set(),
+  rustReview,
   collector = null,
 }) {
   /** @type {Metadata[]} */
@@ -355,15 +369,15 @@ export function verifySemanticContracts({
       });
       return;
     }
-    if (sym.file && approvedPlatformSymbols.has(platformIdentity(lang, sym))) return;
+    if (approvedBinding(lang, sym, approvedPlatformSymbols, protoContract.operations, rustReview)) return;
     {
       report("CONTRACT-002", {
         file: sym.file,
         line: sym.line,
         symbol: sym.name,
         rootCause: "undeclared-public-api",
-        remediation: "generate-interface-from-proto",
-        message: `${lang} public ${sym.kind} ${sym.name} is neither generated from protobuf nor an approved platform binding`,
+        remediation: lang === "Rust" ? "verify-rust-contract-boundary" : "generate-interface-from-proto",
+        message: `${lang} public ${sym.kind} ${sym.name} lacks verified contract or platform API evidence`,
       });
     }
   };

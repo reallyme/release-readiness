@@ -13,7 +13,7 @@ and [Architecture Standards](https://github.com/reallyme/.github/blob/e06ea96b20
 
 ### What the schema must define and generators must produce
 
-- Public APIs, operations, services, and method signatures.
+- Public contract APIs, operations, services, and wire method signatures.
 - Requests, responses, results, options, and policies.
 - Data models, enums, constants, identifiers, and error codes.
 - Events, persisted records, and inter-service messages.
@@ -35,25 +35,37 @@ and [Architecture Standards](https://github.com/reallyme/.github/blob/e06ea96b20
 ### Prohibited implementations
 
 - Constructing, parsing, or serializing JSON by hand.
-- Declaring handwritten APIs, DTOs, request models, or response models.
+- Declaring handwritten contract APIs, DTOs, request models, or response models.
 - Duplicating a protobuf-defined type or maintaining a parallel representation.
 - Maintaining field mappings, enum tables, or wire constants by hand when
   they can be generated.
 - Adding convenience APIs that introduce another contract.
 - Editing generated code directly.
+- Encoding non-wire Rust signatures, lifetimes, borrowing rules, traits,
+  trait bounds, or `pub fn` forwarding shims to `*_impl` in protobuf
+  `FileOptions`. This includes messages referenced by file options.
+- Writing repository-specific native Rust generators such as
+  `generate-native.py` or `native-*.mjs`, or inferring Rust borrows or
+  lifetimes in JavaScript or TypeScript code generation.
+- Checking in duplicate `generated/` trees. Keep one authoritative copy of
+  each output and reference it from consumers.
 
 These rules apply equally to adapters, wrappers, and facades.
 
 ### When standard generation is insufficient
 
-Extend the schema, annotations, or generator and regenerate the required
-representation. Preserve the wire format mandated by each external standard,
-including JSON, CBOR, and other protocol-specific encodings. Derive those
-representations from the schema.
+For wire contracts, extend the schema, annotations, or shared generator
+and regenerate the required representation. Preserve the wire format
+mandated by each external standard, including JSON, CBOR, and other
+protocol-specific encodings. Derive those representations from the schema.
+
+Keep Rust implementation details in Rust. If a repository-local architecture
+lint requires generating non-wire Rust signatures from `.proto`, fix the lint.
+Keep checks for wire contracts, SDK and FFI boundaries, and duplicate APIs.
 
 ### Enforcement
 
-CI must reject generated-code drift, undeclared public APIs, handwritten
+CI must reject generated-code drift, unapproved public APIs, handwritten
 contract definitions, and unauthorized serialization implementations.
 Regenerate and compare outputs. Use compiler or lint checks for each supported
 language to verify that public declarations and codecs come from the schema.
@@ -69,6 +81,13 @@ schemas. The same gate runs for workflow, dependency, and release checks.
 Tooling and fixture directories confer no exemption. Dedicated tests may
 verify protocol examples. A module that also serves production code remains
 subject to production checks.
+
+The runner checks file option declarations and assignments, including
+referenced messages, and looks for native generator entry points, Rust
+API templates, and borrow inference. Emitting Rust wire records alone
+does not establish a native API. It reports duplicate `generated/`
+trees with identical relative paths and bytes, including copies of `gen/`.
+Distinct outputs for different crates and languages may use separate roots.
 
 Rust integration tests are identified from Cargo targets. Helpers must be
 reachable exclusively through tests or test-only module edges. A private
@@ -145,21 +164,43 @@ source check still validates their bodies and types. A route that declares
 and other methods retain the application API checks. A configured Fumadocs
 application may also export its MDX build configuration.
 
-Keep implementation helpers private. For public Rust operations, generate
-the interface or bind its implementation to the schema with a generated
-function-pointer check or compiler-verified native declaration. A message
-definition alone cannot authorize a method. Guarded Buffa storage requires
+Keep implementation helpers private. For Rust operations on a contract
+boundary, generate the interface or bind the implementation to the schema
+with a generated function-pointer check or compiler-verified declaration.
+A message definition alone cannot authorize a method. Guarded Buffa storage requires
 unconditional production wiping. Swift and Kotlin public declarations must
 come from generated code.
 A TypeScript re-export cannot establish an implementation's parameter or
 return types. Keep internal validation helpers out of package entry points.
 
+### Reviewed Rust-only methods
+
+For public Rust functions and methods outside wire and FFI contracts, set
+`RELEASE_READINESS_CI_RUST_API_ROOT` in the protected launcher before starting
+the runner. Use the absolute path to a separate, read-only checkout of an
+independently approved revision of the same repository. Keep the original
+Cargo manifests and Rust sources at their repository-relative paths. Never
+populate this checkout from the change being checked. An intentional API
+change requires a fresh independent review.
+
+The runner compares the Cargo library, public module path, owner when present,
+and declaration, including lifetimes, mutability and return type.
+It checks visibility with the compiler across supported builds. This covers
+unconditional free functions and inherent functions on same-module types
+with private primitive storage. For these owners a `Request`, `Response`,
+`Policy` or `Options` suffix alone does not establish a wire contract.
+Signatures may use primitives, `Self`, borrows,
+slices, arrays and tuples. Implementation bodies may change. Checks for RPCs,
+duplicate wire types, codecs and ABI exports still apply. Trait methods, type
+aliases and conditional signatures receive no approval through this path.
+A symbol name alone cannot approve a Rust function in the rustdoc inventory.
+
 ### Compiler-verified Rust APIs
 
-For generic, borrowed, async or unsafe functions, traits and opaque handles,
-have the approved generator project typed protobuf declarations into a
-`*.native-api.json` file under a verified output root. Generate both the
-declaration and a Rust consumer from the schema independently of the
+For schema-defined APIs with generic, borrowed, async or unsafe functions,
+traits or opaque handles, use an approved shared generator to project the
+contract into a `*.native-api.json` file under a verified output root.
+Generate both the declaration and a Rust consumer independently of the
 implementation. Never copy signatures from the source being checked.
 
 Use version `1`, repository-relative `schema` and library `root` paths and

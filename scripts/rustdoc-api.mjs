@@ -5,7 +5,7 @@
 import { POLICY_ERROR_CODES, PolicyError } from "./diagnostics.mjs";
 
 /** @typedef {Readonly<Record<string, unknown>>} NodeRecord
- * @typedef {{id: string, access: "public" | "implicit" | "reexport", alias?: string}} Visit
+ * @typedef {{id: string, access: "public" | "implicit" | "reexport", alias?: string, owner?: string, moduleItem?: boolean}} Visit
  */
 
 const DECLARATIONS = new Set([
@@ -124,8 +124,8 @@ function fieldTypes(graph, kind, body) {
   }
 }
 
-/** @param {Graph} graph @param {unknown} body */
-function addImplementations(graph, body) {
+/** @param {Graph} graph @param {unknown} body @param {string | undefined} owner */
+function addImplementations(graph, body, owner) {
   const { work, index } = graph;
   if (!record(body)) invalid();
   if (body.impls === undefined) return;
@@ -142,7 +142,7 @@ function addImplementations(graph, body) {
       }
       continue;
     }
-    for (const id of references(impl.body.items)) work.push({ id, access: "public" });
+    for (const id of references(impl.body.items)) work.push({ id, access: "public", owner });
   }
 }
 
@@ -194,8 +194,8 @@ function followBinding(work, index, paths, item, binding, crateId) {
   return null;
 }
 
-/** @param {Graph} graph @param {string} kind @param {unknown} body */
-function addMembers(graph, kind, body) {
+/** @param {Graph} graph @param {string} kind @param {unknown} body @param {unknown} name */
+function addMembers(graph, kind, body, name) {
   const { work } = graph;
   if (record(body)) {
     if (["struct", "union", "variant"].includes(kind)) fieldTypes(graph, kind, body);
@@ -209,11 +209,22 @@ function addMembers(graph, kind, body) {
     // Trait members inherit visibility from their trait and appear as
     // "default" in rustdoc. Module members have independent visibility.
     for (const id of references(body.items)) {
-      work.push({ id, access: kind === "trait" ? "implicit" : "public" });
+      work.push({ id, access: kind === "trait" ? "implicit" : "public", moduleItem: kind === "module" });
     }
   } else if (["struct", "union", "enum", "type_alias"].includes(kind)) {
-    addImplementations(graph, body);
+    addImplementations(graph, body, kind === "struct" ? identifier(name) : undefined);
   }
+}
+
+// A missing receiver can indicate a trait item or re-export. Require
+// both a direct origin and a safe Rust ABI before matching a review.
+/** @param {Visit} visit @param {string} kind @param {unknown} body */
+function rustFunctionOrigin(visit, kind, body) {
+  if (kind !== "function" || !record(body) || !record(body.header)) return {};
+  const header = body.header;
+  if (header.abi !== "Rust" || header.is_unsafe !== false || header.is_async !== false) return {};
+  if (visit.owner) return { inherentOwner: visit.owner };
+  return visit.moduleItem ? { moduleFunction: true } : {};
 }
 
 /**
@@ -248,7 +259,7 @@ export function extractRustdocPublicApi(input) {
     if (crateNumber(item.crate_id ?? crateId) !== crateId) invalid();
     if (!expanded.has(id)) {
       expanded.add(id);
-      addMembers({ work, index, paths: input.paths, crateId }, kind, body);
+      addMembers({ work, index, paths: input.paths, crateId }, kind, body, item.name);
       if (kind === "use" || kind === "import") {
         const external = followBinding(work, index, input.paths, item, body, crateId);
         if (external) symbols.push(external);
@@ -265,6 +276,7 @@ export function extractRustdocPublicApi(input) {
     emitted.set(id, names);
     symbols.push({
       crateName, name, originalName, kind, ...location(item),
+      ...rustFunctionOrigin(visit, kind, body),
       reexport: access === "reexport",
       fields: kind === "struct" ? publicFields(index, body) : [],
     });

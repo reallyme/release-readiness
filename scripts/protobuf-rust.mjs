@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { posix } from "node:path";
-import { MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
+import { workerRequestContext } from "./protobuf-framework.mjs";
+import { rustStructRole } from "./protobuf-ownership.mjs";
+import { MAX_SOURCE_BYTES, nameKey } from "./protobuf-lex.mjs";
 import { rustItems, rustTokenGroups, rustTokens } from "./rust-native-declarations.mjs";
 import { rustAttributes, exportedFunction, linkage } from "./rust-exports.mjs";
 import { topLevel } from "./rust-signatures.mjs";
@@ -14,6 +16,7 @@ export { indexFunctionChecks, checkedFunctions, bindFunctions } from "./rust-sig
 export { createUnknownVisibilityTracker, rustVisibility } from "./rust-visibility.mjs";
 export { compiledRoles, stagedTestBuilds } from "./rust-build-evidence.mjs";
 export { rustStringData } from "./rust-string-data.mjs";
+export { reviewRustApi, rustReviewEnabled } from "./rust-api-review.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens */
 
@@ -412,4 +415,19 @@ export function joseRustBindings(files, generated, native, readText, lex, reject
     }`);
   }
   return bindings;
+}
+
+// Schema name checks run first. A reviewed opaque owner may share a
+// suffix with a protocol record, but a field match still needs proof.
+/** @param {import("./protobuf-declarations.mjs").Source} source
+ * @param {import("./protobuf-declarations.mjs").Scope} state
+ * @param {number} i @param {string} name @param {boolean} hasRecord */
+export function rustRecordRole({ contract, path, tokens }, state, i, name, hasRecord) {
+  if (!hasRecord && contract.reviewedRust.get(path)?.has(i - 1)) return;
+  const views = contract.names.get(nameKey(name + "View"));
+  if (views && /(?:Request|Payload)$/u.test(name) && contract.visibility.native.accessorView(path, i, views)) return;
+  const internal = state.pending === "privateStruct";
+  if (internal && name.endsWith("Request") && workerRequestContext(tokens, i)) return;
+  return rustStructRole(name, { internal, options: contract.visibility.options.get(path) === name,
+    bound: contract.visibility.native.bindings.get(path)?.has(i - 1) ?? false });
 }
