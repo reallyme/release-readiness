@@ -55,7 +55,7 @@ function sameCatalog(trackedFiles, readText, generatorInputs, generated) {
   // The split test module is a formatting input, never a generated output.
   const split = inputSet === "389fba021f0af5074aee29264a6558f140f200351adca2f2ee1985726bf639be" && outputSet === currentCatalog;
   const transport = inputSet === "af18890666fbd203bb8bf15b4993164cf1da86e13d3aea94efaaa04e3c100bf5" && outputSet === transportCatalog;
-  const catalogDigest = transport ? "4e181e039306feb60395f70a37f20dadf5686777648a2d0efe811dee67f4e553" :
+  const catalogDigest = transport ? "dd4964379c60f2b359f178fd66a60ed7f408ff18fc56db0d0daabf5801bca4dd" :
     split ? "8352459ac9d8185dc9989ad4b7603b92cecfed744c9ac941ddddcdbd7d58758c" : catalogVersions.get(outputSet);
   if (!transport && !split && inputSet !== "9a15966944b7e15c146a74437c1e8cc018b698bd42edba2d61524bb97ae42563" ||
       !catalogDigest) return false;

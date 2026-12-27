@@ -12,7 +12,7 @@ import { consumerDirectory } from "./rust-cargo-siblings.mjs";
 import {
   stageWorkerInputs, workerBuilder, workerLock, workerOwner, workerPackage, workerProfiles, workerTargets,
 } from "./rust-worker-profile.mjs";
-import { configurationErrors, issuerProviderGuard, runtimeDisposition, walletProviderGuard } from "./rust-provider-guards.mjs";
+import { configurationErrors, identityProvider, issuerProviderGuard, runtimeDisposition, walletProviderGuard } from "./rust-provider-guards.mjs";
 import { cargoResource, embeddedFiles } from "./rust-configuration.mjs";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 
@@ -207,7 +207,7 @@ function buildIssue(event) {
   if (typeof code === "string" && /^E[0-9]{4}$/u.test(code)) return code;
 }
 
-/** @param {string} output @param {string} root @param {string} id @param {string} workspace @param {string} snapshot @param {{wallet?:boolean,issuer?:boolean}} providers */
+/** @param {string} output @param {string} root @param {string} id @param {string} workspace @param {string} snapshot @param {import("./rust-provider-guards.mjs").ProviderGuards} providers */
 function diagnostics(output, root, id, workspace, snapshot, providers) {
   const lines = [];
   let missingInput = false;
@@ -294,6 +294,7 @@ export function cargoVisibility(sources, verify, flags) {
   // declarations must not silently drop a required deployment from the run.
   const pending = new Set(targets?.keys());
   let ready = false;
+  let identity = false;
   return {
     /** @param {string} root @param {Files} files @param {string} manifest
      * @param {Set<string>} referenced @param {boolean} wasm @returns {Result} */
@@ -304,6 +305,7 @@ export function cargoVisibility(sources, verify, flags) {
           const config = identityPatches(sources);
           dir = consumerDirectory(base, !!targets, !!config);
           ready = !!dir && stage(dir, sources, config);
+          identity = ready && !!config;
         }
         if (!dir) return unavailable("invalid or unavailable approved Cargo sibling snapshot");
         if (!ready) return unavailable("unsupported Cargo configuration or staging limit");
@@ -317,6 +319,8 @@ export function cargoVisibility(sources, verify, flags) {
         const values = features.map(name => JSON.stringify(name)).join(",");
         const check = checkFeatures ? ["--force-warn=unexpected-cfgs", "--check-cfg=cfg(feature,values(" + values + "))"] : [];
         const cwd = dir;
+        const member = identity && workspace === cwd && !worker
+          ? identityProvider(sources, manifest, root) : undefined;
         let probeId = 0;
         const matrix = featureBuilds(features, inputs.definitions);
         /** @param {string[][]} matrix @param {import("./rust-feature-batches.mjs").Batch} [batch] */
@@ -329,7 +333,9 @@ export function cargoVisibility(sources, verify, flags) {
               "--", ...(probe ? ["-Cmetadata=visibility_probe_" + ++probeId] : []),
               ...check, ...flags(root), "--force-warn=unreachable-pub", "--force-warn=unnameable-types", "--allow=dead-code"], profile, !!worker, batch?.deadline);
             if (!output) return null;
-            const report = diagnostics(output.stdout, join(cwd, root), id, workspace, cwd, workspace === cwd ? providers : {});
+            const guard = !probe && member?.(enabled);
+            const report = diagnostics(output.stdout, join(cwd, root), id, workspace, cwd,
+              guard ? { identity: guard } : workspace === cwd ? providers : {});
             // An inactive-item probe must have actually recompiled the changed file.
             if (!report || output.status === 0 && (!report.artifact || probe && report.fresh)) return null;
             if (!probe) batch?.observe(enabled, wasmTarget);

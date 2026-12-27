@@ -265,3 +265,66 @@ test("a Kani barrier replacement must be inert and exclusively referenced from a
   assert.equal(check([], { shared: new Set([module]) }), 0);
   assert.equal(check([], { unverified: true }), 0);
 });
+
+test("an Identity provider refusal belongs to one authenticated sibling and consumer row", () => {
+  const consumer = "/staging/identity";
+  function sibling(expected) {
+    const event = expected === "jose" ? jose() : codec();
+    const root = expected === "jose" ? "/staging/jose/crates/jose" : "/staging/wallet/crates/proto-codec";
+    const member = expected === "jose" ? "reallyme-jose@0.10.1" : "reallyme-wallet-proto-codec@0.5.0";
+    event.package_id = "path+file://" + root + "#" + member;
+    event.manifest_path = root + "/Cargo.toml";
+    event.target.kind = ["lib"];
+    event.target.src_path = root + "/src/lib.rs";
+    event.message.spans[0].file_name = event.target.src_path;
+    return event;
+  }
+  function check(root, identity, ...events) {
+    const errors = configurationErrors(root, { identity });
+    for (const event of events) errors.observe(event);
+    errors.observe({ reason: "build-finished", success: false });
+    return errors.rejection();
+  }
+  for (const [name, expected, other] of [
+    ["reallyme-jose", "jose", "provider"],
+    ["reallyme-wallet-proto-codec", "provider", "jose"],
+  ]) {
+    const event = sibling(expected);
+    const rejection = check(consumer, expected, event);
+    assert.equal(rejection, expected);
+    const disposition = (features, code, output) =>
+      runtimeDisposition(rejection, code, ["native", "wasm"], features, false, output);
+    assert.equal(disposition([], 101, summary(name)).unsupportedProvider, true);
+    for (const flags of [["native"], ["wasm"], ["native", "wasm"]]) {
+      assert.deepEqual(disposition(flags, 101, summary(name)), {});
+    }
+    assert.deepEqual(disposition([], 0, summary(name)), {});
+    assert.deepEqual(disposition([], 101, summary(name) + "\nerror: build script failed"), {});
+    assert.equal(check(consumer, undefined, event), undefined);
+    assert.equal(check(consumer, other, event), undefined);
+    assert.equal(check("/other/identity", expected, event), undefined);
+    assert.equal(check("/staging/other", expected, event), undefined);
+    assert.equal(check(consumer, expected, event, event), undefined);
+    assert.equal(check(consumer, expected, event, sibling(other)), undefined);
+    assert.equal(check(consumer, expected, jose()), undefined);
+    assert.equal(check(consumer, expected, codec()), undefined);
+    for (const mutate of [
+      e => { e.package_id += "0"; },
+      e => { delete e.manifest_path; },
+      e => { e.manifest_path = consumer + "/Cargo.toml"; },
+      e => { e.target.src_path = consumer + "/src/lib.rs"; },
+      e => { e.target.name += "_other"; },
+      e => { e.target.kind = ["lib", "custom-build"]; },
+      e => { e.message.code = { code: "E0432" }; },
+      e => { e.message.message += "."; },
+      e => { e.message.spans[0].file_name = "src/lib.rs"; },
+      e => { e.message.spans[0].line_start++; },
+      e => { e.message.spans[0].text[0].text += " "; },
+      e => { e.message.spans[0].expansion = {}; },
+    ]) {
+      const changed = sibling(expected);
+      mutate(changed);
+      assert.equal(check(consumer, expected, changed), undefined);
+    }
+  }
+});

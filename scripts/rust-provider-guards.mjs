@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { createHash } from "node:crypto";
+import { dirname } from "node:path";
+
 // A rejected build cannot prove an item private. Only a compiler rejection of
 // the configuration itself can put it outside the supported feature matrix.
 // Match the dependency identity, primary site and compile_error! text together.
@@ -25,7 +28,9 @@ const rejectedPackages = {
   "provider-jose": ["reallyme-wallet-proto-codec", "reallyme-jose"],
   issuer: ["openid4vci-issuer"],
 };
-/** @typedef {keyof typeof rejectedPackages} Rejection */
+/** @typedef {keyof typeof rejectedPackages} Rejection
+ * @typedef {"jose"|"provider"} IdentityGuard
+ * @typedef {{wallet?:boolean, issuer?:boolean, identity?:IdentityGuard}} ProviderGuards */
 
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 function object(value) {
@@ -40,14 +45,64 @@ function guardSite(span, line, lines) {
   return span.text.every((part, i) => object(part) && part.text === lines[i]);
 }
 
-/** @param {Record<string, unknown>} event @param {string} workspace */
-function providerRejection(event, workspace) {
+// Only the specific provider-free rows reviewed with these manifests can
+// reject a lane. Every other feature combination must compile as before.
+/** @param {import("./rust-targets.mjs").Sources} sources @param {string} manifest @param {string} root
+ * @returns {((enabled:string[])=>IdentityGuard|undefined)|undefined} */
+export function identityProvider(sources, manifest, root) {
+  const members = new Map([
+    ["dispatch", "a4d8670c9a17a8a6112ca6c7a0d30e27c6acbd665aa1d6f0befa419327cf2c7d"],
+    ["mdoc", "588bdd36a51a780572c0bfa094ecba1e9961636da76d7cfe73cc7940ea888bd2"],
+    ["openid4vci-http-client", "efd74fda8b2bbf80c0743acfe4a0089eb203a56c6bcb0a384ec40b579c8a507d"],
+    ["openid4vp-product", "ff5492af20c5c07a3b8249dda95ad2bfd3f9e052c8d372b1862ee9c0b92d3abf"],
+    ["provider", "103acd7407b883b7f9ec2ee157eea4e42c819d9b927afb43190116e71cccead3"],
+  ]);
+  const name = manifest.split("/")[1];
+  if (!name || !members.has(name) || manifest !== "crates/" + name + "/Cargo.toml" ||
+      root !== "crates/" + name + "/src/lib.rs" || !sources.trackedFiles.has("Cargo.toml") ||
+      !sources.trackedFiles.has(manifest) || !sources.trackedFiles.has(root) ||
+      createHash("sha256").update(sources.readText("Cargo.toml")).digest("hex") !==
+        "2ccb7696514162b50580d32e8e1451ccf4107971859eaed20dab2f45706a5a3f" ||
+      createHash("sha256").update(sources.readText(manifest)).digest("hex") !== members.get(name)) return;
+  return enabled => {
+    if (name === "mdoc") return enabled.includes("openid4vp") &&
+      enabled.every(flag => flag === "openid4vp" || flag === "default") ? "jose" : undefined;
+    if (enabled.length) return;
+    return name === "provider" ? "provider" : "jose";
+  };
+}
+
+// Identity uses two pinned path dependencies. Cargo reports their absolute
+// source paths, unlike guards compiled inside the consumer workspace. The
+// caller has already authenticated the complete sibling plan and root lock.
+/** @param {IdentityGuard} expected @param {string} workspace
+ * @param {Record<string, unknown>} event @param {Record<string, unknown>} target
+ * @param {Record<string, unknown>} message @param {Record<string, unknown>} span */
+function identityRejection(expected, workspace, event, target, message, span) {
+  if (!workspace.endsWith("/identity") || !Array.isArray(target.kind) ||
+      target.kind.length !== 1 || target.kind[0] !== "lib") return false;
+  const jose = expected === "jose";
+  const root = dirname(workspace) + (jose ? "/jose/crates/jose" : "/wallet/crates/proto-codec");
+  const member = jose ? "reallyme-jose@0.10.1" : "reallyme-wallet-proto-codec@0.5.0";
+  if (event.package_id !== "path+file://" + root + "#" + member || event.manifest_path !== root + "/Cargo.toml" ||
+      target.src_path !== root + "/src/lib.rs" || span.file_name !== target.src_path) return false;
+  if (jose) {
+    return target.name === "reallyme_jose" && message.message === joseMessage &&
+      guardSite(span, 32, ['compile_error!("' + joseMessage + '");']) && "jose";
+  }
+  return target.name === "reallyme_wallet_proto_codec" && message.message === codecMessage &&
+    guardSite(span, 12, ["compile_error!(", '    "' + codecMessage + '"', ");"]) && "provider";
+}
+
+/** @param {Record<string, unknown>} event @param {string} workspace @param {IdentityGuard} [identity] */
+function providerRejection(event, workspace, identity) {
   const { message, target, package_id: id } = event;
   if (event.reason !== "compiler-message" || !object(message) || !object(target) ||
       message.level !== "error" || message.code !== null || !Array.isArray(message.spans) ||
       message.spans.length !== 1) return false;
   const [span] = message.spans;
   if (!object(span) || span.expansion !== null || typeof target.src_path !== "string") return false;
+  if (identity) return identityRejection(identity, workspace, event, target, message, span);
   return runtimeGuard(id, target, message, span, workspace);
 }
 
@@ -126,7 +181,7 @@ export function issuerProbeGuard(scope, guarded) {
   return guarded && scope === issuerPath ? issuerGuard + "\n" : "";
 }
 
-/** @param {string} workspace @param {{wallet?:boolean,issuer?:boolean}} [guards] */
+/** @param {string} workspace @param {ProviderGuards} [guards] */
 export function configurationErrors(workspace, guards = {}) {
   /** @type {Set<ReturnType<typeof providerRejection>>} */
   const errors = new Set([]);
@@ -142,7 +197,7 @@ export function configurationErrors(workspace, guards = {}) {
       } else if (event.reason === "compiler-message") {
         if (!object(event.message) || !Array.isArray(event.message.spans)) invalid = true;
         else if (event.message.level === "error") {
-          const failure = providerRejection(event, workspace);
+          const failure = providerRejection(event, workspace, guards.identity);
           if (errors.has(failure)) invalid = true;
           errors.add(failure);
         } else if (typeof event.message.level !== "string" ||
@@ -155,7 +210,7 @@ export function configurationErrors(workspace, guards = {}) {
       if (errors.has("wasm")) return errors.size === 1 ? "wasm" : undefined;
       if (errors.has("issuer")) return guards.issuer && errors.size === 1 ? "issuer" : undefined;
       if (!errors.has("provider")) return errors.has("jose") ? "jose" : undefined;
-      if (!guards.wallet) return;
+      if (!guards.wallet && guards.identity !== "provider") return;
       return errors.has("jose") ? "provider-jose" : "provider";
     },
   };
