@@ -71,7 +71,7 @@ const CONVENTIONS = new Set([
   "borrowedreceiver", "mutablereceiver", "whereclause", "pubfn", "pubfnimpl", "fnimpl", "methodimpl",
   "fnsignature", "functionsignature", "methodsignature", "operationsignature", "traitimpl", "traitmethod", "traitmethods",
   "lifetimeparam", "lifetimeparams", "lifetimeparameter", "lifetimeparameters", "lifetimebounds",
-  "functionimpl", "implfn", "implname", "implfunction", "implmethod", "impltarget", "implsymbol", "shim", "shims",
+  "plainconstructor", "functionimpl", "implfn", "implname", "implfunction", "implmethod", "impltarget", "implsymbol", "shim", "shims",
 ]);
 const LIFETIME = /^(?:owner|receiver|return|result|input|output|borrow|type|generic|param|parameter|self|ref)?lifetimes?$/u;
 const SIGNATURE = /^(?:rust|native)(?:signatures?|fn|functions?|methods?|receiver|bounds?|declarations?|impl|api|operations?|interface)$/u;
@@ -161,11 +161,17 @@ function optionViolation(statement, views = new Set()) {
       if (after && [")", "=", ":", "{", "<"].includes(after) && nativeName(token.value)) return token.line;
       continue;
     }
+    const field = statement[i - 2]?.value;
     let text = decodeEscapes(token.literal);
     while (statement[i + 1]?.literal !== undefined) text += decodeEscapes(statement[++i]?.literal ?? "");
     if (RUST_SYNTAX.test(text)) return token.line;
+    if (field === "generics" && /^<\s*[A-Z]\w*\b/u.test(text)) return token.line;
   }
 }
+
+// These roles select Rust receivers, parameters or return conventions. Require
+// a path from an option extension before interpreting them as a call table.
+const RUST_OPTION_VALUE = /_(?:RECEIVER_(?:SHARED|BORROW|MUTABLE)|(?:SIGNATURE|RETURN)_BORROWED_\w+|SIGNATURE_SHARED_\w+_REF|(?:RESULT|ARGUMENT|MODE)_BORROW(?:ED)?(?:_\w+)?|MODE_ASYNC_FREE)$/u;
 
 /** @param {Declaration} owner @param {Tokens[number]} field @param {boolean} enumValue */
 function checkSignature(owner, field, enumValue) {
@@ -174,10 +180,22 @@ function checkSignature(owner, field, enumValue) {
   if (enumValue && /(?:^|_)(?:BORROWED_(?:ENV|CONTENTS_RESULT)|BORROW_RECEIVER|RECEIVER_SHARED|RECEIVER_MUTABLE)$/u.test(field.value)) {
     owner.violation ??= field.line;
   }
-  if (enumValue && /_(?:RECEIVER_(?:SHARED|BORROW|MUTABLE)|(?:SIGNATURE|RETURN)_BORROWED_\w+)$/u.test(field.value)) {
-    owner.convention ??= field.line;
+  if (enumValue && RUST_OPTION_VALUE.test(field.value)) owner.convention ??= field.line;
+  // A shared mode alone is common for wire-level resources. A separate
+  // constructor on the same API table establishes receiver selection.
+  if (enumValue && /_API_MODE_(?:CONSTRUCTOR|SHARED)$/u.test(field.value)) {
+    owner.signature.add(field.value);
+    const prefix = field.value.slice(0, field.value.lastIndexOf("_") + 1);
+    if (owner.signature.has(prefix + "CONSTRUCTOR") && owner.signature.has(prefix + "SHARED")) {
+      owner.convention ??= field.line;
+    }
   }
   if (enumValue && /_OPERATION_(?:AS_STR|NEW_FOR_FIELD)$/u.test(field.value)) owner.violation ??= field.line;
+  // Renaming a wire message can preserve its language spelling. Supplying
+  // the underlying Rust type instead defines a separate native alias.
+  if (field.value === "rust_type" && /(?:^|\.)(?:Rust|Native)Alias$/u.test(owner.scope)) {
+    owner.violation ??= field.line;
+  }
   const role = field.value.toLowerCase();
   if (["name", "owner", "input", "arguments", "result", "output"].includes(role)) owner.signature.add(role);
   const shape = owner.signature;
@@ -374,11 +392,11 @@ function methodOptions(inputs, file, tokens) {
 // General enums may carry service selectors or wire-level resource policies.
 /** @param {Inputs} inputs @param {Declarations} types @param {Declaration[]} values */
 function checkConventionOptions(inputs, types, values) {
-  for (const option of values) {
+  const reachable = new Set(values);
+  for (const option of reachable) {
+    if (option.convention) reportNativeViolation(inputs, option.file, option.convention, "markers");
     for (const name of option.references) {
-      for (const target of resolveType(types, option.scope, name) ?? []) {
-        if (target.convention) reportNativeViolation(inputs, target.file, target.convention, "markers");
-      }
+      for (const target of resolveType(types, option.scope, name) ?? []) reachable.add(target);
     }
   }
 }
@@ -428,7 +446,8 @@ function fileOptions(inputs) {
     checkConventionOptions(inputs, types, values);
     const reachable = new Set(extensions);
     for (const item of reachable) {
-      if (item.violation) reportNativeViolation(inputs, item.file, item.violation, "options");
+      const line = item.violation ?? item.convention;
+      if (line) reportNativeViolation(inputs, item.file, line, "options");
       for (const type of item.references) {
         for (const target of resolveType(types, item.scope, type) ?? []) reachable.add(target);
       }

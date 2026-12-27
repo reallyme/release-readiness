@@ -4,7 +4,7 @@
 export const openid4vci = {
   config: "buf.gen.yaml",
   buffa: "0.1.7",
-  digest: "9068f0eb851053b0da4747d5111c68ba253598417e6639c6d9349dfb236f1b83",
+  digest: "7175dfd68bfaccdadbff1ccf455c6e19307d016ed9ab9a7692fa4eef4fe56008",
   generators: [
     "buf.gen.yaml",
     "buf.yaml",

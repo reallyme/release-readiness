@@ -6,6 +6,7 @@ import { posix } from "node:path";
 import { MAX_SOURCE_BYTES, hasGeneratorHeader, reject, tokenize } from "./protobuf-lex.mjs";
 import { rustNameBorrow } from "./javascript-rust-output.mjs";
 import { rustTokenGroups } from "./rust-native-declarations.mjs";
+import { collectBindings, runtimeBinding } from "./protobuf-rust-fields.mjs";
 import { dedicatedTest } from "./protobuf-package-surface.mjs";
 import { sha256Buffer } from "./provenance-inventory.mjs";
 
@@ -13,6 +14,7 @@ import { sha256Buffer } from "./provenance-inventory.mjs";
  *   readBytes?: import("./provenance.mjs").ReadBytes, fail: (message: string) => void,
  *   collector?: ReturnType<typeof import("./diagnostics.mjs").createDiagnosticCollector> | null}>} Inputs
  * @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
+ * @typedef {import("./protobuf-rust-fields.mjs").Bindings} Bindings
  */
 
 const ownership = Object.freeze({
@@ -128,7 +130,8 @@ const NATIVE_MODULE = /^(?:(?:gen(?:erate)?|emit)[-_])?native[-_]/iu;
 const TEST_MODULE = /(?:^|\/)(?:test_[^/]+|[^/]+_tests?|[^/]+\.(?:test|spec))\.\w+$|(?:^|\/)(?:tests?|__tests__)\//iu;
 const RUST_API = /\bpub\s+(?:(?:const|async|unsafe)\s+)*(?:fn|trait|type)\b|\b[a-z_]\w*_impl\s*\(/u;
 const RUST_REFERENCE = /^&$|&(?:'\w+|(?:mut )?self\b)|<'\w+|\b(?:dyn|impl)\s+[A-Z]/u;
-const BORROW_LOGIC = /^(?:(?:infer|derive|resolve|detect|compute|guess|needs?|is|has|requires?)\w*?(?:borrow|lifetime)|(?:borrow|lifetime)Inference)/iu;
+const BORROW_LOGIC = /^(?:(?:infer|derive|resolve|detect|compute|guess)\w*?(?:borrow|lifetime)|(?:borrow|lifetime)Inference)/iu;
+const BORROW_DECISION = /^(?:needs?|is|has|requires?)\w*?(?:borrow|lifetime)/iu;
 const WIRE_INPUT = /^(?:FileDescriptorSet|FileDescriptorProto|FieldDescriptorProto|read_descriptor_set|descriptor_pb2|schemaMessages|TYPE_(?:STRING|MESSAGE|BYTES)|messageType|enumType|viewFields|enumMembers|requirePair|messageFields|schemaFields|wasm_bindgen|decodeRustProjection|cardinality|wireMessages|nativeProjections|bufferProjections|parseContractConstantsDescriptor|TYPE_UINT32|byteReader)$/u;
 const FORWARD_CALL = /\b\w*_impl\s*(?:\(|::<)/u;
 const DYNAMIC_FN = /\bpub\s+(?:(?:const|async|unsafe)\s+)*fn\s*(?:$|[$%{])/u;
@@ -289,6 +292,10 @@ function borrowInference(tokens) {
       continue;
     }
     if (token.literal === "const _: ") abi = true;
+    if (BORROW_DECISION.test(token.value)) {
+      borrowed ??= token;
+      signature = true;
+    }
     if (/^(?:borrow|lifetime)/iu.test(token.value)) borrowed ??= token;
     if (RUST_REFERENCE.test(token.literal ?? "")) reference = true;
     if (/^(?:startsWith|endsWith|includes|test|match|replace|indexOf)$/u.test(token.value)) inspection = true;
@@ -408,60 +415,22 @@ function checkForwarders(inputs, file, tokens) {
 // Continue inspecting the driver and all local emitters independently.
 /** @param {Tokens} tokens */
 function descriptorDriver(tokens) {
-  return tokens.some((t, i) => t.literal === "buf" && tokens[i + 2]?.literal === "build" &&
-    tokens[i + 4]?.literal === "--as-file-descriptor-set") &&
-    !tokens.some(t => t.literal?.endsWith(".native-api.json") || RUST_API.test(t.literal ?? ""));
+  if (tokens.some(t => t.literal?.endsWith(".native-api.json") || RUST_API.test(t.literal ?? ""))) return false;
+  if (tokens.some((t, i) => t.literal === "buf" && tokens[i + 2]?.literal === "build" &&
+      tokens[i + 4]?.literal === "--as-file-descriptor-set")) return true;
+  // A descriptor reader can emit plain records directly. A native filename
+  // alone cannot distinguish a field projection from a signature compiler.
+  return tokens.some(t => t.value === "FileDescriptorSet" || t.value === "FileDescriptorProto") &&
+    tokens.some(t => t.value === "message_type" || t.value === "messageType") &&
+    tokens.some(t => t.value === "field") && tokens.some(t => /\bpub\s+struct\b/u.test(t.literal ?? ""));
 }
 
-// A generic parameter can occupy a field directly, inside a payload
-// type, or as the parameter list of a generated Rust alias.
-/** @param {string} target @param {ReadonlySet<string | undefined>} parameters @param {boolean} aliases */
-function nativeTypeBinding(target, parameters, aliases) {
-  if (/^&'\w+\s|^<'\w+>$/u.test(target)) return true;
-  if (aliases && parameters.has(target)) return true;
-  const parameter = /^(?:[\w:]+<([A-Z])>|([A-Z]))$/u.exec(target);
-  return !!parameter && parameters.has("<" + (parameter[1] ?? parameter[2]) + ">");
-}
-
-// A generator can encode Rust types as a dictionary of empty protobuf
-// messages. Record only concrete bindings for the exact schemas it reads.
-// A field named "borrowed" or a lifetime in a wire adapter proves neither.
-/** @typedef {Map<string, Set<string>[]>} Bindings */
-/** @param {Bindings} bindings @param {string} file @param {Tokens} tokens */
-function collectBindings(bindings, file, tokens) {
-  if (!/\.(?:[cm]?[jt]sx?|py)$/iu.test(file) || testProgram(file, tokens)) return;
-  if (!tokens.some(t => t.literal?.endsWith(".rs"))) return;
-  const schemas = new Set(tokens.map(t => t.literal).filter(path => path?.endsWith(".proto")));
-  if (!schemas.size) return;
-  const parameters = new Set(tokens.map(t => t.literal).filter(text => /^<[A-Z]>$/u.test(text ?? "")));
-  const aliases = tokens.some(t => t.literal?.includes("pub type "));
-  const exports = tokens.some(t => t.literal?.includes("pub use ")) &&
-    tokens.some((t, i) => t.literal === "From" && tokens[i + 1]?.value === "+");
-  const selectors = new Set();
-  for (const [i, token] of tokens.entries()) {
-    const name = token.literal ?? token.value;
-    if (exports && /^[A-Z]\w*Exports$/u.test(name)) selectors.add(name + ".From*");
-    if (aliases && /^(?:ResultOf|AliasOf)\.[A-Z]\w*$/u.test(name)) selectors.add(name);
-    if (!/^\.?(?:[A-Z]\w*\.)*[A-Z]\w*$/u.test(name) || ![":", ","].includes(tokens[i + 1]?.value ?? "")) continue;
-    const type = tokens[i + 2]?.value === "[" ? tokens[i + 3] : tokens[i + 2];
-    const target = type?.literal ?? "";
-    if (nativeTypeBinding(target, parameters, aliases)) selectors.add(name.replace(/^\./u, ""));
-  }
-  if (!selectors.size) return;
-  for (const literal of schemas) {
-    if (!literal) continue;
-    if (!bindings.has(literal)) bindings.set(literal, []);
-    bindings.get(literal)?.push(selectors);
-  }
-}
-
-/** @param {Inputs} inputs @param {string} file @param {Bindings} bindings */
-function checkGenerator(inputs, file, bindings) {
+/** @param {string} file @param {string} source */
+function generatorSource(file, source) {
   const name = posix.basename(file);
   const entry = NATIVE_ENTRY.test(name);
   const language = posix.extname(file).slice(1).toLowerCase();
   const javascript = /^[cm]?[jt]sx?$/u.test(language);
-  const source = inputs.readText(file);
   if (javascript && dedicatedTest(file, source)) return;
   const projection = language === "rs" && /\b\w+_impl\s*(?:\(|::<)/u.test(source) &&
     (/(?:^|\/)(?:gen|generated)\//u.test(file) || hasGeneratorHeader(source, true));
@@ -470,6 +439,15 @@ function checkGenerator(inputs, file, bindings) {
   if (!projection && !javascript && !GENERATOR.test(file) && !NATIVE_MODULE.test(name) &&
       !/(?:\.rs|rustfmt|\.native-api\.json)/u.test(source)) return;
   if (!entry && !/(?:\bpub\s|_impl\b|\bfn\s|borrow|lifetime|\.rs|rustfmt|\.native-api\.json|&'|<')/iu.test(source)) return;
+  return { entry, language, javascript, projection };
+}
+
+/** @param {Inputs} inputs @param {string} file @param {Bindings} bindings */
+function checkGenerator(inputs, file, bindings) {
+  const source = inputs.readText(file);
+  const candidate = generatorSource(file, source);
+  if (!candidate) return;
+  const { entry, language, javascript, projection } = candidate;
   if (Buffer.byteLength(source) > MAX_SOURCE_BYTES) {
     return reject(inputs.fail, file, 1, "oversized generator source", inputs.collector);
   }
@@ -477,7 +455,11 @@ function checkGenerator(inputs, file, bindings) {
     (line, reason) => reject(inputs.fail, file, line, reason, inputs.collector));
   if (entry && !descriptorDriver(tokens)) return reportNativeViolation(inputs, file, 1, "generator");
   if (projection) checkForwarders(inputs, file, tokens);
-  collectBindings(bindings, file, tokens);
+  if ((javascript || language === "py") && !testProgram(file, tokens)) {
+    const binding = runtimeBinding(tokens);
+    if (binding) return reportNativeViolation(inputs, file, binding.line, "generator");
+    collectBindings(bindings, tokens);
+  }
   const finding = generatorFinding(file, tokens, javascript, source);
   if (finding) reportNativeViolation(inputs, file, finding.line, finding.kind);
 }

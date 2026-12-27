@@ -523,3 +523,82 @@ test("an empty selector cannot choose a Rust generic alias or wrapped parameter"
   assert.deepEqual(check(generic.replace("<T>", "<U>")), []);
   assert.deepEqual(check(alias.replace("pub type ", "wire ")), []);
 });
+
+test("file options cannot construct generic Rust owners or alias a native type", () => {
+  for (const source of [
+    'option (native_module) = { records: { plain_constructor: { constant: true } } };',
+    'option (sdk).records = { generics: "<TCore," " TPorts>" };',
+    'message NativeAlias { string rust_type = 1; } extend google.protobuf.FileOptions { repeated NativeAlias aliases = 53412; }',
+  ]) assert.equal(schema(source)[0]?.rootCause, "rust-file-options");
+  assert.deepEqual(schema(`message RustAlias { string message_name = 1; string alias = 2; }
+    extend google.protobuf.FileOptions { RustAlias rust_alias = 51203; }
+    option (rust_alias) = { message_name: "UserKV" alias: "UserKv" };`), []);
+});
+
+test("selector options resolve Rust argument and return conventions through recursive records", () => {
+  for (const value of ["ACCESS_MODE_BORROW_SERVER", "ACCESS_MODE_ASYNC_FREE", "STORE_RESULT_BORROW",
+    "TOKEN_SIGNATURE_SHARED_CLIENT_ID_REF", "PORT_ARGUMENT_BORROWED", "STORAGE_MODE_BORROWED_RECORD"]) {
+    const fields = `enum Mode { DEFAULT = 0; ${value} = 1; } message Group { Group child = 1; Mode mode = 2; }`;
+    assert.deepEqual(schema(fields), []);
+    const errors = schema(fields + " extend google.protobuf.EnumValueOptions { Group roles = 52000; }");
+    assert.deepEqual(errors.map(e => e.rootCause), ["rust-signature-markers"], value);
+  }
+});
+
+test("a constructor and a shared receiver must belong to the same option table", () => {
+  const fields = "enum Mode { UNKNOWN = 0; ROUTE_API_MODE_SHARED = 1; ROUTE_API_MODE_CONSTRUCTOR = 2; }";
+  const extension = "extend google.protobuf.EnumValueOptions { Mode mode = 52111; }";
+  assert.equal(schema(fields + extension)[0]?.rootCause, "rust-signature-markers");
+  assert.deepEqual(schema(fields), []);
+  assert.deepEqual(schema(fields.replace("ROUTE_API_MODE_CONSTRUCTOR", "SORT_MODE_BY_VALUE") + extension), []);
+});
+
+test("Rust projections cannot turn bytes or empty binding fields into live trait objects", () => {
+  for (const tuple of [
+    '["Config.signer", ["TYPE_BYTES", "Arc<dyn RequestSigner + Send + Sync>", false]]',
+    '["Config.floor", ["TYPE_BYTES", "[&\'a dyn RollbackFloor; 2]", false]]',
+    '["clock", "SharedClockBinding", "Option<Arc<dyn Clock>>"]',
+  ]) {
+    const source = 'const mappings = [' + tuple + '];\nconst emit = field => "pub struct " + field.name;';
+    const file = "scripts/router-views.mjs";
+    const check = body => inspect([["input.proto", "message Input {}"], [file, body]]);
+    assert.deepEqual(check(source).map(d => [d.rootCause, d.line]), [["repository-native-generator", 1]]);
+    assert.deepEqual(check(source.replace("pub struct ", "expected ")), []);
+    assert.deepEqual(check(source.replace("dyn ", "")), []);
+  }
+  const fields = 'const fields = [["Record.digest", ["TYPE_BYTES", "[u8; 32]", false]]];';
+  assert.deepEqual(inspect([["scripts/generate.mjs", fields +
+    '\nconst output = "pub struct Event {}"; const visitor = "fn validate(input: &dyn Visitor) {}";']]), []);
+});
+
+test("descriptor records and domain predicates need evidence of a generated Rust signature", () => {
+  const script = "scripts/generate-native.py";
+  const source = `schema = descriptor_pb2.FileDescriptorSet.FromString(data)
+for message in schema.file[0].message_type:
+    fields = [field.name for field in message.field]
+    output.write("pub struct " + message.name + " {}")`;
+  assert.deepEqual(inspect([[script, source]]), []);
+  assert.equal(inspect([[script, source + '\noutput.write("pub fn run() {}")']])[0]?.rootCause,
+    "repository-native-generator");
+  const js = "scripts/generate-wire.mjs";
+  const predicate = "const isBorrowed = messageType.fields.some(f => f.name === 'borrowed');";
+  assert.deepEqual(inspect([[js, predicate]]), []);
+  const decision = predicate + "\nconst type = isBorrowed ? \"&'a str\" : \"String\";";
+  assert.equal(inspect([[js, decision]])[0]?.rootCause, "rust-borrow-inference");
+});
+
+test("a sibling emitter cannot use a native inventory to synthesize provider or parameter signatures", () => {
+  const file = "scripts/handlers.py";
+  const inspectPlugin = source => inspect([["input.proto", "message A {}"], [file, source]]);
+  const plugin = `def _sources(schema):
+    action = "pub fn {name}({params}) -> {output} {{}}"
+    item = {"declaration": action, "probe": "fn verify(value: Request) {}"}
+    return {"calls.native-api.json": [item], "wire.rs": "pub struct Request {}"}`;
+  for (const roles of ['parameters = {"CLOCK": "&dyn Clock"}', 'owner = "google.protobuf.EnumValueOptions"']) {
+    const problems = inspectPlugin(roles + "\n" + plugin);
+    assert.deepEqual(problems.map(d => d.rootCause), ["repository-native-generator"]);
+  }
+  assert.deepEqual(inspectPlugin(plugin.replace("{name}({params})", "encode(value: &Request)")), []);
+  assert.deepEqual(inspectPlugin('owner = "google.protobuf.EnumValueOptions"\n' +
+    'names = {"probe": "probe", "declaration": "declaration"}\nread("calls.native-api.json")'), []);
+});

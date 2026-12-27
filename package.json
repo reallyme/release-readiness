@@ -94,6 +94,7 @@
     "scripts/protobuf-kotlin-tests.mjs",
     "scripts/protobuf-lex.mjs",
     "scripts/protobuf-native-policy.mjs",
+    "scripts/protobuf-rust-fields.mjs",
     "scripts/protobuf-schema.mjs",
     "scripts/protobuf-ownership.mjs",
     "scripts/protobuf-projections.mjs",

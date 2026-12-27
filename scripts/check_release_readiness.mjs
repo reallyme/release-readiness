@@ -122,6 +122,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/javascript-tool-inputs.mjs", "scripts/javascript-verification.mjs",
     "scripts/protobuf-kotlin-tests.mjs", "scripts/protobuf-lex.mjs",
     "scripts/protobuf-native-policy.mjs",
+    "scripts/protobuf-rust-fields.mjs",
     "scripts/protobuf-schema.mjs",
     "scripts/protobuf-ownership.mjs", "scripts/protobuf-projections.mjs",
     "scripts/protobuf-runtime.mjs", "scripts/release-config.mjs",
