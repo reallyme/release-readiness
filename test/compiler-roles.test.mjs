@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
-import { catalogHost, compilerDescriptors, descriptorOffsets } from "../scripts/compiler-descriptors.mjs";
+import { catalogHost, catalogRoles, compilerDescriptors, descriptorOffsets, hostDeclaration, presetAssertion, trustBorrow } from "../scripts/compiler-descriptors.mjs";
 import { installedExercises, previewCompilations, previewFixtureSites } from "../scripts/javascript-test-programs.mjs";
 import { calledByTest, snippetSites, wheelSuite } from "../scripts/sdk-test-programs.mjs";
 import { parseTool } from "../scripts/typescript-compiler.mjs";
@@ -203,4 +203,67 @@ test("a private snippet region identifies only complete named functions", () => 
     body.replace("export function", "export default function"), body + "\n// docs:start demo\n"]) {
     assert.equal(sites(change)?.size ?? 0, 0);
   }
+});
+
+test("host policy evidence binds real code, declaration identity and visibility", () => {
+  const source = "pub struct HostPolicy { state: Session }\nimpl HostPolicy { pub fn check(&self) {} }";
+  const inspect = text => hostDeclaration(text, "struct HostPolicy", ["state: Session", "pub fn check("]);
+  assert.deepEqual(inspect(source), { kind: "struct", name: "HostPolicy", line: 1, match: "suffix" });
+  for (const other of [source.replace("pub ", ""), source.replace("state", "wire") + "// state: Session",
+    source.replace("check", "parse"), source.replace("HostPolicy", "Different"), source + "\n" + source,
+    source.replace("state:", "pub state:"), source.replace("state:", "#[serde(default)] state:"),
+    source.replace("state:", "other: Other } struct Decoy { state:"),
+    source.replace("Session", "SessionExtra"), "/*" + source + "*/"]) {
+    assert.equal(inspect(other), undefined);
+  }
+  const inputs = new Set(["scripts/generate-hosted-codecs.py"]);
+  const outputs = new Set(["crates/loopback/src/provision/presentation_claims.rs", "conformance/connect-request.ts"]);
+  const files = new Set([...inputs, ...outputs]);
+  assert.equal(catalogRoles(files, () => source, inputs, outputs), undefined);
+  assert.equal(catalogRoles(files, assert.fail, undefined, outputs), undefined);
+  assert.equal(catalogRoles(files, assert.fail, inputs, undefined), undefined);
+  assert.equal(catalogRoles(files, assert.fail, undefined, undefined), undefined);
+});
+
+test("the trust provider import only supports borrowed inputs to the reviewed checks", () => {
+  const source = [
+    "use serde_json::Value;",
+    'include!("provision/presentation_claims.rs");',
+    "impl SdJwtTrustProvider for PinnedTrust {",
+    "  fn check_disclosure(self, resolved: &Value) { if age_answer(resolved).is_none() {} }",
+    "  fn verify_credential_status(&self, issuer: &Value, disclosed: &Value) {",
+    "    if has_status(issuer) || has_status(disclosed) {}",
+    "  }",
+    "}",
+  ].join("\n");
+  assert.equal(trustBorrow(source, "PinnedTrust"), 1);
+  for (const invalid of [source.replace("&Value", "Value"), source.replace("PinnedTrust", "Other"),
+    source.replace("has_status(issuer)", "true"), source.replace("age_answer", "read"),
+    source.replace("has_status(issuer)", "false") + "\n// if has_status(issuer) || has_status(disclosed)",
+    source.replace("include!", "// include!"),
+    source.replace("presentation_claims", "other"), source + "\ntype Document = Value;",
+    source + "\nuse serde_json::from_slice;"]) {
+    assert.equal(trustBorrow(invalid, "PinnedTrust"), undefined);
+  }
+});
+
+test("only a single policy assertion owns the quoted preset", () => {
+  const source = `context.assertTypeScriptSourcePolicy({ staticAnalysis: { files: [{ path: "biome.json", required: ['"preset": "recommended"'] }] } });`;
+  assert.equal(presetAssertion(source, "biome.json"), source.indexOf("'"));
+  for (const other of [source.replace("required", "write"), source.replace("context", "other"),
+    source.replace("biome.json", "other.json"), source.replace("staticAnalysis:", "...policy, staticAnalysis:"),
+    source.replace("staticAnalysis:", "staticAnalysis: {}, staticAnalysis:"), "// " + source,
+    source.replace("recommended", "disabled"), source + source]) assert.equal(presetAssertion(other, "biome.json"), undefined);
+});
+
+test("private controls must be reached only by tests, never packaged or used for archive verification", () => {
+  const helper = "integrations/mcp/messaging-test-controls.ts";
+  const use = 'import { testControls } from "./messaging-test-controls.ts"; testControls();';
+  const files = { [helper]: "export function testControls() {}", [suite]: consume + use };
+  assert.equal(previewCompilations(preview(files), helper), true);
+  assert.equal(previewFixtureSites(preview(files), helper, []), undefined);
+  for (const changes of [
+    { [suite]: consume }, { [entry]: use }, { [verifier]: 'import "../' + helper + '";' },
+    { [entry]: 'import "./leak.ts";', "integrations/mcp/leak.ts": use },
+  ]) assert.equal(previewCompilations(preview({ ...files, ...changes }), helper), undefined);
 });

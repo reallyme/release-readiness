@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { parseTool } from "./typescript-compiler.mjs";
+import { MAX_DEPTH } from "./protobuf-lex.mjs";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { posix } from "node:path";
@@ -48,9 +50,12 @@ export function generatedPackageExports(exports, directory, generated) {
 
 /** @param {string} base @param {unknown} pattern */
 function aliasTarget(base, pattern) {
-  if (typeof pattern !== "string" || !/^(?:\.{1,2}\/)*[\w.*\/-]+$/u.test(pattern) ||
+  if (typeof pattern !== "string" || !/^(?:\.{1,2}\/)*[\w@.*\/-]+$/u.test(pattern) ||
       pattern.split("*").length > 2 || pattern.includes("//")) return;
   const relative = pattern.replace(/^(?:\.{1,2}\/)+/u, "");
+  // Scoped packages are literal path components. Keep malformed or
+  // wildcard scope names ambiguous, including any leading absolute path.
+  if (pattern.startsWith("/") || relative.split("/").some(part => part.includes("@") && !/^@[\w-]+$/u.test(part))) return;
   if (relative !== "." && relative.split("/").some(part => part === "." || part === "..")) return;
   const normalized = posix.normalize(posix.join(base, pattern));
   if (normalized === ".." || normalized.startsWith("../")) return;
@@ -431,4 +436,48 @@ function ownsExportMap(ts, declaration) {
     !!(declaration.parent.flags & ts.NodeFlags.Const) && !!value && ts.isObjectLiteralExpression(value) &&
     value.properties.every(prop => ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name)) &&
     value.properties.some(field => ts.isPropertyAssignment(field) && ts.isIdentifier(field.name) && field.name.text === "exports" && ts.isObjectLiteralExpression(field.initializer));
+}
+
+/** @param {Tool["ts"]} ts @param {Tool["checker"]} checker @param {import("typescript-compiler-api").Identifier} target */
+function fileSystemConstant(ts, checker, target) {
+  const declarations = checker.getSymbolAtLocation(target)?.declarations;
+  const binding = declarations?.[0];
+  if (declarations?.length !== 1 || !binding || !ts.isVariableDeclaration(binding) ||
+      !ts.isIdentifier(binding.name) || !binding.initializer || !ts.isStringLiteral(binding.initializer) ||
+      binding.initializer.text !== "node:fs/promises" ||
+      !ts.isVariableDeclarationList(binding.parent) || !(binding.parent.flags & ts.NodeFlags.Const) ||
+      !ts.isVariableStatement(binding.parent.parent) || binding.parent.parent.modifiers?.length ||
+      !ts.isBlock(binding.parent.parent.parent) || binding.end >= target.pos) return;
+  return { name: binding.name, block: binding.parent.parent.parent };
+}
+
+// Only an immutable primitive bound to the Node built-in can be ruled out
+// as a local module edge. Never follow an arbitrary URL or an environment
+// variable, even when the importer is a test entry point.
+/** @param {Tool} tool */
+function fixedFileSystemImport({ ts, checker, names, references, dynamicImports }) {
+  if (dynamicImports.length !== 1 ||
+      names.some(id => ["require", "eval", "Function", "globalThis", "global", "window", "self"].includes(id.text))) return false;
+  const call = dynamicImports[0];
+  const target = call?.arguments[0];
+  if (!call || call.typeArguments || call.arguments.length !== 1 || !target || !ts.isIdentifier(target)) return false;
+  const binding = fileSystemConstant(ts, checker, target);
+  if (!binding) return false;
+  // A dynamic lookup in a with statement need not use the lexical
+  // binding selected by the compiler. Require the same statement block.
+  const { block, name } = binding;
+  if (!ts.isAwaitExpression(call.parent)) return false;
+  const result = call.parent.parent;
+  if (!ts.isVariableDeclaration(result) || !ts.isVariableDeclarationList(result.parent) ||
+      !ts.isVariableStatement(result.parent.parent) || result.parent.parent.parent !== block) return false;
+  const uses = references(target);
+  return names.filter(id => id.text === target.text).length === 2 &&
+    uses?.length === 2 && uses.includes(name) && uses.includes(target);
+}
+
+/** @param {string} path @param {string} source @returns {Set<string> | undefined} */
+export function builtinTargets(path, source) {
+  if (!path.endsWith(".ts") || !source.includes("node:fs/promises")) return undefined;
+  const tool = parseTool(source, MAX_DEPTH, true);
+  return tool && fixedFileSystemImport(tool) ? new Set() : undefined;
 }

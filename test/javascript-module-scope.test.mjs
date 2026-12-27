@@ -130,6 +130,10 @@ test("configuration aliases expose only their possible targets and ambiguous tar
   const find = options => [...aliasExposures("apps/docs/tsconfig.json", JSON.stringify({ compilerOptions: options }), candidates)];
   assert.deepEqual(find({ paths: { "@/*": ["./*"] }, plugins: [{ name: "editor" }] }), ["apps/docs/helper.mjs"]);
   assert.deepEqual(find({ paths: { "@fixture": ["../../scripts/fixture"] } }), ["scripts/fixture/index.mjs"]);
+  assert.deepEqual(find({ paths: { "@bufbuild/protobuf": ["./node_modules/@bufbuild/protobuf/dist/esm/index.d.ts"] } }), []);
+  assert.deepEqual(find({ paths: { "test/*": ["./@scope/../*"] } }), [...candidates]);
+  candidates.add("apps/docs/@scope/check.mjs");
+  assert.deepEqual(find({ paths: { "test/*": ["./@scope/*"] } }), ["apps/docs/@scope/check.mjs"]);
   assert.deepEqual(find({ baseUrl: "../../scripts" }), ["scripts/support.mjs", "scripts/fixture/index.mjs"]);
   assert.deepEqual(find({ paths: { "@fixture/*": ["./*/../fixture"] } }), [...candidates]);
   assert.deepEqual([...aliasExposures("apps/docs/tsconfig.json", '{"extends":"external"}', candidates)], [...candidates]);

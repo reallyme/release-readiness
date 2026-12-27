@@ -7,6 +7,7 @@ import test from "node:test";
 import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
 import { reject, tokenize } from "../scripts/protobuf-lex.mjs";
 import { parseTool } from "../scripts/typescript-compiler.mjs";
+import { operations } from "../scripts/preview-bindings.mjs";
 import { boundExport, namedOverlayExports } from "../scripts/typescript-overlay.mjs";
 
 const root = "packages/ts/src/index.ts";
@@ -251,4 +252,70 @@ test("ambiguous same-line diagnostics stay independent of the source group", () 
   reportExports(collector, scan, local, hostSource, [3]);
   scan.finish();
   assert.equal(collector.grouped().length, 2);
+});
+
+test("generated SDK modules inside src require exact declarations and unique unrenamed forwarding", () => {
+  const schema = 'export interface Entry { id: number }';
+  const caller = 'export type { Entry } from "./facade.js";';
+  function verify(body, source = caller, tracked = true, extra = []) {
+    const files = new Map([[root, source], [facade, body], ...extra]);
+    return namedOverlayExports(files, new Set(tracked ? [facade] : []))?.get(root);
+  }
+  assert.deepEqual(verify(schema), new Set([0]));
+  assert.deepEqual(verify("export const Entry = 1;", entry), new Set([0]));
+  assert.equal(verify(schema, caller, false), undefined);
+  assert.equal(verify(schema, entry), undefined);
+  assert.equal(verify(schema, caller + caller), undefined);
+  assert.equal(verify(schema, caller.replace("Entry", "Entry as Copy")), undefined);
+  assert.equal(verify(schema, caller + "export const Entry = 1;"), undefined);
+  assert.equal(verify(schema + schema), undefined);
+  assert.equal(verify("export declare const Entry: number;", entry), undefined);
+  assert.equal(verify(schema, caller, true, [["gen/typescript/facade.ts", schema]]), undefined);
+  assert.equal(verify(forward, entry, true, [[generated, "export const Entry = 1;"]]), undefined);
+});
+
+test("mixed named lists link only residual declarations with complete proof for every generated name", () => {
+  const model = "export interface Info { x: boolean }";
+  const source = 'export { Entry, type Info } from "./facade.js";';
+  const host = 'export const Entry = 1; export type { Info } from "./core.js";';
+  function inspect(body, caller = source, known = true, other = []) {
+    const files = new Map([[root, caller], [facade, body], [generated, model], ...other]);
+    const links = new Map();
+    const found = namedOverlayExports(files, new Set(known ? [generated] : []), links);
+    assert.equal(found?.get(root), undefined, "an incomplete generated set must never approve the list");
+    return links.get(root + ":0");
+  }
+  assert.deepEqual(inspect(host), [facade + ":0"]);
+  assert.equal(inspect(host, source, false), undefined);
+  assert.equal(inspect(host, source.replace("type Info", "Info")), undefined);
+  assert.equal(inspect(host, source.replace("type Info", "type Absent")), undefined);
+  assert.equal(inspect(host, source.replace("type Info", "type Info as Other")), undefined);
+  assert.equal(inspect(host.replace("const Entry", "const Other")), undefined);
+  assert.equal(inspect(host, source + "export const Info = 1;"), undefined);
+  assert.equal(inspect(host + 'export * from "./core.js";'), undefined);
+  assert.equal(inspect(host, source, true, [[local, model]]), undefined);
+});
+
+test("each preview adapter binds its declared handlers without aliases or substitutions", () => {
+  for (const [caller, file, name, contract] of operations) {
+    const specifier = "./generated/" + file;
+    const members = contract.fields.map(([key]) => key).join(", ");
+    const handlers = contract.fields.map(([, handler]) => "function " + handler + "() {}").join("\n");
+    const args = contract.mode === "record"
+      ? "{" + contract.fields.map(([key, handler]) => key + ": " + handler).join(", ") + "}"
+      : contract.fields.map(([, handler]) => handler).join(", ");
+    const source = [
+      'import { ' + name + ' } from "' + specifier + '";', handlers,
+      "const { " + members + " } = " + name + "(" + args + ");", "export { " + members + " };",
+    ].join("\n");
+    const inspect = text => boundExport(parseTool(text, 128, true), specifier, name, contract);
+    assert.equal(inspect(source), source.indexOf("export {"), caller);
+    for (const change of [
+      source.replace("import {", "import type {"),
+      source.replace(specifier, "./manual.ts"),
+      source.replace("(" + args + ");", "(replacement);"),
+      source.replace("export {", "export type {"),
+      source + "\nregister(" + contract.fields[0][1] + ");",
+    ]) assert.equal(inspect(change), undefined, caller);
+  }
 });

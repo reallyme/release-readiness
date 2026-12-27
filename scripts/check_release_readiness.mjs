@@ -146,6 +146,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/typescript-compiler.mjs",
     "scripts/typescript-crypto.mjs",
     "scripts/typescript-entrypoints.mjs",
+    "scripts/preview-bindings.mjs",
     "scripts/typescript-overlay.mjs",
     "scripts/typescript-private.mjs",
     "scripts/typescript-usage.mjs",

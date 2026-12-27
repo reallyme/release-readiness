@@ -5,7 +5,7 @@
 import { workerConfiguration, workerManifest, workerTargets } from "./rust-worker-profile.mjs";
 import { oracleSnapshot } from "./rust-fuzz-oracles.mjs";
 import { nativeEvidence } from "./rust-native-evidence.mjs";
-import { guardedExampleEdges, matrixBudgetMs, proofModule, unsupportedInput } from "./rust-configuration.mjs";
+import { guardedExampleEdges, matrixBudgetMs, proofModule, unsupportedSource } from "./rust-configuration.mjs";
 import { runtimeMatrix } from "./rust-runtime-matrix.mjs";
 import { cargoVisibility, featureBuilds, libraryRoots } from "./rust-cargo-visibility.mjs";
 import { spawnSync } from "node:child_process";
@@ -64,7 +64,7 @@ export function testIndices(tokens, file, tests, proofs) {
   return indices;
 }
 /** @param {RecordValue} span @param {Files} files */
-function singleExpansion(span, files) {
+export function singleExpansion(span, files) {
   if (span.expansion == null) return true;
   const expansion = span.expansion;
   if (!record(expansion) || !record(expansion.span) || expansion.span.expansion != null ||
@@ -73,7 +73,10 @@ function singleExpansion(span, files) {
   let calls = 0;
   for (const source of files.values()) {
     if (source.includes("macro_export")) return false;
-    const tokens = tokenize(source, "rs", () => {});
+    // An incomplete scan cannot prove a unique macro invocation.
+    let valid = true;
+    const tokens = tokenize(source, "rs", () => { valid = false; });
+    if (!valid) return false;
     for (const [i, token] of tokens.entries()) {
       if (token.value === name && tokens[i + 1]?.value === "!") calls++;
     }
@@ -275,10 +278,9 @@ function inspectCrate(root, files, edition, cargo, manifest, tests, proofs, trac
       if (!isSafeRepoPath(path) || size > MAX_SOURCE_BYTES || total > MAX_CRATE_BYTES) {
         return { sites: null, reason: "crate source exceeds verification size limit" };
       }
-      let valid = true;
       const input = manifest && workerManifest(manifest) ? workerConfiguration(path, source) : source;
-      const tokens = tokenize(input, "rs", () => { valid = false; });
-      const reason = valid ? unsupportedInput(tokens, features, path, staged, testIndices(tokens, path, tests, proofs), targets) : "invalid Rust source";
+      const reason = unsupportedSource(input, generated?.has(path) === true, features, path, staged,
+        tokens => testIndices(tokens, path, tests, proofs), targets);
       if (reason) {
         // An isolated rustc invocation cannot inherit the owning workspace's
         // generated inputs, build script or features from a sibling checkout.

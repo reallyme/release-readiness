@@ -72,6 +72,7 @@
     "scripts/source-complexity.mjs",
     "scripts/typescript-api.mjs",
     "scripts/typescript-compiler.mjs",
+    "scripts/preview-bindings.mjs",
     "scripts/typescript-overlay.mjs",
     "test/diagnostics.test.mjs",
     "test/ecosystem-regression.test.mjs",

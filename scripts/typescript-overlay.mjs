@@ -5,6 +5,8 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { installedGraph } from "./sdk-test-programs.mjs";
+import { presetAssertion } from "./compiler-descriptors.mjs";
+import { operations } from "./preview-bindings.mjs";
 import { verifiedPreview } from "./javascript-test-programs.mjs";
 import { compiler, parseTool } from "./typescript-compiler.mjs";
 
@@ -149,9 +151,11 @@ export function namedOverlayExports(files, generated, links) {
    * @param {boolean} hasValue @param {boolean} [needsValue] @returns {string | undefined} */
   function directOwner(file, name, depth, hasValue, needsValue = false) {
     if (depth > 12) return undefined;
-    if (file.startsWith(gen)) return generated.has(file) && (!needsValue || hasValue) ? file : undefined;
+    if (file.startsWith(gen) || generated.has(file)) {
+      return generated.has(file) && (!needsValue || hasValue) ? file : undefined;
+    }
     const tree = program.getSourceFile("/" + file);
-    if (!tree) return undefined;
+    if (!tree || competingDeclaration(tree, name)) return undefined;
     const link = uniqueForward(tree, name);
     // Verbatim module emit erases type exports. Following aliases alone
     // can skip that erasure and incorrectly certify a runtime export.
@@ -159,6 +163,29 @@ export function namedOverlayExports(files, generated, links) {
     const next = resolveOverlay(file, link.spec);
     return next ? directOwner(next, name, depth + 1, hasValue, link.value) : undefined;
   }
+  /** @param {import("typescript-compiler-api").ExportSpecifier} item */
+  function aliasOwner(item) {
+    if (item.propertyName || !ts.isIdentifier(item.name)) return;
+    const alias = checker.getSymbolAtLocation(item.name);
+    if (!alias || !(alias.flags & ts.SymbolFlags.Alias) ||
+        alias.declarations?.length !== 1 || alias.declarations[0] !== item) return;
+    const owner = checker.getAliasedSymbol(alias);
+    if (owner.name === item.name.text && owner.declarations?.length === 1) return owner;
+  }
+
+  // A clean regeneration may also emit a standalone module in the package
+  // source tree. For these require a concrete named declaration there, never
+  // a second forwarding layer or a declared ambient member.
+  /** @param {string} file @param {string} name @param {import("typescript-compiler-api").Symbol} owner */
+  function generatedOwner(file, name, owner) {
+    const declaration = owner.declarations?.[0];
+    if (!declaration) return false;
+    const path = declaration.getSourceFile().fileName.slice(1);
+    if (path === file || !generated.has(path)) return false;
+    if (path.startsWith(src) && (path.endsWith(".d.ts") || !declarationSite(declaration, path, name))) return false;
+    return directOwner(file, name, 0, !!(owner.flags & ts.SymbolFlags.Value)) === path;
+  }
+
   // Only group a complete list from a single immediate source. The
   // compiler follows aliases through other files, so check the syntax
   // and declaration file as well as the resolved symbol.
@@ -169,21 +196,20 @@ export function namedOverlayExports(files, generated, links) {
       const name = item.name.text;
       if (competingDeclaration(clause.getSourceFile(), name)) return;
       const link = uniqueForward(clause.getSourceFile(), name);
-      if (!link || item.propertyName || !ts.isIdentifier(item.name)) return;
+      const owner = aliasOwner(item);
+      if (!link || !owner || (link.value && !(owner.flags & ts.SymbolFlags.Value))) return;
       const target = resolveOverlay(file, link.spec);
       if (!target?.startsWith(src) || generated.has(target) || target === file) return;
-      const alias = checker.getSymbolAtLocation(item.name);
-      if (!alias || !(alias.flags & ts.SymbolFlags.Alias) ||
-          alias.declarations?.length !== 1 || alias.declarations[0] !== item) return;
-      const owner = checker.getAliasedSymbol(alias);
-      if (owner.name !== name || owner.declarations?.length !== 1 ||
-          (link.value && !(owner.flags & ts.SymbolFlags.Value))) return;
-      const declaration = owner.declarations[0];
+      // The complete list still needs proof. A generated name has no
+      // independently reported source declaration to link. Every other
+      // name must be declared directly in this one immediate source.
+      if (generatedOwner(file, name, owner)) continue;
+      const declaration = owner.declarations?.[0];
       const site = declaration && declarationSite(declaration, target, name);
       if (!site) return;
       origins.push(site);
     }
-    return origins;
+    return origins.length ? origins : undefined;
   }
 
   const sites = new Map();
@@ -195,14 +221,10 @@ export function namedOverlayExports(files, generated, links) {
           !node.exportClause || !ts.isNamedExports(node.exportClause) || !node.exportClause.elements.length) continue;
       const names = new Set();
       const verified = node.exportClause.elements.every(item => {
-        if (item.propertyName || !ts.isIdentifier(item.name) || names.has(item.name.text)) return false;
+        const owner = aliasOwner(item);
+        if (!owner || names.has(item.name.text)) return false;
         names.add(item.name.text);
-        const alias = checker.getSymbolAtLocation(item.name);
-        if (!alias || !(alias.flags & ts.SymbolFlags.Alias) || alias.declarations?.length !== 1) return false;
-        const owner = checker.getAliasedSymbol(alias);
-        if (owner.name !== item.name.text || owner.declarations?.length !== 1) return false;
-        const path = owner.declarations[0]?.getSourceFile().fileName.slice(1);
-        return !!path && directOwner(file, item.name.text, 0, !!(owner.flags & ts.SymbolFlags.Value)) === path;
+        return generatedOwner(file, item.name.text, owner);
       });
       if (!verified) {
         const origins = links && declarations(file, node.exportClause);
@@ -217,33 +239,9 @@ export function namedOverlayExports(files, generated, links) {
   return sites;
 }
 
-// These names identify existing reviewed adapters. A binder does not
-// establish ownership of other exports or of the handler implementation.
 /** @typedef {Readonly<{mode:"record"|"positional", fields:readonly (readonly [string,string])[]}>} Binding
  * @typedef {NonNullable<ReturnType<typeof parseTool>>} Tool
- * @typedef {Parameters<typeof compiledOverlay>[0] & {generatorInputs?: ReadonlySet<string>}} Sources
- * @type {readonly [string, string, string, Binding][]} */
-const operations = [
-  ["advertised-schema.ts", "advertised.ts", "bindSchema", { mode: "positional", fields: [
-    ["boundAdvertisedSchema", "expandAdvertised"], ["closeMessageObjects", "closeObjects"],
-  ] }],
-  ["issuer-trust-workflow.ts", "issuer-trust.ts", "bindIssuerTrust", { mode: "record", fields: [
-    ["discoverIssuerTrust", "discoverWorkflow"], ["evaluateIssuerTrust", "evaluateWorkflow"],
-  ] }],
-  ["run-local-capabilities.ts", "capabilities.ts", "bindCapabilities", { mode: "record", fields: [
-    ["discoverCapabilities", "discover"], ["runLocalCapabilitiesCommand", "commandHandler"],
-  ] }],
-  ["run-local-did.ts", "commands.ts", "bindDidCommand", command("runLocalDidCommand")],
-  ["run-local-issuance.ts", "commands.ts", "bindIssuanceCommand", command("runLocalIssuanceCommand")],
-  ["run-local-issuer-trust.ts", "commands.ts", "bindTrustCommand", command("runLocalIssuerTrustCommand")],
-  ["run-local-presentation.ts", "commands.ts", "bindPresentationCommand", command("runLocalPresentation")],
-  ["run-local-wallet.ts", "commands.ts", "bindWalletCommand", command("runLocalWalletCommand")],
-];
-
-/** @param {string} member @returns {Binding} */
-function command(member) {
-  return { mode: "record", fields: [[member, "commandHandler"]] };
-}
+ * @typedef {Parameters<typeof compiledOverlay>[0] & {generatorInputs?: ReadonlySet<string>}} Sources */
 
 /** @param {Sources} sources */
 export function operationExports(sources) {
@@ -257,7 +255,11 @@ export function operationExports(sources) {
     const tool = parseTool(sources.readText(root + caller), 128, true);
     if (!tool) continue;
     const offset = boundExport(tool, "./generated/" + file, name, contract);
-    if (offset !== undefined) result.set(root + caller, new Set([offset]));
+    if (offset !== undefined) {
+      const sites = result.get(root + caller) ?? new Set();
+      sites.add(offset);
+      result.set(root + caller, sites);
+    }
   }
   return result;
 }
@@ -349,9 +351,9 @@ function reviewedCompiler(sources) {
   const { generated, generatorInputs, trackedFiles } = sources;
   if (!generatorInputs?.has(driver) || !verifiedPreview(sources)) return false;
   if (createHash("sha256").update([...generatorInputs].sort().join("\0")).digest("hex") !==
-      "1298a749eb24a2bedde7960491a051df288e9309c1d773b50686af64bba9487d") return false;
+      "531ad0e1254374fe6dc8cd018076d3b404ee5ccff4312ba9a6f7d6b6240e5991") return false;
   if (createHash("sha256").update([...generated].sort().join("\0")).digest("hex") !==
-      "49fb60a168f2683da0e181b0cae842d07c9ec6e3243836b3b82e5883528eea90") return false;
+      "acc1d298c804fb79523d8012c6fc3058a1433c0e448ba50575dffe7b1d88aa84") return false;
   return [...generatorInputs, ...generated].every(file => trackedFiles.has(file));
 }
 
@@ -375,6 +377,9 @@ export function projectionModules(sources) {
     if (!child) return empty;
     modules.set(path, compilerSites(path, child));
   }
+  const harness = "scripts/check_release_readiness.mjs";
+  const preset = presetAssertion(readText(harness), "biome.json");
+  if (preset !== undefined) modules.set(harness, { sites: new Set([preset]), independent: new Set(), uncertain: new Set() });
   return modules;
 }
 
@@ -386,7 +391,7 @@ const descriptorCalls = new Map([
     'JSON.parse(readFileSync(resolve(repository, "contracts/sources/schemas.lock"), "utf8"))',
     "JSON.parse(source)", "JSON.stringify(id)", "JSON.stringify(field)",
   ])],
-  [driver, new Set(["JSON.stringify(commandFixture(image))", "JSON.stringify(request)"])],
+  [driver, new Set(["JSON.stringify(commandFixture(image))", "JSON.stringify(workflowFixture(image))", "JSON.stringify(request)"])],
   ["scripts/identity-descriptor.mjs", new Set(['JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))'])],
   ["scripts/generate-inspection.mjs", new Set(["JSON.stringify([one(api.enumType, name).value[0].name, ...values])"])],
 ]);

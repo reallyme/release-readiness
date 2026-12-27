@@ -89,6 +89,27 @@ function supportedPath(tokens, i, path, files, depth, braces, stack, tracked) {
   return stagedPath(literal, path, files, depth === 0, tokens[i]?.value !== "include");
 }
 
+// Verified generated sources may have more tokens than a single buffer
+// can hold. Scan every complete group and the final tail. The lexer keeps
+// nested input under its normal limit, and rustc still sees the full file.
+/** @param {string} source @param {boolean} generated @param {Set<string>} features
+ * @param {string} path @param {ReadonlySet<string>} files
+ * @param {(tokens: Tokens) => ReadonlySet<number>} guards
+ * @param {{wasm:boolean, tracked?: ReadonlySet<string> | undefined}} targets */
+export function unsupportedSource(source, generated, features, path, files, guards, targets) {
+  let valid = true;
+  /** @type {string | undefined} */
+  let failure;
+  /** @param {Tokens} tokens */
+  function inspect(tokens) {
+    failure ??= unsupportedInput(tokens, features, path, files, guards(tokens), targets);
+  }
+  const tail = tokenize(source, "rs", () => { valid = false; }, generated ? inspect : undefined);
+  if (!valid) return "invalid Rust source";
+  inspect(tail);
+  return failure;
+}
+
 // A successful host build cannot certify privacy under an unexamined
 // conditional compilation branch or through an unresolved inclusion.
 /** @param {Tokens} tokens @param {Set<string>} features @param {string} path @param {ReadonlySet<string>} files

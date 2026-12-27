@@ -11,6 +11,13 @@ import { parseTool } from "./typescript-compiler.mjs";
 // and codecs must all be independently reproduced before classifying the
 // intermediate compiler I/O. Applications consuming the catalog are outside
 // this proof, as are JSON strings in code templates.
+const currentCatalog = "98f408b3c5f881044b67659d410e7995c8c051e13d78501e71a5a7224f57ae9f";
+const catalogVersions = new Map([
+  ["809fc2c1080d34c5984ab02beac8c4462e581f9372e7b6a4ea8941b384989915",
+    "2b97e8bf4b8e26c32175052220326b8386f552afdd38279329e7047df7b5c9b8"],
+  [currentCatalog,
+    "ff629f4c51116e4baef5558dafbe2950ca0221845fc6d30aeb101ba9b6e79225"],
+]);
 const catalog = "crates/proto/src/generated/mcp/tools.json";
 const adapters = "crates/application/src/adapters/";
 const outputs = [
@@ -40,8 +47,11 @@ function sameCatalog(trackedFiles, readText, generatorInputs, generated) {
   // removed from the regeneration plan cannot supply compiler evidence.
   const inputSet = createHash("sha256").update([...generatorInputs].sort().join("\0")).digest("hex");
   const outputSet = createHash("sha256").update([...generated].sort().join("\0")).digest("hex");
+  // Keep the prior profile usable while the new guarded bindings roll out.
+  // Pair each output inventory with its own reviewed inputs and consumers.
+  const catalogDigest = catalogVersions.get(outputSet);
   if (inputSet !== "9a15966944b7e15c146a74437c1e8cc018b698bd42edba2d61524bb97ae42563" ||
-      outputSet !== "809fc2c1080d34c5984ab02beac8c4462e581f9372e7b6a4ea8941b384989915") return false;
+      !catalogDigest) return false;
   const digest = createHash("sha256");
   for (const file of [...trackedFiles].sort()) {
     // Ignore only non-source resources. An unfamiliar executable or caller
@@ -50,7 +60,7 @@ function sameCatalog(trackedFiles, readText, generatorInputs, generated) {
         /\.(?:md|binpb|bin|sd-jwt|sql|lock)$/u.test(file))) continue;
     digest.update(file).update("\0").update(createHash("sha256").update(readText(file)).digest());
   }
-  return digest.digest("hex") === "2b97e8bf4b8e26c32175052220326b8386f552afdd38279329e7047df7b5c9b8";
+  return digest.digest("hex") === catalogDigest;
 }
 
 /**
@@ -154,12 +164,12 @@ const services = [
 ];
 
 /** @param {ReadonlySet<string>} files @param {(path:string) => string} readText
- * @param {ReadonlySet<string> | undefined} inputs @param {ReadonlySet<string>} generated */
+ * @param {ReadonlySet<string> | undefined} inputs @param {ReadonlySet<string> | undefined} generated */
 export function catalogServices(files, readText, inputs, generated) {
   /** @type {Map<string, string>} */
   const result = new Map();
   const base = "crates/proto/src/generated/";
-  if (!inputs?.has(driver) || !files.has(base + "connect/mod.rs") ||
+  if (!generated || !inputs?.has(driver) || !files.has(base + "connect/mod.rs") ||
       !sameCatalog(files, readText, inputs, generated)) return result;
   for (const [host, name, trait, stem] of services) {
     if (!host || !name || !trait || !stem) return new Map();
@@ -197,4 +207,200 @@ export function catalogHost(source, name, trait, prefix) {
   if (!exact || code.includes("trait " + trait + " ")) return false;
   return [...code.matchAll(/\bimpl (?:< [^>{};]+ > )?(\w+) for (\w+) (?:<|\{)/gu)]
     .some(([, implemented, owner]) => implemented === trait && owner === name);
+}
+
+// A suffix match alone can confuse host authorization and delivery state
+// with a second implementation of the catalog. Check only the declaration
+// token. Public API, duplicate field sets and codecs remain independent.
+/** @typedef {import("./protobuf-lex.mjs").Token} CatalogToken
+ * @typedef {Readonly<{kind:string, name:string, line:number, match:string}>} HostItem */
+/** @type {ReadonlyArray<readonly [string, string, string, ...string[]]>} */
+const hostItems = [
+  ["adapters/own_wallet_release", "struct PreparedOwnWalletResponse",
+    "writer: OwnWalletResponseWriter", "delivery: Arc<Mutex<Delivery>>", "protocol: ReplyProtocol",
+    "fn try_accept(", "impl FnOnce(&OwnWalletReply)"],
+  ["certified_presentation", "struct CertifiedPresentationPolicy",
+    "trust: Arc<ScopedIssuerTrust>", "evaluation: TrustEvaluateRequest", "query_id: QueryId", "pub fn for_caller<"],
+  ["presentation_challenges", "struct BoundPresentationPolicy",
+    "scope: PresentationScope", "policy: CredentialValidateRequest", "challenges: ProcessPresentationAuthority", "pub(crate) fn issue("],
+  ["sqlite_issuer_status", "trait IssuerStatusPolicy", "fn authorize(",
+    "policy: Arc<dyn IssuerStatusPolicy>", "impl IssuerStatusAuthorizer for ScopedPolicy"],
+  ["sqlite_suspension_issuance", "trait SuspensionIssuancePolicy", "fn permits(",
+    "policy: Arc<dyn SuspensionIssuancePolicy>", "impl SuspensionIssuanceAuthorizer for ScopedPolicy"],
+  ["status_source_config", "struct ManagedStatusSource", "id: StatusSourceId",
+    "publication: ManagedStatusPublication", "lifecycle: StatusSourceLifecycle", "pub fn reconstitute(",
+    "if lifecycle.created_at > lifecycle.updated_at"],
+  ["status_sources/diagnostics", "fn test_status_source", "resolve: impl FnOnce",
+    "retrieve: impl FnOnce", "clock: impl FnOnce", "Result<CheckedStatusSource, StatusSourceTestError>"],
+  ["presentation", "enum HolderPolicy", "Pinned(Jwk)", "IssuerBound,", "fn pin(&self)", "fn configured_holder("],
+];
+
+/** @param {string} source @param {string} declaration @param {readonly string[]} requirements */
+export function hostDeclaration(source, declaration, requirements) {
+  const [kind, name] = declaration.split(" ");
+  if (!kind || !name || !requirements.length) return;
+  const tokens = rustTokens(source);
+  const code = " " + tokens.map(t => t.value).join(" ") + " ";
+  for (const part of requirements) {
+    const terms = rustTokens(part);
+    if (!terms.length || !code.includes(" " + terms.map(t => t.value).join(" ") + " ")) return;
+  }
+  const matches = tokens.filter((t, i) => t.value === kind && tokens[i + 1]?.value === name);
+  const item = matches[0];
+  if (matches.length !== 1 || !item) return;
+  if (kind === "struct") {
+    const start = tokens.indexOf(item) + 2;
+    const end = tokens.findIndex((t, i) => i > start && t.value === "}");
+    if (tokens[start]?.value !== "{" || end < 0) return;
+    const fields = tokens.slice(start + 1, end);
+    if (fields.some(t => ["pub", "#", "{", "!"].includes(t.value))) return;
+    const body = " " + fields.map(t => t.value).join(" ") + " ";
+    for (const part of requirements.filter(part => /^[a-z_]+: /u.test(part))) {
+      if (!body.includes(" " + rustTokens(part).map(t => t.value).join(" ") + " ")) return;
+    }
+  }
+  const prefix = kind === "enum" ? "" : kind === "fn" ? "pub async " : "pub ";
+  if (!source.split("\n")[item.line - 1]?.startsWith(prefix + declaration)) return;
+  return { kind, name, line: item.line, match: name === "ManagedStatusSource" ? "schema" : "suffix" };
+}
+
+/** @param {string} source @param {"CertifiedIssuerTrust"|"PinnedTrust"} owner */
+export function trustBorrow(source, owner) {
+  const pinned = owner === "PinnedTrust";
+  const tokens = rustTokens(source);
+  // A quoted call or commented-out include cannot account for a live import.
+  const code = " " + tokens.map(t => t.literal ?? t.value).join(" ") + " ";
+  /** @param {string} fragment */
+  const contains = fragment => code.includes(" " + rustTokens(fragment).map(t => t.literal ?? t.value).join(" ") + " ");
+  const values = tokens.filter(t => t.value === "Value");
+  const binding = tokens.findIndex(t => t.value === "serde_json");
+  if (binding < 1 || tokens.filter(t => t.value === "serde_json").length !== 1 || tokens[binding - 1]?.value !== "use" ||
+      tokens.slice(binding, binding + 5).map(t => t.value).join("") !== "serde_json::Value;" ||
+      values.length !== (pinned ? 4 : 7) ||
+      tokens.filter((t, i) => t.value === "Value" && tokens[i - 1]?.value === "&").length !== values.length - 1 ||
+      !contains("impl SdJwtTrustProvider for " + owner)) return;
+  const parameters = tokens.filter((t, i) => t.value === "Value" && tokens[i - 1]?.value === "&");
+  const expected = pinned ? ["resolved", "issuer", "disclosed"] : ["issuer", "disclosed", "issuer", "disclosed", "issuer", "disclosed"];
+  if (!parameters.every((t, j) => {
+    const i = tokens.indexOf(t);
+    return tokens[i - 2]?.value === ":" && tokens[i - 3]?.value === expected[j];
+  })) return;
+  if (pinned) {
+    if (!contains('include!("provision/presentation_claims.rs");') ||
+        !contains("if has_status(issuer) || has_status(disclosed)") ||
+        !contains("age_answer(resolved).is_none()")) return;
+  } else if (!["verify_credential_status(issuer, disclosed)", "verify_credential_status_with_freshness(issuer, disclosed, now_unix)",
+    "verify_credential_status_with_evidence(issuer, disclosed, now_unix)"].every(call => contains("." + call))) return;
+  return tokens[binding]?.line;
+}
+
+// The private domain aggregate is validated on reconstitution. Require
+// the separate public message, adapter and RPC, including their bindings.
+/** @param {(path:string)=>string} read */
+function statusMapping(read) {
+  const path = "crates/proto/src/generated/status_sources/";
+  const stem = "reallyme.cloud.status.v1.status_source.";
+  const wire = read(path + "buffa/" + stem + "rs");
+  const service = read(path + "connect/" + stem + "__connect.rs");
+  const convert = read(adapters + "status_source_admin/convert.rs");
+  const rpc = read(adapters + "status_source_admin/rpc.rs");
+  return wire.includes("pub struct ManagedStatusSource {") && wire.includes("pub id: ::reallyme_codec_proto::guarded::SecretBytes,") &&
+    service.includes("pub trait StatusSourceAdminService:") && service.includes("fn test_status_source<'a>(") &&
+    rpc.includes("impl StatusSourceAdminService for StatusSourceAdmin") &&
+    rpc.includes("request: ServiceRequest<'_, TestStatusSourceRequestView<'_>>") &&
+    convert.includes("ManagedStatusSource as WireSource") &&
+    convert.includes("fn wire_source(source: &ManagedStatusSource) -> WireSource") &&
+    convert.includes(".with_id(source.id().bytes().to_vec())") && convert.includes(".with_revision(lifecycle.revision.value())");
+}
+
+// A policy checks this exact piece of source text. It is never an
+// application JSON value. Do not grant the role to another required list.
+/** @param {string} source @param {"conformance/biome.json" | "biome.json"} config */
+export function presetAssertion(source, config) {
+  const tool = parseTool(source, 128, true);
+  if (!tool) return;
+  const { file, ts } = tool;
+  const calls = file.statements.filter(s => ts.isExpressionStatement(s) && ts.isCallExpression(s.expression) &&
+    s.expression.expression.getText() === "context.assertTypeScriptSourcePolicy");
+  const statement = calls[0];
+  if (calls.length !== 1 || !statement || !ts.isExpressionStatement(statement) ||
+      !ts.isCallExpression(statement.expression) || statement.expression.arguments.length !== 1) return;
+  const argument = statement.expression.arguments[0];
+  if (!argument || !ts.isObjectLiteralExpression(argument)) return;
+  if (!argument.properties.every(p => ts.isPropertyAssignment(p) && ts.isIdentifier(p.name))) return;
+  const fields = argument.properties.filter(p => p.name?.getText() === "staticAnalysis");
+  if (fields.length !== 1) return;
+  const field = fields[0];
+  if (!field || !ts.isPropertyAssignment(field)) return;
+  const expected = `{ files: [{ path: "${config}", required: ['"preset": "recommended"'] }] }`;
+  const text = field.initializer.getText();
+  if (text.replace(/\s+/gu, " ").replace(", }", " }") !== expected) return;
+  const at = text.indexOf(`'"preset": "recommended"'`);
+  if (at >= 0) return field.initializer.getStart() + at;
+}
+
+/** @param {(path:string) => string} read @param {string} template */
+function catalogLiterals(read, template) {
+  const test = "scripts/test_extract_mcp_tool.py";
+  const harness = "scripts/check_release_readiness.mjs";
+  const source = read(template);
+  const fixture = read(test);
+  if (!source.includes("const routes = new Map<string, readonly Alias[]>([") ||
+      !source.includes("connect = connect_requests(image)") || !source.includes("CONNECT.write_bytes(connect.encode(") ||
+      !fixture.includes("self.module.write_text(SOURCE") || !fixture.includes("expected = catalog(paths)") ||
+      !read(".github/workflows/contracts.yml").includes("run: scripts/verify-contracts.sh") ||
+      !read("scripts/verify-contracts.sh").includes("unittest discover")) return;
+  return new Map([
+    [harness, presetAssertion(read(harness), "conformance/biome.json")],
+    [test, fixture.indexOf("'''const IN_SCHEMA_JSON")],
+    [template, source.indexOf("'''\n]);\nconst object = z.record(")],
+  ]);
+}
+
+/** @param {ReadonlySet<string>} files @param {(path:string) => string} read
+ * @param {ReadonlySet<string>|undefined} inputs @param {ReadonlySet<string>|undefined} generated */
+export function catalogRoles(files, read, inputs, generated) {
+  // The earlier inventory certifies the service adapters alone. A
+  // different catalog must never inherit this host and caller review.
+  if (!inputs || !generated) return;
+  if (createHash("sha256").update([...generated].sort().join("\0")).digest("hex") !== currentCatalog) return;
+  const claims = "crates/loopback/src/provision/presentation_claims.rs";
+  const template = "scripts/generate-hosted-codecs.py";
+  if (!inputs.has(template) || !generated.has(claims) || !generated.has("conformance/connect-request.ts") ||
+      ![...generated, ...inputs].every(file => files.has(file)) ||
+      catalogServices(files, read, inputs, generated).size !== services.length || !statusMapping(read)) return;
+  const application = "crates/application/src/";
+  const host = "crates/loopback/src/presentation.rs";
+  /** @type {Map<string, HostItem>} */
+  const items = new Map();
+  for (const [module, declaration, ...requirements] of hostItems) {
+    const path = module === "presentation" ? host : application + module + ".rs";
+    const item = hostDeclaration(read(path), declaration, requirements);
+    if (!item) return;
+    items.set(path, item);
+  }
+  const policy = application + "certified_presentation.rs";
+  const imports = new Map([[policy, trustBorrow(read(policy), "CertifiedIssuerTrust")],
+    [host, trustBorrow(read(host), "PinnedTrust")]]);
+  if (!read(claims).includes("fn age_answer(payload: &serde_json::Value)") ||
+      !read(claims).includes("fn has_status(payload: &serde_json::Value)")) return;
+  const literals = catalogLiterals(read, template);
+  if (!literals) return;
+  return {
+    /** @param {string} path @param {CatalogToken} token */
+    literal(path, token) {
+      if (token.value === "serde_json") return imports.has(path) && imports.get(path) === token.line;
+      return token.value === "<literal>" && token.offset !== undefined && literals.get(path) === token.offset;
+    },
+    /** @param {string} path @param {CatalogToken} token @param {string} name @param {string} match */
+    type(path, token, name, match) {
+      const site = items.get(path);
+      return site?.line === token.line && site.kind === token.value && site.kind !== "fn" && site.name === name && site.match === match;
+    },
+    /** @param {string} path @param {CatalogToken} token @param {string} name */
+    operation(path, token, name) {
+      const site = items.get(path);
+      return site?.line === token.line && token.value === "fn" && site.kind === "fn" && site.name === name;
+    },
+  };
 }

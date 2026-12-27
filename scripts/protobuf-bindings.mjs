@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { bindGeneratorOutput, indexGeneratedSerializers, runtimeScope, serviceImplementation, sourceDirectory } from "./rust-service-roles.mjs";
-import { catalogServices } from "./compiler-descriptors.mjs";
+import { catalogRoles, catalogServices } from "./compiler-descriptors.mjs";
 import { posix } from "node:path";
 export { projectionInventory, verifiedProjections } from "./protobuf-projections.mjs";
 
@@ -423,6 +423,7 @@ export function generatedBindings(files, readText, cargo, lex, inputs, generated
   const serializers = new Set();
   const registryAt = (path, name) => registryDependency(files, cargo(), sourceDirectory(path), name);
   return {
+    catalog: catalogRoles(files, readText, inputs, generated),
     runtimeScope: (path, tokens) => runtimeScope(path, tokens, outputs, readText),
     parentTokens(path) {
       const parent = posix.dirname(path) + ".rs";

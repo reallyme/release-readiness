@@ -321,17 +321,37 @@ export function branchConfiguration(sources) {
     tokens.every((t, i) => policy[i]?.value === t.value && policy[i]?.literal === t.literal);
 }
 
-// The private preview runs the fixture in eleven Node tests and in a
-// separate archive verifier. The latter is outside the test glob. Bind both
-// commands, their callers and the actual fixture inputs before checking the
-// package compilation. A .test suffix or absence from exports is insufficient.
+// The shared vector module must be loaded in both test and archive
+// programs. The test helpers must appear only in the former. Neither
+// role is available to a file reached from the published package.
 /** @param {Sources} sources @param {string} path @param {readonly Token[]} tokens */
-export function previewFixtureSites({ trackedFiles, readText }, path, tokens) {
-  if (path !== "integrations/mcp/test-vectors.ts" || !trackedFiles.has("tsconfig.package.json")) return;
-  if (!verifiedPreview({ trackedFiles, readText })) return;
-  if (!previewCompilations({ trackedFiles, readText }, path)) return;
-  return vectorOffsets(tokens);
+export function previewFixtureSites(sources, path, tokens) {
+  const vector = path === "integrations/mcp/test-vectors.ts";
+  const declarations = privateFixtures.get(path);
+  if ((!vector && !declarations) || !sources.trackedFiles.has("tsconfig.package.json")) return;
+  if (!verifiedPreview(sources) || !previewCompilations(sources, path)) return;
+  if (vector) return vectorOffsets(tokens);
+  if (!declarations) return;
+  const statements = tokens.flatMap((item, at) => item.value === "export" ? [{ item, at }] : []);
+  if (statements.length !== declarations.length) return;
+  const independent = new Set();
+  for (const [index, { item: token, at }] of statements.entries()) {
+    const declaration = declarations[index];
+    if (token.offset === undefined || !declaration ||
+        !declaration.every((piece, i) => tokens[at + i + 1]?.value === piece)) return;
+    independent.add(token.offset);
+  }
+  return { independent, sites: new Set(), uncertain: new Set() };
 }
+
+const privateFixtures = new Map([
+  ["integrations/mcp/messaging-test-catalog.ts", [["function", "tool"], ["const", "tools"]]],
+  ["integrations/mcp/messaging-test-controls.ts", [["function", "testControls"]]],
+  ["integrations/mcp/messaging-test-trust.ts", [["function", "testTrust"]]],
+  ["integrations/mcp/messaging-test-workflow.ts", [["{", "analyst", ",", "editor", ",", "errorIs",
+    ",", "fixture", ",", "id", ",", "lead", ",", "owner", ",", "planFor", ",", "response",
+    ",", "result", ",", "signal", "}"]]],
+]);
 
 /** @param {Sources} sources @param {string} path */
 export function previewCompilations({ trackedFiles, readText }, path) {
@@ -363,9 +383,11 @@ export function previewCompilations({ trackedFiles, readText }, path) {
   const tests = files.filter(file => /^integrations\/mcp\/[^/]+\.test\.ts$/u.test(file));
   const checked = compile(tests);
   const archive = compile(["scripts/check-package.mjs"]);
-  for (const program of [checked, archive]) {
-    if (program.getSyntacticDiagnostics().length || !program.getSourceFile("/pkg/" + path)) return;
-  }
+  if (checked.getSyntacticDiagnostics().length || !checked.getSourceFile("/pkg/" + path) ||
+      archive.getSyntacticDiagnostics().length) return;
+  if (!archive.getSourceFile("/pkg/scripts/check-package.mjs")) return;
+  const usedByArchive = !!archive.getSourceFile("/pkg/" + path);
+  if (privateFixtures.has(path) ? usedByArchive : !usedByArchive) return;
 
   return true;
 }
@@ -401,7 +423,7 @@ export function verifiedPreview({trackedFiles, readText}) {
     if (Buffer.byteLength(text) > MAX_SOURCE_BYTES) return false;
     digest.update(file).update("\0").update(createHash("sha256").update(text).digest());
   }
-  return digest.digest("hex") === "96543054375d27d69c1bddac74c6cb49261165d4654da19d742f9eef5b2372ea";
+  return digest.digest("hex") === "1b793a703f8cd639f709857497d1941f65af245bd1826706e195fa7a3015667f";
 }
 
 /** @param {Sources} sources @param {string} root */

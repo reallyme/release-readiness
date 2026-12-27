@@ -15,7 +15,7 @@ import { fixedUrlImports, runsWorkflowCheck, stableRunner } from "./javascript-e
 import { MAX_DEPTH, CONTRACT_SUFFIX, MAX_SOURCE_BYTES, nameKey } from "./protobuf-lex.mjs";
 import { scrubJavaScriptCommentsAndStrings } from "./core-scrub.mjs";
 import { dedicatedTest, verificationTool } from "./protobuf-package-surface.mjs";
-import { managedRunnerImport, aliasExposures, generatedPackageExports, privateLocalImports } from "./javascript-module-scope.mjs";
+import { builtinTargets, managedRunnerImport, aliasExposures, generatedPackageExports, privateLocalImports } from "./javascript-module-scope.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Token} Token
  * @typedef {Readonly<Record<string, unknown>>} Manifest
@@ -326,7 +326,7 @@ export function exposedModules({ trackedFiles, readText, decode }, roles, edges,
     const decoded = decode(scrubJavaScriptCommentsAndStrings(source, { preserveStrings: true }))
       .replace(/%([0-9a-f]{2})/giu, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)));
     if (/\b(?:import|require)\s*\(\s*(?!\s*['"][^'"\r\n]+['"]\s*(?:[,)]))/u.test(decoded) && !runnerImport(path, source)) {
-      const targets = fixedUrlImports(path, source);
+      const targets = fixedUrlImports(path, source) ?? builtinTargets(path, source);
       if (!targets) return roles;
       for (const key of targets) for (const file of byName.get(key) ?? []) exposed.add(file);
     }

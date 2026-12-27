@@ -160,9 +160,10 @@ function inspectSerialization({ path, contract, language, tokens, rejectAt }, ev
   if (authorized || rust?.codec(i) || rust?.fixtures?.has(i)) return;
   if (evidence.kotlinTest?.fixtures.has(i) || rust?.stringData?.has(i) || evidence.base64?.has(i)) return;
   if (evidence.diagnostics?.has(i) || rust?.tracing(i)) return;
-  if (token.offset !== undefined && (script?.sites.has(token.offset) || evidence.validators?.has(token.offset))) return;
-  if (token.offset !== undefined && evidence.python?.has(token.offset)) return;
+  if (token.offset !== undefined && (script?.sites.has(token.offset) ||
+      evidence.validators?.has(token.offset) || evidence.python?.has(token.offset))) return;
   if (value === "serde_json" && rust?.fuzz?.(i)) return;
+  if (contract.references.catalog?.literal(path, token)) return;
   if (contract.joseFixture && fixtureJson(path, tokens, i)) return;
   const dependency = token.offset !== undefined && script?.uncertain.has(token.offset)
     ? "generator-quote" : pendingGuard(evidence, i);
@@ -210,7 +211,7 @@ function rustScope({ tokens, contract, path }, state, { value, i, after }) {
 }
 /** @param {Source} source @param {Evidence} evidence @param {Scope} state @param {Site} site */
 function inspectType(source, evidence, state, site) {
-  const { tokens, language, rejectAt } = source;
+  const { tokens, language } = source;
   const { i, value, after, before, token } = site;
   if (site.authorized || !TYPE_KEYWORDS.has(value) || !after || before === "." || before === "import") return;
   if (value === "type" && evidence.javascript && !["=", "<"].includes(tokens[i + 2]?.value ?? "")) return;
@@ -220,13 +221,15 @@ function inspectType(source, evidence, state, site) {
   const record = evidence.records.get(i);
   if (match === "schema" && language === "rs" && state.pending === "privateStruct" &&
       privateRuntimeState(runtime, i, record, source.contract.proofs?.has(source.path))) return;
-  if (match) reportContract(match, record, rejectAt, token.line);
+  if (match) reportContract(match, record, source, token, after);
   if (language === "kt" || language === "swift") state.pending = state.restricted ? "private" : "type";
 }
 /** @param {NonNullable<ReturnType<typeof contractMatch>>} match
  * @param {import("./protobuf-ownership.mjs").RecordEvidence | undefined} record
- * @param {Reject} rejectAt @param {number} line */
-function reportContract(match, record, rejectAt, line) {
+ * @param {Source} source @param {Token} token @param {string} name */
+function reportContract(match, record, { path, contract, rejectAt }, token, name) {
+  if (!record && contract.references.catalog?.type(path, token, name, match)) return;
+  const line = token.line;
   const uncertain = match === "service" || match === "options";
   // A field match has already been reported with its own ownership evidence.
   if (uncertain && record === "shape") return;
@@ -403,8 +406,11 @@ function reportPublicApi({ contract, language, path, rejectAt }, token, index) {
 
 // A common verb alone cannot identify a Python RPC. Keep unresolved
 // ownership blocking even for private or unannotated declarations.
-/** @param {Source} source @param {string} operation @param {number} line */
-function operationFinding({ path, language, contract }, operation, line) {
+/** @param {Source} source @param {string} operation @param {Token} token @param {string} name
+ * @param {ReturnType<typeof operationConflict>} conflict */
+function operationFinding({ path, language, contract }, operation, token, name, conflict) {
+  if (!conflict && contract.references.catalog?.operation(path, token, name)) return;
+  const line = token.line;
   if (language === "py") {
     const scope = contract.python.scopes.get(path);
     const parameters = scope?.parameters.get(line);
@@ -448,7 +454,7 @@ function inspectOperation(source, evidence, state, site) {
     const operation = nameKey(after);
     const conflict = operationConflict(source, operation, i + 2);
     if (conflict === "operation" && stagedCallback(tokens, i, contract.visibility.staged.get(source.path))) return;
-    const reason = operationFinding(source, operation, token.line);
+    const reason = operationFinding(source, operation, token, after, conflict);
     if (reason) rejectAt(token.line, reason, conflict);
   }
 }
