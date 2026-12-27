@@ -42,23 +42,25 @@ function stageSibling(dir, input, workers, identityRepo) {
   return batch.status === 0 && !batch.error && writeBlobs(dir, files, batch.stdout);
 }
 
-// These five crate roots embed documentation with include_str!. Accept
-// only the blobs from the reviewed Identity dependency plan. No checkout
-// content or other files alongside a manifest are compiler inputs.
-const embeddedDocs = new Map([
+// Identity dependencies embed documentation with include_str! and compile
+// a native shim. Stage only their reviewed source blobs. Staging does not
+// authorize a build script, an external library or an ambient include path.
+const pinnedInputs = new Map([
   ["codec/crates/codec/README.md", "d67ecf39ca48fe8542dbc132b9a207c6c379c70e"],
   ["crypto/crates/crypto/README.md", "0dac1ff1d3fd1e354411ef621add1de7965282bb"],
   ["crypto/crates/crypto/dispatch/README.md", "512b9572c0893f2096fc7b7d860c54e03f3eda9a"],
   ["crypto/crates/ffi/README.md", "03d4144cab2ade5eb6f80f46964935887e93ea89"],
   ["crypto/crates/hpke/README.md", "dd252d74f58752e05feb3191f6ce808f147fdc38"],
+  ["zk/crates/backend-bb/native/reallyme_bbapi_shim.cc", "83edff9c42100044bdee226c49389612ab1b57a5"],
+  ["zk/crates/backend-bb/native/reallyme_bbapi_shim.h", "dd09de7e03552e5da1c07075d0ac3b99d127f1b5"],
 ]);
 
 /** @param {string | undefined} identityRepo */
-function requiredDocs(identityRepo) {
+function requiredInputs(identityRepo) {
   /** @type {Map<string, string>} */
   const required = new Map();
   if (identityRepo) {
-    for (const [path, blob] of embeddedDocs) {
+    for (const [path, blob] of pinnedInputs) {
       if (path.startsWith(identityRepo + "/")) required.set(path.slice(identityRepo.length + 1), blob);
     }
   }
@@ -69,7 +71,7 @@ function requiredDocs(identityRepo) {
 export function siblingFiles(listing, workers, identityRepo) {
   /** @type {Map<string,string>} */
   const files = new Map();
-  const required = requiredDocs(workers ? undefined : identityRepo);
+  const required = requiredInputs(workers ? undefined : identityRepo);
   for (const line of listing.split("\0")) {
     if (!line) continue;
     const match = /^100(?:644|755) blob ([a-f0-9]{40})\t(.+)$/u.exec(line);

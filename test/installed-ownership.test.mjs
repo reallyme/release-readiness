@@ -88,3 +88,25 @@ test("compiler documentation is bound to the reviewed Identity sibling, path and
   assert.equal(siblingFiles(row, false)?.size, 0);
   assert.equal(siblingFiles(row, true)?.size, 0);
 });
+
+test("Identity staging requires the exact ZK shim pair and cannot import adjacent native files", () => {
+  const dir = "crates/backend-bb/native/";
+  const shim = dir + "reallyme_bbapi_shim";
+  const source = "83edff9c42100044bdee226c49389612ab1b57a5";
+  const header = "dd09de7e03552e5da1c07075d0ac3b99d127f1b5";
+  const row = (hash, path) => "100644 blob " + hash + "\t" + path + "\0";
+  const cc = row(source, shim + ".cc");
+  const h = row(header, shim + ".h");
+  const pair = cc + h;
+  const adjacent = row(source, dir + "other.cc") + row(header, dir + "other.h") +
+    row(source, dir + "libbb-external.a");
+  assert.deepEqual(siblingFiles(pair + adjacent, false, "zk"),
+    new Map([[shim + ".cc", source], [shim + ".h", header]]));
+  for (const changed of [cc, h, pair + h, pair.replace(header, source), pair.replace(source, header),
+    pair.replace(".cc", ".cpp"), pair.replace("100644", "120000"), pair.replace(dir, "../" + dir)]) {
+    assert.equal(siblingFiles(changed, false, "zk"), undefined);
+  }
+  assert.equal(siblingFiles(pair, false)?.size, 0);
+  assert.equal(siblingFiles(pair, true)?.size, 0);
+  assert.equal(siblingFiles(pair, false, "buffa")?.size, 0);
+});

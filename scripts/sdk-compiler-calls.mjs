@@ -321,7 +321,7 @@ function verifiedPlan(inputs, outputs, tracked) {
       .digest("hex");
   return (
     stamp(inputs) === "257384fe5c3b98e4e1813ab5136a34753db47702e7bdac187704689e3d1c4a08" &&
-    stamp(outputs) === "35fc7d39e2751ad60df05ce21f54c04f7283f51adaaea5d2af5b5a074989de6b" &&
+    stamp(outputs) === "6455a1fb53b7ed39f455807925d9cea3ac23962afd274af07f73daab9405e6f8" &&
     [...inputs, ...outputs].every((path) => tracked.has(path))
   );
 }

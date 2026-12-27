@@ -12,7 +12,7 @@ import { importedFunction } from "./typescript-compiler.mjs";
 // Both installed-package suites rely on the reviewed build roots, package
 // selection, workflow and all potential test importers. Pin unfamiliar
 // source types too. The independent generator checks still apply to data.
-const graph = "6ed616f6716ab860d5c7e7795c280a26cb878734e95978d08b6e42da9ce06aa0";
+const graph = "103507f9e21def91c16cf65d3fc6e8e31a7c35cd9013fa10ab7b4806988f516f";
 const projections = "b766644dcf2299db6addedab438c666b2a4946fb81bf3524c444ee62f00931c2";
 
 /** @param {ReadonlySet<string>} files @param {(file:string)=>string} readText @param {ReadonlySet<string>} generated */
@@ -48,7 +48,7 @@ export function installedPackage(sources) {
   const projected = [...generated].filter(f => /\.(?:ts|m?js)$/u.test(f)).sort();
   if (projected.some(p => !trackedFiles.has(p)) ||
       createHash("sha256").update(projected.join("\0")).digest("hex") !==
-        "ea612e3b66b91ab8cc74f4d430adeffad6132db065205e91de40612271388817") return false;
+        "5845843f759adc17a7cca9b37bdd7bcc55e9d1e0497fbf7932b72bd51abb64ee") return false;
   return installedGraph(trackedFiles, readText);
 }
 
