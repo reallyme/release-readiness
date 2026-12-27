@@ -4,9 +4,10 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compilerDescriptors, descriptorOffsets } from "../scripts/compiler-descriptors.mjs";
+import { execFileSync } from "node:child_process";
+import { catalogHost, compilerDescriptors, descriptorOffsets } from "../scripts/compiler-descriptors.mjs";
 import { installedExercises, previewCompilations, previewFixtureSites } from "../scripts/javascript-test-programs.mjs";
-import { wheelSuite } from "../scripts/sdk-test-programs.mjs";
+import { calledByTest, snippetSites, wheelSuite } from "../scripts/sdk-test-programs.mjs";
 import { parseTool } from "../scripts/typescript-compiler.mjs";
 import { compilerSites, operationExports, projectionModules } from "../scripts/typescript-overlay.mjs";
 
@@ -96,4 +97,110 @@ test("test names, binder names and partial inventories cannot establish private 
   assert.equal(projectionModules(sources).size, 0);
   assert.equal(installedExercises(sources).size, 0);
   assert.equal(wheelSuite(sources.trackedFiles, sources.readText, sources.generated), false);
+});
+
+
+test("installed Python examples need the wheel entry or a collected test calling the exact import", () => {
+  const script = String.raw`
+import ast
+from pathlib import PurePosixPath
+import sys
+sys.path.insert(0, "scripts")
+from protobuf_python_tools import installed_example_calls
+
+directory = PurePosixPath("examples/quickstart/python")
+main = directory / "quickstart.py"
+helper = directory / "sample.py"
+suite = PurePosixPath("packages/python/tests/test_example.py")
+source = """from sample import demo
+def run(): return demo()
+if __name__ == "__main__": print(run())
+"""
+modules = {
+    main: ast.parse(source),
+    helper: ast.parse("def demo(): pass\ndef recover(): pass\ndef unused(): pass"),
+    suite: ast.parse("from sample import recover\ndef test_help(): recover()"),
+}
+cases = {suite: {2}}
+assert installed_example_calls(modules, cases) == {main: {2}, helper: {1, 2}}
+assert not installed_example_calls(modules, {})
+assert installed_example_calls(modules, {suite: set()}) == {main: {2}, helper: {1}}
+for replacement in ("from other import demo", "from sample import demo as other"):
+    changed = ast.parse(source.replace("from sample import demo", replacement))
+    assert installed_example_calls({**modules, main: changed}, cases)[helper] == {2}
+for body in ("def unused(): recover()", "if False: recover()", "return; recover()",
+             "raise RuntimeError(); recover()", "recover = other; recover()", "pytest.skip(); recover()",
+             "lazy = lambda: recover()", "False and recover()"):
+    changed = ast.parse("from sample import recover\ndef test_help():\n    " + body)
+    assert installed_example_calls({**modules, suite: changed}, cases)[helper] == {1}, body
+for changed in ("from sample import recover\n@pytest.mark.skip\ndef test_help(): recover()",
+                "from sample import recover\nrecover = other\ndef test_help(): recover()"):
+    assert installed_example_calls({**modules, suite: ast.parse(changed)}, {suite: {3}})[helper] == {1}
+for old, new in [('print(run())', 'print(other())'), ('def run', '@decorate\ndef run')]:
+    changed = ast.parse(source.replace(old, new))
+    assert not installed_example_calls({**modules, main: changed}, cases)
+`;
+  execFileSync("python3", ["-I", "-S", "-B", "-c", script], {
+    cwd: new URL("../", import.meta.url), timeout: 10_000,
+  });
+});
+
+function observesSave(source) {
+  const suite = parseTool(source, 128, true);
+  assert.ok(suite);
+  return calledByTest(suite, "./tools.ts", "save");
+}
+
+test("only runtime test imports and directly executed helper calls prove ownership", () => {
+  const fixture = 'import test from "node:test"; import { save } from "./tools.ts"; test("check", () => { save(1); });';
+  assert.ok(observesSave(fixture));
+  assert.ok(observesSave(fixture.replace("import test", "import { test }")));
+  const assertion = 'import assert from "node:assert/strict"; ' +
+    fixture.replace("() => { save(1); }", "async () => { try { assert.equal(await save(1), 2); } finally { clear(); } }");
+  assert.ok(observesSave(assertion));
+  for (const [before, after] of [
+    ["import test", "import type test"], ["import test", "import { type test }"],
+    ["import { save", "import type { save"], ["import { save", "import { type save"],
+    ["node:test", "other"], ["./tools.ts", "./different.ts"],
+    ['test("check"', 'test?.("check"'], ['test("check"', 'test.skip("check"'],
+    ['test("check"', 'test("check", { skip: true }'], ['test("check"', 'test("check", { todo: true }'],
+    ['test("check"', 'if (false) test("check"'], ["() =>", "(t) =>"],
+    ["save(1);", "function unused() { save(1); }"], ["save(1);", "const run = () => save(1);"],
+    ["save(1);", "save?.(1);"], ["save(1);", "if (false) save(1);"],
+    ["save(1);", "false && save(1);"], ["save(1);", "return; save(1);"],
+    ["save(1);", "const save = other; save(1);"], ["save(1);", "assert.throws(() => save(1));"],
+  ]) {
+    const changed = fixture.replace(before, after);
+    assert.notEqual(changed, fixture);
+    assert.equal(observesSave(changed), false, after);
+  }
+  assert.equal(observesSave(assertion.replace("assert.equal", "assert?.equal")), false);
+  assert.equal(observesSave(assertion.replace("node:assert/strict", "other")), false);
+});
+
+test("a service host needs the exact trait import and a real implementation", () => {
+  const prefix = "connect::reallyme::api::identity::v1";
+  const check = text => catalogHost(text, "ReadHost", "ReaderService", prefix);
+  const source = `use reallyme_cloud_contract::generated::${prefix}::{OTHER, ReaderService, Extra};
+struct ReadHost<H> { host: H }
+impl<H> ReaderService for ReadHost<H> {}`;
+  assert.equal(check(source), true);
+  for (const changed of [
+    source.replace("impl<H>", "// impl<H>"),
+    source.replace("impl<H>", 'const EXAMPLE: &str = "impl<H>') + '";',
+    source.replace("ReaderService,", "ReaderService as Other,"),
+    source.replace("identity", "other"), source.replace("struct ReadHost", "pub struct ReadHost"),
+    source.replace("for ReadHost", "for Another"), source.replace("impl<H>", "impl<H> Other for H {} //"),
+  ]) assert.equal(check(changed), false);
+});
+
+test("a private snippet region identifies only complete named functions", () => {
+  const body = 'import type { Client } from "@reallyme/identity";\n// docs:start demo\n' +
+    'export function run(client: Client) { client.read(); }\n// docs:end demo\nexport const other = 1;';
+  const sites = source => snippetSites(parseTool(source, 128, true), "demo");
+  assert.deepEqual(sites(body), new Set([body.indexOf("export")]));
+  for (const change of [body.replace("identity", "unknown"), body.replace("docs:end", "docs:stop"),
+    body.replace("export function", "export default function"), body + "\n// docs:start demo\n"]) {
+    assert.equal(sites(change)?.size ?? 0, 0);
+  }
 });

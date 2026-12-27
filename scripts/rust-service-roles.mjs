@@ -491,3 +491,10 @@ function passiveAttribute(tokens, i) {
   return !!derive?.[1]?.split(" , ").every(name =>
     ["Clone", "Copy", "Debug", "Default", "Eq", "PartialEq", "thiserror : : Error"].includes(name));
 }
+
+/** @param {string} path */
+export function sourceDirectory(path) {
+  const src = path.lastIndexOf("src/");
+  if (src < 0 || src && path[src - 1] !== "/") return;
+  return posix.dirname(path.slice(0, src + 3));
+}

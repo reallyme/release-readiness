@@ -400,3 +400,73 @@ def collected_cases(modules):
     if observation != "177e3b48e2f82a383d2ba760a32392e4964b9bdfc185f4b4f8915336f0c7dc9a":
         return {}
     return declarations
+
+
+def example_calls(body):
+    """Only direct evaluations count. Nested definitions, branches and callbacks may never run."""
+    for statement in body:
+        if isinstance(statement, ast.With):
+            yield from example_calls(statement.body)
+            continue
+        if isinstance(statement, ast.Raise):
+            break
+        if isinstance(statement, ast.Assert):
+            value = statement.test
+            if isinstance(value, ast.Compare):
+                value = value.left
+        elif isinstance(statement, (ast.Assign, ast.Expr, ast.Return)):
+            value = statement.value
+        else:
+            continue
+        if isinstance(value, ast.Attribute):
+            value = value.value
+        if isinstance(value, ast.Call):
+            if isinstance(value.func, ast.Name):
+                yield value.func.id
+            elif isinstance(value.func, ast.Attribute) and value.func.attr in {"skip", "xfail", "exit"}:
+                break
+        if isinstance(statement, ast.Return):
+            break
+
+
+def installed_example_calls(modules, cases):
+    """Follow calls made by the installed wheel's executable and collected tests.
+
+    The caller verifies the workflow, wheel packaging and full importer graph.
+    Limit this to functions invoked by name. A documented but unused example,
+    a data declaration or a codec still needs independent evidence.
+    """
+    result = {}
+    directory = "examples/quickstart/python"
+    scripts = {path.stem: path for path in modules if str(path.parent) == directory}
+    root = scripts.get("quickstart")
+    if root is None or not cases:
+        return result
+    main = modules[root]
+    launch = ast.parse('if __name__ == "__main__": print(run())').body[0]
+    if not main.body or ast.dump(main.body[-1]) != ast.dump(launch):
+        return result
+    run = [node for node in main.body if isinstance(node, ast.FunctionDef) and node.name == "run"]
+    if len(run) != 1 or run[0].decorator_list or rebound(main, "run", original=run[0]):
+        return result
+    result[root] = {run[0].lineno}
+    for path, lines in [(root, result[root]), *cases.items()]:
+        tree = modules[path]
+        called = {
+            name for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.lineno in lines and not node.decorator_list
+            for name in example_calls(node.body)
+        }
+        for statement in tree.body:
+            if not isinstance(statement, ast.ImportFrom) or statement.level:
+                continue
+            target = scripts.get(statement.module)
+            if not target or target == root:
+                continue
+            names = {item.name for item in statement.names
+                     if not item.asname and item.name in called and not rebound(tree, item.name, original=item)}
+            for node in modules[target].body:
+                if (isinstance(node, ast.FunctionDef) and not node.decorator_list
+                        and node.name in names and not rebound(modules[target], node.name, original=node)):
+                    result.setdefault(target, set()).add(node.lineno)
+    return result

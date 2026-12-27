@@ -4,6 +4,7 @@
 
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
+import { installedGraph } from "./sdk-test-programs.mjs";
 import { verifiedPreview } from "./javascript-test-programs.mjs";
 import { compiler, parseTool } from "./typescript-compiler.mjs";
 
@@ -266,7 +267,7 @@ function reviewedCompiler(sources) {
   if (createHash("sha256").update([...generatorInputs].sort().join("\0")).digest("hex") !==
       "1298a749eb24a2bedde7960491a051df288e9309c1d773b50686af64bba9487d") return false;
   if (createHash("sha256").update([...generated].sort().join("\0")).digest("hex") !==
-      "0228d34a05cbf514ff20d099d519ad2c5826d723495661505b1028beb60a6086") return false;
+      "49fb60a168f2683da0e181b0cae842d07c9ec6e3243836b3b82e5883528eea90") return false;
   return [...generatorInputs, ...generated].every(file => trackedFiles.has(file));
 }
 
@@ -275,6 +276,7 @@ export function projectionModules(sources) {
   const {generatorInputs, readText} = sources;
   /** @type {Map<string, ReturnType<typeof compilerSites>>} */
   const empty = new Map();
+  if (generatorInputs?.has(templates)) return templateCompiler(sources);
   if (!generatorInputs || !reviewedCompiler(sources)) return empty;
   const tool = parseTool(readText(driver), 128);
   if (!tool) return empty;
@@ -294,7 +296,12 @@ export function projectionModules(sources) {
 
 // A compiler can also contain application code. Only descriptor input,
 // fixture output and the reviewed enum projection use JSON here.
+const templates = "scripts/generation/generate-credential-templates.mjs";
 const descriptorCalls = new Map([
+  [templates, new Set([
+    'JSON.parse(readFileSync(resolve(repository, "contracts/sources/schemas.lock"), "utf8"))',
+    "JSON.parse(source)", "JSON.stringify(id)", "JSON.stringify(field)",
+  ])],
   [driver, new Set(["JSON.stringify(commandFixture(image))", "JSON.stringify(request)"])],
   ["scripts/identity-descriptor.mjs", new Set(['JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))'])],
   ["scripts/generate-inspection.mjs", new Set(["JSON.stringify([one(api.enumType, name).value[0].name, ...values])"])],
@@ -307,7 +314,17 @@ export function compilerSites(path, {ts, file}) {
   const allowed = descriptorCalls.get(path);
   /** @param {import("typescript-compiler-api").Node} node */
   function inspect(node) {
-    if (ts.isCallExpression(node) && allowed?.has(node.getText(file))) sites.add(node.getStart(file));
+    if (ts.isCallExpression(node) && allowed?.has(node.getText(file))) {
+      // The source lexer treats an interpolated literal as one token. Only
+      // the graph-pinned catalog renderer quotes fields in that position.
+      const span = node.parent;
+      if (path === templates && ts.isTemplateSpan(span) && span.expression === node &&
+          ts.isTemplateExpression(span.parent)) {
+        sites.add(span.parent.getStart(file));
+      } else {
+        sites.add(node.getStart(file));
+      }
+    }
     if (ts.isReturnStatement(node) && node.expression) {
       const value = node.expression;
       const template = ts.isTaggedTemplateExpression(value) && value.tag.getText(file) === "String.raw" ? value.template : value;
@@ -326,4 +343,39 @@ export function compilerSites(path, {ts, file}) {
     inspect(item);
   }
   return {sites, independent, uncertain: new Set()};
+}
+
+// This compiler reads an immutable SSI catalog and quotes only validated
+// identifiers and field paths in seven language projections. Require each
+// independently regenerated output, including its source receipt.
+const catalogFiles = [
+  "crates/identity/src/credentials/credential_templates/generated/catalog.rs",
+  "gen/kotlin/credential-templates/me/really/identity/CredentialTemplates.kt",
+  "packages/csharp/src/ReallyMe.Identity/CredentialTemplates.cs",
+  "packages/go/credential_templates.go",
+  "packages/python/src/reallyme_identity/credential_templates.py",
+  "packages/swift/Sources/ReallyMe/Generated/CredentialTemplates.swift",
+  "packages/ts/src/credentialTemplates.ts",
+];
+
+/** @param {Sources} sources */
+function templateCompiler({trackedFiles, generated, generatorInputs, readText}) {
+  /** @type {Map<string, ReturnType<typeof compilerSites>>} */
+  const result = new Map();
+  const lock = "contracts/sources/schemas.lock";
+  if (!trackedFiles.has(templates) || !trackedFiles.has(lock) || !generatorInputs?.has(lock)) return result;
+  if (createHash("sha256").update(readText(lock)).digest("hex") !==
+      "1da1ad6bcaf65ba37157594dc24b16e2f88acb10d4351d6714a4422a351115b2") return result;
+  if (!installedGraph(trackedFiles, readText)) return result;
+  for (const file of catalogFiles) {
+    if (!generated.has(file) || !trackedFiles.has(file)) return result;
+    const lines = readText(file).split("\n", 8);
+    if (!lines.some(line => line.endsWith("SSI source revision: b07e0f051b3c59302a3075501cfacd9e94636184")) ||
+        !lines.some(line => line.endsWith("Source SHA-256: 5f2b7d8d472ce39eb5b7d15941de9547d41864ce1e762b5d090b3e3dc4c596cd"))) return result;
+  }
+  const tool = parseTool(readText(templates), 128);
+  if (!tool) return result;
+  const evidence = compilerSites(templates, tool);
+  if (evidence.sites.size === 16 && !evidence.independent.size) result.set(templates, evidence);
+  return result;
 }

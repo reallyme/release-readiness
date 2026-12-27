@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { bindGeneratorOutput, indexGeneratedSerializers, runtimeScope, serviceImplementation } from "./rust-service-roles.mjs";
+import { bindGeneratorOutput, indexGeneratedSerializers, runtimeScope, serviceImplementation, sourceDirectory } from "./rust-service-roles.mjs";
+import { catalogServices } from "./compiler-descriptors.mjs";
 import { posix } from "node:path";
 export { projectionInventory, verifiedProjections } from "./protobuf-projections.mjs";
 
@@ -413,13 +414,8 @@ function registryDependency(files, manifests, directory, name) {
   }
 }
 
-function sourceDirectory(path) {
-  const src = path.lastIndexOf("src/");
-  if (src < 0 || src && path[src - 1] !== "/") return;
-  return posix.dirname(path.slice(0, src + 3));
-}
-
 export function generatedBindings(files, readText, cargo, lex, inputs, generated) {
+  const services = catalogServices(files, readText, inputs, generated);
   const outputs = new Set();
   const symbols = new Map();
   const swiftConsts = new Map();
@@ -452,6 +448,9 @@ export function generatedBindings(files, readText, cargo, lex, inputs, generated
       const directory = sourceDirectory(path);
       if (!directory) return false;
       const manifests = cargo();
+      const adapter = services.get(path);
+      if (adapter && tokens[index]?.value === "struct" && tokens[index + 1]?.value === adapter &&
+          dependencyRoot(manifests, directory, "reallyme-cloud-contract") === "crates/proto") return true;
       return serviceImplementation(tokens, index, {
         registry: name => registryDependency(files, manifests, directory, name),
         generated(crate, service) {

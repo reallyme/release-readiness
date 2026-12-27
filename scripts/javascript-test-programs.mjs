@@ -3,11 +3,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createHash } from "node:crypto";
-import { installedGraph } from "./sdk-test-programs.mjs";
+import { exerciseExports, installedPackage, snippetSites, testBody } from "./sdk-test-programs.mjs";
 import { posix } from "node:path";
 import { PolicyError, POLICY_ERROR_CODES } from "./diagnostics.mjs";
 import { MAX_DEPTH, MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
-import { compiler, packageHost, importedFunction, parseTool } from "./typescript-compiler.mjs";
+import { compiler, packageHost, parseTool } from "./typescript-compiler.mjs";
 import { fixedUrlImports } from "./javascript-evidence.mjs";
 
 /** @typedef {NonNullable<ReturnType<typeof parseTool>>} Tool
@@ -87,15 +87,8 @@ function rustEntry(sources, dir) {
 }
 
 /** @param {Tool} tool */
-function testCall(tool) {
-  const { ts } = tool;
-  return tool.file.statements.some(statement => {
-    if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) return false;
-    const call = statement.expression;
-    const handler = call.arguments.at(-1);
-    return importedFunction(tool, call.expression, "node:test", "test") && !!handler &&
-      (ts.isArrowFunction(handler) || ts.isFunctionExpression(handler)) && ts.isBlock(handler.body) && !!handler.body.statements.length;
-  });
+function testCall(tool, allowDefault = false) {
+  return tool.file.statements.some(statement => testBody(tool, statement, allowDefault));
 }
 
 /** @param {Tool} tool @param {string} file @param {Set<string>} edges */
@@ -408,35 +401,48 @@ export function verifiedPreview({trackedFiles, readText}) {
     if (Buffer.byteLength(text) > MAX_SOURCE_BYTES) return false;
     digest.update(file).update("\0").update(createHash("sha256").update(text).digest());
   }
-  return digest.digest("hex") === "e28a927479fc83f461fafce6f4b62edc4ccf56bf959ceae417b52abd58d95f76";
+  return digest.digest("hex") === "96543054375d27d69c1bddac74c6cb49261165d4654da19d742f9eef5b2372ea";
 }
 
-// An installed SDK and its Node exercises can share a repository. Check
-// the reviewed production roots, packed file selection and callers before
-// following static imports out of the actual test cases. Importing a helper
-// does not give its implementation permission to encode messages.
-/** @param {Sources & {generated?:ReadonlySet<string>}} sources */
-function installedPackage(sources) {
-  const { trackedFiles, readText, generated } = sources;
-  if (!generated || !trackedFiles.has("packages/ts/package.json")) return false;
-  const projected = [...generated].filter(f => /\.(?:ts|m?js)$/u.test(f)).sort();
-  if (projected.some(p => !trackedFiles.has(p)) ||
-      createHash("sha256").update(projected.join("\0")).digest("hex") !==
-        "7ed4256ec79e46103e214ac226b7167991f7c43663b83413fc37763388248003") return false;
-  return installedGraph(trackedFiles, readText);
+/** @param {Sources} sources @param {string} root */
+function privateQuickstart(sources, root) {
+  const app = readObject(sources, root + "package.json");
+  const config = readObject(sources, root + "tsconfig.json");
+  return app?.private === true && record(config?.compilerOptions) &&
+    config.compilerOptions.strict === true && Array.isArray(config.include) &&
+    config.include.length === 1 && config.include[0] === "*.ts";
 }
 
-/** @param {Tool} tool */
-function exerciseExports(tool) {
-  const { ts } = tool;
-  const sites = new Set();
-  for (const statement of tool.file.statements) {
-    if (!ts.isFunctionDeclaration(statement) && !ts.isVariableStatement(statement)) continue;
-    if (ts.isVariableStatement(statement) && !(statement.declarationList.flags & ts.NodeFlags.Const)) continue;
-    const token = statement.modifiers?.find(m => m.kind === ts.SyntaxKind.ExportKeyword);
-    if (token) sites.add(token.getStart(tool.file));
+// The installed quickstart compiles outside the SDK against the actual npm
+// archives. Its documentation functions demonstrate calls, and are never
+// copied into the packages. Require the reviewed installation graph before
+// using any region. This grants no evidence for data types or serialization.
+/** @param {Sources} sources @param {Map<string, Set<number>>} result */
+function installedSnippets(sources, result) {
+  const root = "examples/quickstart/typescript/";
+  const manifest = readObject(sources, "examples/quickstart/snippets.json");
+  if (!privateQuickstart(sources, root)) return;
+  const sdk = readObject(sources, "packages/ts/package.json");
+  if (manifest?.sourceRepository !== "reallyme/identity" || manifest.schemaVersion !== 1 ||
+      !Array.isArray(manifest.snippets) || typeof sdk?.version !== "string") return;
+  /** @type {Map<string, Tool>} */
+  const modules = new Map();
+  for (const entry of manifest.snippets) {
+    if (!record(entry) || entry.language !== "typescript") continue;
+    const path = entry.sourcePath;
+    if (typeof path !== "string" || !path.startsWith(root) ||
+        !/^[a-z0-9-]+\.ts$/u.test(path.slice(root.length)) || !sources.trackedFiles.has(path) ||
+        typeof entry.region !== "string" || entry.region !== entry.id ||
+        !record(entry.testedAgainst) || entry.testedAgainst.sdkVersion !== sdk.version) continue;
+    const tool = modules.get(path) ?? parseTool(sources.readText(path), MAX_DEPTH, true);
+    if (!tool) continue;
+    modules.set(path, tool);
+    for (const site of snippetSites(tool, entry.region) ?? []) {
+      const sites = result.get(path) ?? new Set();
+      sites.add(site);
+      result.set(path, sites);
+    }
   }
-  return sites;
 }
 
 /** @param {Sources & {generated?:ReadonlySet<string>}} sources */
@@ -444,6 +450,7 @@ export function installedExercises(sources) {
   /** @type {Map<string, Set<number>>} */
   const result = new Map();
   if (!installedPackage(sources)) return result;
+  installedSnippets(sources, result);
   const suite = "packages/ts/test/";
   /** @type {Set<string>} */
   const active = new Set();
@@ -454,7 +461,7 @@ export function installedExercises(sources) {
     const tool = parseTool(sources.readText(file), MAX_DEPTH);
     if (!tool) return result;
     modules.set(file, tool);
-    if (file.endsWith(".test.mjs") && testCall(tool)) active.add(file);
+    if (file.endsWith(".test.mjs") && testCall(tool, true)) active.add(file);
   }
   for (const file of active) {
     const tool = modules.get(file);

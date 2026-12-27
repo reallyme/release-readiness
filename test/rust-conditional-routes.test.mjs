@@ -302,3 +302,39 @@ test("test-only Rust modules follow Cargo targets, guarded edges and their helpe
   assert.match(scan(guarded, cargo + '[[bin]]\nname="prod"\npath="tests/api.rs"').join(), /api\.rs.*handwritten JSON/u);
   assert.match(scan(guarded, cargo, [["src/orphan_tests.rs", child]]).join(), /orphan_tests\.rs.*handwritten JSON/u);
 });
+
+test("native feature groups require both targets and retain all feature names", () => {
+  const native = 'not(target_arch="wasm32")';
+  const group = 'any(feature="tenant-read",feature="verifier-read",feature="issuer-sqlite")';
+  const checkGroup = predicate => {
+    const { failure, features, wasm } = inspect(`#[cfg(${predicate})] pub(super) fn bearer() {}`);
+    return { names: features.sort(), wasm, reason: failure };
+  };
+  assert.deepEqual(checkGroup(`all(feature="tenant-read",${native})`), {
+    names: ["tenant-read"], wasm: true, reason: undefined,
+  });
+  assert.deepEqual(checkGroup(`all(test,${native},feature="a",feature="b")`), {
+    names: ["a", "b"], wasm: true, reason: undefined,
+  });
+  for (const clause of [`all(${native},${group})`, `all(${group},${native})`]) {
+    assert.deepEqual(checkGroup(clause), {
+      names: ["issuer-sqlite", "tenant-read", "verifier-read"], wasm: true, reason: undefined,
+    });
+  }
+  for (const clause of [
+    `all(not(test),${native},feature="a")`, `all(test,${native},feature="a",unix)`,
+    `any(${native},${group})`, `all(${native},any())`, `all(${native},${group},unix)`,
+    `all(${group},not(target_arch="arm"))`, `all(${native},any(feature="a",unix))`,
+    `all(${native},any(feature=""))`, `all(${native},any(feature="a",feature="b/c"))`,
+    `all(${group},not(target_arch="wasm32",unix))`,
+  ]) assert.ok(checkGroup(clause).reason, clause);
+});
+
+test("local platform guards distinguish inequality from macro expansion", () => {
+  const source = 'fn check() { #[cfg(unix)] { if m.nlink() != 1 { return } } }';
+  assert.equal(inspect(source).failure, undefined);
+  for (const expression of ["publish!()", "publish!{}", "publish![1]"]) {
+    assert.ok(inspect(source.replace("m.nlink()", expression)).failure);
+  }
+  assert.ok(inspect(source.replace("return", "pub struct Hidden")).failure);
+});

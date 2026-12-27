@@ -17,6 +17,7 @@ import {
   referencesWriter,
 } from "./typescript-entrypoints.mjs";
 import { connectExports } from "./javascript-connect.mjs";
+import { loopbackHelpers } from "./compiler-descriptors.mjs";
 import { independentSites, installedExercises, previewFixtureSites } from "./javascript-test-programs.mjs";
 import { generatorDataExport } from "./javascript-generator-data.mjs";
 import { toolEvidence } from "./javascript-evidence.mjs";
@@ -297,6 +298,7 @@ export function privateScriptHelpers(sources) {
   const connect = connectExports(sources);
   const bindings = operationExports(sources);
   const projections = projectionModules(sources);
+  const loopback = loopbackHelpers(sources);
   const exercises = installedExercises(sources);
   return {
     roles,
@@ -304,7 +306,7 @@ export function privateScriptHelpers(sources) {
       if (projections.has(path)) return projections.get(path);
       const preview = previewFixtureSites(sources, path, tokens);
       if (preview) return preview;
-      const adapter = exercises.get(path) ?? bindings.get(path) ?? connect(path, tokens);
+      const adapter = loopback.get(path) ?? exercises.get(path) ?? bindings.get(path) ?? connect(path, tokens);
       if (adapter) return { sites: new Set(), uncertain: new Set(), independent: adapter };
       if (!graph || !roles.has(path)) return;
       const result = evidence(path, tokens);

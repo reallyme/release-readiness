@@ -24,7 +24,7 @@ from protobuf_python_process import entry
 from protobuf_python_probes import probe_sources, static_text_sites
 from protobuf_python_generators import generator_roles, descriptor_sites, inventory_sites
 from protobuf_python_roles import command_scope, test_cases
-from protobuf_python_tools import collected_cases, fixture_literals, regex_positions
+from protobuf_python_tools import collected_cases, fixture_literals, installed_example_calls, regex_positions
 from protobuf_python_build import descriptor_indexes, private_build_sites
 
 
@@ -434,6 +434,8 @@ def main():
             return
     tests, plugins, drivers = {}, set(), set()
     collected = collected_cases(modules) if installed else {}
+    if collected:
+        collected.update(installed_example_calls(modules, collected))
     users = dependents(modules)
     for path, tree in modules.items():
         isolated = closed and not users["*"] and not (users[path.stem] - {path}) and not exposes_names(tree)

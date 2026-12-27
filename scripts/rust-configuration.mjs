@@ -141,6 +141,10 @@ function verifiedCondition(tokens, i, stack, targets) {
       prefix.startsWith(arbitrary + ") ] pub enum ") || prefix.startsWith(arbitrary + ", Zeroize ) ] pub enum ");
   }
   if (tokens[i]?.value !== "cfg") return false;
+  if (nativeFeatureGroup(tokens, i + 2)) {
+    targets.wasm = true;
+    return true;
+  }
   const clause = tokens.slice(i, i + 24).map(t => t.literal === undefined ? t.value : JSON.stringify(t.literal)).join(" ");
   if (/^cfg \( all \( feature = "native-transport" , not \( target_family = "wasm" \) \) \) \]/u.test(clause) ||
       /^cfg \( all \( feature = "native" , not \( target_arch = "wasm32" \) \) \) \]/u.test(clause) ||
@@ -153,6 +157,46 @@ function verifiedCondition(tokens, i, stack, targets) {
     return true;
   }
   return localPlatformCondition(tokens, i, stack.slice(0, -1));
+}
+
+// A native-only feature group changes visibility on both targets. Match
+// just the complete conjunction. The outer scan still collects every
+// feature and the compiler must check the complementary Wasm surface.
+/** @param {Tokens} tokens @param {number} start */
+function nativeFeatureGroup(tokens, start) {
+  let i = start;
+  /** @param {string} value */
+  function take(value) {
+    if (tokens[i]?.value !== value) return false;
+    i++;
+    return true;
+  }
+  const native = () => take("not") && take("(") && take("target_arch") &&
+    take("=") && tokens[i]?.literal === "wasm32" && take("<literal>") && take(")");
+  function feature() {
+    return take("feature") && take("=") && take("<literal>");
+  }
+  function group() {
+    if (tokens[i]?.value === "feature") return feature();
+    if (!take("any") || !take("(")) return false;
+    do {
+      if (!feature()) return false;
+      if (take(")")) return true;
+    } while (take(","));
+    return false;
+  }
+  if (!take("all") || !take("(")) return false;
+  // A leading positive test conjunct is sometimes combined with several
+  // required features. It grants no test-only exclusion here.
+  if (take("test")) {
+    if (!take(",") || !native() || !take(",") || !feature()) return false;
+    while (take(",")) if (!feature()) return false;
+    return take(")") && take(")") && take("]");
+  }
+  const firstNative = tokens[i]?.value === "not";
+  if (!(firstNative ? native() : group()) || !take(",")) return false;
+  if (!(firstNative ? group() : native())) return false;
+  return take(")") && take(")") && take("]");
 }
 
 /** @param {Tokens} tokens @param {number} start */
@@ -220,7 +264,9 @@ function expressionBlock(tokens, start) {
     if (value === "{") depth++;
     if (value === "}" && !--depth) return true;
     if (["#", "pub", "impl", "mod", "fn", "extern", "trait", "struct", "enum", "type"].includes(value ?? "")) return false;
-    if (value === "!" && tokens.slice(i - 4, i).map(t => t.value).join(" ") !== "tokio : : select") return false;
+    // Rust inequality is tokenized as two punctuation marks. An actual
+    // macro invocation needs a delimiter after the bang.
+    if (value === "!" && tokens[i + 1]?.value !== "=" && tokens.slice(i - 4, i).map(t => t.value).join(" ") !== "tokio : : select") return false;
   }
   return false;
 }
