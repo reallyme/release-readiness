@@ -49,7 +49,7 @@ function reviewed(sources) {
       callers.update(file).update("\0").update(createHash("sha256").update(readText(file)).digest());
     }
   }
-  if (callers.digest("hex") !== "c3c58987032b92c0e9ad349b77b6349da154a3595dbd2b5add9ea504d93732e3") return false;
+  if (callers.digest("hex") !== "960cba0eb881c1a564cfb42ea8db86dbae6ecdac4eaf65f7033dfd6bc1a3d80c") return false;
   const { commands } = sources;
   return commands?.has(vectorCheck) && commands.has(publisher) && installedPackage(sources);
 }
@@ -201,7 +201,7 @@ function licensingAssertions(sources) {
     if (!sources.trackedFiles.has(file)) return;
     digest.update(file).update("\0").update(createHash("sha256").update(sources.readText(file)).digest());
   }
-  if (digest.digest("hex") !== "b333d35436952efdf5a8b79cbb58a1a034dd675ba52e216f3ad2a60edcc6506a") return;
+  if (digest.digest("hex") !== "b1a8d6f27871342b912002539330d100148b090e82f805eacac3f1491c747cf2") return;
   const tool = parseTool(sources.readText(licensingCheck), MAX_DEPTH);
   return tool && licensingSites(tool);
 }

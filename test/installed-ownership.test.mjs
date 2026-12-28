@@ -12,7 +12,7 @@ import { sdkCompilerCalls } from "../scripts/sdk-compiler-calls.mjs";
 import { csharpOperationSite } from "../scripts/sdk-csharp-operations.mjs";
 import { goDelegateCall, goOperationCall } from "../scripts/sdk-go-operations.mjs";
 import { dispatchFingerprint, verifiedInstalledGraph } from "../scripts/sdk-test-programs.mjs";
-import { swiftOperationSite } from "../scripts/sdk-swift-operations.mjs";
+import { swiftOperationSite, swiftDelegatedSite } from "../scripts/sdk-swift-operations.mjs";
 import { nativeExercises } from "../scripts/sdk-native-exercises.mjs";
 
 test("documentation callers cannot authorize additional public Rust declarations", () => {
@@ -178,6 +178,7 @@ test("Directory host compilation pairs the operator plan with the SDK launchers 
   };
   const hashes = {
     ...locks,
+    "crates/client/Cargo.toml": "1f06839793d4aa03c6ee1761c7dbffa29cfdaf84b667a12304c6a8b376c2d1b3",
     "conformance/native-directory-host/Cargo.toml": "6aa58f37ff23ef6c46491b5c327da45c860798fbf41c602c2b0ff1c03221c7c2",
     "conformance/native-directory-host/core/Cargo.toml": "54a3ab97ea0124c076fdb44fbde047d3d6b0786eb7e6263c1a4be8e16dac2cc9",
     "conformance/native-directory-host/transparency/Cargo.toml": "69907676ac585c8ccf369eade19af333ce3de0e9a3c8c5579574b5ee7e518196",
@@ -214,7 +215,22 @@ test("Directory host compilation pairs the operator plan with the SDK launchers 
     "crates/dispatch/src/dispatch_exports.rs": "67b58a7c056ced4959101ca812e404744f591b9dd9919352c648edfd0fc9c257",
   };
   assert.equal(reviewedIdentitySiblings(plan, path => guarded[path], env), true);
+  const latest = { ...locks, "Cargo.lock": "969ad80f037a94ce8e255eee829a36f6184dd7b414e110d8939a7ee87f4d83ac" };
+  const current = { RELEASE_READINESS_CI_CARGO_LOCKS: JSON.stringify(latest) };
+  const client = { ...guarded, ...latest,
+    "crates/client/Cargo.toml": "cb6cabac23ee9cc8040883a6457f599bce9494a3492b1ebf7e66b9b44a21879c" };
+  assert.ok(reviewedIdentitySiblings(plan, file => client[file], current));
+  assert.ok(!reviewedIdentitySiblings(plan, file => client[file], env));
+  assert.ok(!reviewedIdentitySiblings(plan, file => guarded[file], current));
+  for (const prior of [hashes, forwarded, guarded]) {
+    const mixed = { ...prior, ...latest };
+    assert.ok(!reviewedIdentitySiblings(plan, file => mixed[file], current));
+  }
   for (const path of Object.keys(guarded)) {
+    assert.ok(!reviewedIdentitySiblings(plan, file => file === path ? undefined : client[file], current));
+    if (client[path] !== guarded[path]) {
+      assert.ok(!reviewedIdentitySiblings(plan, file => file === path ? client[file] : guarded[file], env));
+    }
     for (const changed of [undefined, "0".repeat(64)]) {
       assert.equal(reviewedIdentitySiblings(plan, file => file === path ? changed : guarded[file], env), false);
     }
@@ -412,4 +428,66 @@ test("Swift credential transitions must share a tag on both sides of native disp
   assert.equal(site(method), undefined);
   assert.equal(site(source + "\n" + helper), undefined);
   assert.equal(site(source.replace("let response", "} func adjacent() { let response")), undefined);
+});
+
+test("Go PID receipts require original facts, caller context and checked validation", () => {
+  const source = `func (e *EUDI) ValidatePIDAllocation(facts *eudiv1.EudiPidAllocationFacts, context *RequestContext) error {
+    if e == nil || e.operations == nil || facts == nil { return sdkError(ErrorInvalidInput) }
+    result, err := e.operations.execute(&identityv1.EudiValidatePidAllocationRequest{Facts: facts}, context)
+    if err != nil { return err }
+    selected := result.GetEudiValidatePidAllocation()
+    if selected == nil || selected.Validation == nil || !selected.Validation.Valid {
+      return sdkError(ErrorProviderFailure)
+    }
+    return nil
+  }`;
+  /** @param {string} body */
+  const site = body => goOperationCall(body, "EUDI", "ValidatePIDAllocation", "EudiValidatePidAllocation");
+  assert.equal(site(source), 0);
+  for (const [before, after] of [
+    ["AllocationFacts", "RevocationFacts"], ["{Facts: facts}", "{}"],
+    ["result, err", "facts = nil; result, err"], ["}, context)", "}, nil)"],
+    ["AllocationRequest", "IssuanceRequest"], ["result.Get", "replacement.Get"],
+    ["return err", "return nil"], ["!selected", "selected"],
+    ["selected.Validation == nil ||", ""], ["return sdkError(ErrorProviderFailure)", "return nil"],
+  ]) assert.equal(site(source.replace(before, after)), undefined);
+});
+
+test("Swift delegates require the reviewed overload, typed error and operation owner", () => {
+  const input = "public func parse(_ text: String) throws(ReallyMeError) { try parse(request) }";
+  const site = (source, key) => swiftDelegatedSite(source, 1, "parse", key, 0, "try parse ( request )", "");
+  assert.equal(site(input, "didParse"), 0);
+  assert.equal(site(input, "unknown"), undefined);
+  for (const needle of ["public", "func", "throws", "ReallyMeError", "try", "request"]) {
+    assert.equal(site(input.replace(needle, "_"), "didParse"), undefined);
+  }
+});
+
+test("Wallet operation replay requires both generated branches, matching tags and the provider call", () => {
+  const method = "public func deleteCredential() throws(ReallyMeError) { " +
+    "try validateWalletIdempotencyKey(idempotencyKey) " +
+    "request.operation = .deleteCredentialRecord(deletion) return try executeV1(request) }";
+  const projection = (side, suffix, member) => {
+    const type = "ReallyMeWalletProtoWalletOperation" + side;
+    const payload = "ReallyMeWalletProtoDeleteCredentialRecord" + suffix;
+    return "struct " + type + ": Sendable { case deleteCredentialRecord(" + payload + ")\n}\n" +
+      "extension " + type + ": SwiftProtobuf.Message { case 2004: try { var v: " + payload +
+      "? self." + member + " = .deleteCredentialRecord(v) }()\n}\n";
+  };
+  const request = projection("Request", "Request", "operation");
+  const result = projection("Result", "Response", "result");
+  const pair = request + result;
+  const site = (body, generated) =>
+    swiftDelegatedSite(body, 1, "deleteCredential", "deleteCredentialRecord", 2004, "", generated);
+  assert.equal(site(method, pair), 0);
+  assert.equal(site(method, request), undefined);
+  assert.equal(site(method, result), undefined);
+  for (const arm of [request, result]) {
+    for (const needle of ["2004", "deleteCredentialRecord", "DeleteCredentialRecord", "self."]) {
+      assert.equal(site(method, pair.replace(arm, arm.replace(needle, "_"))), undefined);
+    }
+  }
+  assert.equal(site(method.replace("executeV1", "other"), pair), undefined);
+  assert.equal(site(method.replace("validateWalletIdempotencyKey", "other"), pair), undefined);
+  assert.equal(site(method.replace("deleteCredentialRecord", "other"), pair), undefined);
 });

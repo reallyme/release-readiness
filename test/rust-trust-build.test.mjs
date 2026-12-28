@@ -75,7 +75,12 @@ test("runtime and Wasm entropy graphs cannot exchange harness locks or change th
       "d19ff2931b067b2b4d9c014a794e88640f3f37c55b965615673b231f23de20b7", digest,
       "f4f3ed736ef4a9223f376bf7935acef26a72ab85cc625d5ba01f924b1923bae5"],
   ];
+  const client = "969ad80f037a94ce8e255eee829a36f6184dd7b414e110d8939a7ee87f4d83ac";
   for (const plan of plans) {
+    assert.equal(trustPlan(...plan.with(0, client)), plan === plans.at(-1));
+    for (const field of [1, 2, 3]) {
+      assert.equal(trustPlan(...plan.with(0, client).with(field, "0".repeat(64))), false);
+    }
     assert.equal(trustPlan(...plan), true);
     for (const j of plan.keys()) {
       assert.equal(trustPlan(...plan.with(j, "0".repeat(64))), false);

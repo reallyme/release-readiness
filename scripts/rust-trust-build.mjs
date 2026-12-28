@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, mkdtempSync, openSync, opendirSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { executableGraph } from "./rust-identity-builds.mjs";
+import { clientLock, executableGraph, standaloneLock } from "./rust-identity-builds.mjs";
 
 /** @typedef {Record<string,unknown>} Entry */
 const owner = "conformance/native-trusted-list-host";
@@ -62,6 +62,13 @@ function fingerprint(base, files, limit) {
 }
 
 // Both the nested workspace and its parent must have the reviewed graph.
+// The client dependency is outside the nested Trust workspace. Both
+// root locks require the same independent lock and executable graph.
+const standaloneTrust = {
+  nested: "d19ff2931b067b2b4d9c014a794e88640f3f37c55b965615673b231f23de20b7",
+  graph: "f4f3ed736ef4a9223f376bf7935acef26a72ab85cc625d5ba01f924b1923bae5",
+};
+
 // A matching lock without the corresponding normal dependency edges is
 // insufficient, even if Cargo resolves it without any registry updates.
 const plans = new Map([
@@ -73,10 +80,8 @@ const plans = new Map([
     nested: "7577f03c8c822e7c9fef10e4bcdda4a61c871dc2a24ad271b2cdf106cb296a22",
     graph: "7a737915aefccf370df44d6637887066b3f60d820ff7e37f249d8d008c0c7d05",
   }],
-  ["13553ccbaa8a1941228072bcae5d246b8c7ca914914e359be3dd8ea80b59a65b", {
-    nested: "d19ff2931b067b2b4d9c014a794e88640f3f37c55b965615673b231f23de20b7",
-    graph: "f4f3ed736ef4a9223f376bf7935acef26a72ab85cc625d5ba01f924b1923bae5",
-  }],
+  [standaloneLock, standaloneTrust],
+  [clientLock, standaloneTrust],
 ]);
 
 /** @param {string} parent @param {string} nested @param {string} manifest @param {string} graph */

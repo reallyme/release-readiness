@@ -48,6 +48,22 @@ const goOperations = [
     ["dids:DIDs.ReplaceCompromisedKeys"]],
   ["DidSetKeyRelationships", "TestAssignmentReturnsTheSignedNativeResult", "TestAssignmentRejectsAgreementKeyBeforeProvider",
     ["dids:DIDs.SetKeyRelationships"]],
+  ["EudiValidateNaturalPersonPid", "TestEUDINaturalPersonPIDFacts", "TestEUDINaturalPersonPIDFacts",
+    ["eudi:EUDI.ValidateNaturalPersonPID"]],
+  ["EudiValidateLegalPersonPid", "TestEUDILegalPersonPIDFacts", "TestEUDILegalPersonPIDFacts",
+    ["eudi:EUDI.ValidateLegalPersonPID"]],
+  ["EudiValidatePidIssuance", "TestEUDIPIDIssuanceFacts", "TestEUDIPIDIssuanceFacts",
+    ["eudi:EUDI.ValidatePIDIssuance"]],
+  ["EudiValidatePidAllocation", "TestEUDIPIDAllocationFacts", "TestEUDIPIDAllocationFacts",
+    ["eudi:EUDI.ValidatePIDAllocation"]],
+  ["EudiValidatePidRevocation", "TestEUDIPIDRevocationFacts", "TestEUDIPIDRevocationFacts",
+    ["eudi:EUDI.ValidatePIDRevocation"]],
+  ["PresentationPresent", "TestRecordWalletPresentation", "TestRecordWalletPresentation",
+    ["presentations:Presentations.Record", "presentations:Presentations.RecordWithContext"]],
+  ["VerifyPresentationEvidence", "TestVerifierReplaysSignedPresentation", "TestVerifierReplaysSignedPresentation",
+    ["verifier:Verifier.VerifyPresentationEvidence", "verifier:Verifier.VerifyPresentationEvidenceWithContext"]],
+  ["CredentialCheckStatus", "TestVerifierCheckCredentialStatus", "TestVerifierCheckCredentialStatus",
+    ["verifier:Verifier.CheckCredentialStatus", "verifier:Verifier.CheckCredentialStatusWithContext"]],
   ["EudiValidateCatalogue", "TestEUDICatalogueValidatesThroughLocalRuntime", "TestEUDICatalogueRejectsInvalidInputAndProfile",
     ["eudi:EUDI.ValidateCatalogue"]],
   ["EudiResolveRequirement", "TestEUDIRequirementRegistryAndResolutionRunThroughLocalRuntime", "TestEUDIRequirementResolutionRejectsUnknownIdentifier",
@@ -72,6 +88,9 @@ const goOperations = [
     ["dids_create:DIDs.Create", "dids_create:DIDs.CreateWithContext"]],
   ["CredentialValidate", "TestCredentialValidationReplaysSignedDecisions", "TestCredentialValidationReplaysSignedDecisions",
     ["credentials:Credentials.Verify", "validate_credential:Credentials.Validate"]],
+  ["CredentialUpdate", "TestCredentialUpdateWithNativeProvider", "TestCredentialUpdateWithNativeProvider",
+    ["configured_issuer:ConfiguredIssuer.UpdateFromEnvelope",
+      "configured_issuer:ConfiguredIssuer.UpdateFromEnvelopeWithContext", "update_credential:Credentials.submitUpdate"]],
   ["CredentialUpdate", "TestCredentialUpdateWithNativeProvider", "TestCredentialUpdateWithNativeProvider",
     ["update_credential:Credentials.Update", "update_credential:Credentials.submitUpdate"]],
   ["CredentialUpdate", "TestCredentialUpdateWithNativeProvider", "TestCredentialUpdateWithNativeProvider",
@@ -100,6 +119,10 @@ const operationTypes = goRoot + "gen/reallyme/identity/v1/identity.pb.go";
 function goConsumers(src) {
   return has(src, ci + "go-package.yml",
     "run: packages/go/scripts/test.sh",
+    'cargo run --locked -p reallyme-identity-dispatch --example eudi-validation-fixtures -- "$fixtures"',
+    'echo "REALLYME_IDENTITY_EUDI_VALIDATION_FIXTURES=$fixtures" >> "$GITHUB_ENV"',
+    "python3 ../../scripts/conformance/with_sdk_wallet_fixtures.py",
+    "go test -race -count=1 -run '^Test(VerifierReplaysSignedPresentation|",
     "cargo build --locked -p reallyme-identity-runtime --features sqlite-issuer-issuance",
     'export REALLYME_IDENTITY_TEST_ISSUER_STATUS_FIXTURE="$PWD/target/debug/examples/issuer-status-fixture"',
     "go test -race -run '^TestIssuer((RevokesAndVerifies|SuspendsAndReactivates)DurableStatusThroughFfi|ReplacementRecovery)$' -count=1 .") &&
@@ -120,6 +143,7 @@ function goConsumers(src) {
 /** @param {Sources} src */
 export function goReplay(src) {
   const schema = "crates/proto/proto/reallyme/identity/v1/identity.proto";
+  if (!src.generated.has(goRoot + "gen/identity/eudi/v1/pid.pb.go")) return false;
   if (!src.readBytes || !src.trackedFiles.has(schema) || !src.generated.has(operationTypes)) return false;
   // Proto inputs are checked by provenance separately from the extra generator scripts.
   if (!src.generatorInputs?.has("scripts/generation/generate-did-requests.mjs") ||
@@ -127,22 +151,24 @@ export function goReplay(src) {
         "6dde6904ac599ef5b9e24d6ce6e36c1dae03467d96cb376283a6ed48b4a1ba03") return false;
   const suite = verifiedInstalledGraph(src.trackedFiles, src.readText);
   if (!suite) return false;
-  // These client tests ran against the installed SDK43 library. A new
-  // native binary, call table or client requires a new paired replay.
-  const testedLibrary = "2c4be6758b52e4c5139cda646ab1312ca6aa08cb0a3d2492f4250e4d0b10b94f";
-  const testedProgram = "1144c17f25ae1875a59bc191c59422f05d3dc2f63bd06d1cbb79bbadcfb802d4";
-  const issuerFixture = "7042eac1aecf014da46e8d77e5c9cd0c389ae5739a019b793c589c8c0704ca03";
-  const digest = createHash("sha256").update(testedLibrary).update(testedProgram)
-    .update(issuerFixture).update(JSON.stringify(goOperations));
+  // The observation binds both test executables, type-checker selections,
+  // fixture producers and bytes, and each selected test's coverage separately.
+  // A new library, SDK or fixture graph requires a fresh paired replay.
+  const testedLibrary = "7cf95a7dff85bd939faf3941e34cceb34f60fc0da4d4b9071f84b1b579616404";
+  const observed = "23d727dfd5426540b2191b6238b99256da87d004134195db11fc6c9d80ca2fbf";
+  const digest = createHash("sha256").update(testedLibrary).update(observed).update(JSON.stringify(goOperations));
   for (const file of [...src.trackedFiles].sort()) {
     if (!file.endsWith("Cargo.lock") && !file.startsWith("bindings/ffi/") &&
+        file !== "scripts/conformance/with_sdk_wallet_fixtures.py" &&
+        file !== "crates/dispatch/examples/eudi-validation-fixtures.rs" &&
+        file !== "crates/runtime/examples/issuer-status-fixture.rs" &&
         !file.startsWith("crates/proto/proto/") && file !== "contracts/public-api/operations.yaml" &&
         file !== ci + "go-package.yml" && !file.startsWith(goRoot) &&
         !file.startsWith("crates/proto/tests/fixtures/") && !file.startsWith("examples/quickstart/fixtures/")) continue;
     digest.update(file).update("\0").update(createHash("sha256").update(src.readBytes(file)).digest());
   }
   return dispatchFingerprint("go", suite, digest.digest("hex")) ===
-    "e39011f4c63b14192082605882d064c215f7d7fafbae2e305b9e800497465688";
+    "d72acefc560c5a213fc84d1d67db7f10395f075b61fc93030619a9841875347b";
 }
 
 // Structural cross-check for a compiled receipt, never a reachability proof
@@ -167,7 +193,31 @@ function method(source, owner, name) {
 /** @param {string} source @param {string} owner @param {string} name @param {string} slot */
 export function goOperationCall(source, owner, name, slot) {
   const call = method(source, owner, name);
+  if (call && slot.startsWith("EudiValidate") && slot.includes("Pid") &&
+      !validatesFacts(call.words, call.start, call.body, slot)) return;
   if (call && dispatchPair(call.words, call.body, call.receiver, slot)) return call.start;
+}
+
+// The PID APIs expose the generated facts themselves and return only an error.
+// An invocation of the right getter is insufficient if a different value is
+// dispatched or a negative validation would be treated as a success.
+/** @param {string[]} words @param {number} start @param {number} body @param {string} slot */
+function validatesFacts(words, start, body, slot) {
+  const kind = slot.slice("EudiValidate".length);
+  const facts = "Eudi" + kind + (kind === "PidIssuance" ? "AuthorizationFacts" : "Facts");
+  if (words.slice(start + 7, body).join(" ") !==
+      "( facts * eudiv1 . " + facts + " , context * RequestContext ) error") return false;
+  const end = words.indexOf("func", body);
+  const statements = words.slice(body + 1, end === -1 ? undefined : end);
+  const dispatch = statements.indexOf("result");
+  if (dispatch < 0) return false;
+  return statements.slice(0, dispatch).join(" ") ===
+      "if e = = nil | | e . operations = = nil | | facts = = nil { return sdkError ( ErrorInvalidInput ) }" &&
+    statements.slice(dispatch).join(" ") ===
+      "result , err : = e . operations . execute ( & identityv1 . " + slot + "Request { Facts : facts } , context ) " +
+      "if err ! = nil { return err } selected : = result . Get" + slot + " ( ) " +
+      "if selected = = nil | | selected . Validation = = nil | | ! selected . Validation . Valid " +
+      "{ return sdkError ( ErrorProviderFailure ) } return nil }";
 }
 
 /** @param {string} source @param {string} owner @param {string} name @param {string} target */
@@ -210,6 +260,7 @@ function dispatchPair(words, body, receiver, slot) {
 
 /** @param {string} slot */
 function resultType(slot) {
+  if (slot === "VerifyPresentationEvidence") return "VerifiedPresentationFact";
   if (slot === "TrustEvaluate") return "TrustEvaluationResult";
   if (slot === "PresentationCreateRequest") return "PresentationCreateResult";
   return slot + "Result";

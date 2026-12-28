@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
-import { dispatchSource } from "./rust-identity-builds.mjs";
+import { clientLock, clientManifest, dispatchSource } from "./rust-identity-builds.mjs";
 import { cargoResource } from "./rust-configuration.mjs";
 import { reviewedWorkers, workerCertificate } from "./rust-worker-profile.mjs";
 
@@ -163,12 +163,16 @@ function directoryComposition(fileHash, env) {
     const pins = JSON.parse(raw);
     if (!record(pins) || pins[directoryLock] !== dualAddressLock) return false;
     const locks = Object.keys(pins).sort().map(path => [path, pins[path]]);
-    if (createHash("sha256").update(JSON.stringify(locks)).digest("hex") !==
-        "7bffb3106c1154709cc9c61947bf0c5c4db76cf62cced367df969e06c8b78499") return false;
+    const current = pins["Cargo.lock"] === clientLock;
+    const expected = current ? "94678da80c6348dd2b187824ea74315b215699838ec13455fe2cffc94a0cb52f" :
+      "7bffb3106c1154709cc9c61947bf0c5c4db76cf62cced367df969e06c8b78499";
+    if (createHash("sha256").update(JSON.stringify(locks)).digest("hex") !== expected) return false;
+    const client = current ? clientManifest : "1f06839793d4aa03c6ee1761c7dbffa29cfdaf84b667a12304c6a8b376c2d1b3";
+    if (fileHash("crates/client/Cargo.toml") !== client) return false;
     if (!Object.keys(pins).every(path => fileHash(path) === pins[path])) return false;
     const inputs = compositionInputs.map(path => [path, fileHash(path)]);
     const revision = createHash("sha256").update(JSON.stringify(inputs)).digest("hex");
-    if (revision === "b9fc09970b8dccd409623d622799d1a14873ae90511a37a8a4eb8580ce0161c8") return true;
+    if (!current && revision === "b9fc09970b8dccd409623d622799d1a14873ae90511a37a8a4eb8580ce0161c8") return true;
     return revision === "ee9ab73d60ae870067d5faa1dfabd843db9a81eb767ccdcb1ffad58f583fc5ae" &&
       dispatchSource(fileHash);
   } catch {

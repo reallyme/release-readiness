@@ -153,7 +153,12 @@ export function stageArchive(base, source) {
 // These four crates each build without the facade. Their Wasm entropy
 // edges must move together with the lock, including the optional OpenID
 // integration in mdoc, which needs both versions of getrandom.
-const standaloneLock = "13553ccbaa8a1941228072bcae5d246b8c7ca914914e359be3dd8ea80b59a65b";
+export const standaloneLock = "13553ccbaa8a1941228072bcae5d246b8c7ca914914e359be3dd8ea80b59a65b";
+// The client now depends directly on the existing SSI message reader.
+// Its own manifest, dispatch guards and the workspace lock move together.
+export const clientLock = "969ad80f037a94ce8e255eee829a36f6184dd7b414e110d8939a7ee87f4d83ac";
+export const clientManifest = "cb6cabac23ee9cc8040883a6457f599bce9494a3492b1ebf7e66b9b44a21879c";
+const standaloneLocks = new Set([standaloneLock, clientLock]);
 const standaloneMembers = new Map([
   ["dispatch", "3c4b02df98444ea413c81f37abd53014dc531abaab74c8a548882e3c0b2b1379"],
   ["provider", "fdafff57855e036bf8889651b2b28a07c463052873c4f50f9dfacbbc02096606"],
@@ -200,10 +205,10 @@ function memberDigest(sources) {
 // transfer the reviewed target selection to a different dependency graph.
 /** @param {import("./rust-targets.mjs").Sources} sources */
 export function standaloneBackends(sources) {
-  if (!sources.trackedFiles.has("Cargo.lock") ||
-      createHash("sha256").update(sources.readText("Cargo.lock")).digest("hex") !== standaloneLock) return false;
+  if (!sources.trackedFiles.has("Cargo.lock")) return false;
+  const lock = createHash("sha256").update(sources.readText("Cargo.lock")).digest("hex");
   const digest = memberDigest(sources);
-  return reviewedRuntime(standaloneLock, digest("runtime") ?? "", digest);
+  return standaloneLocks.has(lock) && reviewedRuntime(lock, digest("runtime") ?? "", digest);
 }
 
 /** @param {import("./rust-targets.mjs").Sources} sources @param {string} name @param {string|undefined} previous */
@@ -212,8 +217,8 @@ export function providerManifest(sources, name, previous) {
   const lock = createHash("sha256").update(sources.readText("Cargo.lock")).digest("hex");
   const digest = memberDigest(sources);
   if (!reviewedRuntime(lock, digest("runtime") ?? "", digest)) return;
-  if (lock === standaloneLock && name === "openid4vp-product") return digest(name);
-  if (lock === standaloneLock && standaloneMembers.has(name)) return standaloneMembers.get(name);
+  if (standaloneLocks.has(lock) && name === "openid4vp-product") return digest(name);
+  if (standaloneLocks.has(lock) && standaloneMembers.has(name)) return standaloneMembers.get(name);
   return previous;
 }
 
@@ -230,11 +235,14 @@ export function reviewedRuntime(lock, manifest, digest) {
   if (lock === "5c7418e45d05615c9b7e0569e59769cc3c18c1698e5a62124229d19ae30b4bd4") {
     return manifest === runtimeManifests.original;
   }
-  if (lock === standaloneLock) {
+  if (standaloneLocks.has(lock)) {
     if (!digest || manifest !== runtimeManifests.wasmEntropy) return false;
     for (const [name, expected] of standaloneMembers) if (digest(name) !== expected) return false;
     const product = digest("openid4vp-product");
-    if (product === originalProduct && digest("oidf-wallet-harness") === nativeHarness) return dispatchSource(digest);
+    const guarded = product === originalProduct && digest("oidf-wallet-harness") === nativeHarness;
+    if (lock === clientLock) return guarded && digest("client") === clientManifest && dispatchSource(digest);
+    if (digest("client") === clientManifest) return false;
+    if (guarded) return dispatchSource(digest);
     const harness = productHarnesses.get(product ?? "");
     return harness !== undefined && digest("oidf-wallet-harness") === harness;
   }

@@ -21,9 +21,9 @@ function inventory(files) {
 function verifiedReceipt(receipt) {
   return Object.isFrozen(receipt) && Object.isFrozen(receipt.inputs) &&
     Object.isFrozen(receipt.outputs) && Object.isFrozen(receipt.fragments) &&
-    inventory(receipt.inputs) === "f7b5b8d1517fccb955184fdca8f6268d538d25596ad26267f34b7ecf09988434" &&
-    inventory(receipt.outputs) === "ca091d23ee7195afddf91ccfb95003e67ff5c69b473b9be2dfce22f63f611127" &&
-    inventory(receipt.fragments) === "33fcccd1ce407b28a578bf46b9af0be7ba6d62d8f42fd9d8a0e2992484dc788e";
+    inventory(receipt.inputs) === "3d23db083309b982fcd735cc0e22a04074974cb00ec73c886581a3f34c07e56f" &&
+    inventory(receipt.outputs) === "5a61437c0eac0f0b838b611140a32ad23ffff606ff87d2844baf36c3d62422bd" &&
+    inventory(receipt.fragments) === "d2d4326e11d5b48ad3126e8b0b0d715e5c9bc3583b6717933f4d09ce07db4c24";
 }
 
 // Byte intervals are half open, in the independently rebuilt marker-only
@@ -117,11 +117,23 @@ const reviews = [
       [93, 859, 93, "explainPresentationRequest", "690167983a51527a915bec98919a0e4fced0b31bae2ac4bcbc5f8f3b76b5a184"],
     ]],
   ["packages/ts/src/hostedVerification.ts",
-    "aa9004ff4375b7e61b5aec28574d7a456493eae9715d0231f540773777157f51",
+    "901bfa244639d7a8ee1612a16b9ef05d86100ec21b8d525c86c6fc343e4be544",
     "200c62fa05db330a97a0b8c882ef25e775e6c461702c1f5c09a16710f00e6bbf",
-    4578, 1024, [
+    4629, 1024, [
       [0, 480, 0, "ReallyMeHostedVerificationResult", "b9c60ea85fa1676b075ab27d1b033fc89d83422b7fe69097078e849450746017"],
       [482, 1022, 482, "ReallyMeHostedVerificationWaitResult", "81f22f335a607fe408579ca828a14816b4d632fe3e311b2fe7ca7d16847d6206"],
+    ]],
+  ["packages/ts/src/credentialTypes.ts",
+    "230bdd41261e5ee8180c1742dab20b56cda0b0c4740aa136816f21dac41170fa",
+    "c6c77b0d10c42798f54b8a8b22aef4b146931d4b151c52cd4b778716006294d1",
+    2430, 2360, [
+      [945, 1005, 945, "ReallyMeIssuerIdentifier", "f67ca6581ffa143e045c0ee86e1aac58e4bf178796555aec7a7addcee7e184b4"],
+      [1101, 1172, 1101, "ReallyMeCredentialSubjectIdentifier", "8d13b937b441b51706af9fc3c46e277998a9bb90228ad4f1e9fdd31942591fdc"],
+      [1256, 1369, 1256, "ReallyMeIdentityReference", "7b52b08f64b95beb60e3ce8381967fc52dd2854aa6ba9f7f47c76b61dfc82a7c"],
+      [1370, 1441, 1370, "ReallyMeIssuerIdentityReference", "f281a40f4c8647493c45d501cb1841e2693b3dea2788e9049f33f9dfecfa955f"],
+      [1443, 1623, 1443, "ReallyMeCredentialIssuer", "1c685a47895c533c910d3506aee40459627284c0ab3e036e11dbb8021a7070fa"],
+      [1625, 1897, 1625, "ReallyMeCredentialHolderBinding", "d6a3cb459c9f241723480474fa69ba3820ea43183322d2805129bb7fce78fdaa"],
+      [1899, 2250, 1899, "ReallyMeCredentialSubject", "90b1a3a6052144762b1c7ae48638643655b669ccfa7ded0cfdeae2741608cdb0"],
     ]],
 ];
 
@@ -242,6 +254,12 @@ export function projectedApi({ trackedFiles, generated, generatorInputs }, proof
   for (const receipt of reviews) {
     const [file] = receipt;
     if (!trackedFiles.has(file) || generated.has(file) || proof.fragments[file] !== receipt[2]) continue;
+    if (file === "packages/ts/src/credentialTypes.ts") {
+      const writer = "scripts/generation/generate-key-views.mjs";
+      const schema = "gen/typescript/ssi/identity/credential/v1/credential_pb.ts";
+      if (!trackedFiles.has(writer) || !generatorInputs.has(writer) ||
+          !trackedFiles.has(schema) || !generated.has(schema)) continue;
+    }
     approved.set(file, (source, live) => verifiedIndices(source, live, receipt));
   }
   return approved;

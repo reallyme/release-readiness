@@ -213,6 +213,21 @@ test("standalone Wasm support authenticates the runtime and each affected packag
   guarded.set("crates/dispatch/src/lib.rs", "28d07da5a6f598b09ffe49be1238bdf4e60a4c4a1dfe0f138c175799df51d56b");
   guarded.set("crates/dispatch/src/dispatch_exports.rs", "67b58a7c056ced4959101ca812e404744f591b9dd9919352c648edfd0fc9c257");
   assert.equal(reviewedRuntime(lock, runtime, key => guarded.get(key)), true);
+  const client = new Map(guarded);
+  const revised = "969ad80f037a94ce8e255eee829a36f6184dd7b414e110d8939a7ee87f4d83ac";
+  client.set("client", "cb6cabac23ee9cc8040883a6457f599bce9494a3492b1ebf7e66b9b44a21879c");
+  assert.ok(reviewedRuntime(revised, runtime, key => client.get(key)));
+  assert.ok(!reviewedRuntime(lock, runtime, key => client.get(key)));
+  for (const older of [guarded, approved, updated]) {
+    assert.ok(!reviewedRuntime(revised, runtime, key => older.get(key)));
+    assert.ok(!reviewedRuntime(revised, runtime, key => key === "client" ? client.get(key) :
+      key === "oidf-wallet-harness" ? approved.get(key) : older.get(key)));
+  }
+  for (const name of client.keys()) {
+    for (const changed of [undefined, "0".repeat(64)]) {
+      assert.ok(!reviewedRuntime(revised, runtime, key => key === name ? changed : client.get(key)));
+    }
+  }
   for (const name of guarded.keys()) {
     for (const changed of [undefined, "0".repeat(64)]) {
       assert.equal(reviewedRuntime(lock, runtime, key => key === name ? changed : guarded.get(key)), false);

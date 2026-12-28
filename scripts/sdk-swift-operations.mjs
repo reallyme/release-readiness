@@ -18,6 +18,15 @@ const types = "gen/swift/ssi/reallyme_identity_v1_identity.pb.swift";
 // comment, an adjacent overload or a protocol is not an exercised call.
 /** @param {string} source @param {number} line @param {string} name @param {string} slot @param {string} [decoder] */
 export function swiftOperationSite(source, line, name, slot, decoder = "") {
+  const method = publicMethod(source, line, name);
+  if (!method) return;
+  const { site, words, body } = method;
+  if (dispatch(body, slot) || documentDispatch(body, slot, decoder) ||
+      pidDispatch(body.join(" "), words, slot) || statusDispatch(body.join(" "), words, slot, name)) return site;
+}
+
+/** @param {string} source @param {number} line @param {string} name */
+function publicMethod(source, line, name) {
   let invalid = false;
   const tokens = tokenize(source, "swift", () => { invalid = true; });
   if (invalid) return;
@@ -34,9 +43,7 @@ export function swiftOperationSite(source, line, name, slot, decoder = "") {
     if (words[i] === "{") depth++;
     if (words[i] === "}" && --depth === 0) {
       const body = words.slice(start + 1, i);
-      if (dispatch(body, slot) || documentDispatch(body, slot, decoder) ||
-          pidDispatch(body.join(" "), words, slot) || statusDispatch(body.join(" "), words, slot, name)) return site;
-      return;
+      return { site, words, body };
     }
   }
 }
@@ -298,7 +305,7 @@ function replay(src) {
   // Bind raw fixture bytes and every lock alongside the observed executable,
   // loaded library, indexed selectors and their execution results. The suite
   // digest alone cannot transfer these observations to a later native build.
-  const library = "2c4be6758b52e4c5139cda646ab1312ca6aa08cb0a3d2492f4250e4d0b10b94f";
+  const library = "7cf95a7dff85bd939faf3941e34cceb34f60fc0da4d4b9071f84b1b579616404";
   const binary = "1711f9eaef136bf1d3887e38e63cd828a0b5cb7e678cfe013098ee92614701c8";
   const evidence = "fb838b455702e6c24de8df7c274491a8abc90e94bc0acd73159a645c129c839e";
   const digest = createHash("sha256").update(library).update(binary).update(evidence).update(JSON.stringify(rows));
@@ -309,8 +316,12 @@ function replay(src) {
         file !== "Package.resolved" && file !== ".github/workflows/swift-package-preflight.yml") continue;
     digest.update(file).update("\0").update(createHash("sha256").update(src.readBytes(file)).digest());
   }
-  return dispatchFingerprint("swift", suite, digest.digest("hex")) ===
-    "b0ee7b813e99b1bdd0eec52afc4623b454903120d114af1e7b52faacb59e0153";
+  const original = dispatchFingerprint("swift", suite, digest.digest("hex"));
+  if (original !== "6afa80a23bbb623b90f6e338be2ab392288896c6695440152dc0f5ab4b8b78a7") return false;
+  const calls = "1b6ad954f18656be7a7e9ad5023cdae2ce555ae4b6c5f13e037b65bfe188d8e9";
+  return createHash("sha256").update(["identity/swift-delegation/v1", suite, original, calls,
+    JSON.stringify(delegated)].join("\0")).digest("hex") ===
+    "0767868aad31f9e3a3a9da8cc309aa0c65d9085c55d864da8298f395015e8a6f";
 }
 
 /** @param {Sources} src @param {string} file @param {string[]} terms */
@@ -377,6 +388,111 @@ export function swiftReceipts(src, sites) {
     indices.add(site);
     confirmed.set(path, indices);
   }
+  if (!delegatedSites(src, confirmed)) return false;
   for (const [path, indices] of confirmed) sites.set(path, indices);
+  return true;
+}
+
+// These overloads have compiled call edges into an operation above. Wallet
+// dispatch instead uses its own generated oneofs and scoped provider. The
+// observation binds the external schema, both generated selectors, the
+// intervening calls and the actual success and failure assertions.
+/** @type {[string, number, string, string, number, string, string, string][]} */
+const delegated = [
+  ["Dids", 15, "parse", "didParse", 0, "try parse ( ReallyMeDidParseRequest ( didURL : didURL ) , context : context )",
+    "DidParseTests:testNativeDidUrlRoundTripPreservesComponents", "DidParseTests:testNativeDidParseMapsMalformedInputToInvalidInput"],
+  ["Dids", 45, "dereference", "didDereference", 0, "try dereference ( ReallyMeDidDereferenceRequest ( document : document , didURL : didURL ) , context : context )",
+    "DidDereferenceTests:testNativeDidDereferenceSelectsOnlyTheNamedResource", "DidDereferenceTests:testNativeDidDereferenceRejectsAmbiguousAndMalformedInput"],
+  ["Dids", 112, "validate", "didValidate", 0, "try validate ( ReallyMeDidValidateRequest ( document : document ) , context : context )",
+    "DidValidateTests:testNativeDidValidationAcceptsAPortableDocumentDirectly", "DidValidateResultTests:swiftDidValidationRejectsMalformedProviderReports"],
+  ["Credentials", 17, "issue", "credentialIssue", 0, "try issue ( CredentialRequestEncoding . makeCredentialIssueRequest ( request ) , context : context )",
+    "CredentialIssuanceTests:issuerIssueBuildsTheDeveloperFacingRequest", "CredentialIssuanceTests:issuerIssueRejectsAnIncompleteIssuanceResponse"],
+  ["Credentials", 292, "verify", "credentialValidate", 0, "try validate ( CredentialRequestEncoding . makeCredentialVerifyRequest ( request ) , context : context )",
+    "CredentialsTests:credentialValidationReplaysSignedDecisions", "CredentialsTests:credentialValidationReplaysSignedDecisions"],
+  ["Verifier", 40, "verifyCredential", "credentialValidate", 0, "try ReallyMeCredentials ( operations : operations ) . verify ( request , context : context )",
+    "CredentialsTests:verifierBuildsTheDeveloperFacingRequest", "CredentialsTests:verifierRejectsAContradictoryDecision"],
+  ["Issuer", 44, "issue", "credentialIssue", 0, "try credentials . issue ( request , context : context )",
+    "CredentialIssuanceTests:issuerIssueBuildsTheDeveloperFacingRequest", "CredentialIssuanceTests:issuerIssueRejectsAnIncompleteIssuanceResponse"],
+  ["Issuer", 52, "issueMdoc", "credentialIssue", 0, "guard request . format = = . mdoc else { throw . invalidInput } return try credentials . issue ( request , context : context )",
+    "MdocIssuanceTests:issueMdocPreservesDeviceBoundDelivery", "MdocIssuanceTests:issueMdocPreservesDeviceBoundDelivery"],
+  ["Issuer", 61, "suspend", "credentialSuspend", 0, "try credentials . suspend ( request , context : context )",
+    "IssuerStatusTests:swiftIssuerSuspendsAndReactivatesDurableStatusThroughFfi", "IssuerStatusTests:swiftIssuerSuspendsAndReactivatesDurableStatusThroughFfi"],
+  ["Issuer", 92, "reactivate", "credentialReactivate", 0, "try credentials . reactivate ( request , context : context )",
+    "IssuerStatusTests:swiftIssuerSuspendsAndReactivatesDurableStatusThroughFfi", "IssuerStatusTests:swiftIssuerSuspendsAndReactivatesDurableStatusThroughFfi"],
+  ["Issuer", 118, "revoke", "credentialRevoke", 0, "try credentials . revoke ( request , context : context )",
+    "IssuerStatusTests:swiftIssuerRevokesAndVerifiesDurableStatusThroughFfi", "IssuerStatusTests:swiftIssuerRevokesAndVerifiesDurableStatusThroughFfi"],
+  ["WalletOperations", 75, "updateLifecycle", "applyWalletLifecycleEvent", 1003, "try transition ( evidence , idempotencyKey : idempotencyKey , deletion : false )",
+    "WalletOpenTests:walletTransitionRequiresSeparateDeletionIntent", "WalletOpenTests:walletTransitionRequiresSeparateDeletionIntent"],
+  ["WalletOperations", 82, "delete", "applyWalletLifecycleEvent", 1003, "try transition ( evidence , idempotencyKey : idempotencyKey , deletion : true )",
+    "WalletOpenTests:walletTransitionRequiresSeparateDeletionIntent", "WalletOpenTests:walletTransitionRequiresSeparateDeletionIntent"],
+  ["WalletOperations", 121, "getLifecycle", "getWalletLifecycleRecord", 1002, "",
+    "WalletOpenTests:walletReadLifecycleIsUnitScoped", "WalletOpenTests:walletReadLifecycleIsUnitScoped"],
+  ["WalletOperations", 141, "create", "putWalletLifecycleRecord", 1001, "",
+    "WalletOpenTests:walletCreateNativeUsesScopedRuntimeAndReplaysGeneratedResult", "WalletOpenTests:walletCreateRejectsInvalidInputBeforeSelectingProvider"],
+  ["WalletCredentialImport", 36, "deleteCredential", "deleteCredentialRecord", 2004, "",
+    "WalletOperationsTests:walletDeletesOneCredential", "WalletOperationsTests:walletDeletesOneCredential"],
+  ["WalletCredentialImport", 50, "getCredential", "getCredentialRecord", 2002, "",
+    "WalletOperationsTests:walletReadPreservesTheGeneratedCredentialRecord", "WalletOperationsTests:walletReadAndImportRejectNonidenticalCredentialIDs"],
+];
+
+const walletTypes = "gen/swift/wallet/reallyme_wallet_v1_wallet_operation.pb.swift";
+
+/** @param {string} swift @param {string} slot @param {number} number */
+function walletCase(swift, slot, number) {
+  const key = "ReallyMeWalletProto" + slot[0]?.toUpperCase() + slot.slice(1);
+  return ["Request", "Result"].every(side => {
+    const owner = "ReallyMeWalletProtoWalletOperation" + side;
+    const value = key + (side === "Request" ? "Request" : "Response");
+    const property = side === "Request" ? "operation" : "result";
+    const type = swift.split("struct " + owner + ":")[1]?.split("\n}")[0];
+    const decoder = swift.split("extension " + owner + ": SwiftProtobuf.Message")[1]?.split("\n}")[0];
+    const arm = decoder?.split("case " + number + ": try {")[1]?.split("}()")[0];
+    return type?.includes("case " + slot + "(" + value + ")") &&
+      arm?.includes("var v: " + value + "?") && arm.includes("self." + property + " = ." + slot + "(v)");
+  });
+}
+
+/** @param {string} call @param {string[]} words @param {string} slot @param {string} expected */
+function walletDispatch(call, words, slot, expected) {
+  if (slot === "applyWalletLifecycleEvent") {
+    if (call !== expected) return false;
+    call = privateBody(words, "transition ( _ evidence : ReallyMeWalletProtoWalletLifecycleEvidenceRecord , " +
+      "idempotencyKey : [ UInt8 ] , deletion : Bool ) throws ( ReallyMeError ) - > ReallyMeWalletProtoWalletOperationResponse");
+  }
+  if (call.includes("idempotencyKey") && !call.includes("try validateWalletIdempotencyKey ( idempotencyKey )")) return false;
+  const direct = call.includes("request . operation = . " + slot + " (");
+  if (!direct && !call.includes("$0 . " + slot + " = . with {")) return false;
+  if (slot === "deleteCredentialRecord") return call.endsWith("return try executeV1 ( request )");
+  return call.includes("try executeV1 ( ") && call.includes("if case . result ( let result ) ? = response . outcome") &&
+    (call.includes("result . " + slot + " .") || call.includes("case . " + slot + " ( let value ) ? = result . result"));
+}
+
+/** @param {string} source @param {number} line @param {string} name @param {string} slot
+ * @param {number} number @param {string} expected @param {string} wallet */
+export function swiftDelegatedSite(source, line, name, slot, number, expected, wallet) {
+  const item = publicMethod(source, line, name);
+  if (!item) return;
+  const call = item.body.join(" ");
+  if (number) {
+    if (!walletCase(wallet, slot, number) || !walletDispatch(call, item.words, slot, expected)) return;
+  } else if (call !== expected || !rows.some(row => row[3] === slot)) return;
+  return item.site;
+}
+
+/** @param {Sources} src @param {Sites} confirmed */
+function delegatedSites(src, confirmed) {
+  if (!src.trackedFiles.has(walletTypes) || !src.generated.has(walletTypes)) return false;
+  const wallet = src.readText(walletTypes);
+  for (const [file, line, name, slot, number, expected, success, failure] of delegated) {
+    const path = client + file + ".swift";
+    if (!src.trackedFiles.has(path) || src.generated.has(path) ||
+        !consumer(src, success) || !consumer(src, failure)) return false;
+    const site = swiftDelegatedSite(src.readText(path), line, name, slot, number, expected, wallet);
+    if (site === undefined) return false;
+    const indices = confirmed.get(path) ?? new Set();
+    if (indices.has(site)) return false;
+    indices.add(site);
+    confirmed.set(path, indices);
+  }
   return true;
 }

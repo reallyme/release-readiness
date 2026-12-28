@@ -5,7 +5,8 @@
 import { MAX_DEPTH, MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 import { PolicyError, POLICY_ERROR_CODES } from "./diagnostics.mjs";
 import { rustItems, rustTokenGroups, rustTokens } from "./rust-native-declarations.mjs";
-import { parseTool } from "./typescript-compiler.mjs";
+import { createHash } from "node:crypto";
+import { importedFunction, parseTool } from "./typescript-compiler.mjs";
 
 /** @typedef {NonNullable<ReturnType<typeof parseTool>>} Tool
  * @typedef {import("typescript-compiler-api").Expression} Expr
@@ -291,4 +292,100 @@ export function generatorDataExport(sources, graph, path) {
   }
   // Prove only the export keyword. No other tokens inherit this role.
   return new Set([statement.getStart()]);
+}
+
+// This is a second, narrower proof after the complete generator plan and
+// installed caller graph checks. Bind each sink to bytes regenerated from
+// the reviewed tools, never to a filename or a generator comment alone.
+/** @param {Sources} sources @param {string[]} inputs @param {string[]} outputs @param {string} expected */
+function reproduced(sources, inputs, outputs, expected) {
+  if (inputs.some(path => !sources.generatorInputs?.has(path))) return false;
+  const digest = createHash("sha256");
+  for (const path of [...inputs, ...outputs].sort()) {
+    if (!sources.trackedFiles.has(path)) return false;
+    digest.update(path).update("\0").update(createHash("sha256").update(sources.readText(path)).digest());
+  }
+  return digest.digest("hex") === expected;
+}
+
+/** @param {Tool} tool */
+function descriptorCall(tool) {
+  const { ts, file, names, checker } = tool;
+  const ids = names.filter(id => id.text === "JSON");
+  const json = ids[0];
+  if (!json || ids.length !== 1 || checker.getSymbolAtLocation(json)) return;
+  const method = json.parent;
+  if (!ts.isPropertyAccessExpression(method) || !ts.isCallExpression(method.parent)) return;
+  const call = method.parent;
+  const input = call.arguments[0];
+  if (call.getText(file) !== 'JSON.parse(readFileSync(0, "utf8"))' || !input ||
+      !ts.isCallExpression(input) || !importedFunction(tool, input.expression, "node:fs", "readFileSync")) return;
+  return call;
+}
+
+// Only the top-level descriptor sink of the checked shell pipeline qualifies.
+// A decoder of user input elsewhere, even in the same script, stays visible.
+/** @param {string} source @param {"did"|"native"} target */
+export function sdkDescriptorOffset(source, target) {
+  const tool = parseTool(source, MAX_DEPTH);
+  if (!tool || tool.dynamicImports.length) return;
+  const call = descriptorCall(tool);
+  if (!call) return;
+  const { ts, file } = tool;
+  if (target === "did") {
+    const member = call.parent;
+    if (!ts.isPropertyAccessExpression(member) || member.name.text !== "file" ||
+        !ts.isForOfStatement(member.parent) || member.parent.expression !== member ||
+        member.parent.parent !== file) return;
+  } else {
+    const decl = call.parent;
+    if (!ts.isVariableDeclaration(decl) || decl.name.getText(file) !== "{ file: files }" ||
+        decl.parent.parent.parent !== file) return;
+  }
+  return call.getStart(file);
+}
+
+// The text "[32]byte" begins like a JSON array but is the Go type of
+// AttemptID. Require the exact mapping, its unaliased compiler call and
+// the actual six Wallet outputs, including the fixed-width Go members.
+/** @param {Tool} tool */
+function attemptType({ ts, file, strings }) {
+  const literals = strings.filter(item => item.text === "[32]byte");
+  const key = literals[0];
+  if (literals.length !== 1 || !key || !ts.isPropertyAssignment(key.parent) ||
+      key.parent.name.getText(file) !== "go") return;
+  const record = key.parent.parent;
+  if (!ts.isObjectLiteralExpression(record) || !ts.isArrayLiteralExpression(record.parent)) return;
+  const [wire, types] = record.parent.elements;
+  if (types !== record || !wire || !ts.isStringLiteral(wire) || wire.text !== "TYPE_BYTES") return;
+  return key.getStart(file);
+}
+
+/** @param {Sources} sources @param {Tool|undefined} wallet */
+export function sdkGenerationData(sources, wallet) {
+  const dir = "scripts/generation/generate-";
+  const paths = [...sources.generated];
+  const native = paths.filter(p => p.endsWith("_projection.rs") || p === "bindings/ffi/src/status.rs");
+  const models = paths.filter(p => /(?:walletviews|wallet_views)\./iu.test(p));
+  /** @type {Map<string, number>} */
+  const result = new Map();
+  const did = dir + "did-views.mjs";
+  const rust = dir + "native-views.mjs";
+  const driver = dir + "identity-platform-protos.sh";
+  if (reproduced(sources, [driver, did, rust], native,
+    "6b41c85bfe925bea1da9237e9eacf45759e07ccb0699dc18f18bcdc0d2a6c910")) {
+    const first = sdkDescriptorOffset(sources.readText(did), "did");
+    const second = sdkDescriptorOffset(sources.readText(rust), "native");
+    if (first !== undefined) result.set(did, first);
+    if (second !== undefined) result.set(rust, second);
+  }
+  const view = dir + "wallet-views.mjs";
+  const inputs = [dir + "wallet-native-sdk-protos.sh", dir + "sdk-views.mjs", view];
+  if (wallet && reproduced(sources, inputs, models,
+    "3e03e2cdb92e23036d5184dca08bcdaa16851af523e94f6a87a297a29aae5f46") &&
+    wallet.file.text === sources.readText(view)) {
+    const offset = attemptType(wallet);
+    if (offset !== undefined) result.set(view, offset);
+  }
+  return result;
 }

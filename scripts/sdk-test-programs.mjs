@@ -12,7 +12,7 @@ import { importedFunction } from "./typescript-compiler.mjs";
 // Both installed-package suites rely on the reviewed build roots, package
 // selection, workflow and all potential test importers. Pin unfamiliar
 // source types too. The independent generator checks still apply to data.
-const graph = "51ab4d52d183a5b986bf3b3d3a46a969ad1514e2a42410d0a0840107ca3a5051";
+const graph = "3ca1add0d6cd8f52fa131359f5a25c01a1ff0fbc0d2c1a5b31c27212ede6420b";
 const projections = "04a8785b75c3f7e4c7e577380955e33085d044f432b0c44f94f3203d317b0234";
 
 /** @param {ReadonlySet<string>} files @param {(file:string)=>string} readText @param {ReadonlySet<string>} generated */
@@ -89,7 +89,7 @@ export function signedWalletReplay(files, readText) {
     if (!cargo && !provider && !required.includes(file)) continue;
     digest.update(file).update("\0").update(createHash("sha256").update(readText(file)).digest());
   }
-  return digest.digest("hex") === "a61eb63a6da1d5c768cafa98c56dabf4f9d32aeb19277737f79260726a8dd7cf";
+  return digest.digest("hex") === "1a7ed54bbf41330dfda5af622a47e05b70d24dc3c3b83e1b7b13e808aab92345";
 }
 
 // An installed SDK and its Node exercises can share a repository. Check
@@ -103,7 +103,7 @@ export function installedPackage(sources) {
   const projected = [...generated].filter(f => /\.(?:ts|m?js)$/u.test(f)).sort();
   if (projected.some(p => !trackedFiles.has(p)) ||
       createHash("sha256").update(projected.join("\0")).digest("hex") !==
-        "9e4853340da151f5201d9609a6a666e3bc504106731f5a8bf9e946502f08be80") return false;
+        "f735cd7ef924dc6f02471823652ba8db01fbbde7270f2cf078853ff813052eae") return false;
   return installedGraph(trackedFiles, readText);
 }
 

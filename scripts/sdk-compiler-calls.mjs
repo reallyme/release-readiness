@@ -5,6 +5,7 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { tokenize } from "./protobuf-lex.mjs";
+import { sdkGenerationData } from "./javascript-generator-data.mjs";
 import { installedGraph } from "./sdk-test-programs.mjs";
 import { builtinTargets } from "./javascript-module-scope.mjs";
 import { compiler, importedFunction, parseTool } from "./typescript-compiler.mjs";
@@ -301,6 +302,21 @@ export function sdkCompilerCalls(sources) {
       result.set(path, { independent, sites, uncertain: new Set() });
     }
   }
+  return withGenerationData(sources, result, modules, calls);
+}
+
+/** @param {Sources} sources
+ * @param {Map<string, ReturnType<typeof import("./typescript-overlay.mjs").compilerSites>>} result
+ * @param {Map<string, Tool>} modules @param {Map<string, Set<string>>} calls */
+function withGenerationData(sources, result, modules, calls) {
+  const wallet = "scripts/generation/generate-wallet-views.mjs";
+  const checked = result.get(wallet)?.independent.size === 1 && calls.get(wallet)?.has("walletViews");
+  const data = sdkGenerationData(sources, checked ? modules.get(wallet) : undefined);
+  for (const [path, offset] of data) {
+    const proof = result.get(path);
+    if (proof) proof.sites.add(offset);
+    else result.set(path, { sites: new Set([offset]), independent: new Set(), uncertain: new Set() });
+  }
   return result;
 }
 
@@ -348,8 +364,8 @@ function verifiedPlan(inputs, outputs, tracked) {
       .update([...files].sort().join("\0"))
       .digest("hex");
   return (
-    stamp(inputs) === "9b8f38fc76b9dbbcbe90a0a20b4b18a7149cd64dd2f3332109d71c3343d0ef6f" &&
-    stamp(outputs) === "ef86735821a3fc07de5e490a99c81f247d5a0190852fe366a3df8d3e0a43f54e" &&
+    stamp(inputs) === "55e9fcf67f529c1b124d411a223919662691b5a708cf689b93b11e8a256cb44c" &&
+    stamp(outputs) === "f2eaaf60ba8a537f5df8cff8d22ac1fb16bc26084a64346ba7a87b0e30b21a91" &&
     [...inputs, ...outputs].every((path) => tracked.has(path))
   );
 }
@@ -418,7 +434,7 @@ const viewCalls = new Map([
 
 const reviewedViews = Object.freeze({
   document: "8ca7e2cfddf021d2d4c214f458f53f90c04d067e7092d790e2406bdd1197d312",
-  driver: "04430603c4247b8c02e9e8785216af91665d94743020e4b49c5c1ea6df80f3ab",
+  driver: "29fdc7956412219ff27a5c9c1db5ee453af1f7fd4bfa7cad344513b55cd6d042",
 });
 
 /** @typedef {{document:string, driver:string}} ViewDigests */

@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { generatorDataExport } from "../scripts/javascript-generator-data.mjs";
+import { generatorDataExport, sdkDescriptorOffset, sdkGenerationData } from "../scripts/javascript-generator-data.mjs";
 import { privateScriptHelpers } from "../scripts/protobuf-typescript.mjs";
 import { MAX_SOURCE_BYTES } from "../scripts/protobuf-lex.mjs";
 
@@ -167,4 +167,25 @@ test("scalar storage needs an exact single wire field at number one", () => {
   rejectsChanges(data, schema, [
     ["active = 1", "active = 2"], ["active", "other"], ["bool active", "bool extra = 2; bool active"],
   ]);
+});
+
+test("SDK descriptor readers require the direct stdin binding and the correct top-level sink", () => {
+  const input = 'import { readFileSync } from "node:fs";\n';
+  const body = 'JSON.parse(readFileSync(0, "utf8"))';
+  const did = "for (const file of " + body + ".file) {}";
+  const native = "const { file: files } = " + body + ";";
+  for (const [target, statement] of [["did", did], ["native", native]]) {
+    const text = input + statement;
+    assert.equal(sdkDescriptorOffset(text, target), text.indexOf("JSON"));
+    assert.equal(sdkDescriptorOffset(text, target === "did" ? "native" : "did"), undefined);
+    for (const changed of [
+      text.replace("node:fs", "other"), text.replace("0,", "arg,"),
+      text.replace("JSON.parse", "JSON.stringify"), text.replace("utf8", "utf16le"),
+      text.replace(".file)", ".data)").replace("file:", "data:"), input + "const JSON = globalThis.other; " + statement,
+      input + "function parse() {" + statement + "}", text + "\nJSON.parse(payload);",
+      text + "\nimport('./other.mjs');", statement,
+    ]) assert.equal(sdkDescriptorOffset(changed, target), undefined);
+  }
+  const sources = { trackedFiles: new Set(), generated: new Set(), readText: assert.fail };
+  assert.equal(sdkGenerationData(sources).size, 0);
 });
