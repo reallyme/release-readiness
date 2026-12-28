@@ -150,6 +150,36 @@ export function stageArchive(base, source) {
   }
 }
 
+// These four crates each build without the facade. Their Wasm entropy
+// edges must move together with the lock, including the optional OpenID
+// integration in mdoc, which needs both versions of getrandom.
+const standaloneLock = "13553ccbaa8a1941228072bcae5d246b8c7ca914914e359be3dd8ea80b59a65b";
+const standaloneMembers = new Map([
+  ["dispatch", "3c4b02df98444ea413c81f37abd53014dc531abaab74c8a548882e3c0b2b1379"],
+  ["provider", "fdafff57855e036bf8889651b2b28a07c463052873c4f50f9dfacbbc02096606"],
+  ["mdoc", "c8933b0b3def4dcc40829000f215cfa5f41270059d7644c43a57937a8b776e0e"],
+  ["openid4vp-product", "bf45fea089af5cbf79929db6985ccfabeb4516bca2981a15c5785427904b2412"],
+]);
+
+/** @param {Pick<import("./rust-targets.mjs").Sources, "trackedFiles" | "readText">} sources */
+function memberDigest(sources) {
+  /** @param {string} name */
+  return name => {
+    const path = "crates/" + name + "/Cargo.toml";
+    if (sources.trackedFiles.has(path)) return createHash("sha256").update(sources.readText(path)).digest("hex");
+  };
+}
+
+/** @param {import("./rust-targets.mjs").Sources} sources @param {string} name @param {string|undefined} previous */
+export function providerManifest(sources, name, previous) {
+  if (!sources.trackedFiles.has("Cargo.lock")) return;
+  const lock = createHash("sha256").update(sources.readText("Cargo.lock")).digest("hex");
+  const digest = memberDigest(sources);
+  if (!reviewedRuntime(lock, digest("runtime") ?? "", digest)) return;
+  if (lock === standaloneLock && standaloneMembers.has(name)) return standaloneMembers.get(name);
+  return previous;
+}
+
 // The additional dependency selects the workspace JS entropy backend only
 // on wasm32-unknown-unknown. Do not combine either lock with the other
 // manifest, even though their feature definitions are identical.
@@ -158,10 +188,15 @@ export const runtimeManifests = Object.freeze({
   wasmEntropy: "6449cfbd5ff3720e5f8043d399d88c003c76da0860f2e85cd8b63618b3f17fc3",
 });
 
-/** @param {string} lock @param {string} manifest */
-export function reviewedRuntime(lock, manifest) {
+/** @param {string} lock @param {string} manifest @param {(name:string)=>string|undefined} [digest] */
+export function reviewedRuntime(lock, manifest, digest) {
   if (lock === "5c7418e45d05615c9b7e0569e59769cc3c18c1698e5a62124229d19ae30b4bd4") {
     return manifest === runtimeManifests.original;
+  }
+  if (lock === standaloneLock) {
+    if (!digest || manifest !== runtimeManifests.wasmEntropy) return false;
+    for (const [name, expected] of standaloneMembers) if (digest(name) !== expected) return false;
+    return true;
   }
   return lock === "32f5d52c8526a06be57e0c1d5204ddbd9ade41b746ca01ac908a27587abd3ff5" &&
     manifest === runtimeManifests.wasmEntropy;
@@ -175,9 +210,8 @@ export function identityConfig({ trackedFiles, readText }, approvedLock) {
   if (!trackedFiles.has(".cargo/config.toml") || !trackedFiles.has("Cargo.lock") ||
       process.env.RELEASE_READINESS_CI_CARGO_LOCKS === undefined) return;
   const lock = createHash("sha256").update(readText("Cargo.lock")).digest("hex");
-  const runtime = "crates/runtime/Cargo.toml";
-  if (!trackedFiles.has(runtime) || !approvedLock("Cargo.lock", lock, process.env) ||
-      !reviewedRuntime(lock, createHash("sha256").update(readText(runtime)).digest("hex"))) return;
+  const digest = memberDigest({ trackedFiles, readText });
+  if (!approvedLock("Cargo.lock", lock, process.env) || !reviewedRuntime(lock, digest("runtime") ?? "", digest)) return;
   const config = readText(".cargo/config.toml");
   if (createHash("sha256").update(config).digest("hex") ===
       "d8f96a54f5eef3b260ce635a946222828afede75b94975138f4541d0368b060a") return config;

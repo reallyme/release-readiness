@@ -4,7 +4,7 @@
 
 import { createHash } from "node:crypto";
 import { dirname } from "node:path";
-import { runtimeManifests } from "./rust-identity-builds.mjs";
+import { providerManifest, runtimeManifests } from "./rust-identity-builds.mjs";
 
 // A rejected build cannot prove an item private. Only a compiler rejection of
 // the configuration itself can put it outside the supported feature matrix.
@@ -69,7 +69,7 @@ export function identityProvider(sources, manifest, root) {
   if (name === "identity" || name === "runtime") {
     return (enabled, wasmTarget) => providerFreeRow(name, digest, enabled, wasmTarget) ? "jose" : undefined;
   }
-  if (digest !== members.get(name)) return;
+  if (digest !== providerManifest(sources, name, members.get(name))) return;
   return enabled => {
     if (name === "mdoc") return enabled.includes("openid4vp") &&
       enabled.every(flag => flag === "openid4vp" || flag === "default") ? "jose" : undefined;

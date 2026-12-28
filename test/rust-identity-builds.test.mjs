@@ -184,3 +184,25 @@ test("the JS entropy backend requires the matching reviewed manifest and lock to
   assert.ok(!reviewedRuntime(revised, oldManifest));
   assert.ok(!reviewedRuntime(original, newManifest));
 });
+
+test("standalone Wasm support authenticates the runtime and each of the four affected packages together", () => {
+  const lock = "13553ccbaa8a1941228072bcae5d246b8c7ca914914e359be3dd8ea80b59a65b";
+  const runtime = "6449cfbd5ff3720e5f8043d399d88c003c76da0860f2e85cd8b63618b3f17fc3";
+  const approved = new Map([
+    ["dispatch", "3c4b02df98444ea413c81f37abd53014dc531abaab74c8a548882e3c0b2b1379"],
+    ["provider", "fdafff57855e036bf8889651b2b28a07c463052873c4f50f9dfacbbc02096606"],
+    ["mdoc", "c8933b0b3def4dcc40829000f215cfa5f41270059d7644c43a57937a8b776e0e"],
+    ["openid4vp-product", "bf45fea089af5cbf79929db6985ccfabeb4516bca2981a15c5785427904b2412"],
+  ]);
+  const digest = name => approved.get(name);
+  assert.equal(reviewedRuntime(lock, runtime, digest), true);
+  assert.equal(reviewedRuntime(lock, runtime), false);
+  assert.equal(reviewedRuntime(lock.slice(1), runtime, digest), false);
+  assert.equal(reviewedRuntime(lock, runtime.slice(1), digest), false);
+  for (const name of approved.keys()) {
+    for (const altered of [undefined, "", "0".repeat(64), ...approved.values()]) {
+      if (digest(name) === altered) continue;
+      assert.equal(reviewedRuntime(lock, runtime, key => key === name ? altered : digest(key)), false);
+    }
+  }
+});

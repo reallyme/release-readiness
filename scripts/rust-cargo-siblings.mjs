@@ -149,7 +149,8 @@ export function reviewedIdentitySiblings(input) {
   // application crates and Platform kit. Both plans retain the same roots
   // for the SDK. Each nested workspace still needs a separate lock approval.
   const digest = createHash("sha256").update(JSON.stringify(plan)).digest("hex");
-  return digest === "06a9b6cce88544dfc69823648298df4d25b744834db020716e61d0a203158e6c" ||
+  return digest === "78083748310a7db089f0c6fc79562477e1f5ed1cd184ee81bfda9ea5ada1ad78" ||
+    digest === "06a9b6cce88544dfc69823648298df4d25b744834db020716e61d0a203158e6c" ||
     digest === "2e9bd35b7f15e11856fdd9c911969041c1a909e1a2a58ddced844d0fa0c50ebb";
 }
 
