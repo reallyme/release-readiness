@@ -133,7 +133,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/rust-feature-batches.mjs",
     "scripts/rust-identity-builds.mjs", "scripts/rust-identity-delegates.mjs", "scripts/rust-identity-owners.mjs",
     "scripts/rust-cargo-visibility.mjs", "scripts/rust-worker-profile.mjs",
-    "scripts/rust-cargo-siblings.mjs", "scripts/rust-configuration.mjs",
+    "scripts/rust-reason-access.mjs", "scripts/rust-cargo-siblings.mjs", "scripts/rust-configuration.mjs",
     "scripts/rust-fixture-readers.mjs", "scripts/rust-fixtures.mjs",
     "scripts/rust-generated-json.mjs", "scripts/rust-fuzz-oracles.mjs",
     "scripts/rust-runtime-matrix.mjs", "scripts/rust-native-state.mjs",

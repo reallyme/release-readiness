@@ -4,7 +4,7 @@
 
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { lstatSync, mkdirSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 import { clientLock, clientManifest, dispatchSource, optionalLock } from "./rust-identity-builds.mjs";
@@ -307,4 +307,85 @@ function stageConsumer(base, input, workers, identity) {
     writeFileSync(join(folder, "config.toml"), config, { flag: "wx" });
   }
   return dir;
+}
+
+// Reaching a name inside a sibling does not establish that the item came
+// from a generated module. Verify the committed include chain before adding
+// any probes, and the same bytes again inside Cargo's resolved workspace.
+const ssiProto = "crates/proto/";
+const buffa = ssiProto + "src/generated/buffa/";
+const messagePaths = [
+  "Cargo.toml", ssiProto + "Cargo.toml", ssiProto + "src/lib.rs", ssiProto + "src/generated.rs",
+  buffa + "mod.rs",
+  ...["identity.credential.v1.claims", "identity.did.v1.did", "meid.did.v1.did"].flatMap(file =>
+    [buffa + file.slice(0, file.lastIndexOf(".")) + ".mod.rs", buffa + file + ".rs"]),
+];
+
+/** @param {(path: string) => Buffer | undefined} read */
+function exactModules(read) {
+  const hash = createHash("sha256");
+  for (const path of messagePaths) {
+    const bytes = read(path);
+    if (!bytes || !bytes.length || bytes.length > 8 * 1024 * 1024) return false;
+    hash.update(path).update("\0").update(createHash("sha256").update(bytes).digest());
+  }
+  return hash.digest("hex") === "1e0ed49b574f9d918997f245a48bed8a49a5b52db1ca27359a315104a4d1afcb";
+}
+
+/** @param {Pick<import("./rust-targets.mjs").Sources,"trackedFiles"|"readText">} sources
+ * @param {NodeJS.ProcessEnv} [env] */
+export function reviewedAliasSupplier(sources, env = process.env) {
+  try {
+    const raw = env.RELEASE_READINESS_CI_CARGO_SIBLINGS;
+    if (!raw) return false;
+    /** @type {unknown} */
+    const input = JSON.parse(raw);
+    if (!record(input) || !record(input.repositories) || !record(input.repositories.ssi)) return false;
+    const { root, commit } = input.repositories.ssi;
+    if (typeof root !== "string" || commit !== "75be0cd361fe6764dcd07d1b344680d01b890dea" ||
+        !reviewedIdentitySiblings(input, path => sources.trackedFiles.has(path)
+          ? createHash("sha256").update(sources.readText(path)).digest("hex") : undefined, env)) return false;
+    return exactModules(path => {
+      const result = spawnSync("git", ["cat-file", "blob", commit + ":" + path], {
+        cwd: root, timeout: 5000, maxBuffer: 8 * 1024 * 1024,
+        env: { PATH: process.env.PATH, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
+      });
+      if (result.status === 0 && !result.error) return result.stdout;
+    });
+  } catch {
+    return false;
+  }
+}
+
+/** @param {unknown[]} rows @param {string} id */
+function uniqueRow(rows, id) {
+  const matches = rows.filter(row => record(row) && row.id === id);
+  if (matches.length === 1 && record(matches[0])) return matches[0];
+}
+
+/** @param {Record<string,unknown>} graph @param {string} id @param {string} base */
+export function stagedAliasSupplier(graph, id, base) {
+  if (!record(graph.resolve) || !Array.isArray(graph.resolve.nodes) || !Array.isArray(graph.packages)) return false;
+  const node = uniqueRow(graph.resolve.nodes, id);
+  if (!Array.isArray(node?.deps)) return false;
+  const edges = node.deps.filter(edge => record(edge) && edge.name === "reallyme_ssi_proto");
+  const edge = edges[0];
+  if (edges.length !== 1 || !record(edge) || typeof edge.pkg !== "string" ||
+      !Array.isArray(edge.dep_kinds) || !edge.dep_kinds.some(kind =>
+        record(kind) && kind.kind === null && kind.target === null)) return false;
+  const pkg = uniqueRow(graph.packages, edge.pkg);
+  const root = join(base, "ssi");
+  if (pkg?.name !== "reallyme-ssi-proto" || pkg.version !== "0.10.0" || pkg.source !== null ||
+      pkg.manifest_path !== join(root, ssiProto, "Cargo.toml") || !Array.isArray(pkg.targets)) return false;
+  const libraries = pkg.targets.filter(target => record(target) && Array.isArray(target.kind) && target.kind.includes("lib"));
+  if (libraries.length !== 1 || libraries[0].name !== "reallyme_ssi_proto" ||
+      libraries[0].src_path !== join(root, ssiProto, "src/lib.rs")) return false;
+  try {
+    return exactModules(path => {
+      const file = join(root, path);
+      if (realpathSync(file) === file && statSync(file).isFile()) return readFileSync(file);
+    });
+  } catch {
+    return false;
+  }
 }

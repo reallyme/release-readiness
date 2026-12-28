@@ -4,7 +4,8 @@
 
 import { createHash } from "node:crypto";
 import { identityDelegates } from "./rust-identity-delegates.mjs";
-import { declarationIndex } from "./rust-native-declarations.mjs";
+import { reviewedAliasSupplier } from "./rust-cargo-siblings.mjs";
+import { declarationIndex, rustItems, rustTokenGroups, rustTokens } from "./rust-native-declarations.mjs";
 
 /** @typedef {Pick<import("./rust-targets.mjs").Sources,"readText"|"trackedFiles"|"generated">} Sources */
 const base = "crates/proto-codec/src/";
@@ -88,4 +89,74 @@ export function ownerProbes(text) {
     }
   }
   return entries.length === checks.length ? checks : [];
+}
+
+// A Rust alias has neither storage nor its own codec. Only direct names
+// resolving to an authenticated message qualify. The consumer checks exact
+// type identity (no coercions) and rustc witnesses the re-exported item.
+const sdk = "crates/identity/src/";
+const modules = ["credentials/mod", "credentials/claim_schema", "credentials/responses", "credentials/verifier",
+  "dids/mod", "dids/domains", "dids/services", "dids/types", "dids/update_draft", "dids/verification_methods"];
+
+/** @param {Sources} sources @param {ReadonlySet<string>} authored @param {ReadonlyMap<string,unknown>} roots */
+export function identityAliases(sources, authored, roots) {
+  const scope = sdk + "lib.rs";
+  if (!roots.has(scope) || !sources.generated?.has(operation)) return [];
+  const inputs = [".cargo/config.toml", "Cargo.toml", "crates/proto/Cargo.toml", "crates/proto/src/lib.rs",
+    operation, "crates/identity/Cargo.toml", scope, ...modules.map(name => sdk + name + ".rs")];
+  const hash = createHash("sha256");
+  const checks = [];
+  for (const path of inputs) {
+    if (!sources.trackedFiles.has(path) || (path !== operation && sources.generated.has(path))) return [];
+    const text = sources.readText(path);
+    hash.update(path).update("\0").update(createHash("sha256").update(text).digest());
+    if (!path.startsWith(sdk)) continue;
+    if (!authored.has(path)) return [];
+    const namespace = path.slice(sdk.length).split("/")[0];
+    if (namespace !== "credentials" && namespace !== "dids") continue;
+    for (const alias of aliasConsumers(text, namespace)) {
+      checks.push({ ...alias, root: scope, scope, path, source: path, guard: "", retired: true, schema: "" });
+    }
+  }
+  return checks.length === 13 && reviewedAliasSupplier(sources) && hash.digest("hex") ===
+    "78f261e216c56e7a0ed75dffdefcf131edd70a6e68fa6b1de9f71951f2dedd95" ? checks : [];
+}
+
+/** @param {string} text @param {"credentials" | "dids"} namespace */
+export function aliasConsumers(text, namespace) {
+  const tokens = rustTokens(text);
+  const checks = [];
+  const paths = [identity, credential, ssi + "did::v1::", "::reallyme_ssi_proto::generated::proto::meid::did::v1::"];
+  const groups = rustTokenGroups(tokens);
+  if (!groups) return [];
+  const items = [...rustItems(tokens, groups, 0, tokens.length)];
+  const imports = [];
+  for (const { start, item, end } of items) {
+    if (start !== item || tokens[item]?.value !== "use") continue;
+    const values = tokens.slice(item, end).map(token => token.value);
+    if (values.slice(-3).join(" ") !== "as pb ;") continue;
+    imports.push("::" + values.slice(1, -3).join("") + "::");
+  }
+  for (const { start, item: index } of items) {
+    const token = tokens[index];
+    if (start !== index || token?.offset === undefined || token.value !== "pub" ||
+        tokens[index + 1]?.value !== "type") continue;
+    const end = text.indexOf(";", token.offset);
+    if (end < 0) return [];
+    const declaration = text.slice(token.offset, end + 1);
+    const match = /^pub type (\w+) =\s*((?:\w+::)+)([A-Z]\w*);$/u.exec(declaration);
+    if (!match?.[1] || !match[2]) continue;
+    const [, name, qualifier, message] = match;
+    const prefix = qualifier === "pb::" && imports.length === 1 ? imports[0] : "::" + qualifier;
+    if (!prefix || !paths.includes(prefix)) continue;
+    const type = prefix + message;
+    const probe = `fn verify() {
+      fn message<T: ::buffa::Message>() {}
+      message::<${type}>();
+      let _: ::core::marker::PhantomData<crate::${namespace}::${name}> = ::core::marker::PhantomData::<${type}>;
+    }
+    let _ = verify;`;
+    checks.push({ declaration, site: { index, offset: token.offset, name, kind: "type" }, probe });
+  }
+  return checks;
 }

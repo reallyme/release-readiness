@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { reviewedSdkConfig } from "../scripts/rust-cargo-siblings.mjs";
+import { reviewedAliasSupplier, reviewedSdkConfig, stagedAliasSupplier } from "../scripts/rust-cargo-siblings.mjs";
 import { check } from "./source-fixtures.mjs";
 
 test("Cargo evidence refuses inherited configuration above the temporary workspace", () => {
@@ -249,4 +249,40 @@ test("Cloud binds both lockfiles to reviewed Identity, signing and SDK providers
     assert.equal(reviewedSdkConfig({ ...plan, patches: { ...patches, [name]: "other/crates/dispatch" } }), undefined);
   }
   assert.equal(reviewedSdkConfig({ ...plan, consumer: "identity" }), undefined);
+});
+
+test("a local generated Identity file alone cannot authorize sibling message aliases", () => {
+  const sources = { trackedFiles: new Set(), readText: () => "" };
+  const repository = { root: "/missing", commit: "0".repeat(40), paths: ["crates"] };
+  const partial = { consumer: "identity", repositories: { ssi: repository } };
+  for (const plan of [undefined, "{", "[]", "{}", JSON.stringify(partial)]) {
+    assert.equal(reviewedAliasSupplier(sources, { RELEASE_READINESS_CI_CARGO_SIBLINGS: plan }), false);
+  }
+});
+
+test("a matching crate name without its exact staged library and message chain fails closed", () => {
+  const base = mkdtempSync(join(tmpdir(), "message-origin-"));
+  try {
+    const dir = join(base, "ssi/crates/proto");
+    const pkg = {
+      id: "provider", name: "reallyme-ssi-proto", version: "0.10.0", source: null,
+      manifest_path: join(dir, "Cargo.toml"),
+      targets: [{ name: "reallyme_ssi_proto", kind: ["lib"], src_path: join(dir, "src/lib.rs") }],
+    };
+    const edge = { name: "reallyme_ssi_proto", pkg: pkg.id, dep_kinds: [{ kind: null, target: null }] };
+    const node = { id: "consumer", deps: [edge] };
+    const graph = { resolve: { nodes: [node] }, packages: [pkg] };
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/lib.rs"), "pub struct DidDocument;");
+    assert.equal(stagedAliasSupplier(graph, node.id, base), false);
+    for (const alternate of [
+      [], [edge, edge], [{ ...edge, name: "other" }], [{ ...edge, pkg: "alternate" }],
+      [{ ...edge, dep_kinds: [{ kind: "dev", target: null }] }],
+    ]) {
+      const resolve = { nodes: [{ ...node, deps: alternate }] };
+      assert.equal(stagedAliasSupplier({ ...graph, resolve }, node.id, base), false);
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
 });

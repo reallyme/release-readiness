@@ -4,7 +4,8 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { identityOwners, ownerProbes } from "../scripts/rust-identity-owners.mjs";
+import { reasonPair } from "../scripts/rust-reason-access.mjs";
+import { aliasConsumers, identityOwners, ownerProbes } from "../scripts/rust-identity-owners.mjs";
 
 const root = "crates/proto-codec/src/lib.rs";
 const source = "crates/proto-codec/src/operation/own_proto.rs";
@@ -57,4 +58,49 @@ test("matching names and a generated marker cannot replace the verified cleanup 
     const candidate = { readText: () => text, trackedFiles, generated };
     assert.deepEqual(identityOwners(candidate, authored, roots), []);
   }
+});
+
+test("message aliases require direct generated paths and the exact exported type", () => {
+  const path = "reallyme_identity_proto::generated::proto::reallyme::identity::v1";
+  const imported = "use " + path + " as pb;\n";
+  const alias = "pub type PublicResult = pb::DidParseResult;";
+  const [proof] = aliasConsumers(imported + alias, "dids");
+  assert.equal(proof?.declaration, alias);
+  assert.ok(proof?.probe.includes("message::<::" + path + "::DidParseResult>();"));
+  assert.ok(proof?.probe.includes("PhantomData<crate::dids::PublicResult>"));
+  const direct = alias.replace("pb::", path + "::");
+  assert.equal(aliasConsumers(direct, "dids")[0]?.probe, proof.probe);
+  for (const source of [alias, "// " + imported + alias, imported.repeat(2) + alias,
+    imported.replace("v1", "v2") + alias, imported + alias.replace("pb", "super"),
+    direct.replace("pub ", ""), direct.replace(" = ", "<T> = "), "mod nested {" + direct + "}",
+    "#[cfg(test)] " + direct, direct.replace(" = ", " = &"), direct.replace(";", "<u32>;"),
+    imported + alias.replace("pb::DidParseResult", "Option<pb::DidParseResult>")]) {
+    assert.deepEqual(aliasConsumers(source, "dids"), []);
+  }
+});
+
+test("native error methods must preserve the exact private, payload-free reason", () => {
+  const source = `
+    pub enum ServiceErrorReason { Offline, Denied, }
+    pub struct ServiceError { reason: ServiceErrorReason, }
+    impl ServiceError {
+      #[must_use] pub const fn new(reason: ServiceErrorReason) -> Self { Self { reason } }
+      #[must_use] pub const fn reason(self) -> ServiceErrorReason { self.reason }
+    }
+  `;
+  const pair = reasonPair(source, "crate::");
+  assert.deepEqual(pair.map(check => check.site.name), ["new", "reason"]);
+  for (const check of pair) assert.match(check.probe, /ServiceError::reason\(crate::ServiceError::new\(value\)\)/u);
+  for (const [from, to] of [
+    ["Offline,", "Offline(Vec<u8>),"], ["Offline,", "Offline = 2,"],
+    ["{ reason:", "{ pub reason:"], ["{ reason:", "{ detail: String, reason:"],
+    ["impl ServiceError", "impl OtherError"], ["self.reason", "ServiceErrorReason::Offline"],
+    ["Self { reason }", "Self { reason: other }"], ["fn new", "unsafe fn new"],
+    ["fn reason", "fn status"], ["pub const fn new", "#[cfg(unix)] pub const fn new"],
+  ]) {
+    assert.ok(source.includes(from));
+    assert.deepEqual(reasonPair(source.replace(from, to), "crate::"), []);
+  }
+  assert.deepEqual(reasonPair(source + source, "crate::"), []);
+  assert.deepEqual(reasonPair(JSON.stringify(source), "crate::"), []);
 });

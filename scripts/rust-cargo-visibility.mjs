@@ -10,7 +10,7 @@ import { dirname, join, posix, relative, resolve } from "node:path";
 import { featureBuilds, verifyPartition } from "./rust-feature-batches.mjs";
 import { identityConfig, identityExecutable, nativeLibrary } from "./rust-identity-builds.mjs";
 import { authorizedTrust, reviewedTrust, trustBuilder, trustEnvironment, trustEvidence } from "./rust-trust-build.mjs";
-import { consumerDirectory, inheritedCargoConfig, metadataFailure, workspaceLock } from "./rust-cargo-siblings.mjs";
+import { consumerDirectory, inheritedCargoConfig, metadataFailure, stagedAliasSupplier, workspaceLock } from "./rust-cargo-siblings.mjs";
 import {
   stageWorkerInputs, workerBuilder, workerLock, workerOwner, workerPackage, workerProfiles, workerTargets,
 } from "./rust-worker-profile.mjs";
@@ -383,12 +383,14 @@ function validPackage(pkg) {
   return record(pkg) && typeof pkg.id === "string" && record(pkg.features);
 }
 
-/** @param {unknown[]} packages @param {string} manifest */
-function uniquePackage(packages, manifest) {
+/** @param {unknown[]} packages @param {string} manifest @param {Entry} graph @param {string} base @param {boolean} identity */
+function uniquePackage(packages, manifest, graph, base, identity) {
   const selected = packages.filter(entry => record(entry) && entry.manifest_path === manifest);
   if (selected.length !== 1) return;
   const pkg = selected[0];
-  if (validPackage(pkg)) return pkg;
+  if (!validPackage(pkg)) return;
+  if (identity && manifest === join(base, "identity/crates/identity/Cargo.toml") && !stagedAliasSupplier(graph, pkg.id, base)) return;
+  return pkg;
 }
 
 /** @param {string} dir @param {Sources} sources @param {string} manifest @param {string} base
@@ -406,8 +408,8 @@ function resolvePackage(dir, sources, manifest, base, worker, root, identity) {
   const graph = JSON.parse(data.stdout);
   if (!record(graph) || typeof graph.workspace_root !== "string" || !Array.isArray(graph.packages) ||
       locked && graph.workspace_root !== join(dir, owner)) return unavailable("invalid Cargo workspace metadata");
-  const pkg = uniquePackage(graph.packages, join(dir, manifest));
-  if (!pkg) return unavailable("missing Cargo package");
+  const pkg = uniquePackage(graph.packages, join(dir, manifest), graph, base, identity);
+  if (!pkg) return unavailable("missing or unverified Cargo package");
   if (worker && !workerPackage(worker, graph, pkg, join(dir, root))) return unavailable("invalid Worker target");
   const trust = reviewedTrust(graph, base, pkg.id, lock, manifest, root, identity);
   if (trust === null) return unavailable("unverified trust harness");
