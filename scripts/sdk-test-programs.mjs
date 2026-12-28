@@ -12,7 +12,7 @@ import { importedFunction } from "./typescript-compiler.mjs";
 // Both installed-package suites rely on the reviewed build roots, package
 // selection, workflow and all potential test importers. Pin unfamiliar
 // source types too. The independent generator checks still apply to data.
-const graph = "24d17bd4fab8b703cf2fd9abab45c96d87c1265e198bb08f04de80b244a6500b";
+const graph = "aa58f1be91e0f0e6038eafd57a88ca75a76c4e38ad1eae9a0739e098d1a76d6b";
 const projections = "b766644dcf2299db6addedab438c666b2a4946fb81bf3524c444ee62f00931c2";
 
 /** @param {ReadonlySet<string>} files @param {(file:string)=>string} readText @param {ReadonlySet<string>} generated */
@@ -35,6 +35,41 @@ export function installedGraph(files, readText) {
     digest.update(file).update("\0").update(createHash("sha256").update(text).digest());
   }
   return digest.digest("hex") === graph;
+}
+
+// The signed replay exercised these three suites (21, 7 and 7 cases, no
+// skips). The initial digest covers their sorted, LF-joined pytest names
+// including module and parameters. Keep the providers, command graph and
+// consumers tied to that run independently of routine wheel-suite changes.
+/** @param {ReadonlySet<string>} files @param {(file:string)=>string} readText */
+export function signedWalletReplay(files, readText) {
+  const workflow = ".github/workflows/python-package.yml";
+  if (!files.has(workflow)) return false;
+  const scripts = ["with_sdk_wallet_fixtures", "export_wallet_submission_fixtures", "export_wallet_presentation_records"]
+    .map(name => "scripts/conformance/" + name + ".py");
+  const tests = ["test_verifier", "test_presentation_record", "test_wallet_credential_request"]
+    .map(name => "packages/python/tests/" + name + ".py");
+  const providers = ["conformance/oidf-openid4vp-wallet-host/src/", "conformance/oidf-wallet-harness/src/",
+    "crates/openid4vp-product-store/src/"];
+  const required = [workflow, ".cargo/config.toml", "Cargo.toml", "Cargo.lock", ...scripts, ...tests];
+  if (!required.every(path => files.has(path))) return false;
+  const launch = [
+    "        if: runner.os == 'Linux'", "        working-directory: identity", "        run: |",
+    "          python " + scripts[0] + " python -m pytest " + tests.join(" "),
+  ].join("\n");
+  const source = readText(workflow).replaceAll(/ \\\n +/gu, " ");
+  if (source.split(launch + "\n").length !== 2) return false;
+  // Bind the receipt to the independently verified installed graph and
+  // Cargo inputs. Lockfiles are otherwise outside the wheel-only graph.
+  const digest = createHash("sha256").update("03edf6d6d2f28092fce20eafa64d623aeab05b350ec40c9c1e59cdfbd6f0b39a")
+    .update("\0").update(graph).update("\0");
+  for (const file of [...files].sort()) {
+    const cargo = /(?:^|\/)Cargo\.(?:toml|lock)$/u.test(file);
+    const provider = file.endsWith(".rs") && providers.some(root => file.startsWith(root));
+    if (!cargo && !provider && !required.includes(file)) continue;
+    digest.update(file).update("\0").update(createHash("sha256").update(readText(file)).digest());
+  }
+  return digest.digest("hex") === "362954faf5165c326dd5293d7f5d614eaa83ea4e1c50f8a781c143c244de74b8";
 }
 
 // An installed SDK and its Node exercises can share a repository. Check

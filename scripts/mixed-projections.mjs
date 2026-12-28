@@ -21,7 +21,7 @@ function inventory(files) {
 function verifiedReceipt(receipt) {
   return Object.isFrozen(receipt) && Object.isFrozen(receipt.inputs) &&
     Object.isFrozen(receipt.outputs) && Object.isFrozen(receipt.fragments) &&
-    inventory(receipt.inputs) === "066ed1ef7df34761ae88231cb703220b3297b4f5a13b454b1f3a422e71722744" &&
+    inventory(receipt.inputs) === "8ba1b4d254a58f5e6db3104ca88c5cf52e0e5637a57abf6ce559eba15e4b34e7" &&
     inventory(receipt.outputs) === "f5f6113e8026dfbea95fbd09a9a3831e11fd21c18333beecaf679a401e451bad" &&
     inventory(receipt.fragments) === "33fcccd1ce407b28a578bf46b9af0be7ba6d62d8f42fd9d8a0e2992484dc788e";
 }

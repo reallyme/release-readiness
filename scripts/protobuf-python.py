@@ -422,7 +422,7 @@ def utf16_sites(source, positions):
     return offsets
 
 def main():
-    sources, closed, shapes, commands, reviewed, inventories, generated, installed = json.load(sys.stdin)
+    sources, closed, shapes, commands, reviewed, inventories, generated, installed, *signed = json.load(sys.stdin)
     generated = set(map(PurePosixPath, generated))
     modules = {}
     for index, (filename, source) in enumerate(sources):
@@ -439,7 +439,7 @@ def main():
         collected.update(installed_example_calls(modules, collected))
     users = dependents(modules)
     if installed and collected:
-        qualify_programs(modules, users, collected, references, reachable)
+        qualify_programs(modules, users, collected, references, reachable, signed=len(signed) == 1 and signed[0] is True)
     for path, tree in modules.items():
         isolated = closed and not users["*"] and not (users[path.stem] - {path}) and not exposes_names(tree)
         tests[path] = test_cases(tree, path, isolated, modules)

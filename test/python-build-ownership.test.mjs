@@ -371,3 +371,112 @@ assert not exercises(probe)
     cwd: new URL("../", import.meta.url), timeout: 10_000,
   });
 });
+
+test("signed Wallet child commands need the reviewed run and every private dispatch edge", () => {
+  const script = String.raw`
+import ast
+import runpy
+from pathlib import PurePosixPath
+worker = runpy.run_path("scripts/protobuf-python.py")
+from protobuf_python_qualification import ROOT, signed_wallet_commands, qualify_programs, exercise_helpers
+
+# A constructor may be reachable only beyond a fixture-dependent skip.
+case = PurePosixPath("packages/python/tests/test_wallet_credential_request.py")
+suite = {case: ast.parse("""class WalletSubmissionPipe:
+    def record_credential_request(self): pass
+    def submit_credential_request(self): pass
+    def poll_credential_request(self): pass
+    def close(self): pass
+    def unobserved(self): pass
+def test_deferred():
+    if not binary: pytest.skip()
+    provider = WalletSubmissionPipe()
+    provider.close()
+""")}
+args = suite, worker["dependents"](suite), {case: {7}}, worker["references"], worker["reachable"]
+assert not exercise_helpers(*args)
+assert exercise_helpers(*args, signed=True) == {case: {1, 2, 3, 4, 5}}
+qualify_programs(*args, signed=True)
+assert args[2] == {case: {7}}
+
+wrapper = ROOT / "with_sdk_wallet_fixtures.py"
+submission = ROOT / "export_wallet_submission_fixtures.py"
+records = ROOT / "export_wallet_presentation_records.py"
+sources = {
+    wrapper: """
+import sys, tempfile, subprocess
+from pathlib import Path
+def build_providers(): pass
+def run_tests(work, command):
+    providers = build_providers()
+    for script, package, directory in (
+        ("export_wallet_submission_fixtures.py", SUBMISSION, submission),
+        ("export_wallet_presentation_records.py", PRESENTATION, presentation),
+    ):
+        subprocess.run([sys.executable, Path(__file__).with_name(script), providers[package], directory], check=True)
+    subprocess.run(command, env=env, check=True)
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        sys.exit("Supply an SDK test command")
+    with tempfile.TemporaryDirectory() as temporary:
+        run_tests(Path(temporary), sys.argv[1:])
+""",
+    submission: """
+import asyncio
+async def turn(): pass
+def decode(): pass
+async def fixture():
+    await turn()
+    await turn()
+    await turn()
+    await turn()
+    decode()
+    decode()
+async def export(): await fixture()
+def main(): asyncio.run(export())
+if __name__ == "__main__": main()
+""",
+    records: """
+def approved_record(): pass
+def main(): approved_record()
+if __name__ == "__main__": main()
+""",
+}
+def analyze(texts):
+    modules = {path: ast.parse(source) for path, source in texts.items()}
+    users = worker["dependents"](modules)
+    # The structural check is necessary but cannot grant roles on its own.
+    collected = {}
+    qualify_programs(modules, users, collected, {}, set(), signed=True)
+    assert not collected
+    return signed_wallet_commands(modules, users)
+assert analyze(sources) == {wrapper: {4, 5}, submission: {3, 4, 5, 12, 13}, records: {2, 3}}
+for path, old, new in [
+    (wrapper, "sys.argv[1:]", "sys.argv[2:]"),
+    (wrapper, "def run_tests", "async def run_tests"),
+    (wrapper, "providers = build_providers()", "providers = other(build_providers())"),
+    (wrapper, "providers[package]", "providers[SUBMISSION]"),
+    (wrapper, "with_name(script)", "with_name(replaced)"),
+    (wrapper, "check=True", "check=False"),
+    (wrapper, "env=env", "env=override"),
+    (wrapper, "sys.executable", "interpreter"),
+    (submission, "asyncio.run", "other.run"),
+    (submission, "await turn()", "turn()"),
+    (submission, "await fixture()", "fixture()"),
+    (submission, "await fixture()", "await fixture(); await fixture()"),
+    (submission, "def main()", "callback = decode\ndef main()"),
+    (submission, "def decode()", "@decorate\ndef decode()"),
+    (records, "def main()", "def main(): pass\ndef main()"),
+    (records, "def main()", "def unused(): pass\ndef main()"),
+    (records, "def main()", "__all__ = ['main']\ndef main()"),
+    (records, 'if __name__', 'if __name__ == "__main__": main()\nif __name__'),
+]:
+    assert old in sources[path]
+    assert not analyze({**sources, path: sources[path].replace(old, new, 1)}), old
+for path in sources:
+    assert not analyze({p: s for p, s in sources.items() if p != path})
+    assert not analyze({**sources, PurePosixPath("app.py"): "import " + path.stem})
+assert not analyze({**sources, ROOT / "__init__.py": ""})
+`;
+  execFileSync("python3", ["-I", "-S", "-B", "-c", script], { cwd: new URL("../", import.meta.url), timeout: 10_000 });
+});

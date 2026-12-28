@@ -194,7 +194,7 @@ def private_suite(path, tree, sites):
     return seen == expected.keys() and not reflective_access(tree, verified=verified)
 
 
-def exercise_helpers(modules, users, collected, references, reachable):
+def exercise_helpers(modules, users, collected, references, reachable, *, signed=False):
     """Limit the reviewed wheel job to helpers used by collected test cases.
 
     The package proof excludes the entire tests directory from the wheel.
@@ -219,6 +219,12 @@ def exercise_helpers(modules, users, collected, references, reachable):
             if defs.get(fn.name) is not fn or rebound(tree, fn.name, original=fn):
                 continue
             if fn.decorator_list:
+                continue
+            # Collection includes a skipped branch when the signed Wallet
+            # provider is unavailable. Neither construction nor callbacks
+            # are observed in that case.
+            if (path.stem == "test_wallet_credential_request" and fn.name == "WalletSubmissionPipe"
+                    and not signed):
                 continue
             # A name appearing in an annotation or base list alone is not a
             # call. A separately callable entry must be reachable by name.
@@ -368,16 +374,112 @@ def wheel_hooks(modules, users, collected):
     return {}
 
 
-def qualify_programs(modules, users, collected, references, reachable):
+# The exporters run as two child commands, never as modules of the wheel.
+# Account for every direct call edge, including the asynchronous submissions.
+# This establishes helper declarations only, not codecs, imports or literals.
+WALLET_CALLS = {
+    "with_sdk_wallet_fixtures": {"entry": {"run_tests": 1}, "run_tests": {"build_providers": 1},
+                                 "build_providers": {}},
+    "export_wallet_submission_fixtures": {"entry": {"main": 1}, "main": {"export": 1},
+                                           "export": {"fixture": 1}, "fixture": {"turn": 4, "decode": 2},
+                                           "turn": {}, "decode": {}},
+    "export_wallet_presentation_records": {"entry": {"main": 1}, "main": {"approved_record": 1},
+                                            "approved_record": {}},
+}
+
+
+def wallet_helpers(tree, edges):
+    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+    nodes = [n for n in tree.body if isinstance(n, functions)]
+    definitions = {fn.name: fn for fn in nodes}
+    if (not tree.body or len(nodes) != len(definitions) or definitions.keys() != edges.keys() - {"entry"}
+            or reflective_access(tree) or rebound(tree, "__all__") or rebound(tree, "__name__")
+            or [n for n in tree.body if entry(n)] != [tree.body[-1]]):
+        return set()
+    coroutines = {"turn", "fixture", "export"} if "export" in definitions else set()
+    if {n.name for n in nodes if isinstance(n, ast.AsyncFunctionDef)} != coroutines:
+        return set()
+    parents = {child: n for n in ast.walk(tree) for child in ast.iter_child_nodes(n)}
+    uses = set()
+    for name, owner in {**definitions, "entry": tree.body[-1]}.items():
+        if name != "entry" and (owner.decorator_list or rebound(tree, name, original=owner)):
+            return set()
+        calls = {n.func for n in function_body(owner) if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Name) and n.func.id in definitions}
+        if Counter(call.id for call in calls) != edges[name]:
+            return set()
+        for target in calls:
+            if target.id in coroutines:
+                call = parents[target]
+                parent = parents[call]
+                if target.id == "export":
+                    if (not isinstance(parent, ast.Call) or parent.args != [call] or parent.keywords
+                            or ast.unparse(parent.func) != "asyncio.run"):
+                        return set()
+                elif not isinstance(parent, ast.Await):
+                    return set()
+        uses.update(calls)
+    if {n for n in module_nodes(tree) if isinstance(n, ast.Name) and n.id in definitions} != uses:
+        return set()
+    return {n.lineno for n in nodes}
+
+
+def signed_wallet_commands(modules, users):
+    if users["*"] or any(parent / "__init__.py" in modules for parent in (ROOT, *ROOT.parents)):
+        return {}
+    wrapper = ROOT / "with_sdk_wallet_fixtures.py"
+    evidence = {}
+    for stem, edges in WALLET_CALLS.items():
+        path = ROOT / (stem + ".py")
+        tree = modules.get(path)
+        if (not tree or users[stem] != (set() if path == wrapper else {wrapper})
+                or (path != wrapper and not unique_entry(tree, "main()"))):
+            return {}
+        lines = wallet_helpers(tree, edges)
+        if not lines:
+            return {}
+        evidence[path] = lines
+    # A path mentioned in documentation or in another argument is not an
+    # invocation. All child exits must be checked before starting pytest.
+    launch = ast.parse("""
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        sys.exit("Supply an SDK test command")
+    with tempfile.TemporaryDirectory() as temporary:
+        run_tests(Path(temporary), sys.argv[1:])
+""")
+    if ast.dump(modules[wrapper].body[-1]) != ast.dump(launch.body[0]):
+        return {}
+    run = next(n for n in modules[wrapper].body if isinstance(n, ast.FunctionDef) and n.name == "run_tests")
+    loops = [n for n in run.body if isinstance(n, ast.For)]
+    if len(loops) != 1 or len(loops[0].body) != 1 or loops[0].orelse:
+        return {}
+    loop = loops[0]
+    if (ast.unparse(run.body[0]) != "providers = build_providers()"
+            or ast.unparse(loop.target) != "(script, package, directory)"
+            or ast.unparse(loop.iter) != "(('export_wallet_submission_fixtures.py', SUBMISSION, submission), "
+                                          "('export_wallet_presentation_records.py', PRESENTATION, presentation))"
+            or ast.unparse(loop.body[0]) != "subprocess.run([sys.executable, Path(__file__).with_name(script), "
+                                            "providers[package], directory], check=True)"
+            or ast.unparse(run.body[-1]) != "subprocess.run(command, env=env, check=True)"):
+        return {}
+    return evidence
+
+
+def qualify_programs(modules, users, collected, references, reachable, *, signed=False):
     """Bind private helper locations to the executed test run on the reviewed tree."""
-    evidence = exercise_helpers(modules, users, collected, references, reachable)
+    commands = signed_wallet_commands(modules, users) if signed else {}
+    evidence = exercise_helpers(modules, users, collected, references, reachable, signed=bool(commands))
     records = sorted((path.name, fn.name, fn.lineno)
                      for path, lines in evidence.items() for fn in module_nodes(modules[path])
                      if isinstance(fn, (ast.FunctionDef, ast.ClassDef)) and fn.lineno in lines)
     digest = hashlib.sha256(json.dumps(records).encode()).hexdigest()
-    if digest == "9c6485cc9e0e384aa454813dca1a2496b98ff30413fecc6fa0e7ba8f516b025e":
+    expected = ("9c6485cc9e0e384aa454813dca1a2496b98ff30413fecc6fa0e7ba8f516b025e" if commands else
+                "fc0eb0a7f2fb1d66ff038a30d5a2856306a3b00d6d855403d89842ad2d34c4c8")
+    if digest == expected:
         for path, lines in evidence.items():
             collected[path].update(lines)
         for path, lines in wheel_hooks(modules, users, collected).items():
             collected.setdefault(path, set()).update(lines)
+        collected.update(commands)
     collected.update(local_programs(modules, users, references, reachable))
