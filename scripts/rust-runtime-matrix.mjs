@@ -216,6 +216,19 @@ export function runtimeMatrix(dir, files, features, runtime) {
 
 /** @typedef {ReturnType<typeof import("./rust-targets.mjs").rustSourceGraph>} Graph */
 
+// An included file may declare the entire module tree. This edge only
+// schedules compilation. Privacy still needs an unambiguous rustc site
+// in every supported configuration, just as for an inline module.
+/** @param {Graph} graph @param {string} root @param {Files} files */
+export function moduleRoot(graph, root, files) {
+  if (/\bmod\b/u.test(files.get(root) ?? "")) return true;
+  for (const [path, text] of files) {
+    if (graph.inclusions.get(path)?.some(edge => edge.parent === root && edge.included && !edge.test) &&
+        /\bmod\b/u.test(text)) return true;
+  }
+  return false;
+}
+
 // A line shared by two active modules is ambiguous even if one instance
 // is private. Trace each path back to one file module at the library root.
 // Reject cycles, conditional relocation, macro expansion and alternate roots.

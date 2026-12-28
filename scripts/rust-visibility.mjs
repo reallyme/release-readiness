@@ -6,7 +6,7 @@ import { workerConfiguration, workerManifest, workerTargets } from "./rust-worke
 import { oracleSnapshot } from "./rust-fuzz-oracles.mjs";
 import { nativeEvidence } from "./rust-native-evidence.mjs";
 import { guardedExampleEdges, matrixBudgetMs, proofModule, unsupportedSource } from "./rust-configuration.mjs";
-import { ambiguousSites, runtimeMatrix } from "./rust-runtime-matrix.mjs";
+import { ambiguousSites, moduleRoot, runtimeMatrix } from "./rust-runtime-matrix.mjs";
 import { cargoVisibility, featureBuilds, libraryRoots } from "./rust-cargo-visibility.mjs";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -414,7 +414,7 @@ export function rustVisibility(sources, authored, graph, scopes, builds = []) {
   try {
     for (const [root, { edition, crateName, manifest }] of roots) {
       const files = crateSourceFiles(root, prefixes, snapshot, tests);
-      if (!native.required(root) && !/\bmod\b/u.test(sources.readText(root)) ||
+      if (!native.required(root) && !moduleRoot(graph, root, files) ||
           ![...files].some(([path, text]) => authored.has(path) && /\bpub\b/u.test(text))) continue;
       const result = edition ? inspectCrate(root, files, edition, cargoProof, manifest, tests, proofs, sources.trackedFiles, sources.generated, native)
         : { sites: null, reason: "missing or invalid edition in Cargo.toml" };

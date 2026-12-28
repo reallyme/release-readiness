@@ -432,3 +432,52 @@ test("the optional reader cannot substitute one provider or target for another",
     }
   }
 });
+
+test("a local dispatch refusal requires the exact library, guard and provider-free mdoc row", () => {
+  const root = "/staged/identity";
+  const dir = root + "/crates/dispatch";
+  const name = "reallyme-identity-dispatch";
+  const message = name + " requires the native or wasm provider feature";
+  const error = diagnostic("reallyme_identity_dispatch", "path+file://" + dir + "#" + name + "@0.1.0",
+    dir + "/src/lib.rs", 10, message, ['compile_error!("' + message + '");']);
+  error.manifest_path = dir + "/Cargo.toml";
+  error.target.kind = ["lib"];
+  error.message.spans[0].file_name = "crates/dispatch/src/lib.rs";
+  function check(identity, events) {
+    const errors = configurationErrors(root, { identity });
+    for (const event of events) errors.observe(event);
+    errors.observe({ reason: "build-finished", success: false });
+    return errors.rejection();
+  }
+  const rejection = check("dispatch", [error]);
+  assert.equal(rejection, "dispatch");
+  for (const events of [[error, error], [error, jose()], [codec()], [wasm()]]) {
+    assert.equal(check("dispatch", events), undefined);
+  }
+  for (const other of [undefined, "jose", "provider", "wasm"]) assert.equal(check(other, [error]), undefined);
+  for (const mutate of [
+    e => e.package_id += "0", e => e.manifest_path += ".bak", e => e.target.kind.push("bin"),
+    e => e.target.src_path += ".old", e => e.target.name += "_test", e => e.message.message += ".",
+    e => e.message.spans[0].file_name = e.target.src_path, e => e.message.spans[0].line_start++,
+    e => e.message.spans[0].text[0].text = "compile_error!();", e => e.message.spans[0].expansion = {},
+  ]) {
+    const copy = structuredClone(error);
+    mutate(copy);
+    assert.equal(check("dispatch", [copy]), undefined);
+  }
+  const features = ["default", "mdoc", "native", "wasm"];
+  for (const target of [false, true]) {
+    assert.equal(productProvider(["mdoc"], target, true), "dispatch");
+    assert.equal(productProvider([], target, true), "jose");
+    assert.equal(productProvider(["mdoc", "wasm"], target, true), undefined);
+    assert.equal(productProvider(["wasm"], target, true), target ? undefined : "wasm");
+    const classify = (row, output = summary(name), names = features) =>
+      runtimeDisposition(rejection, 101, names, row, target, output);
+    assert.deepEqual(classify(["mdoc"]), { unsupportedProvider: true });
+    for (const row of [[], ["native"], ["mdoc", "native"], ["mdoc", "wasm"], ["mdoc", "other"]]) {
+      assert.deepEqual(classify(row), {});
+    }
+    assert.deepEqual(classify(["mdoc"], summary("reallyme-jose")), {});
+    assert.deepEqual(classify(["mdoc"], summary(name), features.slice(1)), {});
+  }
+});

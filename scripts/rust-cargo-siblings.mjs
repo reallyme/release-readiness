@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
+import { dispatchSource } from "./rust-identity-builds.mjs";
 import { cargoResource } from "./rust-configuration.mjs";
 import { reviewedWorkers, workerCertificate } from "./rust-worker-profile.mjs";
 
@@ -134,10 +135,16 @@ function writeBlobs(dir, files, data) {
 
 const directoryLock = "conformance/native-directory-host/core/Cargo.lock";
 const dualAddressLock = "be23cc317316da6686a6d88713478a5aed523dd77a9455b6171869c205054729";
-const directoryLaunch = [
+// The linked tests have no library target. Cargo can accept the root lock
+// while a change to provider forwarding invalidates their separate lock.
+const compositionInputs = [
   "conformance/native-directory-host/Cargo.toml",
   "conformance/native-directory-host/core/Cargo.toml",
   "conformance/native-directory-host/transparency/Cargo.toml",
+  "conformance/native-zk-linked-tests/Cargo.toml",
+  "conformance/oidf-wallet-harness/Cargo.toml",
+  "crates/openid4vp-product/Cargo.toml",
+  "crates/mdoc/Cargo.toml",
   "scripts/conformance/native_composition.sh",
   "scripts/conformance/run_directory_core.sh",
   "scripts/conformance/run_directory_resolution.sh",
@@ -159,9 +166,11 @@ function directoryComposition(fileHash, env) {
     if (createHash("sha256").update(JSON.stringify(locks)).digest("hex") !==
         "7bffb3106c1154709cc9c61947bf0c5c4db76cf62cced367df969e06c8b78499") return false;
     if (!Object.keys(pins).every(path => fileHash(path) === pins[path])) return false;
-    const launch = directoryLaunch.map(path => [path, fileHash(path)]);
-    return createHash("sha256").update(JSON.stringify(launch)).digest("hex") ===
-      "7dd0e8d41d8929083cb6db1110731fc2126019ca2a17083c113ee4d44ed8a5fa";
+    const inputs = compositionInputs.map(path => [path, fileHash(path)]);
+    const revision = createHash("sha256").update(JSON.stringify(inputs)).digest("hex");
+    if (revision === "b9fc09970b8dccd409623d622799d1a14873ae90511a37a8a4eb8580ce0161c8") return true;
+    return revision === "ee9ab73d60ae870067d5faa1dfabd843db9a81eb767ccdcb1ffad58f583fc5ae" &&
+      dispatchSource(fileHash);
   } catch {
     return false;
   }

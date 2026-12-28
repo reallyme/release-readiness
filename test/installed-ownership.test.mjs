@@ -180,6 +180,10 @@ test("Directory host compilation pairs the operator plan with the SDK launchers 
     "conformance/native-directory-host/Cargo.toml": "6aa58f37ff23ef6c46491b5c327da45c860798fbf41c602c2b0ff1c03221c7c2",
     "conformance/native-directory-host/core/Cargo.toml": "54a3ab97ea0124c076fdb44fbde047d3d6b0786eb7e6263c1a4be8e16dac2cc9",
     "conformance/native-directory-host/transparency/Cargo.toml": "69907676ac585c8ccf369eade19af333ce3de0e9a3c8c5579574b5ee7e518196",
+    "conformance/native-zk-linked-tests/Cargo.toml": "b2b42f0d5279235dc715cd8e3eb9fb337858541bd0044322d81baf79bca37cac",
+    "conformance/oidf-wallet-harness/Cargo.toml": "a5192df2499e6bdc37e3571a343a8cc3599b8ec929d24d28ae8e9ae6d7f6b662",
+    "crates/openid4vp-product/Cargo.toml": "bf45fea089af5cbf79929db6985ccfabeb4516bca2981a15c5785427904b2412",
+    "crates/mdoc/Cargo.toml": "c8933b0b3def4dcc40829000f215cfa5f41270059d7644c43a57937a8b776e0e",
     "scripts/conformance/native_composition.sh": "0018dd645476a28b88cb49263cff813cb85c23126cb899abc9768f943f5437a4",
     "scripts/conformance/run_directory_core.sh": "273b9138bcd6e451c145418c5e83c8e4b73c0b1b07b4245f0132fd6f477a1bec",
     "scripts/conformance/run_directory_resolution.sh": "1d5be096c474541a59fb7870ba01341cbf40c481731603cba2071a8c3cf29841",
@@ -194,6 +198,31 @@ test("Directory host compilation pairs the operator plan with the SDK launchers 
     RELEASE_READINESS_CI_CARGO_LOCKS: JSON.stringify(stale),
   }), false);
   assert.equal(reviewedIdentitySiblings(plan, read, env), true);
+  // The main lock is unchanged when optional mdoc support moves to the
+  // product. The linked tests resolve four additional dependency edges.
+  const forwarded = {
+    ...hashes,
+    "conformance/oidf-wallet-harness/Cargo.toml": "02e6e5e5a84ec71694c466bb28f2368caa4123cf3213fb6cb28ee3e88edda010",
+    "crates/openid4vp-product/Cargo.toml": "501512245cd0901ff70eb7127b6060d2fa532389d35cb7a3bdead2a146376a40",
+  };
+  assert.equal(reviewedIdentitySiblings(plan, path => forwarded[path], env), false);
+  const guarded = {
+    ...hashes,
+    "conformance/oidf-wallet-harness/Cargo.toml": forwarded["conformance/oidf-wallet-harness/Cargo.toml"],
+    "crates/dispatch/src/lib.rs": "28d07da5a6f598b09ffe49be1238bdf4e60a4c4a1dfe0f138c175799df51d56b",
+    "crates/dispatch/src/dispatch_exports.rs": "67b58a7c056ced4959101ca812e404744f591b9dd9919352c648edfd0fc9c257",
+  };
+  assert.equal(reviewedIdentitySiblings(plan, path => guarded[path], env), true);
+  for (const path of Object.keys(guarded)) {
+    for (const changed of [undefined, "0".repeat(64)]) {
+      assert.equal(reviewedIdentitySiblings(plan, file => file === path ? changed : guarded[file], env), false);
+    }
+  }
+  const linked = "conformance/native-zk-linked-tests/Cargo.lock";
+  const updated = { ...locks, [linked]: "852646c4efe53da874a1cf77de2969793b53df8337bca839fd69a21c3bcdad84" };
+  assert.equal(reviewedIdentitySiblings(plan, path => path === linked ? updated[linked] : read(path), {
+    RELEASE_READINESS_CI_CARGO_LOCKS: JSON.stringify(updated),
+  }), false);
   assert.equal(reviewedIdentitySiblings(plan, undefined, env), false);
   const directory = repositories.directory;
   for (const commit of ["83d42f764be282d0b8e5aed24966675e5caf59c0", "c60e4d927c1f5d5c19f8fb37ea44f3944ca524c7"]) {

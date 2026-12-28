@@ -4,13 +4,14 @@
 
 import { createHash } from "node:crypto";
 import { dirname } from "node:path";
-import { forwardedProduct, providerManifest, runtimeManifests, standaloneBackends } from "./rust-identity-builds.mjs";
+import { forwardedProduct, guardedProduct, providerManifest, runtimeManifests, standaloneBackends } from "./rust-identity-builds.mjs";
 
 // A rejected build cannot prove an item private. Only a compiler rejection of
 // the configuration itself can put it outside the supported feature matrix.
 // Match the dependency identity, primary site and compile_error! text together.
 // In particular, a downstream build script printing the same text is no proof.
 const joseMessage = "reallyme-jose requires a supported runtime lane: enable feature `native` for native Rust cryptography or `wasm` for the WebAssembly lane with package-owned cryptography.";
+const dispatchMessage = "reallyme-identity-dispatch requires the native or wasm provider feature";
 const codecMessage = "reallyme-wallet-proto-codec requires either the `native` or `wasm` runtime feature";
 const codecPath = "crates/proto-codec/src/lib.rs";
 const identityFacade = "11d823be8f13eb33454f39e453f29f426bc81cfd23b9d3feca92409b462b5d6d";
@@ -30,9 +31,10 @@ const rejectedPackages = {
   provider: ["reallyme-wallet-proto-codec"],
   "provider-jose": ["reallyme-wallet-proto-codec", "reallyme-jose"],
   issuer: ["openid4vci-issuer"],
+  dispatch: ["reallyme-identity-dispatch"],
 };
 /** @typedef {keyof typeof rejectedPackages} Rejection
- * @typedef {"jose"|"provider"|"wasm"|"binding"} IdentityGuard
+ * @typedef {"jose"|"provider"|"wasm"|"binding"|"dispatch"} IdentityGuard
  * @typedef {{wallet?:boolean, issuer?:boolean, identity?:IdentityGuard}} ProviderGuards */
 
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
@@ -88,7 +90,10 @@ export function identityProvider(sources, manifest, root) {
     };
   }
   if (digest !== providerManifest(sources, name, members.get(name))) return;
-  if (standalone && name === "openid4vp-product" && digest === forwardedProduct) return productProvider;
+  if (standalone && name === "openid4vp-product") {
+    if (digest === forwardedProduct) return productProvider;
+    if (guardedProduct(sources)) return (enabled, wasm) => productProvider(enabled, wasm, true);
+  }
   return (enabled, wasmTarget) => {
     if (standalone && ["dispatch", "provider", "mdoc", "openid4vci-http-client"].includes(name) &&
         wasmBackend(enabled, wasmTarget)) return "wasm";
@@ -99,15 +104,18 @@ export function identityProvider(sources, manifest, root) {
   };
 }
 
-// The optional reader now forwards the selected provider. An unsupported
-// provider-free mdoc build must fail in JOSE itself on each target.
-/** @param {readonly string[]} enabled @param {boolean} wasmTarget
+// A target-selected reader can enable JOSE without selecting a provider
+// for dispatch. Only that exact mdoc row can be rejected by dispatch.
+/** @param {readonly string[]} enabled @param {boolean} wasmTarget @param {boolean} [guarded]
  * @returns {IdentityGuard|undefined} */
-export function productProvider(enabled, wasmTarget) {
+export function productProvider(enabled, wasmTarget, guarded = false) {
   if (typeof wasmTarget !== "boolean") return;
-  if (!enabled.length || enabled.length === 1 && enabled[0] === "mdoc") return "jose";
+  if (!enabled.length) return "jose";
+  if (enabled.length === 1 && enabled[0] === "mdoc") return guarded ? "dispatch" : "jose";
+  // The target-selected reader also activates native crypto on the host.
+  // That mixed row must compile locally even when wasm is requested.
   if (wasmBackend(enabled, wasmTarget) && (enabled.length === 1 ||
-      enabled.length === 2 && enabled[0] === "mdoc")) return "wasm";
+      !guarded && enabled.length === 2 && enabled[0] === "mdoc")) return "wasm";
 }
 
 // The binding enables Crypto's Wasm backend unconditionally, even when
@@ -143,6 +151,19 @@ const identityDependencies = {
   binding: cryptoDependency,
 };
 
+// A workspace diagnostic uses a relative span, unlike the external JOSE guard.
+/** @param {string} workspace @param {Record<string, unknown>} event
+ * @param {Record<string, unknown>} target @param {Record<string, unknown>} message
+ * @param {Record<string, unknown>} span */
+function dispatchSite(workspace, event, target, message, span) {
+  const member = workspace + "/crates/dispatch";
+  return event.package_id === "path+file://" + member + "#reallyme-identity-dispatch@0.1.0" &&
+    event.manifest_path === member + "/Cargo.toml" && target.name === "reallyme_identity_dispatch" &&
+    target.src_path === member + "/src/lib.rs" && span.file_name === "crates/dispatch/src/lib.rs" &&
+    message.message === dispatchMessage && guardSite(span, 10, ['compile_error!("' + dispatchMessage + '");']) &&
+    "dispatch";
+}
+
 // Identity uses pinned path dependencies. Cargo reports their absolute
 // source paths, unlike guards compiled inside the consumer workspace. The
 // caller has already authenticated the complete sibling plan and root lock.
@@ -152,12 +173,13 @@ const identityDependencies = {
 function identityRejection(expected, workspace, event, target, message, span) {
   if (!workspace.endsWith("/identity") || !Array.isArray(target.kind) ||
       target.kind.length !== 1 || target.kind[0] !== "lib") return false;
+  if (expected === "dispatch") return dispatchSite(workspace, event, target, message, span);
   if (!Object.hasOwn(identityDependencies, expected)) return false;
   const { path, member } = identityDependencies[expected];
   const root = dirname(workspace) + path;
   if (event.package_id !== "path+file://" + root + "#" + member || event.manifest_path !== root + "/Cargo.toml" ||
       target.src_path !== root + "/src/lib.rs" || span.file_name !== target.src_path) return false;
-  if (expected === "wasm" || expected === "binding") return cryptoSite(target, message, span) && expected;
+  if (identityDependencies[expected] === cryptoDependency) return cryptoSite(target, message, span) && expected;
   if (expected === "jose") {
     return target.name === "reallyme_jose" && message.message === joseMessage &&
       guardSite(span, 32, ['compile_error!("' + joseMessage + '");']) && "jose";
@@ -286,6 +308,7 @@ export function configurationErrors(workspace, guards = {}) {
     /** @returns {Rejection|undefined} */
     rejection() {
       if (!finished || invalid || errors.has(false) || !errors.size) return;
+      if (errors.has("dispatch")) return errors.size === 1 ? "dispatch" : undefined;
       if (errors.has("binding")) return errors.size === 1 ? "binding" : undefined;
       if (errors.has("wasm")) return errors.size === 1 ? "wasm" : undefined;
       if (errors.has("issuer")) return guards.issuer && errors.size === 1 ? "issuer" : undefined;
@@ -311,12 +334,20 @@ function matchingSummaries(rejection, stderr) {
   return !expected.size;
 }
 
+/** @param {string[]} features @param {string[]} enabled @param {boolean} wasm */
+function dispatchDisposition(features, enabled, wasm) {
+  if (typeof wasm !== "boolean" || enabled.length !== 1 || enabled[0] !== "mdoc" ||
+      features.length !== 4 || !["default", "mdoc", "native", "wasm"].every(name => features.includes(name))) return {};
+  return { unsupportedProvider: true };
+}
+
 // Only the original invocation can establish that a target is unsupported.
 // In particular a failure induced by an inactivity probe must never count.
 /** @param {Rejection|undefined} rejection @param {number} status @param {string[]} features
  * @param {string[]} enabled @param {boolean} wasm @param {string} stderr */
 export function runtimeDisposition(rejection, status, features, enabled, wasm, stderr) {
   if (!rejection || status !== 101 || enabled.includes("native") || !matchingSummaries(rejection, stderr)) return {};
+  if (rejection === "dispatch") return dispatchDisposition(features, enabled, wasm);
   if (rejection === "binding") {
     if (wasm !== false || !bindingRow(enabled) || features.length !== 2 ||
         !features.includes("default") || !features.includes("identity-runtime")) return {};

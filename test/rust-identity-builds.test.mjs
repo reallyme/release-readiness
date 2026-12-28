@@ -208,6 +208,16 @@ test("standalone Wasm support authenticates the runtime and each affected packag
     assert.equal(reviewedRuntime(lock, runtime, key => key === name ? digest(key) : updated.get(key)), false);
     assert.equal(reviewedRuntime(lock, runtime, key => key === name ? undefined : updated.get(key)), false);
   }
+  const guarded = new Map(approved);
+  guarded.set("oidf-wallet-harness", updated.get("oidf-wallet-harness"));
+  guarded.set("crates/dispatch/src/lib.rs", "28d07da5a6f598b09ffe49be1238bdf4e60a4c4a1dfe0f138c175799df51d56b");
+  guarded.set("crates/dispatch/src/dispatch_exports.rs", "67b58a7c056ced4959101ca812e404744f591b9dd9919352c648edfd0fc9c257");
+  assert.equal(reviewedRuntime(lock, runtime, key => guarded.get(key)), true);
+  for (const name of guarded.keys()) {
+    for (const changed of [undefined, "0".repeat(64)]) {
+      assert.equal(reviewedRuntime(lock, runtime, key => key === name ? changed : guarded.get(key)), false);
+    }
+  }
   for (const name of approved.keys()) {
     for (const altered of [undefined, "", "0".repeat(64), ...approved.values()]) {
       if (digest(name) === altered) continue;

@@ -762,3 +762,22 @@ test("ordinary Rust bindings preserve compiler evidence while metadata and inclu
   const exposed = inspect(literal + local, [["src/lib.rs", "mod nested; pub use nested::run;"]]);
   assert.ok(exposed.some(m => m.includes("src/implementation.rs") && m.includes("handwritten public API")), exposed.join("\n"));
 });
+
+test("a library whose module tree comes from an include still needs compiler visibility", () => {
+  const inspect = body => {
+    const files = new Map([
+      ["schema.proto", "message Transfer {}"],
+      ["Cargo.toml", '[package]\nname="entry"\nversion="1.0.0"\nedition="2021"\n'],
+      ["src/lib.rs", 'include!("exports.rs");'],
+      ["src/exports.rs", body],
+      ["src/local.rs", "pub struct EntryState { pub count: u32 }"],
+    ]);
+    const errors = [];
+    assertProtobufSources({ trackedFiles: new Set(files.keys()), readText: p => files.get(p), fail: m => errors.push(m) });
+    return errors;
+  };
+  assert.deepEqual(inspect("mod local;"), []);
+  for (const body of ["pub mod local;", "mod local; pub use local::EntryState;", "mod local; compile_error!(\"stop\");"]) {
+    assert.ok(inspect(body).some(message => message.includes("src/local.rs")), body);
+  }
+});

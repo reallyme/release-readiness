@@ -162,19 +162,36 @@ const standaloneMembers = new Map([
 
 // Both revisions resolve the same crate versions. Keep the target selectors
 // paired so a provider refusal cannot migrate to a different manifest.
+const originalProduct = "bf45fea089af5cbf79929db6985ccfabeb4516bca2981a15c5785427904b2412";
+const nativeHarness = "02e6e5e5a84ec71694c466bb28f2368caa4123cf3213fb6cb28ee3e88edda010";
 export const forwardedProduct = "501512245cd0901ff70eb7127b6060d2fa532389d35cb7a3bdead2a146376a40";
 const productHarnesses = new Map([
-  ["bf45fea089af5cbf79929db6985ccfabeb4516bca2981a15c5785427904b2412",
+  [originalProduct,
     "a5192df2499e6bdc37e3571a343a8cc3599b8ec929d24d28ae8e9ae6d7f6b662"],
-  [forwardedProduct, "02e6e5e5a84ec71694c466bb28f2368caa4123cf3213fb6cb28ee3e88edda010"],
+  [forwardedProduct, nativeHarness],
 ]);
+
+// The local failure is authoritative only with the complementary cfg
+// around the complete original dispatch surface, including its exports.
+/** @param {(path:string)=>string|undefined} hash */
+export function dispatchSource(hash) {
+  return hash("crates/dispatch/src/lib.rs") === "28d07da5a6f598b09ffe49be1238bdf4e60a4c4a1dfe0f138c175799df51d56b" &&
+    hash("crates/dispatch/src/dispatch_exports.rs") === "67b58a7c056ced4959101ca812e404744f591b9dd9919352c648edfd0fc9c257";
+}
+
+/** @param {Pick<import("./rust-targets.mjs").Sources, "trackedFiles" | "readText">} sources */
+export function guardedProduct(sources) {
+  const digest = memberDigest(sources);
+  return digest("openid4vp-product") === originalProduct && digest("oidf-wallet-harness") === nativeHarness &&
+    dispatchSource(digest);
+}
 
 /** @param {Pick<import("./rust-targets.mjs").Sources, "trackedFiles" | "readText">} sources */
 function memberDigest(sources) {
   /** @param {string} name */
   return name => {
     const parent = name === "oidf-wallet-harness" ? "conformance" : "crates";
-    const path = parent + "/" + name + "/Cargo.toml";
+    const path = name.endsWith(".rs") ? name : parent + "/" + name + "/Cargo.toml";
     if (sources.trackedFiles.has(path)) return createHash("sha256").update(sources.readText(path)).digest("hex");
   };
 }
@@ -216,7 +233,9 @@ export function reviewedRuntime(lock, manifest, digest) {
   if (lock === standaloneLock) {
     if (!digest || manifest !== runtimeManifests.wasmEntropy) return false;
     for (const [name, expected] of standaloneMembers) if (digest(name) !== expected) return false;
-    const harness = productHarnesses.get(digest("openid4vp-product") ?? "");
+    const product = digest("openid4vp-product");
+    if (product === originalProduct && digest("oidf-wallet-harness") === nativeHarness) return dispatchSource(digest);
+    const harness = productHarnesses.get(product ?? "");
     return harness !== undefined && digest("oidf-wallet-harness") === harness;
   }
   return lock === "32f5d52c8526a06be57e0c1d5204ddbd9ade41b746ca01ac908a27587abd3ff5" &&
