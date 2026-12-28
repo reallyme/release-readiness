@@ -25,7 +25,7 @@ from protobuf_python_probes import probe_sources, static_text_sites
 from protobuf_python_generators import generator_roles, descriptor_sites, inventory_sites
 from protobuf_python_roles import command_scope, test_cases
 from protobuf_python_qualification import qualify_programs
-from protobuf_python_receivers import parameter_annotations
+from protobuf_python_receivers import local_declarations, parameter_annotations
 from protobuf_python_tools import collected_cases, fixture_literals, installed_example_calls, regex_positions
 from protobuf_python_build import descriptor_indexes, private_build_sites
 
@@ -461,6 +461,8 @@ def main():
             continue
         ignored, private, quotes = classify(path, modules, tests, plugins, drivers, users, shapes, closed, internal, source)
         private.extend(collected.get(path, ()))
+        if installed and collected and not exposes_names(tree):
+            private.extend(local_declarations(tree))
         if path in approved:
             private.extend(n.lineno for n in approved[path])
             quotes.extend(descriptor_sites(tree, approved[path]))

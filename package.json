@@ -154,6 +154,7 @@
     "scripts/preview-package.mjs",
     "scripts/sdk-compiler-calls.mjs",
     "scripts/sdk-csharp-operations.mjs",
+    "scripts/sdk-go-decoders.mjs",
     "scripts/sdk-go-operations.mjs",
     "scripts/sdk-native-exercises.mjs",
     "scripts/sdk-swift-operations.mjs",

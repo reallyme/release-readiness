@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import test from "node:test";
 import { createDiagnosticCollector } from "../scripts/diagnostics.mjs";
 import { assertProtobufSources } from "../scripts/protobuf-source.mjs";
@@ -363,4 +364,36 @@ test("a private frozen receiver requires a single-use homogeneous lookup", () =>
     lookup.replace("return value == self.expected", "return send(self)"),
   ]) requireApi(changed, "def matches");
   requireApi(lookup, "def matches", [["sdk.py", "import inspect\n"]]);
+});
+
+test("only local function values used exclusively by direct lexical invocation are private", () => {
+  const script = String.raw`
+import ast, sys
+sys.path.insert(0, "scripts")
+from protobuf_python_receivers import local_declarations
+source = """def check(x):
+    def allowed(y):
+        return y > 0
+    return allowed(x)
+"""
+def proof(text):
+    return list(local_declarations(ast.parse(text)))
+assert proof(source) == [2]
+assert not proof(source.replace("return allowed(x)", "value: allowed(x)"))
+assert not proof(source.replace("return allowed(x)", "value: allowed(x) = 1"))
+assert proof(source.replace("allowed(x)", "any(allowed(y) for y in x)")) == [2]
+for expression in ["allowed", "call(allowed)", "lambda: allowed(x)", "[allowed]", "locals()",
+                   "vars()", "getattr(allowed, 'other')", "(allowed(y) for y in x)",
+                   "allowed(*x)", "allowed(y=x)", "other.allowed(x)", "'allowed(x)'"]:
+    assert not proof(source.replace("allowed(x)", expression))
+for line in ["alias = allowed", "return_value = locals()", "return_value = vars()", "eval('allowed')",
+             "global allowed", "nonlocal allowed", "del allowed", "allowed = other", "yield allowed(x)",
+             "def wrap(): return allowed(x)", "alias = lambda: allowed(x)", "setattr(x, 'saved', allowed)",
+             "from module import name as allowed", "for allowed in x: pass"]:
+    assert not proof(source.replace("    return allowed", "    " + line + "\n    return allowed")), line
+for line in ["    @expose\n    def allowed(y):", "    def allowed(y=x):", "    async def allowed(y):"]:
+    assert not proof(source.replace("    def allowed(y):", line))
+assert not proof("any = capture\n" + source.replace("allowed(x)", "any(allowed(y) for y in x)"))
+`;
+  execFileSync("python3", ["-I", "-S", "-B", "-c", script], { cwd: new URL("../", import.meta.url), timeout: 10000 });
 });

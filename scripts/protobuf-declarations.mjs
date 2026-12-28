@@ -32,7 +32,7 @@ import { privateCryptoHelperExport } from "./protobuf-typescript.mjs";
  *   operations: ReadonlySet<string>, requests: ReadonlySet<string>, rpcPairs: ReadonlySet<string>,
  *   nextApplications: unknown, joseSdkCodes: ReadonlySet<string>, rustProjections: FileIndices,
  *   projectedApi?: ReturnType<typeof import("./mixed-projections.mjs").projectedApi>,
- *   nativeExercises?: FileIndices,
+ *   nativeExercises?: FileIndices, goDecoders?: FileIndices,
  *   sdkBindings: FileIndices, verifiedCapabilities?: unknown, packagePrivate: ReadonlyMap<string, ReadonlySet<string>>,
  *   localState?: ReadonlySet<string>, generatorInputs?: ReadonlySet<string>, fuzzManifest?: string, schemaNative: ReadonlyMap<string, unknown>, native: unknown,
  *   checks: {sources: ReadonlyMap<string, unknown>, methods?: ReadonlyMap<string, unknown>},
@@ -140,7 +140,8 @@ function declarationEvidence(source) {
     writer: javascript ? contract.typescript.writer(path, tokens, (/** @type {string} */ text) => tokenize(text, "ts", rejectAt)) : undefined,
     locals: javascript && contract.scriptHelpers?.roles.has(path) ? localModuleNames(tokens) : undefined,
     assertions: javascript ? contract.scriptHelpers?.assertions(path, tokens) : undefined,
-    diagnostics: javascript ? pathDiagnostics(path, tokens) : undefined,
+    verifiedCalls: javascript ? pathDiagnostics(path, tokens) :
+      contract.goDecoders?.get(path),
     python: language === "py" ? pythonCodecSites(contract.python.scopes.get(path), tokens) : undefined,
     validators: javascript ? contract.typescript.validators(path, tokens) : undefined,
     javascript, nextFile, staticRoute: nextFile && nextStaticRoute(nextFile.file, tokens),
@@ -163,7 +164,7 @@ function inspectSerialization({ path, contract, language, tokens, rejectAt }, ev
   const { rust, unreboundTomllib, assertions: script } = evidence;
   if (authorized || rust?.codec(i) || rust?.fixtures?.has(i)) return;
   if (evidence.kotlinTest?.fixtures.has(i) || rust?.stringData?.has(i) || evidence.base64?.has(i)) return;
-  if (evidence.diagnostics?.has(i) || rust?.tracing(i)) return;
+  if (evidence.verifiedCalls?.has(i) || rust?.tracing(i)) return;
   if (token.offset !== undefined && (script?.sites.has(token.offset) ||
       evidence.validators?.has(token.offset) || evidence.python?.has(token.offset))) return;
   if (value === "serde_json" && rust?.fuzz?.(i)) return;

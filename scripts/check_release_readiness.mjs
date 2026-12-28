@@ -157,7 +157,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/preview-contracts.mjs",
     "scripts/preview-package.mjs",
     "scripts/sdk-compiler-calls.mjs",
-    "scripts/sdk-csharp-operations.mjs", "scripts/sdk-go-operations.mjs",
+    "scripts/sdk-csharp-operations.mjs", "scripts/sdk-go-decoders.mjs", "scripts/sdk-go-operations.mjs",
     "scripts/sdk-native-exercises.mjs", "scripts/sdk-swift-operations.mjs",
     "scripts/typescript-overlay.mjs",
     "scripts/typescript-private.mjs",

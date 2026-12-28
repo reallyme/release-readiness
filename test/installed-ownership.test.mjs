@@ -369,3 +369,47 @@ test("Swift document replies require an exercised helper with paired request and
   assert.equal(site(source.replace("expected: .rotate", "expected: .other"), decoder), undefined);
   assert.equal(site(source, decoder.replace("return value.document", "return fallback")), undefined);
 });
+
+test("Swift PID validation pairs the selected facts with the expected validation result", () => {
+  const method = "public func check(_ facts: Facts) throws(ReallyMeError) { var operation = Request() " +
+    "operation.facts = facts var request = pidRequest(context: context) request.validate = operation " +
+    "try validatePidResponse(operations.executeV1(request), expected: .natural) }";
+  const helper = "private func validatePidResponse(_ response: ReallyMeIdentityProtoIdentityOperationResponse, " +
+    "expected: PidResultKind) throws(ReallyMeError) { switch response.outcome { case .result(let result): " +
+    "let valid: Bool switch (expected, result.result) { case (.natural, .validate(let value)?): " +
+    "valid = value.validation.valid default: valid = false } guard valid else { throw ReallyMeError.providerFailure } " +
+    "case .error(let error): throw ReallyMeError.eudiPidInvalid } }";
+  const source = method + "\n" + helper;
+  const site = text => swiftOperationSite(text, 1, "check", "validate");
+  assert.equal(site(source), 0);
+  for (const needle of ["request.validate", "executeV1", "expected: .natural", ".natural,", ".validate(let",
+    "value.validation.valid", "default: valid = false", "guard valid", "throw ReallyMeError.eudiPidInvalid"]) {
+    assert.equal(site(source.replace(needle, "_")), undefined);
+  }
+  assert.equal(site(method), undefined);
+  assert.equal(site(source + "\n" + helper), undefined);
+  assert.equal(site(source.replace("switch response", "} func adjacent() { switch response")), undefined);
+});
+
+test("Swift credential transitions must share a tag on both sides of native dispatch", () => {
+  const method = "public func suspend() throws(ReallyMeError) { " +
+    "try changeStatus(request, operation: .suspend, context: context) }";
+  const helper = "private func changeStatus(_ request: ReallyMeCredentialStatusChangeRequest, " +
+    "operation: StatusOperation, context: ReallyMeRequestContext) throws(ReallyMeError) -> " +
+    "ReallyMeIdentityProtoCredentialStatusChangeResult { switch operation { case .suspend: " +
+    "operationRequest.credentialSuspend = statusRequest } let response = try operations.executeV1(operationRequest) " +
+    "switch response.outcome { case .result(let result): switch (operation, result.result) { " +
+    "case (.suspend, .credentialSuspend(let receipt)?): matched = (receipt, .suspended) " +
+    "default: throw ReallyMeError.providerFailure } return value " +
+    "case .error(let error): throw mapOperationError(error.reason) } }";
+  const source = method + "\n" + helper;
+  const site = text => swiftOperationSite(text, 1, "suspend", "credentialSuspend");
+  assert.equal(site(source), 0);
+  for (const needle of ["operation: .suspend", "executeV1", "case .suspend:", ".credentialSuspend =",
+    "case (.suspend,", ".credentialSuspend(let", "mapOperationError"]) {
+    assert.equal(site(source.replace(needle, "_")), undefined);
+  }
+  assert.equal(site(method), undefined);
+  assert.equal(site(source + "\n" + helper), undefined);
+  assert.equal(site(source.replace("let response", "} func adjacent() { let response")), undefined);
+});

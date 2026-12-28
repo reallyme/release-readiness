@@ -34,7 +34,8 @@ export function swiftOperationSite(source, line, name, slot, decoder = "") {
     if (words[i] === "{") depth++;
     if (words[i] === "}" && --depth === 0) {
       const body = words.slice(start + 1, i);
-      if (dispatch(body, slot) || documentDispatch(body, slot, decoder)) return site;
+      if (dispatch(body, slot) || documentDispatch(body, slot, decoder) ||
+          pidDispatch(body.join(" "), words, slot) || statusDispatch(body.join(" "), words, slot, name)) return site;
       return;
     }
   }
@@ -98,6 +99,54 @@ function documentDispatch(body, slot, decoder) {
   return Boolean(branch?.includes("guard value . hasDocument") && branch.includes("return value . document"));
 }
 
+// A shared native routine can project several transitions. Require the
+// caller's tag on both the selected input and the returned oneof. The
+// compiled calls and all helper bytes are independently bound by replay.
+/** @param {string[]} words @param {string} signature */
+function privateBody(words, signature) {
+  const parts = words.join(" ").split("private func " + signature + " { ");
+  if (parts.length !== 2 || !parts[1]) return "";
+  let depth = 1;
+  const tokens = parts[1].split(" ");
+  for (const [index, word] of tokens.entries()) {
+    if (word === "{") depth++;
+    if (word === "}" && --depth === 0) return tokens.slice(0, index).join(" ");
+  }
+  return "";
+}
+
+/** @param {string} call @param {string[]} words @param {string} slot */
+function pidDispatch(call, words, slot) {
+  const request = "operation . facts = facts var request = pidRequest ( context : context ) " +
+    "request . " + slot + " = operation try validatePidResponse ( operations . executeV1 ( request ) , expected : . ";
+  const kind = call.split(request)[1]?.split(" )")[0];
+  if (!kind || !/^[a-z]+$/u.test(kind) || !call.endsWith(request + kind + " )")) return false;
+  const decoder = privateBody(words, "validatePidResponse ( _ response : " +
+    "ReallyMeIdentityProtoIdentityOperationResponse , expected : PidResultKind ) throws ( ReallyMeError )");
+  const cases = decoder.split("switch response . outcome { case . result ( let result ) : let valid : Bool " +
+    "switch ( expected , result . result ) { ")[1]?.split("default : valid = false } " +
+    "guard valid else { throw ReallyMeError . providerFailure } case . error ( let error ) :");
+  const branch = "case ( . " + kind + " , . " + slot + " ( let value ) ? ) : valid = value . validation . valid";
+  return cases?.length === 2 && !!cases[0]?.includes(branch) &&
+    !!cases[1]?.includes("throw ReallyMeError . eudiPidInvalid");
+}
+
+/** @param {string} call @param {string[]} words @param {string} slot @param {string} name */
+function statusDispatch(call, words, slot, name) {
+  if (call !== "try changeStatus ( request , operation : . " + name + " , context : context )") return false;
+  const helper = privateBody(words, "changeStatus ( _ request : ReallyMeCredentialStatusChangeRequest , " +
+    "operation : StatusOperation , context : ReallyMeRequestContext ) throws ( ReallyMeError ) " +
+    "- > ReallyMeIdentityProtoCredentialStatusChangeResult");
+  const send = helper.split("let response = try operations . executeV1 ( operationRequest ) " +
+    "switch response . outcome { case . result ( let result ) :");
+  if (send.length !== 2 || !send[0] || !send[1]) return false;
+  const inputs = send[0].split("switch operation { ")[1]?.split(" }")[0];
+  const outputs = send[1].split("switch ( operation , result . result ) { ")[1]?.split("default :")[0];
+  return !!inputs?.includes("case . " + name + " : operationRequest . " + slot + " = statusRequest") &&
+    !!outputs?.includes("case ( . " + name + " , . " + slot + " ( let receipt ) ? ) : matched = ( receipt , .") &&
+    send[1].includes("return value case . error ( let error ) : throw mapOperationError ( error . reason )");
+}
+
 // Each observation joins a public Swift declaration and its operation
 // slot to concrete compiled callers. The selected function USRs and
 // generated case references come from the same clean swiftc index.
@@ -115,6 +164,9 @@ const rows = [
   ["Dids", 55, "dereference", "didDereference", 1001, "did_dereference",
     "DidDereferenceRequest", "DidDereferenceResult",
     "DidDereferenceTests:testDidCoreDocumentRoundTripsThroughNativeRuntime", "DidDereferenceTests:testCorrelatedDidCoreReplyCannotSubstituteTheDocument"],
+  ["Dids", 93, "validate", "didValidate", 1002, "did_validate",
+    "DidValidateRequest", "DidValidateResult",
+    "DidValidateTests:testNativeDidValidationAcceptsAPortableDocumentDirectly", "DidValidateResultTests:swiftDidValidationRejectsMalformedProviderReports"],
   ["Dids", 120, "validate", "didValidate", 1002, "did_validate",
     "DidValidateRequest", "DidValidateResult",
     "DidValidateTests:testNativeDidValidationSeparatesValidAndInvalidDocuments", "DidValidateTests:testNativeDidValidationRejectsAnIncompleteRequest"],
@@ -196,6 +248,33 @@ const rows = [
   ["Dids", 231, "update", "didUpdate", 1101, "did_update",
     "DidUpdateRequest", "DidUpdateResult",
     "DidsTests:didsLifecycleMapsEveryPublicOperation", "DidsTests:didsUpdateRejectsACorrelatedDocumentWithSubstitutedAuthority"],
+  ["Verifier", 115, "verifyPresentationEvidence", "verifyPresentationEvidence", 3003, "verify_presentation_evidence",
+    "VerifyPresentationEvidenceRequest", "VerifiedPresentationFact",
+    "SignedPresentationVerificationTests:testVerifiesSignedPresentationAndPreservesProvenance", "SignedPresentationVerificationTests:testVerifiesSignedPresentationAndPreservesProvenance"],
+  ["Eudi", 146, "validateNaturalPersonPid", "eudiValidateNaturalPersonPid", 4003, "eudi_validate_natural_person_pid",
+    "EudiValidateNaturalPersonPidRequest", "EudiValidateNaturalPersonPidResult",
+    "EudiPidNativeTests:naturalPersonPidFactsReachTheNativeValidator", "EudiPidNativeTests:naturalPersonPidFactsReachTheNativeValidator"],
+  ["Eudi", 157, "validateLegalPersonPid", "eudiValidateLegalPersonPid", 4004, "eudi_validate_legal_person_pid",
+    "EudiValidateLegalPersonPidRequest", "EudiValidateLegalPersonPidResult",
+    "EudiPidNativeTests:legalPersonPidFactsReachTheNativeValidator", "EudiPidNativeTests:legalPersonPidFactsReachTheNativeValidator"],
+  ["Eudi", 168, "validatePidIssuance", "eudiValidatePidIssuance", 4005, "eudi_validate_pid_issuance",
+    "EudiValidatePidIssuanceRequest", "EudiValidatePidIssuanceResult",
+    "EudiPidNativeTests:pidIssuanceFactsReachTheNativeValidator", "EudiPidNativeTests:pidIssuanceFactsReachTheNativeValidator"],
+  ["Eudi", 179, "validatePidAllocation", "eudiValidatePidAllocation", 4006, "eudi_validate_pid_allocation",
+    "EudiValidatePidAllocationRequest", "EudiValidatePidAllocationResult",
+    "EudiPidNativeTests:pidAllocationFactsReachTheNativeValidator", "EudiPidNativeTests:pidAllocationFactsReachTheNativeValidator"],
+  ["Eudi", 190, "validatePidRevocation", "eudiValidatePidRevocation", 4007, "eudi_validate_pid_revocation",
+    "EudiValidatePidRevocationRequest", "EudiValidatePidRevocationResult",
+    "EudiPidNativeTests:pidRevocationFactsReachTheNativeValidator", "EudiPidNativeTests:pidRevocationFactsReachTheNativeValidator"],
+  ["Credentials", 300, "suspend", "credentialSuspend", 2003, "credential_suspend",
+    "CredentialStatusChangeRequest", "CredentialStatusChangeResult",
+    "IssuerStatusTests:swiftIssuerSuspendsAndReactivatesDurableStatusThroughFfi", "IssuerStatusTests:swiftIssuerSuspendsAndReactivatesDurableStatusThroughFfi"],
+  ["Credentials", 308, "reactivate", "credentialReactivate", 2004, "credential_reactivate",
+    "CredentialStatusChangeRequest", "CredentialStatusChangeResult",
+    "IssuerStatusTests:swiftIssuerSuspendsAndReactivatesDurableStatusThroughFfi", "IssuerStatusTests:swiftIssuerSuspendsAndReactivatesDurableStatusThroughFfi"],
+  ["Credentials", 316, "revoke", "credentialRevoke", 2005, "credential_revoke",
+    "CredentialStatusChangeRequest", "CredentialStatusChangeResult",
+    "IssuerStatusTests:swiftIssuerRevokesAndVerifiesDurableStatusThroughFfi", "IssuerStatusTests:swiftIssuerRevokesAndVerifiesDurableStatusThroughFfi"],
 ];
 
 /** @param {Sources} src */
@@ -221,7 +300,7 @@ function replay(src) {
   // digest alone cannot transfer these observations to a later native build.
   const library = "2c4be6758b52e4c5139cda646ab1312ca6aa08cb0a3d2492f4250e4d0b10b94f";
   const binary = "1711f9eaef136bf1d3887e38e63cd828a0b5cb7e678cfe013098ee92614701c8";
-  const evidence = "47098d697ba08f75653520c4ec7d65610749a1e8f09747bfdcba6996758ef5a0";
+  const evidence = "fb838b455702e6c24de8df7c274491a8abc90e94bc0acd73159a645c129c839e";
   const digest = createHash("sha256").update(library).update(binary).update(evidence).update(JSON.stringify(rows));
   for (const file of [...src.trackedFiles].sort()) {
     if (!file.endsWith("Cargo.lock") && !file.startsWith("bindings/ffi/") &&
@@ -231,7 +310,7 @@ function replay(src) {
     digest.update(file).update("\0").update(createHash("sha256").update(src.readBytes(file)).digest());
   }
   return dispatchFingerprint("swift", suite, digest.digest("hex")) ===
-    "5c8a138c45888e85fb4e72e9757ca1180e37d8b7613c75a24bd18167a0438263";
+    "b0ee7b813e99b1bdd0eec52afc4623b454903120d114af1e7b52faacb59e0153";
 }
 
 /** @param {Sources} src @param {string} file @param {string[]} terms */

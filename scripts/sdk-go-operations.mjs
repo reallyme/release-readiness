@@ -118,7 +118,7 @@ function goConsumers(src) {
 // bridge, Go module and all production and test files. A changed graph must
 // repeat the compiler and runtime review, not merely refresh a file list.
 /** @param {Sources} src */
-function goReplay(src) {
+export function goReplay(src) {
   const schema = "crates/proto/proto/reallyme/identity/v1/identity.proto";
   if (!src.readBytes || !src.trackedFiles.has(schema) || !src.generated.has(operationTypes)) return false;
   // Proto inputs are checked by provenance separately from the extra generator scripts.

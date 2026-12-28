@@ -277,3 +277,82 @@ def forwarded_state(modules, candidates, roots, bindings, escaped):
                             method = plain_method(owner, member, escaped)
                             if method:
                                 candidates[peer].add(method)
+
+
+def reflective_binding(tree):
+    # An implicit frame or locals mapping exposes a nested declaration
+    # without another Name load. Reject dynamic and ambiguous scopes.
+    hidden = {"exec", "eval", "locals", "globals", "vars", "getattr", "builtins", "__builtins__",
+              "__import__", "inspect", "f_locals", "f_back", "_getframe", "currentframe",
+              "__globals__", "__closure__", "__dict__", "__code__", "gi_frame", "cr_frame",
+              "tb_frame", "__traceback__", "getclosurevars", "settrace", "setprofile"}
+    for node in module_nodes(tree):
+        if isinstance(node, ast.Name) and node.id in hidden:
+            return True
+        if isinstance(node, ast.Attribute) and node.attr in hidden:
+            return True
+        if isinstance(node, ast.alias) and node.name.split(".")[0] in hidden:
+            return True
+    return False
+
+
+def immediate_generator(node, parents, tree):
+    # A returned generator can expose a live frame after the owner exits.
+    call = parents[node]
+    return (isinstance(call, ast.Call) and call.args == [node] and not call.keywords
+            and isinstance(call.func, ast.Name) and call.func.id in {"any", "all"}
+            and not rebound(tree, call.func.id))
+
+
+def local_invocation(call, node, arity):
+    return (isinstance(call, ast.Call) and call.func is node and not call.keywords
+            and len(call.args) == arity and not any(isinstance(x, ast.Starred) for x in call.args))
+
+
+def direct_local(tree, owner, helper, parents):
+    args = helper.args
+    if (helper.decorator_list or getattr(helper, "type_params", ()) or args.posonlyargs or args.kwonlyargs
+            or args.vararg or args.kwarg or args.defaults or rebound(owner, helper.name, original=helper)):
+        return False
+    nested = {n for statement in helper.body for n in ast.walk(statement)}
+    invoked = False
+    for node in ast.walk(owner):
+        # A type alias or annotation can defer name lookup beyond the
+        # function invocation. It cannot witness a call to a local helper.
+        if type(node).__name__ == "TypeAlias":
+            return False
+        if isinstance(node, ast.AnnAssign) and any(
+                isinstance(ref, ast.Name) and ref.id == helper.name for ref in ast.walk(node.annotation)):
+            return False
+        if isinstance(node, (ast.Global, ast.Nonlocal, ast.Yield, ast.YieldFrom)):
+            return False
+        if isinstance(node, (ast.ClassDef, ast.Lambda, *function_nodes)) and node not in (owner, helper):
+            return False
+        if isinstance(node, ast.GeneratorExp) and not immediate_generator(node, parents, tree):
+            return False
+        if not isinstance(node, ast.Name) or node.id != helper.name:
+            continue
+        if not local_invocation(parents[node], node, len(args.args)):
+            return False
+        if node.lineno > helper.end_lineno:
+            invoked = True
+        elif node not in nested:
+            return False
+    return invoked
+
+
+def local_declarations(tree):
+    # Only direct, lexically bound invocations count. A function value
+    # passed to a caller, alias or second closure is still an API candidate.
+    owners = list(tree.body)
+    for cls in tree.body:
+        if isinstance(cls, ast.ClassDef) and not cls.decorator_list:
+            owners.extend(cls.body)
+    candidates = [(owner, helper) for owner in owners if isinstance(owner, ast.FunctionDef)
+                  and not owner.decorator_list for helper in owner.body if isinstance(helper, ast.FunctionDef)]
+    if not candidates or reflective_binding(tree):
+        return
+    parents = {child: node for node in module_nodes(tree) for child in ast.iter_child_nodes(node)}
+    for owner, helper in candidates:
+        if direct_local(tree, owner, helper, parents):
+            yield helper.lineno

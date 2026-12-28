@@ -18,7 +18,7 @@ import { coseInventory, coseProjections, coseRustBindings } from "./protobuf-cos
 export { coseInventory, projectionInventory };
 import { requiresGeneration, generatorPolicy } from "./isolated-regeneration.mjs";
 export { requiresGeneration, generatorPolicy };
-import { nativeExercises, sdkBindings } from "./protobuf-sdk-bindings.mjs";
+import { goDecoderSites, nativeExercises, sdkBindings } from "./protobuf-sdk-bindings.mjs";
 import {
   checkedFunctions, compiledRoles, stagedTestBuilds, rustEnumLabels,
   createUnknownVisibilityTracker, indexFunctionChecks, indexGeneratedRust,
@@ -396,6 +396,7 @@ export function analyzeProtobufBindings(inputs,
     projectedApi: contract.projectedApi,
   });
   Object.assign(contract, index ?? indexContracts(inputs), {
+    goDecoders: goDecoderSites({ trackedFiles, readText, readBytes, generated, generatorInputs }),
     nativeExercises: nativeExercises({ trackedFiles, readText, readBytes, generated, generatorInputs }),
   });
   contract.kotlinTests = kotlinTestEvidence(trackedFiles, readText, commands);
