@@ -31,10 +31,11 @@ const rejectedPackages = {
   provider: ["reallyme-wallet-proto-codec"],
   "provider-jose": ["reallyme-wallet-proto-codec", "reallyme-jose"],
   issuer: ["openid4vci-issuer"],
+  facade: ["reallyme-jose", "reallyme-wallet-proto-codec", "openid4vci-issuer"],
   dispatch: ["reallyme-identity-dispatch"],
 };
 /** @typedef {keyof typeof rejectedPackages} Rejection
- * @typedef {"jose"|"provider"|"wasm"|"binding"|"dispatch"} IdentityGuard
+ * @typedef {"jose"|"provider"|"wasm"|"binding"|"dispatch"|"facade"} IdentityGuard
  * @typedef {{wallet?:boolean, issuer?:boolean, identity?:IdentityGuard}} ProviderGuards */
 
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
@@ -56,6 +57,19 @@ function guardSite(span, line, lines) {
 /** @param {readonly string[]} enabled @param {boolean} wasmTarget */
 function wasmBackend(enabled, wasmTarget) {
   return wasmTarget === false && enabled.includes("wasm") && !enabled.includes("native");
+}
+
+/** @param {import("./rust-targets.mjs").Sources} sources @param {"identity"|"runtime"} name
+ * @param {string} digest @param {boolean} standalone
+ * @returns {(enabled:string[], wasmTarget:boolean)=>IdentityGuard|undefined} */
+function runtimeProvider(sources, name, digest, standalone) {
+  const facade = name === "identity" && standalone && guardedProduct(sources);
+  const expected = name === "identity" ? identityFacade : runtimeManifests.wasmEntropy;
+  return (enabled, wasmTarget) => {
+    if (standalone && digest === expected && wasmBackend(enabled, wasmTarget)) return "wasm";
+    if (!providerFreeRow(name, digest, enabled, wasmTarget)) return;
+    return facade ? "facade" : "jose";
+  };
 }
 
 // Only reviewed manifests can authorize a provider refusal.
@@ -83,11 +97,7 @@ export function identityProvider(sources, manifest, root) {
   const name = manifest.split("/")[1];
   if (!name || manifest !== "crates/" + name + "/Cargo.toml" || root !== "crates/" + name + "/src/lib.rs") return;
   if (name === "identity" || name === "runtime") {
-    const expected = name === "identity" ? identityFacade : runtimeManifests.wasmEntropy;
-    return (enabled, wasmTarget) => {
-      if (standalone && digest === expected && wasmBackend(enabled, wasmTarget)) return "wasm";
-      return providerFreeRow(name, digest, enabled, wasmTarget) ? "jose" : undefined;
-    };
+    return runtimeProvider(sources, name, digest, standalone);
   }
   if (digest !== providerManifest(sources, name, members.get(name))) return;
   if (standalone && name === "openid4vp-product") {
@@ -151,6 +161,15 @@ const identityDependencies = {
   binding: cryptoDependency,
 };
 
+/** @param {string} workspace @param {Record<string,unknown>} event @param {Record<string,unknown>} target
+ * @param {Record<string,unknown>} message @param {Record<string,unknown>} span */
+function siblingIssuer(workspace, event, target, message, span) {
+  const issuer = dirname(workspace) + "/openid4vci/crates/issuer";
+  return event.package_id === "path+file://" + issuer + "#openid4vci-issuer@0.6.0" &&
+    event.manifest_path === issuer + "/Cargo.toml" && target.src_path === issuer + "/src/lib.rs" &&
+    span.file_name === target.src_path && message.message === issuerMessage && guardSite(span, 14, [issuerError]) && "issuer";
+}
+
 // A workspace diagnostic uses a relative span, unlike the external JOSE guard.
 /** @param {string} workspace @param {Record<string, unknown>} event
  * @param {Record<string, unknown>} target @param {Record<string, unknown>} message
@@ -174,6 +193,17 @@ function identityRejection(expected, workspace, event, target, message, span) {
   if (!workspace.endsWith("/identity") || !Array.isArray(target.kind) ||
       target.kind.length !== 1 || target.kind[0] !== "lib") return false;
   if (expected === "dispatch") return dispatchSite(workspace, event, target, message, span);
+  if (expected === "facade") {
+    if (target.name === "openid4vci_issuer") return siblingIssuer(workspace, event, target, message, span);
+    expected = target.name === "reallyme_jose" ? "jose" : "provider";
+  }
+  return dependencyGuard(expected, workspace, event, target, message, span);
+}
+
+/** @param {keyof typeof identityDependencies} expected @param {string} workspace
+ * @param {Record<string,unknown>} event @param {Record<string,unknown>} target
+ * @param {Record<string,unknown>} message @param {Record<string,unknown>} span */
+function dependencyGuard(expected, workspace, event, target, message, span) {
   if (!Object.hasOwn(identityDependencies, expected)) return false;
   const { path, member } = identityDependencies[expected];
   const root = dirname(workspace) + path;
@@ -308,6 +338,9 @@ export function configurationErrors(workspace, guards = {}) {
     /** @returns {Rejection|undefined} */
     rejection() {
       if (!finished || invalid || errors.has(false) || !errors.size) return;
+      // The first failed dependency depends on Cargo scheduling. With
+      // --keep-going all three independent refusals must be observed.
+      if (guards.identity === "facade") return completeFacade(errors);
       if (errors.has("dispatch")) return errors.size === 1 ? "dispatch" : undefined;
       if (errors.has("binding")) return errors.size === 1 ? "binding" : undefined;
       if (errors.has("wasm")) return errors.size === 1 ? "wasm" : undefined;
@@ -348,6 +381,7 @@ function dispatchDisposition(features, enabled, wasm) {
 export function runtimeDisposition(rejection, status, features, enabled, wasm, stderr) {
   if (!rejection || status !== 101 || enabled.includes("native") || !matchingSummaries(rejection, stderr)) return {};
   if (rejection === "dispatch") return dispatchDisposition(features, enabled, wasm);
+  if (rejection === "facade" && !providerFreeRow("identity", identityFacade, enabled, wasm)) return {};
   if (rejection === "binding") {
     if (wasm !== false || !bindingRow(enabled) || features.length !== 2 ||
         !features.includes("default") || !features.includes("identity-runtime")) return {};
@@ -358,4 +392,14 @@ export function runtimeDisposition(rejection, status, features, enabled, wasm, s
     return { unsupportedProvider: true, ...(rejection === "jose" ? { unsupportedJose: true } : {}) };
   }
   return {};
+}
+
+/** @param {ReadonlySet<ReturnType<typeof providerRejection>>} errors */
+function completeFacade(errors) {
+  if (errors.size === 3 && errors.has("issuer") && errors.has("jose") && errors.has("provider")) return "facade";
+}
+
+/** @param {IdentityGuard | false | undefined} guard */
+export function providerArguments(guard) {
+  return guard && guard !== "binding" && guard !== "wasm" ? ["--keep-going"] : [];
 }

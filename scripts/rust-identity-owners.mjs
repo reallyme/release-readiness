@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createHash } from "node:crypto";
+import { identityDelegates } from "./rust-identity-delegates.mjs";
 import { declarationIndex } from "./rust-native-declarations.mjs";
 
 /** @typedef {Pick<import("./rust-targets.mjs").Sources,"readText"|"trackedFiles"|"generated">} Sources */
@@ -63,7 +64,10 @@ function consumer(message, owner) {
 export function identityOwners(sources, authored, roots) {
   if (!roots.has(root) || !authored.has(root) || !authored.has(source)) return [];
   const text = reviewedSource(sources);
-  return text ? ownerProbes(text) : [];
+  if (!text) return [];
+  const checks = ownerProbes(text);
+  if (checks.length && authored.has(base + "operation/codec.rs")) checks.push(...identityDelegates(sources, text));
+  return checks;
 }
 
 // These probes supply no authorization by themselves. Each declaration

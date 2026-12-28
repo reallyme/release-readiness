@@ -113,6 +113,7 @@
     "scripts/rust-build-evidence.mjs",
     "scripts/rust-feature-batches.mjs",
     "scripts/rust-identity-builds.mjs",
+    "scripts/rust-identity-delegates.mjs",
     "scripts/rust-identity-owners.mjs",
     "scripts/rust-cargo-visibility.mjs",
     "scripts/rust-worker-profile.mjs",

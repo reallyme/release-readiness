@@ -14,7 +14,7 @@ import { consumerDirectory, metadataFailure, workspaceLock } from "./rust-cargo-
 import {
   stageWorkerInputs, workerBuilder, workerLock, workerOwner, workerPackage, workerProfiles, workerTargets,
 } from "./rust-worker-profile.mjs";
-import { configurationErrors, identityProvider, issuerProviderGuard, runtimeDisposition, walletProviderGuard } from "./rust-provider-guards.mjs";
+import { configurationErrors, identityProvider, issuerProviderGuard, providerArguments, runtimeDisposition, walletProviderGuard } from "./rust-provider-guards.mjs";
 import { cargoResource, embeddedFiles } from "./rust-configuration.mjs";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 
@@ -336,14 +336,14 @@ export function cargoVisibility(sources, verify, flags) {
         /** @param {string[][]} matrix @param {import("./rust-feature-batches.mjs").Batch} [batch] */
         const run = (matrix, batch) => intersectProfiles(workerProfiles(worker, cwd), profile =>
           verify(cwd, files, matrix, (enabled, probe, wasmTarget) => {
-            const output = cargo(cwd, ["rustc", ...args, ...(wasmTarget ? ["--target=wasm32-unknown-unknown"] : []), "--locked", "--profile", "check", "--lib",
+            const guard = !probe && member?.(enabled, wasmTarget);
+            const output = cargo(cwd, ["rustc", ...providerArguments(guard), ...args, ...(wasmTarget ? ["--target=wasm32-unknown-unknown"] : []), "--locked", "--profile", "check", "--lib",
               "--message-format=json", "--color=never", "--no-default-features", ...enabled.flatMap(name => ["--features", name]),
               // An inactive module is absent from Cargo's dep-info. Give each
               // probe a distinct compiler invocation even in that configuration.
               "--", ...(probe ? ["-Cmetadata=visibility_probe_" + ++probeId] : []),
               ...check, ...flags(root), "--force-warn=unreachable-pub", "--force-warn=unnameable-types", "--allow=dead-code"], profile, !!worker, batch?.deadline, directory, tools);
             if (!output) return null;
-            const guard = !probe && member?.(enabled, wasmTarget);
             const report = diagnostics(output.stdout, join(cwd, root), id, workspace, cwd,
               guard ? { identity: guard } : workspace === cwd ? providers : {}, inputs.trust);
             // An inactive-item probe must have actually recompiled the changed file.
