@@ -15,6 +15,26 @@ function record(input) {
   return input !== null && typeof input === "object" && !Array.isArray(input);
 }
 
+/** @param {import("./rust-targets.mjs").Sources} sources @param {string} manifest */
+export function workspaceLock(sources, manifest) {
+  let owner = posix.dirname(manifest);
+  while (owner !== "." && !sources.trackedFiles.has(posix.join(owner, "Cargo.lock"))) owner = posix.dirname(owner);
+  const lock = posix.join(owner, "Cargo.lock");
+  const locked = sources.trackedFiles.has(lock);
+  return { owner, lock, locked };
+}
+
+// Never include arbitrary dependency or checkout text in a finding.
+/** @param {string | undefined} stderr */
+export function metadataFailure(stderr = "") {
+  if (/failed to (?:read|load manifest)|manifest path .* does not exist/u.test(stderr)) {
+    return "Cargo manifest missing or invalid in the tracked workspace";
+  }
+  if (/--locked|lock file needs to be updated/u.test(stderr)) return "Cargo.lock does not resolve the tracked workspace";
+  if (/--offline|offline mode/u.test(stderr)) return "required dependency unavailable in the offline Cargo cache";
+  return "offline Cargo metadata unavailable";
+}
+
 // Never let a path dependency pick a checkout from the host. A protected
 // launcher selects the repository, immutable commit and subtrees. Read
 // objects directly so local edits, filters and untracked build scripts
@@ -51,6 +71,10 @@ const pinnedInputs = new Map([
   ["crypto/crates/crypto/dispatch/README.md", "512b9572c0893f2096fc7b7d860c54e03f3eda9a"],
   ["crypto/crates/ffi/README.md", "03d4144cab2ade5eb6f80f46964935887e93ea89"],
   ["crypto/crates/hpke/README.md", "dd252d74f58752e05feb3191f6ce808f147fdc38"],
+  ["ssi/crates/trust/tsl-xmlsec-sys/src/wrapper.c.in", "129da16d8bb1e3f815c3fb68a37966902e7367b3"],
+  ["ssi/crates/trust/tsl-xmlsec/schemas/19612_xsd.xsd", "0f020a370ec523da9a8716a327828ef9755ddfbd"],
+  ["ssi/crates/trust/tsl-xmlsec/schemas/xml.xsd", "aea7d0db0a423b962247aa2b4d3d48fc73cda659"],
+  ["ssi/crates/trust/tsl-xmlsec/schemas/xmldsig-core-schema.xsd", "df126b30e684091b32a748cd2e408f5fb9d651a9"],
   ["zk/crates/backend-bb/native/reallyme_bbapi_shim.cc", "83edff9c42100044bdee226c49389612ab1b57a5"],
   ["zk/crates/backend-bb/native/reallyme_bbapi_shim.h", "dd09de7e03552e5da1c07075d0ac3b99d127f1b5"],
 ]);
