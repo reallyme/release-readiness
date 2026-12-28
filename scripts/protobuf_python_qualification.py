@@ -474,8 +474,8 @@ def qualify_programs(modules, users, collected, references, reachable, *, signed
                      for path, lines in evidence.items() for fn in module_nodes(modules[path])
                      if isinstance(fn, (ast.FunctionDef, ast.ClassDef)) and fn.lineno in lines)
     digest = hashlib.sha256(json.dumps(records).encode()).hexdigest()
-    expected = ("9c6485cc9e0e384aa454813dca1a2496b98ff30413fecc6fa0e7ba8f516b025e" if commands else
-                "fc0eb0a7f2fb1d66ff038a30d5a2856306a3b00d6d855403d89842ad2d34c4c8")
+    expected = ("104ea03aba0547a1fe5283028716ad3eeccddc65270ccfe66ee2b3f7b0f9aa6a" if commands else
+                "3df733eb6b5e0f48fb2ed31193651027cd4188fd521f9cf1b1ef8f5f43378258")
     if digest == expected:
         for path, lines in evidence.items():
             collected[path].update(lines)

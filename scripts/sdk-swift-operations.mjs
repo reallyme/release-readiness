@@ -305,9 +305,9 @@ function replay(src) {
   // Bind raw fixture bytes and every lock alongside the observed executable,
   // loaded library, indexed selectors and their execution results. The suite
   // digest alone cannot transfer these observations to a later native build.
-  const library = "0d9c2ad5400a601648bce9fc043b1ba6837e9cfcaf0faaa783acbde109f32a9b";
-  const binary = "5c73a686069d59493696699d6c2216d396f7d9e11331799025cee23d68c3604c";
-  const evidence = "9becd4cc077f6d19385ac5d9f38c4441538b2b48c7f536773170bc67fbc07259";
+  const library = "5d8fdd36243fc51e5f08b95f5d6c3b483034331b279a8d3d00ec6c4664d5cf52";
+  const binary = "01c300e009a4a0e702ed60f0b048c176ca247d5fb8bc3d7d3ac4d52d87421491";
+  const evidence = "bc0082a6f8142e28ab0f36b076f2a23286e2a4200019d3a6ee1ec0aa4928bf29";
   const digest = createHash("sha256").update(library).update(binary).update(evidence).update(JSON.stringify(rows));
   for (const file of [...src.trackedFiles].sort()) {
     if (!file.endsWith("Cargo.lock") && !file.startsWith("bindings/ffi/") &&
@@ -317,11 +317,11 @@ function replay(src) {
     digest.update(file).update("\0").update(createHash("sha256").update(src.readBytes(file)).digest());
   }
   const original = dispatchFingerprint("swift", suite, digest.digest("hex"));
-  if (original !== "1a412541926c018a53a462b6676121eef8e3208b9d0a2dd4ebbb842a0308d168") return false;
-  const calls = "2ed2cf11cb75da9dd4d23306caaa1a2468e04e318b51c9be3ef65ac8c7996f79";
+  if (original !== "ec39f1d3bbac5c7bbce01a6fcc36431fe7102c1666e7a0d94086792ca5d4808e") return false;
+  const calls = "9d26e4881c51109a455f505b3abc533382132ddbc88be6b24a0b73cd6d4eeef0";
   return createHash("sha256").update(["identity/swift-delegation/v1", suite, original, calls,
     JSON.stringify(delegated)].join("\0")).digest("hex") ===
-    "18387a31e90f366b8d589f28d775f6a8c1a77fa728aa71e38cce5143802148a9";
+    "741ed9141f4a01fbf2d6fafc79095d7276c4eb3aa1ea9c192618d8270543b5ca";
 }
 
 /** @param {Sources} src @param {string} file @param {string[]} terms */

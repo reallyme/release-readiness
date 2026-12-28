@@ -56,8 +56,8 @@ const observed = /** @type {const} */ ([
 ]);
 /** @type {WeakMap<PythonAnalysis,object>} */
 const dispatches = new WeakMap();
-const observedWheel = "928744d3df1a3b8b892794dcc259159c304138e7294b613c8173dfc54d963ccc";
-const receipt = "e684accc5bf94559e67cf906f2a4e5bc4bc72e660274ec561a00172d0af654bb";
+const observedWheel = "a81e9db1b95621b2da9f5b04290946d5ad196a0b84c61dfb760c30428e83b75b";
+const receipt = "52c5b5fd27d3fb8d6be4781d30c10c4fc1a114306f224403365d44e97596a4fc";
 const packageRoot = "packages/python/src/reallyme_identity/";
 const clientPath = packageRoot + "hosted_verifier.py";
 
@@ -129,14 +129,14 @@ function hostedDispatch(contract, path, line, operation, name) {
 // The installed local verifier replayed the signed credential-status fixture.
 // Each row binds the request and result payload digests on the correlated
 // native operation. Both methods rejected six malformed or failed replies.
-const observedLibrary = "0d9c2ad5400a601648bce9fc043b1ba6837e9cfcaf0faaa783acbde109f32a9b";
+const observedLibrary = "5d8fdd36243fc51e5f08b95f5d6c3b483034331b279a8d3d00ec6c4664d5cf52";
 const localCalls = /** @type {const} */ ([
   ["verify_credential", 2000, "credential_validate",
     "88a45861b971dc955f08738d6c5c5a49902e7876a4b990ba105172c7670df037",
     "1e050af94512a9b84624bcd0e00784356bc0d7fbf19d6d67feaa634867cfb65c"],
   ["check_credential_status", 2001, "credential_check_status",
     "af43c440d97002b3a1651cc58c73db2b954b1cbb163a1542241dce2a567e5f10",
-    "0354985d4f7b978bb5a2c78e7a5d051b1412fd1ffc060a5f1132b62e1b8e972f"],
+    "3654fabe9fe075ba5b71fe5080359c78ff8bedcf3aa9a1d1a350c348559ee8be"],
 ]);
 
 // These two SDK methods share a Python spelling and result with Cloud.
@@ -179,7 +179,7 @@ function verifierRoutes(analysis, trackedFiles, inputs, generated, readText, pro
     }
   }
   if (replay.update(digest.digest("hex")).digest("hex") !==
-      "149e4d7b791542437dea7398b10937aabc6843d0eda42f0d1bca6a376b7f6f66") return;
+      "161fd11b9ca14a38eb20eddedf17680f2e267b41a6bbd09f9174d6f587d45f39") return;
   const path = sdk + "verifier.py";
   const scope = analysis.scopes.get(path);
   if (!scope || scope.source !== readText(path)) return;
@@ -248,7 +248,7 @@ const oneofRows = /** @type {const} */ ([
   ["trust", "Trust", 134, "evaluate", 5000, "trust_evaluate", "TrustEvaluateRequest", "TrustEvaluationResult", 11],
 ]);
 const failedReplies = ["malformed", "unset", "different-case", "wrong-version", "unrelated-id", "typed-error"];
-const observedGraph = "d8fd53a594c92571ab3b501f68a0ccd7a667680c7c84e3df8aac961c2d4d615d";
+const observedGraph = "c78f9a35cb0221b0913bda7b9fcf7c3bfb2f5ab7c53fad8b44d26227a7bf7760";
 /** @type {WeakMap<PythonAnalysis, Map<string, import("./protobuf-package-surface.mjs").PythonScope>>} */
 const verifiedOneofs = new WeakMap();
 
