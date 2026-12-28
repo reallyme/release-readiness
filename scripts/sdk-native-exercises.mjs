@@ -6,7 +6,7 @@ import { csharpReceipts } from "./sdk-csharp-operations.mjs";
 import { tokenize } from "./protobuf-lex.mjs";
 import { reviewedGoOperations } from "./sdk-go-operations.mjs";
 import { swiftReceipts } from "./sdk-swift-operations.mjs";
-import { installedGraph } from "./sdk-test-programs.mjs";
+import { verifiedInstalledGraph } from "./sdk-test-programs.mjs";
 
 /** @typedef {{trackedFiles:ReadonlySet<string>, readText:(path:string)=>string, generated:ReadonlySet<string>,
  * readBytes?:(path:string)=>Uint8Array, generatorInputs?:ReadonlySet<string>}} Sources
@@ -349,15 +349,40 @@ function javaAndKotlinClients(src, sites) {
   }
 }
 
+// The installed graph is shared with other languages and omits binary
+// files. Refreshing it cannot establish JVM execution. Bind the JNI and
+// JAR receipt, test evidence and publication inventory to the complete
+// byte snapshot, including the Gradle wrapper, locks and binary fixtures.
+/** @param {Pick<Sources,"readBytes"|"trackedFiles">} src @param {string} suite */
+export function jvmExerciseFingerprint(src, suite) {
+  if (!src.readBytes || !/^[0-9a-f]{64}$/u.test(suite)) return;
+  let remaining = 128 * 1024 * 1024;
+  const digest = createHash("sha256").update("identity/jvm-exercises/v1\0")
+    .update("8db4ee2c5986e7c4b63f3e6850e09e774edb3c739c44fcc3678db492eb17ac40", "hex")
+    .update("6b57ae17338b5c3b513345e69213a98d0eec4b8a555f81ad59a50071e64b2342", "hex")
+    .update("18ffabfe5674bb62f2bbc9da90461a10bce0d7ac0db96ed048e8c84eaeead0c3", "hex")
+    .update(suite, "hex");
+  for (const path of [...src.trackedFiles].sort()) {
+    const bytes = src.readBytes(path);
+    if (bytes.byteLength > 8 * 1024 * 1024 || bytes.byteLength > remaining) return;
+    remaining -= bytes.byteLength;
+    digest.update(path).update("\0").update(createHash("sha256").update(bytes).digest());
+  }
+  return digest.digest("hex");
+}
+
 /** @param {Sources} src @returns {Sites} */
 export function nativeExercises(src) {
   /** @type {Sites} */
   const sites = new Map();
-  if (!src.trackedFiles.has(jvm + "ConsumerOpenedWalletTest.kt") || !installedGraph(src.trackedFiles, src.readText))
-    return sites;
+  if (!src.trackedFiles.has(jvm + "ConsumerOpenedWalletTest.kt")) return sites;
+  const suite = verifiedInstalledGraph(src.trackedFiles, src.readText);
+  if (!suite) return sites;
   goClients(src, sites);
   csharpClients(src, sites);
-  javaAndKotlinClients(src, sites);
+  if (src.trackedFiles.size === 6783 &&
+      jvmExerciseFingerprint(src, suite) === "37c13ea0fbe94052f715f706b819c5137c87e070d92c068a617dfb16977deb0a")
+    javaAndKotlinClients(src, sites);
   swiftReceipts(src, sites);
   return sites;
 }

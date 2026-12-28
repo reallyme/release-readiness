@@ -5,8 +5,39 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { isolatedNativeConsumers, nativeAssertions } from "../scripts/protobuf-kotlin-tests.mjs";
 import { MAX_SOURCE_BYTES } from "../scripts/protobuf-lex.mjs";
+import { jvmExerciseFingerprint } from "../scripts/sdk-native-exercises.mjs";
 
 const ffi = "crates/mdoc-ffi/";
+
+test("installed JVM evidence cannot move across suites, lockfiles or binary fixtures", () => {
+  const files = new Map([
+    ["gradle/wrapper/gradle-wrapper.jar", Buffer.from([0xff, 0, 1])],
+    ["bindings/jni/Cargo.lock", Buffer.from("version = 4")],
+    ["examples/input.bin", Buffer.from([0xfe, 0, 1])],
+  ]);
+  const suite = "1".repeat(64);
+  const snapshot = {
+    trackedFiles: new Set(files.keys()),
+    readBytes: file => files.get(file),
+  };
+  const fingerprint = jvmExerciseFingerprint(snapshot, suite);
+  assert.match(fingerprint, /^[a-f0-9]{64}$/u);
+  assert.equal(jvmExerciseFingerprint({ trackedFiles: snapshot.trackedFiles }, suite), undefined);
+  assert.equal(jvmExerciseFingerprint(snapshot, suite.slice(1)), undefined);
+  assert.notEqual(jvmExerciseFingerprint(snapshot, "2".repeat(64)), fingerprint);
+  const oversized = { ...snapshot, readBytes: () => Buffer.alloc(8 * 1024 * 1024 + 1) };
+  assert.equal(jvmExerciseFingerprint(oversized, suite), undefined);
+  const reversed = new Set([...snapshot.trackedFiles].reverse());
+  assert.equal(jvmExerciseFingerprint({ ...snapshot, trackedFiles: reversed }, suite), fingerprint);
+  for (const file of files.keys()) {
+    const missing = new Set(files.keys());
+    missing.delete(file);
+    assert.notEqual(jvmExerciseFingerprint({ ...snapshot, trackedFiles: missing }, suite), fingerprint);
+    const changed = { ...snapshot, readBytes: path =>
+      path === file ? Buffer.from([0xfd, 0, 1]) : files.get(path) };
+    assert.notEqual(jvmExerciseFingerprint(changed, suite), fingerprint);
+  }
+});
 
 function isolated(extra = []) {
   const files = new Map([
