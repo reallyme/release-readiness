@@ -25,12 +25,23 @@ function combinations(graph) {
 for (const [fixture, crate, digest, count, batches] of [
   ["cloud", "application", "a5cbfc4640765ddca3256e0b9f378fb40e2b9e5befe83909230540bf4e1c7f8d", 8088, 32],
   ["crypto-signer", "crypto/signer", "02e30ffea467c85e7cdee7906ab83daa2f43c8cf1a06fed22752e535d94000f7", 2048, 8],
+  ["identity", "runtime", "320a39576aacb2ca8c92f8fd5749e283ed40a7bc898196237a92a1789a4c6722", 1443, 16],
   ["identity", "runtime", "f8439a0743e2fdbdd280086ee3c885b6daa4e0216569f168ce7d09b5ca2d4f20", 2884, 16],
   ["identity", "runtime", "6449cfbd5ff3720e5f8043d399d88c003c76da0860f2e85cd8b63618b3f17fc3", 2884, 16],
 ]) {
   const name = fixture + " " + digest.slice(0, 8);
   const path = "crates/" + crate + "/Cargo.toml";
   const graph = JSON.parse(readFileSync(new URL("./fixtures/feature-graphs/" + fixture + ".json", import.meta.url)));
+  if (count === 1443) {
+    graph["reallyme-trust"] = ["dep:reallyme-trust-core"];
+    for (const lane of ["native", "wasm"]) {
+      const edges = graph[lane];
+      const start = edges.indexOf("reallyme-trust/" + lane);
+      assert.ok(start >= 0);
+      assert.equal(edges[start + 1], "dep:reallyme-trust-core");
+      edges.splice(start, 2, "reallyme-trust", "dep:reallyme-trust", edges[start]);
+    }
+  }
   const verify = run => verifyPartition(path, digest, graph, run, true);
   const refuses = (path, digest, graph, authorized = true) =>
     assert.equal(verifyPartition(path, digest, graph, () => assert.fail("unauthorized build"), authorized).sites, null);

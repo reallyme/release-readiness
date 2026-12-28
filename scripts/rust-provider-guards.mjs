@@ -35,7 +35,7 @@ const rejectedPackages = {
   dispatch: ["reallyme-identity-dispatch"],
 };
 /** @typedef {keyof typeof rejectedPackages} Rejection
- * @typedef {"jose"|"provider"|"wasm"|"binding"|"dispatch"|"facade"} IdentityGuard
+ * @typedef {"jose"|"provider"|"wasm"|"binding"|"dispatch"|"facade"|"provider-jose"} IdentityGuard
  * @typedef {{wallet?:boolean, issuer?:boolean, identity?:IdentityGuard}} ProviderGuards */
 
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
@@ -63,6 +63,14 @@ function wasmBackend(enabled, wasmTarget) {
  * @param {string} digest @param {boolean} standalone
  * @returns {(enabled:string[], wasmTarget:boolean)=>IdentityGuard|undefined} */
 function runtimeProvider(sources, name, digest, standalone) {
+  // With optional backends, both Wallet and JOSE reject these two rows.
+  // A lone dependency failure could conceal an unrelated compiler error.
+  if (name === "runtime" && standalone && digest === runtimeManifests.optional) {
+    return (enabled, wasm) => {
+      if (wasmBackend(enabled, wasm)) return "wasm";
+      if (!enabled.length || enabled.length === 1 && enabled[0] === "reallyme-trust") return "provider-jose";
+    };
+  }
   const facade = name === "identity" && standalone && guardedProduct(sources);
   const expected = name === "identity" ? identityFacade : runtimeManifests.wasmEntropy;
   return (enabled, wasmTarget) => {
@@ -193,6 +201,9 @@ function identityRejection(expected, workspace, event, target, message, span) {
   if (!workspace.endsWith("/identity") || !Array.isArray(target.kind) ||
       target.kind.length !== 1 || target.kind[0] !== "lib") return false;
   if (expected === "dispatch") return dispatchSite(workspace, event, target, message, span);
+  if (expected === "provider-jose") {
+    return dependencyGuard(target.name === "reallyme_jose" ? "jose" : "provider", workspace, event, target, message, span);
+  }
   if (expected === "facade") {
     if (target.name === "openid4vci_issuer") return siblingIssuer(workspace, event, target, message, span);
     expected = target.name === "reallyme_jose" ? "jose" : "provider";
@@ -339,17 +350,24 @@ export function configurationErrors(workspace, guards = {}) {
     rejection() {
       if (!finished || invalid || errors.has(false) || !errors.size) return;
       // The first failed dependency depends on Cargo scheduling. With
-      // --keep-going all three independent refusals must be observed.
+      // --keep-going every independent refusal must be observed.
+      if (guards.identity === "provider-jose") return pairedRuntime(errors);
       if (guards.identity === "facade") return completeFacade(errors);
-      if (errors.has("dispatch")) return errors.size === 1 ? "dispatch" : undefined;
-      if (errors.has("binding")) return errors.size === 1 ? "binding" : undefined;
-      if (errors.has("wasm")) return errors.size === 1 ? "wasm" : undefined;
-      if (errors.has("issuer")) return guards.issuer && errors.size === 1 ? "issuer" : undefined;
-      if (!errors.has("provider")) return errors.has("jose") ? "jose" : undefined;
-      if (!guards.wallet && guards.identity !== "provider") return;
-      return errors.has("jose") ? "provider-jose" : "provider";
+      return individualRejection(guards, errors);
     },
   };
+}
+
+/** @param {ProviderGuards} guards @param {ReadonlySet<ReturnType<typeof providerRejection>>} errors
+ * @returns {Rejection|undefined} */
+function individualRejection(guards, errors) {
+  if (errors.has("dispatch")) return errors.size === 1 ? "dispatch" : undefined;
+  if (errors.has("binding")) return errors.size === 1 ? "binding" : undefined;
+  if (errors.has("wasm")) return errors.size === 1 ? "wasm" : undefined;
+  if (errors.has("issuer")) return guards.issuer && errors.size === 1 ? "issuer" : undefined;
+  if (!errors.has("provider")) return errors.has("jose") ? "jose" : undefined;
+  if (!guards.wallet && guards.identity !== "provider") return;
+  return errors.has("jose") ? "provider-jose" : "provider";
 }
 
 // Cargo may finish parallel jobs in either order. Match each summary once
@@ -392,6 +410,11 @@ export function runtimeDisposition(rejection, status, features, enabled, wasm, s
     return { unsupportedProvider: true, ...(rejection === "jose" ? { unsupportedJose: true } : {}) };
   }
   return {};
+}
+
+/** @param {ReadonlySet<ReturnType<typeof providerRejection>>} errors */
+function pairedRuntime(errors) {
+  if (errors.size === 2 && errors.has("provider") && errors.has("jose")) return "provider-jose";
 }
 
 /** @param {ReadonlySet<ReturnType<typeof providerRejection>>} errors */

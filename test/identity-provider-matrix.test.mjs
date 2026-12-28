@@ -80,3 +80,20 @@ test("Cargo must confirm every facade refusal once on a provider-free row", () =
     for (const row of [["mdoc-openid4vp"], ["native"], ["wasm"], ["other"]]) assert.deepEqual(status(row, summaries, target), {});
   }
 });
+
+test("the optional runtime needs both independent guard sites and complete summaries", () => {
+  const pair = guards.slice(0, 2);
+  assert.deepEqual(providerArguments("provider-jose"), ["--keep-going"]);
+  assert.equal(rejection(pair, "provider-jose"), "provider-jose");
+  assert.equal(rejection([...pair].reverse(), "provider-jose"), "provider-jose");
+  const unrelated = structuredClone(pair[0]);
+  unrelated.message.code = { code: "E0432" };
+  for (const events of [[], [pair[0]], [pair[1]], guards, [...pair, unrelated], [...pair, pair[1]]]) {
+    assert.equal(rejection(events, "provider-jose"), undefined);
+  }
+  for (const event of pair) {
+    const other = structuredClone(event);
+    other.message.spans[0].line_start++;
+    assert.equal(rejection(pair.map(entry => entry === event ? other : entry), "provider-jose"), undefined);
+  }
+});

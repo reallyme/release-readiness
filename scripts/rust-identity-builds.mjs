@@ -157,8 +157,19 @@ export const standaloneLock = "13553ccbaa8a1941228072bcae5d246b8c7ca914914e359be
 // The client now depends directly on the existing SSI message reader.
 // Its own manifest, dispatch guards and the workspace lock move together.
 export const clientLock = "969ad80f037a94ce8e255eee829a36f6184dd7b414e110d8939a7ee87f4d83ac";
+export const optionalLock = "018162b17b92ab61e9004fb09b61aae0d1d8d3b2ed1b699e5958b0d961b6ae7f";
 export const clientManifest = "cb6cabac23ee9cc8040883a6457f599bce9494a3492b1ebf7e66b9b44a21879c";
-const standaloneLocks = new Set([standaloneLock, clientLock]);
+const standaloneLocks = new Set([standaloneLock, clientLock, optionalLock]);
+// Resolve the DID and Trust implementation dependencies only in the
+// selected provider lanes. Verify the complete guarded source, including
+// the moved exports, before recognizing any no-provider diagnostics.
+const optionalMembers = new Map([
+  ["dispatch", "d9799b62eb8070adc28aa1b7ea4845e3fd6972fdd816fe4aae7ce485a65c0688"],
+  ["provider", "44693dac93e671c92ef2d7b169a5975d553afd29ac47df14825ddbd8a8bb968c"],
+  ["mdoc", "c8933b0b3def4dcc40829000f215cfa5f41270059d7644c43a57937a8b776e0e"],
+  ["crates/provider/src/lib.rs", "371dbd21a247b6f30361af7b32fb616188513dffde60657c9a61e68a16d8374c"],
+  ["crates/provider/src/provider_exports.rs", "d3795e0d84a7f1d269982dcf6b6788f01e232a30a2e6332046da817da5f8825e"],
+]);
 const standaloneMembers = new Map([
   ["dispatch", "3c4b02df98444ea413c81f37abd53014dc531abaab74c8a548882e3c0b2b1379"],
   ["provider", "fdafff57855e036bf8889651b2b28a07c463052873c4f50f9dfacbbc02096606"],
@@ -218,7 +229,9 @@ export function providerManifest(sources, name, previous) {
   const digest = memberDigest(sources);
   if (!reviewedRuntime(lock, digest("runtime") ?? "", digest)) return;
   if (standaloneLocks.has(lock) && name === "openid4vp-product") return digest(name);
-  if (standaloneLocks.has(lock) && standaloneMembers.has(name)) return standaloneMembers.get(name);
+  if (standaloneLocks.has(lock) && standaloneMembers.has(name)) {
+    return (lock === optionalLock ? optionalMembers : standaloneMembers).get(name);
+  }
   return previous;
 }
 
@@ -226,6 +239,7 @@ export function providerManifest(sources, name, previous) {
 // on wasm32-unknown-unknown. Do not combine either lock with the other
 // manifest, even though their feature definitions are identical.
 export const runtimeManifests = Object.freeze({
+  optional: "320a39576aacb2ca8c92f8fd5749e283ed40a7bc898196237a92a1789a4c6722",
   original: "f8439a0743e2fdbdd280086ee3c885b6daa4e0216569f168ce7d09b5ca2d4f20",
   wasmEntropy: "6449cfbd5ff3720e5f8043d399d88c003c76da0860f2e85cd8b63618b3f17fc3",
 });
@@ -235,6 +249,7 @@ export function reviewedRuntime(lock, manifest, digest) {
   if (lock === "5c7418e45d05615c9b7e0569e59769cc3c18c1698e5a62124229d19ae30b4bd4") {
     return manifest === runtimeManifests.original;
   }
+  if (lock === optionalLock) return manifest === runtimeManifests.optional && !!digest && optionalProviders(digest);
   if (standaloneLocks.has(lock)) {
     if (!digest || manifest !== runtimeManifests.wasmEntropy) return false;
     for (const [name, expected] of standaloneMembers) if (digest(name) !== expected) return false;
@@ -248,6 +263,14 @@ export function reviewedRuntime(lock, manifest, digest) {
   }
   return lock === "32f5d52c8526a06be57e0c1d5204ddbd9ade41b746ca01ac908a27587abd3ff5" &&
     manifest === runtimeManifests.wasmEntropy;
+}
+
+/** @param {(name:string)=>string|undefined} digest */
+function optionalProviders(digest) {
+  if (digest("client") !== clientManifest) return false;
+  for (const [name, expected] of optionalMembers) if (digest(name) !== expected) return false;
+  return digest("openid4vp-product") === originalProduct && digest("oidf-wallet-harness") === nativeHarness &&
+    dispatchSource(digest);
 }
 
 // Authorize exactly the reviewed getrandom backend and path patches. The

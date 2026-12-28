@@ -240,3 +240,29 @@ test("standalone Wasm support authenticates the runtime and each affected packag
     }
   }
 });
+
+test("optional providers cannot mix dependency lanes, export bodies or client locks", () => {
+  const lock = "018162b17b92ab61e9004fb09b61aae0d1d8d3b2ed1b699e5958b0d961b6ae7f";
+  const runtime = "320a39576aacb2ca8c92f8fd5749e283ed40a7bc898196237a92a1789a4c6722";
+  const members = new Map([
+    ["client", "cb6cabac23ee9cc8040883a6457f599bce9494a3492b1ebf7e66b9b44a21879c"],
+    ["dispatch", "d9799b62eb8070adc28aa1b7ea4845e3fd6972fdd816fe4aae7ce485a65c0688"],
+    ["provider", "44693dac93e671c92ef2d7b169a5975d553afd29ac47df14825ddbd8a8bb968c"],
+    ["mdoc", "c8933b0b3def4dcc40829000f215cfa5f41270059d7644c43a57937a8b776e0e"],
+    ["openid4vp-product", "bf45fea089af5cbf79929db6985ccfabeb4516bca2981a15c5785427904b2412"],
+    ["oidf-wallet-harness", "02e6e5e5a84ec71694c466bb28f2368caa4123cf3213fb6cb28ee3e88edda010"],
+    ["crates/provider/src/lib.rs", "371dbd21a247b6f30361af7b32fb616188513dffde60657c9a61e68a16d8374c"],
+    ["crates/provider/src/provider_exports.rs", "d3795e0d84a7f1d269982dcf6b6788f01e232a30a2e6332046da817da5f8825e"],
+    ["crates/dispatch/src/lib.rs", "28d07da5a6f598b09ffe49be1238bdf4e60a4c4a1dfe0f138c175799df51d56b"],
+    ["crates/dispatch/src/dispatch_exports.rs", "67b58a7c056ced4959101ca812e404744f591b9dd9919352c648edfd0fc9c257"],
+  ]);
+  const read = key => members.get(key);
+  assert.ok(reviewedRuntime(lock, runtime, read));
+  assert.ok(!reviewedRuntime(lock, runtime));
+  assert.ok(!reviewedRuntime("969ad80f037a94ce8e255eee829a36f6184dd7b414e110d8939a7ee87f4d83ac", runtime, read));
+  assert.ok(!reviewedRuntime(lock, "6449cfbd5ff3720e5f8043d399d88c003c76da0860f2e85cd8b63618b3f17fc3", read));
+  for (const path of members.keys()) {
+    for (const changed of [undefined, "0".repeat(64)])
+      assert.ok(!reviewedRuntime(lock, runtime, key => key === path ? changed : read(key)));
+  }
+});

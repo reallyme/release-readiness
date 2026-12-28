@@ -235,6 +235,13 @@ test("Directory host compilation pairs the operator plan with the SDK launchers 
       assert.equal(reviewedIdentitySiblings(plan, file => file === path ? changed : guarded[file], env), false);
     }
   }
+  const vector = "conformance/package/Cargo.toml";
+  const next = { ...latest, "Cargo.lock": "018162b17b92ab61e9004fb09b61aae0d1d8d3b2ed1b699e5958b0d961b6ae7f" };
+  const nested = { ...client, ...next, [vector]: "d1b6e09f00e9c655fc51d92dd81c66803db51aa83e8a4c60e9e93c529b3a89e1" };
+  const settings = { RELEASE_READINESS_CI_CARGO_LOCKS: JSON.stringify(next) };
+  assert.ok(reviewedIdentitySiblings(plan, file => nested[file], settings));
+  for (const path of Object.keys(nested))
+    assert.ok(!reviewedIdentitySiblings(plan, file => file === path ? undefined : nested[file], settings));
   const linked = "conformance/native-zk-linked-tests/Cargo.lock";
   const updated = { ...locks, [linked]: "852646c4efe53da874a1cf77de2969793b53df8337bca839fd69a21c3bcdad84" };
   assert.equal(reviewedIdentitySiblings(plan, path => path === linked ? updated[linked] : read(path), {

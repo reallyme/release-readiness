@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
-import { clientLock, clientManifest, dispatchSource } from "./rust-identity-builds.mjs";
+import { clientLock, clientManifest, dispatchSource, optionalLock } from "./rust-identity-builds.mjs";
 import { cargoResource } from "./rust-configuration.mjs";
 import { reviewedWorkers, workerCertificate } from "./rust-worker-profile.mjs";
 
@@ -163,8 +163,12 @@ function directoryComposition(fileHash, env) {
     const pins = JSON.parse(raw);
     if (!record(pins) || pins[directoryLock] !== dualAddressLock) return false;
     const locks = Object.keys(pins).sort().map(path => [path, pins[path]]);
-    const current = pins["Cargo.lock"] === clientLock;
-    const expected = current ? "94678da80c6348dd2b187824ea74315b215699838ec13455fe2cffc94a0cb52f" :
+    const optional = pins["Cargo.lock"] === optionalLock;
+    if (optional && fileHash("conformance/package/Cargo.toml") !==
+        "d1b6e09f00e9c655fc51d92dd81c66803db51aa83e8a4c60e9e93c529b3a89e1") return false;
+    const current = optional || pins["Cargo.lock"] === clientLock;
+    const expected = optional ? "fd3682e1a35475e77ef5179f0cfa08b66ac9f2933b9b1f7f009ba813eaa84282" :
+      current ? "94678da80c6348dd2b187824ea74315b215699838ec13455fe2cffc94a0cb52f" :
       "7bffb3106c1154709cc9c61947bf0c5c4db76cf62cced367df969e06c8b78499";
     if (createHash("sha256").update(JSON.stringify(locks)).digest("hex") !== expected) return false;
     const client = current ? clientManifest : "1f06839793d4aa03c6ee1761c7dbffa29cfdaf84b667a12304c6a8b376c2d1b3";

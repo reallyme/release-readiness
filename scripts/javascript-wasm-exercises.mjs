@@ -30,7 +30,7 @@ function reviewed(sources) {
       digest.update(file).update("\0").update(createHash("sha256").update(sources.readText(file)).digest());
     }
   }
-  return digest.digest("hex") === "578c0a176d5976d405a939d6fa009f0d17b2d972b0fec438964408fed44d6fb9" && installedPackage(sources);
+  return digest.digest("hex") === "08e798ced1bc52fa9b54705885e2f72d02ad7ea8d3aea86c6d5fa118cb48aa9e" && installedPackage(sources);
 }
 
 /** @param {Tool} tool @param {string[]} names */

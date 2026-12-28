@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, mkdtempSync, openSync, opendirSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { clientLock, executableGraph, standaloneLock } from "./rust-identity-builds.mjs";
+import { clientLock, executableGraph, optionalLock, standaloneLock } from "./rust-identity-builds.mjs";
 
 /** @typedef {Record<string,unknown>} Entry */
 const owner = "conformance/native-trusted-list-host";
@@ -62,7 +62,7 @@ function fingerprint(base, files, limit) {
 }
 
 // Both the nested workspace and its parent must have the reviewed graph.
-// The client dependency is outside the nested Trust workspace. Both
+// The client and vector dependency changes are outside Trust. These
 // root locks require the same independent lock and executable graph.
 const standaloneTrust = {
   nested: "d19ff2931b067b2b4d9c014a794e88640f3f37c55b965615673b231f23de20b7",
@@ -82,6 +82,7 @@ const plans = new Map([
   }],
   [standaloneLock, standaloneTrust],
   [clientLock, standaloneTrust],
+  [optionalLock, standaloneTrust],
 ]);
 
 /** @param {string} parent @param {string} nested @param {string} manifest @param {string} graph */

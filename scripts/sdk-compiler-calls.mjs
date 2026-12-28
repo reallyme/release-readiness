@@ -364,8 +364,8 @@ function verifiedPlan(inputs, outputs, tracked) {
       .update([...files].sort().join("\0"))
       .digest("hex");
   return (
-    stamp(inputs) === "55e9fcf67f529c1b124d411a223919662691b5a708cf689b93b11e8a256cb44c" &&
-    stamp(outputs) === "f2eaaf60ba8a537f5df8cff8d22ac1fb16bc26084a64346ba7a87b0e30b21a91" &&
+    stamp(inputs) === "3c1cd5f718669a733fbb8a847cd45f9582b01143b55cbd42f041c83801d167ae" &&
+    stamp(outputs) === "5f5c75f26289552c5b87641312dec802032fea120e3d01bda14d211904d73716" &&
     [...inputs, ...outputs].every((path) => tracked.has(path))
   );
 }
@@ -434,7 +434,7 @@ const viewCalls = new Map([
 
 const reviewedViews = Object.freeze({
   document: "8ca7e2cfddf021d2d4c214f458f53f90c04d067e7092d790e2406bdd1197d312",
-  driver: "29fdc7956412219ff27a5c9c1db5ee453af1f7fd4bfa7cad344513b55cd6d042",
+  driver: "241db21eac7c1702cc3f8a8ba82fcc40662b0934234f8b458b4b4d35f6593426",
 });
 
 /** @typedef {{document:string, driver:string}} ViewDigests */

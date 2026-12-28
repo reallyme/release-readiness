@@ -351,16 +351,17 @@ function javaAndKotlinClients(src, sites) {
 
 // The installed graph is shared with other languages and omits binary
 // files. Refreshing it cannot establish JVM execution. Bind the JNI and
-// JAR receipt, test evidence and publication inventory to the complete
+// JAR receipt, test evidence, publication inventory and supplemental results to the complete
 // byte snapshot, including the Gradle wrapper, locks and binary fixtures.
 /** @param {Pick<Sources,"readBytes"|"trackedFiles">} src @param {string} suite */
 export function jvmExerciseFingerprint(src, suite) {
   if (!src.readBytes || !/^[0-9a-f]{64}$/u.test(suite)) return;
   let remaining = 128 * 1024 * 1024;
   const digest = createHash("sha256").update("identity/jvm-exercises/v1\0")
-    .update("8db4ee2c5986e7c4b63f3e6850e09e774edb3c739c44fcc3678db492eb17ac40", "hex")
-    .update("6b57ae17338b5c3b513345e69213a98d0eec4b8a555f81ad59a50071e64b2342", "hex")
-    .update("18ffabfe5674bb62f2bbc9da90461a10bce0d7ac0db96ed048e8c84eaeead0c3", "hex")
+    .update("63d566b010a1e04a4a9ec1cb23629cc602f6989fd9821010e634e7a4aca64b2c", "hex")
+    .update("54add4dcfaff76509bc105a2a7659f663ed1292a60bcd70a5e617b9ac772617b", "hex")
+    .update("a25257bcef0375d1bb77116c3b0a4f27bf5d9ce81755a0748d1c128028bf2397", "hex")
+    .update("4fd864214f2a41f845df38e91a2d0fb69dc4c34f4cafb4b47598cacacf1ec2a4", "hex")
     .update(suite, "hex");
   for (const path of [...src.trackedFiles].sort()) {
     const bytes = src.readBytes(path);
@@ -381,7 +382,7 @@ export function nativeExercises(src) {
   goClients(src, sites);
   csharpClients(src, sites);
   if (src.trackedFiles.size === 6783 &&
-      jvmExerciseFingerprint(src, suite) === "37c13ea0fbe94052f715f706b819c5137c87e070d92c068a617dfb16977deb0a")
+      jvmExerciseFingerprint(src, suite) === "1d6877e9099ecbf4bf0521f39774a0745a6d7b53b94d4c9272721bb8fc460948")
     javaAndKotlinClients(src, sites);
   swiftReceipts(src, sites);
   return sites;

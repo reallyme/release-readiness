@@ -109,7 +109,7 @@ function exactReplay(src) {
   // A later refresh of the generic package suite cannot renew these sites.
   const digest = createHash("sha256").update("identity/go-unmarshal/v1\0").update(suite).update("\0")
     .update(JSON.stringify(observations)).update("\0")
-    .update("f72a392421616890f964d2e3fea75c5c7dc1265e5bd87304efb861a87091e138")
+    .update("ef52c8e5a99fbd11308158f890ad45eedbd859d44213f1fb2d4e766eae491e2e")
     .update("ffabeed9cd5102a5483ee0081ca5bdda9713f05ad4a5d45e4ad3dea98aa8fbe2")
     .update("4b72bbfcec39487a908bb364625195502d7a9b1f05a11b49d97e08d159761c2a");
   for (const file of [...src.trackedFiles].sort()) {
@@ -119,7 +119,7 @@ function exactReplay(src) {
         !Buffer.from(src.readText(file)).equals(bytes)) return false;
     digest.update(file).update("\0").update(createHash("sha256").update(bytes).digest());
   }
-  return digest.digest("hex") === "5929198f10d1ac8154162cb76fa3c00b9d8f04a90306250f3d4a2b27b1964064";
+  return digest.digest("hex") === "f95d0e3a0724c1d71c0ae32203c6ea663dd46f96704ac53aa69a75ee43a98223";
 }
 
 /** @param {Sources} src */

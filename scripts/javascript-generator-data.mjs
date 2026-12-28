@@ -372,8 +372,12 @@ export function sdkGenerationData(sources, wallet) {
   const did = dir + "did-views.mjs";
   const rust = dir + "native-views.mjs";
   const driver = dir + "identity-platform-protos.sh";
-  if (reproduced(sources, [driver, did, rust], native,
-    "6b41c85bfe925bea1da9237e9eacf45759e07ccb0699dc18f18bcdc0d2a6c910")) {
+  const nativeInputs = [
+    driver, did, rust, dir + "abi-status.mjs", dir + "eudi-requirements.mjs",
+    "scripts/generation/verify-request-member.mjs",
+  ];
+  if (reproduced(sources, nativeInputs, native,
+    "bf9f480a0b18edf46ccf415e4579b7818b8cf969f2763b090e7b520e09042969")) {
     const first = sdkDescriptorOffset(sources.readText(did), "did");
     const second = sdkDescriptorOffset(sources.readText(rust), "native");
     if (first !== undefined) result.set(did, first);
@@ -382,7 +386,7 @@ export function sdkGenerationData(sources, wallet) {
   const view = dir + "wallet-views.mjs";
   const inputs = [dir + "wallet-native-sdk-protos.sh", dir + "sdk-views.mjs", view];
   if (wallet && reproduced(sources, inputs, models,
-    "3e03e2cdb92e23036d5184dca08bcdaa16851af523e94f6a87a297a29aae5f46") &&
+    "d72976db929af1e46f297db6ebd9a57e03909493e0a0025389206f225cc95b52") &&
     wallet.file.text === sources.readText(view)) {
     const offset = attemptType(wallet);
     if (offset !== undefined) result.set(view, offset);

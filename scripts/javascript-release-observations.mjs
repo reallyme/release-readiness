@@ -41,7 +41,7 @@ function reviewed(sources) {
     if (!trackedFiles.has(file)) return false;
     digest.update(file).update("\0").update(createHash("sha256").update(readText(file)).digest());
   }
-  if (digest.digest("hex") !== "cacb4c039ba2639886ce02cbe8e20c26d7788f6d82111b381428c382afa12a3b") return false;
+  if (digest.digest("hex") !== "c74d3af3d130e7afb93ab3232a6964e232bbd842cde4eb46b9c8480aa2de9dc9") return false;
   // A newer package review must not silently authorize a new importer.
   const callers = createHash("sha256");
   for (const file of [...trackedFiles].sort()) {
@@ -49,7 +49,7 @@ function reviewed(sources) {
       callers.update(file).update("\0").update(createHash("sha256").update(readText(file)).digest());
     }
   }
-  if (callers.digest("hex") !== "960cba0eb881c1a564cfb42ea8db86dbae6ecdac4eaf65f7033dfd6bc1a3d80c") return false;
+  if (callers.digest("hex") !== "14b3e90d478e27c561dfc2c23eb7490f840833d94e09de83e7757954c92a1e34") return false;
   const { commands } = sources;
   return commands?.has(vectorCheck) && commands.has(publisher) && installedPackage(sources);
 }
@@ -201,7 +201,7 @@ function licensingAssertions(sources) {
     if (!sources.trackedFiles.has(file)) return;
     digest.update(file).update("\0").update(createHash("sha256").update(sources.readText(file)).digest());
   }
-  if (digest.digest("hex") !== "b1a8d6f27871342b912002539330d100148b090e82f805eacac3f1491c747cf2") return;
+  if (digest.digest("hex") !== "1e6690f4e425713909ecade4452689a985fe81fbffbeafa25cef23d46e19eac1") return;
   const tool = parseTool(sources.readText(licensingCheck), MAX_DEPTH);
   return tool && licensingSites(tool);
 }

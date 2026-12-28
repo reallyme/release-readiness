@@ -56,19 +56,29 @@ const plans = new Map([
     count: 2048,
   }],
   ["crates/runtime/Cargo.toml", {
-    manifests: Object.values(runtimeManifests),
+    manifests: [runtimeManifests.original, runtimeManifests.wasmEntropy],
     features: "85a33570bb179c8e461bae871e0dd259e72c52471dac9fa9ee0f01bfe1e44fb5",
     switches: ["default", "native-zk-verifier", "sqlite-did-updates", "sqlite-trust-list"],
     count: 2884,
   }],
 ]);
 
+// Explicit provider activation now implies the local Trust feature.
+// The raw selections are unchanged but more resolve to the same closure.
+const optionalRuntime = {
+  manifests: [runtimeManifests.optional],
+  features: "896c5613423370a42265086cd0f9c58ccc25dc1cdc8865aa4508a6734a0a90cd",
+  switches: ["default", "native-zk-verifier", "sqlite-did-updates", "sqlite-trust-list"],
+  count: 1443,
+};
+
 /** @param {string} text */
 const digest = text => createHash("sha256").update(text).digest("hex");
 
 /** @param {string} path @param {string} manifestDigest @param {Definitions} definitions */
 function featurePartition(path, manifestDigest, definitions) {
-  const plan = plans.get(path);
+  const plan = path === "crates/runtime/Cargo.toml" && manifestDigest === runtimeManifests.optional
+    ? optionalRuntime : plans.get(path);
   if (!plan || !plan.manifests.includes(manifestDigest)) return;
   const names = Object.keys(definitions).sort();
   if (names.length >= limit) return;
