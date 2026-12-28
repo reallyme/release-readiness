@@ -1,0 +1,303 @@
+// SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { createHash } from "node:crypto";
+import { tokenize } from "./protobuf-lex.mjs";
+import { dispatchFingerprint, verifiedInstalledGraph } from "./sdk-test-programs.mjs";
+
+/** @typedef {{trackedFiles:ReadonlySet<string>, readText:(path:string)=>string, generated:ReadonlySet<string>,
+ * readBytes?:(path:string)=>Uint8Array, generatorInputs?:ReadonlySet<string>}} Sources
+ * @typedef {Map<string,Set<number>>} Sites */
+
+const client = "packages/swift/Sources/ReallyMe/";
+const tests = "packages/swift/Tests/ReallyMeTests/";
+const schema = "crates/proto/proto/reallyme/identity/v1/identity.proto";
+const types = "gen/swift/ssi/reallyme_identity_v1_identity.pb.swift";
+
+// The selector check can only remove a candidate. An occurrence in a
+// comment, an adjacent overload or a protocol is not an exercised call.
+/** @param {string} source @param {number} line @param {string} name @param {string} slot @param {string} [decoder] */
+export function swiftOperationSite(source, line, name, slot, decoder = "") {
+  let invalid = false;
+  const tokens = tokenize(source, "swift", () => { invalid = true; });
+  if (invalid) return;
+  const site = tokens.findIndex(token => token.line === line && token.value === "public");
+  if (site < 0 || tokens[site + 2]?.line !== line) return;
+  const words = tokens.map(token => token.value);
+  if (words.slice(site, site + 4).join(" ") !== "public func " + name + " (") return;
+  const start = words.indexOf("{", site);
+  const signature = words.slice(site, start);
+  if (start < 0 || signature.includes(";") || signature.lastIndexOf("func") !== 1 ||
+      !signature.join(" ").includes(") throws ( ReallyMeError )")) return;
+  let depth = 1;
+  for (let i = start + 1; i < words.length; i++) {
+    if (words[i] === "{") depth++;
+    if (words[i] === "}" && --depth === 0) {
+      const body = words.slice(start + 1, i);
+      if (dispatch(body, slot) || documentDispatch(body, slot, decoder)) return site;
+      return;
+    }
+  }
+}
+
+/** @param {string[]} body @param {string} slot */
+function dispatch(body, slot) {
+  const input = body.findIndex((word, i) => word === slot && body[i - 1] === ".");
+  if (input < 2) return false;
+  const owner = body[input - 2];
+  const text = body.slice(input + 1).join(" ");
+  const direct = body.slice(input - 7, input).join(" ") === "let response = try execute ( ." &&
+    body[input + 1] === "(";
+  const sent = "let response = try operations . executeV1 ( " + owner + " )";
+  const routed = "let result = try execute ( " + owner + " )";
+  const nested = text.indexOf(routed);
+  if (nested >= 0 && body[input + 1] === "=")
+    return resultCase(text.slice(nested + routed.length), slot, "result");
+  const called = text.indexOf(sent);
+  if (!direct && (body[input + 1] !== "=" || called < 0)) return false;
+  const tail = direct ? text : text.slice(called + sent.length);
+  return ["result", "envelope"].some(name => {
+    const guard = "guard case . result ( let " + name + " ) = response . outcome ,";
+    const pattern = "switch response . outcome { case . result ( let " + name + " ) :";
+    const failure = "case . error ( let failure ) : throw mapOperationError ( failure . reason ) ";
+    const afterFailure = pattern.replace("{ case", "{ " + failure + "case");
+    const end = Math.max(tail.indexOf(guard), tail.indexOf(pattern), tail.indexOf(afterFailure));
+    return end >= 0 && resultCase(tail.slice(end), slot, name);
+  });
+}
+
+/** @param {string} tail @param {string} slot @param {string} name */
+function resultCase(tail, slot, name) {
+  const header = "case . " + slot + " ( let ";
+  const at = tail.indexOf(header);
+  if (at < 0) return false;
+  const selection = tail.slice(at + header.length).split(" ");
+  return /^[a-zA-Z][a-zA-Z0-9]*$/u.test(selection[0] ?? "") &&
+    selection.slice(1, 6).join(" ") === ") ? = " + name + " ." && selection[6] === "result";
+}
+
+// Document transitions decode a shared response oneof. Both the expected
+// tag at the call and the paired selector in the decoder must agree.
+/** @param {string[]} body @param {string} slot @param {string} decoder */
+function documentDispatch(body, slot, decoder) {
+  const call = body.join(" ");
+  const end = " , expected : . " + slot + " )";
+  const inline = call.includes("try document ( from : execute ( . " + slot + " ( value ) , context : context )" + end);
+  const variable = slot === "didUpdate" ? "updateRequest" : "rotateRequest";
+  const decoded = slot === "didUpdate" ? "updated" : "rotated";
+  const split = call.includes("let response = try execute ( . " + slot + " ( " + variable +
+    " ) , context : context ) let " + decoded + " = try document ( from : response" + end);
+  if (!inline && !split) return false;
+  let invalid = false;
+  const words = tokenize(decoder, "swift", () => { invalid = true; }).map(token => token.value).join(" ");
+  const method = words.split("func document ( from response : ReallyMeIdentityProtoIdentityOperationResponse , " +
+    "expected : DocumentResult ) throws ( ReallyMeError )");
+  if (invalid || method.length !== 2 || !method[1]) return false;
+  const pair = "case ( . " + slot + " , . " + slot + " ( let value ) ? ) :";
+  const branch = method[1].split("switch ( expected , result . result ) {")[1]?.split(pair)[1]?.split("case ")[0];
+  return Boolean(branch?.includes("guard value . hasDocument") && branch.includes("return value . document"));
+}
+
+// Each observation joins a public Swift declaration and its operation
+// slot to concrete compiled callers. The selected function USRs and
+// generated case references come from the same clean swiftc index.
+/** @type {readonly [string, number, string, string, number, string, string, string, string, string][]} */
+const rows = [
+  ["Credentials", 25, "issue", "credentialIssue", 2002, "credential_issue",
+    "CredentialIssueRequest", "CredentialIssueResult",
+    "CredentialIssuanceTests:issuerIssueBuildsTheDeveloperFacingRequest", "CredentialIssuanceTests:issuerIssueRejectsAnIncompleteIssuanceResponse"],
+  ["Credentials", 159, "validate", "credentialValidate", 2000, "credential_validate",
+    "CredentialValidateRequest", "CredentialValidateResult",
+    "CredentialsTests:credentialsValidateBuildsTypedOperationAndReturnsTypedResult", "CredentialsTests:credentialsValidateMapsStableCredentialError"],
+  ["Dids", 23, "parse", "didParse", 1000, "did_parse",
+    "DidParseRequest", "DidParseResult",
+    "DidParseTests:testNativeDidParsePreservesEmptyComponentsAndUnrecognizedMethods", "DidParseTests:testDidParseRejectsSubstitutedCorrelatedResults"],
+  ["Dids", 55, "dereference", "didDereference", 1001, "did_dereference",
+    "DidDereferenceRequest", "DidDereferenceResult",
+    "DidDereferenceTests:testDidCoreDocumentRoundTripsThroughNativeRuntime", "DidDereferenceTests:testCorrelatedDidCoreReplyCannotSubstituteTheDocument"],
+  ["Dids", 120, "validate", "didValidate", 1002, "did_validate",
+    "DidValidateRequest", "DidValidateResult",
+    "DidValidateTests:testNativeDidValidationSeparatesValidAndInvalidDocuments", "DidValidateTests:testNativeDidValidationRejectsAnIncompleteRequest"],
+  ["Dids", 158, "create", "didCreate", 1100, "did_create",
+    "DidCreateRequest", "DidCreateResult",
+    "DidsTests:didsCreateRoundTripPreservesTheDefaultProfileAndGenesisDocument", "DidsTests:didsCreateRejectsInvalidProviderDocument"],
+  ["Dids", 207, "create", "didCreate", 1100, "did_create",
+    "DidCreateRequest", "DidCreateResult",
+    "DidWebTests:swiftDidWebLifecycleUsesCanonicalWireFields", "DidWebTests:swiftDidWebMapsTLSFailureToStableTypedError"],
+  ["Dids", 266, "update", "didUpdate", 1101, "did_update",
+    "DidUpdateRequest", "DidUpdateResult",
+    "DidWebUpdateTests:testNativeDidWebUpdateInvokesTheConfiguredPublisher", "DidWebUpdateTests:testNativeDidWebUpdateRejectsMalformedIdentifierBeforeProvider"],
+  ["Dids", 294, "deactivate", "didDeactivate", 1102, "did_deactivate",
+    "DidDeactivateRequest", "DidDeactivateResult",
+    "DidWebDeactivationTests:testNativeDidWebDeactivationRequiresProviderAcknowledgement", "DidWebDeactivationTests:testNativeDidWebDeactivationRejectsInvalidIdentifierBeforeProvider"],
+  ["DidsEbsi", 18, "create", "didCreate", 1100, "did_create",
+    "DidCreateRequest", "DidCreateResult",
+    "DidEbsiTests:swiftDidEbsiLifecycleUsesCanonicalWireFields", "DidEbsiTests:swiftDidEbsiMapsUnauthorizedToStableTypedError"],
+  ["DidsEbsi", 51, "validate", "didValidate", 1002, "did_validate",
+    "DidValidateRequest", "DidValidateResult",
+    "DidEbsiTests:swiftDidEbsiLifecycleUsesCanonicalWireFields", "DidEbsiTests:swiftDidEbsiRejectsOversizedDocumentBeforeExecution"],
+  ["DidsEbsi", 85, "update", "didUpdate", 1101, "did_update",
+    "DidUpdateRequest", "DidUpdateResult",
+    "DidEbsiTests:swiftDidEbsiLifecycleUsesCanonicalWireFields", "DidEbsiTests:swiftDidEbsiRejectsMismatchedRegistryReceipt"],
+  ["DidsResolve", 26, "resolve", "didResolve", 1003, "did_resolve",
+    "DidResolveRequest", "DidResolveResult",
+    "DidResolveTests:swiftDidResolveBehaviorAndRoundTripUseCanonicalTypes", "DidResolveTests:swiftDidResolveRejectsMalformedAndOversizedRequests"],
+  ["Eudi", 20, "validateCatalogue", "eudiValidateCatalogue", 4000, "eudi_validate_catalogue",
+    "EudiValidateCatalogueRequest", "EudiValidateCatalogueResult",
+    "EudiTests:eudiCatalogueBuildsCanonicalOperationAndReturnsValidatedSummary", "EudiTests:eudiCatalogueMapsTypedErrorsAndRejectsContradictoryResults"],
+  ["Eudi", 69, "validateRequirementRegistry", "eudiValidateRequirementRegistry", 4001, "eudi_validate_requirement_registry",
+    "EudiValidateRequirementRegistryRequest", "EudiValidateRequirementRegistryResult",
+    "EudiTests:eudiRegistryAndRequirementResolutionAreTypedAndCorrelated", "EudiTests:eudiRegistryAcceptsCorrectedDispositionCountsAndRejectsDrift"],
+  ["Eudi", 98, "resolveRequirement", "eudiResolveRequirement", 4002, "eudi_resolve_requirement",
+    "EudiResolveRequirementRequest", "EudiResolveRequirementResult",
+    "EudiTests:eudiRegistryAndRequirementResolutionAreTypedAndCorrelated", "EudiTests:eudiRequirementResolutionRejectsNoncanonicalInputBeforeExecution"],
+  ["MessagingPreKeys", 9, "discoverMessagingPreKeys", "didDiscoverMessagingPreKeys", 1140, "did_discover_messaging_pre_keys",
+    "DidDiscoverMessagingPreKeysRequest", "DidDiscoverMessagingPreKeysResult",
+    "MessagingPreKeyTests:testSignedHistoryAndMissingAuthorities", "MessagingPreKeyTests:testSignedHistoryAndMissingAuthorities"],
+  ["MessagingPreKeys", 33, "designateMessagingPreKeys", "didDesignateMessagingPreKeys", 1141, "did_designate_messaging_pre_keys",
+    "DidDesignateMessagingPreKeysRequest", "DidDesignateMessagingPreKeysResult",
+    "MessagingPreKeyTests:testSignedHistoryAndMissingAuthorities", "MessagingPreKeyTests:testSignedHistoryAndMissingAuthorities"],
+  ["MessagingPreKeys", 51, "rotateMessagingPreKeys", "didRotateMessagingPreKeys", 1142, "did_rotate_messaging_pre_keys",
+    "DidRotateMessagingPreKeysRequest", "DidRotateMessagingPreKeysResult",
+    "MessagingPreKeyTests:testSignedHistoryAndMissingAuthorities", "MessagingPreKeyTests:testSignedHistoryAndMissingAuthorities"],
+  ["Presentations", 28, "record", "presentationPresent", 3001, "presentation_present",
+    "PresentationPresentRequest", "PresentationPresentResult",
+    "PresentationRecordTests:testNativeRecordPreservesThePreparedPresentationAndRoundTrips", "PresentationRecordTests:testNativeRecordRejectsExpiredAndMismatchedBindings"],
+  ["Trust", 83, "evaluate", "trustEvaluate", 5000, "trust_evaluate",
+    "TrustEvaluateRequest", "TrustEvaluationResult",
+    "IssuerTrustTests:testLocalIssuerAuthority", "IssuerTrustTests:testIssuerTrustRejectsMalformedOrMisboundDecision"],
+  ["Trust", 110, "ingest", "trustListIngest", 5001, "trust_list_ingest",
+    "TrustListIngestRequest", "TrustListIngestResult",
+    "TrustListIngestTests:trustListIngestRoundTripsGeneratedRequestAndReceipt", "TrustListIngestTests:trustListIngestRejectsMalformedAndMisboundResults"],
+  ["Verifier", 48, "checkCredentialStatus", "credentialCheckStatus", 2001, "credential_check_status",
+    "CredentialCheckStatusRequest", "CredentialCheckStatusResult",
+    "CredentialsTests:verifierChecksSignedCredentialStatusThroughNativeRuntime", "CredentialsTests:verifierRejectsConclusiveStatusWithoutRequiredChecks"],
+  ["Verifier", 70, "requestPresentation", "presentationCreateRequest", 3000, "presentation_create_request",
+    "PresentationCreateRequest", "PresentationCreateResult",
+    "CredentialsTests:verifierPreparesPresentationRequestThroughNativeRuntime", "CredentialsTests:verifierRejectsACorrelatedRecordWithChangedUnicodeState"],
+  ["Verifier", 100, "evaluatePresentationPolicy", "presentationVerify", 3002, "presentation_verify",
+    "PresentationVerifyRequest", "PresentationVerifyResult",
+    "PresentationPolicyTests:testNativePolicyEvaluationAndRoundTrip", "PresentationPolicyTests:testPolicyEvaluatorRejectsContradictoryOrIncompleteReports"],
+  ["DidKeyMutations", 9, "rotateKeys", "didRotateAllKeys", 1123, "did_rotate_all_keys",
+    "DidRotateAllKeysRequest", "DidRotateAllKeysResult",
+    "DidSelectedRotationTests:testNativeFullRotationReturnsTheSignedResult", "DidSelectedRotationTests:testNativeFullRotationRejectsMissingProofTimeBeforeProvider"],
+  ["DidKeyMutations", 27, "rotateSelectedKeys", "didRotateSelectedKeys", 1120, "did_rotate_selected_keys",
+    "DidRotateSelectedKeysRequest", "DidRotateSelectedKeysResult",
+    "DidSelectedRotationTests:testNativeSelectedRotationReturnsTheSignedResult", "DidSelectedRotationTests:testNativeSelectedRotationRejectsAnUnknownMethodBeforeProvider"],
+  ["DidKeyMutations", 132, "rotateRelationshipKeys", "didRotateRelationshipKeys", 1121, "did_rotate_relationship_keys",
+    "DidRotateRelationshipKeysRequest", "DidRotateRelationshipKeysResult",
+    "DidSelectedRotationTests:testNativeRoleRotationReturnsTheSignedResult", "DidSelectedRotationTests:testNativeRoleRotationRejectsMissingProofTimeBeforeProvider"],
+  ["DidKeyMutations", 161, "replaceCompromisedKeys", "didReplaceCompromisedKeys", 1122, "did_replace_compromised_keys",
+    "DidReplaceCompromisedKeysRequest", "DidReplaceCompromisedKeysResult",
+    "DidSelectedRotationTests:testNativeRecoveryReturnsTheSignedResult", "DidSelectedRotationTests:testNativeRecoveryRejectsInsufficientAuthorityBeforeProvider"],
+  ["DidKeyMutations", 230, "setKeyRelationships", "didSetKeyRelationships", 1124, "did_set_key_relationships",
+    "DidSetKeyRelationshipsRequest", "DidSetKeyRelationshipsResult",
+    "DidSelectedRotationTests:testNativeAssignmentReturnsTheSignedResult", "DidSelectedRotationTests:testNativeAssignmentRejectsAgreementKeyBeforeProvider"],
+  ["Dids", 231, "update", "didUpdate", 1101, "did_update",
+    "DidUpdateRequest", "DidUpdateResult",
+    "DidsTests:didsLifecycleMapsEveryPublicOperation", "DidsTests:didsUpdateRejectsACorrelatedDocumentWithSubstitutedAuthority"],
+];
+
+/** @param {Sources} src */
+function approvedSwiftProjections(src) {
+  if (!src.trackedFiles.has(schema) ||
+      !src.generatorInputs?.has("scripts/generation/generate-abi-status.mjs") ||
+      !src.generatorInputs.has("scripts/generation/generate-sdk-diagnostics.mjs")) return false;
+  const projections = [...src.generated].filter(file => file.endsWith(".swift")).sort();
+  if (projections.some(file => !src.trackedFiles.has(file)) || !src.generated.has(types) ||
+      !src.generated.has(client + "RustCAbiStatus.swift") || !src.generated.has("bindings/ffi/src/status.rs") ||
+      createHash("sha256").update(projections.join("\0")).digest("hex") !==
+        "b5992e5c4c837fc0e2c188679c182c5a1da90e55d66d66aa92c295510eef66c8") return false;
+  return true;
+}
+
+/** @param {Sources} src */
+function replay(src) {
+  if (!src.readBytes || !approvedSwiftProjections(src)) return false;
+  const suite = verifiedInstalledGraph(src.trackedFiles, src.readText);
+  if (!suite) return false;
+  // Bind raw fixture bytes and every lock alongside the observed executable,
+  // loaded library, indexed selectors and their execution results. The suite
+  // digest alone cannot transfer these observations to a later native build.
+  const library = "2c4be6758b52e4c5139cda646ab1312ca6aa08cb0a3d2492f4250e4d0b10b94f";
+  const binary = "1711f9eaef136bf1d3887e38e63cd828a0b5cb7e678cfe013098ee92614701c8";
+  const evidence = "47098d697ba08f75653520c4ec7d65610749a1e8f09747bfdcba6996758ef5a0";
+  const digest = createHash("sha256").update(library).update(binary).update(evidence).update(JSON.stringify(rows));
+  for (const file of [...src.trackedFiles].sort()) {
+    if (!file.endsWith("Cargo.lock") && !file.startsWith("bindings/ffi/") &&
+        !file.startsWith("crates/proto/") && !file.startsWith("packages/swift/") && !file.startsWith("gen/swift/") &&
+        !file.startsWith("examples/quickstart/fixtures/") && !file.startsWith("conformance/fixtures/upstream/") &&
+        file !== "Package.resolved" && file !== ".github/workflows/swift-package-preflight.yml") continue;
+    digest.update(file).update("\0").update(createHash("sha256").update(src.readBytes(file)).digest());
+  }
+  return dispatchFingerprint("swift", suite, digest.digest("hex")) ===
+    "5c8a138c45888e85fb4e72e9757ca1180e37d8b7613c75a24bd18167a0438263";
+}
+
+/** @param {Sources} src @param {string} file @param {string[]} terms */
+function contains(src, file, ...terms) {
+  if (!src.trackedFiles.has(file)) return false;
+  const text = src.readText(file);
+  return terms.every(term => text.includes(term));
+}
+
+/** @param {Sources} src */
+function runtime(src) {
+  return contains(src, ".github/workflows/swift-package-preflight.yml",
+    "run: swift test", 'REALLYME_IDENTITY_SWIFTPM_RUNTIME_FFI: "1"', "REALLYME_IDENTITY_FFI_LIBRARY_PATH:") &&
+    contains(src, "Package.swift", "packages/swift/Tests/ReallyMeTests", "packages/swift/Sources/ReallyMe") &&
+    contains(src, client + "IdentityOperations.swift", "response = try selected.executeV1(request)",
+      "try validateIdentityResponse(request: request, response: response)",
+      "requestBytes = try request.serializedBytes()", '"reallyme_identity_execute_operation_v1"',
+      "return executeFunction(input.baseAddress, input.count, output, capacity, length)",
+      "return try readNativeMessage { output, capacity, written in") &&
+    contains(src, client + "Dids.swift", "request.operation = operation", "return try operations.executeV1(request)") &&
+    contains(src, client + "Verifier.swift", "let response = try operations.executeV1(operation)");
+}
+
+/** @param {string} proto @param {string} swift @param {string} side @param {string} slot
+ * @param {number} number @param {string} wire @param {string} message */
+function projectedCase(proto, swift, side, slot, number, wire, message) {
+  const owner = "IdentityOperation" + side;
+  const block = proto.split("message " + owner + " {")[1]?.split("\n}")[0];
+  const field = "    " + message + " " + wire + " = " + number;
+  if (!block?.split("\n").some(line => line === field + ";" || line === field + " [debug_redact = true];"))
+    return false;
+  const symbol = "ReallyMeIdentityProto" + owner;
+  const declaration = swift.split("struct " + symbol + ":")[1]?.split("\n}")[0];
+  const decoder = swift.split("extension " + symbol + ": SwiftProtobuf.Message")[1]?.split("\n}")[0];
+  const branch = decoder?.split("case " + number + ": try {")[1]?.split("}()")[0];
+  const assignment = side === "Request" ? "_storage._operation" : "self.result";
+  return declaration?.includes("case " + slot + "(ReallyMeIdentityProto" + message + ")") &&
+    branch?.includes("var v: ReallyMeIdentityProto" + message + "?") && branch.includes(assignment + " = ." + slot + "(v)");
+}
+
+/** @param {Sources} src @param {string} callable */
+function consumer(src, callable) {
+  const [file, method] = callable.split(":");
+  return file && method && contains(src, tests + file + ".swift", "func " + method + "(");
+}
+
+/** @param {Sources} src @param {Sites} sites */
+export function swiftReceipts(src, sites) {
+  if (!replay(src) || !runtime(src)) return false;
+  const proto = src.readText(schema);
+  const swift = src.readText(types);
+  /** @type {Sites} */
+  const confirmed = new Map();
+  for (const [file, line, method, slot, number, wire, input, output, success, failure] of rows) {
+    const path = client + file + ".swift";
+    if (!src.trackedFiles.has(path) || src.generated.has(path) ||
+        !projectedCase(proto, swift, "Request", slot, number, wire, input) ||
+        !projectedCase(proto, swift, "Result", slot, number, wire, output) ||
+        !consumer(src, success) || !consumer(src, failure)) return false;
+    const site = swiftOperationSite(src.readText(path), line, method, slot, src.readText(client + "Dids.swift"));
+    if (site === undefined) return false;
+    const indices = confirmed.get(path) ?? new Set();
+    if (indices.has(site)) return false;
+    indices.add(site);
+    confirmed.set(path, indices);
+  }
+  for (const [path, indices] of confirmed) sites.set(path, indices);
+  return true;
+}

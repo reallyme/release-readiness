@@ -50,7 +50,7 @@ export function verificationTool(path) {
 }
 
 /** @typedef {Readonly<{source:string, implementation:ReadonlySet<number>, quotes:ReadonlySet<number>, consumers:readonly number[],
- * probes:readonly string[], managed:ReadonlySet<number>, parameters:ReadonlyMap<number,ReadonlySet<string>>,
+ * parseDispatch?:number|null, probes:readonly string[], managed:ReadonlySet<number>, parameters:ReadonlyMap<number,ReadonlySet<string>>,
  * localInputs:ReadonlyMap<number,ReadonlySet<string>>, copies:ReadonlyMap<number,ReadonlySet<string>>}>} PythonScope */
 
 /** @param {unknown} values @param {number} limit @returns {values is number[]} */
@@ -72,15 +72,15 @@ function namesByLine(annotations, lineCount) {
   }
   return parameters;
 }
-
 /** @param {string} source @param {unknown} data @returns {PythonScope | undefined} */
 function pythonScope(source, data) {
-  if (!Array.isArray(data) || data.length !== 9) return;
-  const [excluded, implementation, quotes, annotations, probes, managed, inputs, staged, consumers] = data;
+  if (!Array.isArray(data) || data.length !== 10) return;
+  const [excluded, implementation, quotes, annotations, probes, managed, inputs, staged, consumers, parseDispatch] = data;
   if (!Array.isArray(probes) || probes.some(p => typeof p !== "string" || !p.endsWith(".rs"))) return;
   const lines = source.split("\n");
   if (!positions(excluded, lines.length + 1) || !positions(implementation, lines.length + 1) ||
       excluded.includes(0) || implementation.includes(0) || ![quotes, consumers].every(v => positions(v, source.length))) return;
+  if (parseDispatch !== null && !(typeof parseDispatch === "number" && positions([parseDispatch - 1], lines.length))) return;
   const helpers = new Set(implementation);
   const parameters = namesByLine(annotations, lines.length);
   const localInputs = namesByLine(inputs, lines.length);
@@ -89,7 +89,7 @@ function pythonScope(source, data) {
   for (const line of [...managed, ...localInputs.keys()]) if (!helpers.has(line)) return;
   for (const line of excluded) lines[line - 1] = " ".repeat(lines[line - 1]?.length ?? 0);
   return { source: lines.join("\n"), implementation: helpers, quotes: new Set(quotes),
-    consumers, parameters, localInputs, probes, managed: new Set(managed), copies };
+    consumers, parseDispatch, parameters, localInputs, probes, managed: new Set(managed), copies };
 }
 
 /** @typedef {Readonly<{file: string, reason: string, sites: import("./diagnostics.mjs").FindingLocation[]}>} PythonFailure

@@ -56,8 +56,8 @@ const observed = /** @type {const} */ ([
 ]);
 /** @type {WeakMap<PythonAnalysis,object>} */
 const dispatches = new WeakMap();
-const observedWheel = "b63092348feb74783c452c0a1de2ede0854c2c59bdb109b2e0d885f9323d0c29";
-const receipt = "16d1d75be852d05d793c61c6c95113fc8e72f4810bf6e42d1ed9cd0890fd38b5";
+const observedWheel = "61ff5552eb5f4d3daaa5dec5de1287b77f990c5b62b8ae3a1e2806f40f614c80";
+const receipt = "04b8e72794f09aec706073a32096ddb9e6af0f0cfcad6915a77c631b405bfc94";
 const packageRoot = "packages/python/src/reallyme_identity/";
 const clientPath = packageRoot + "hosted_verifier.py";
 
@@ -129,14 +129,14 @@ function hostedDispatch(contract, path, line, operation, name) {
 // The installed local verifier replayed the signed credential-status fixture.
 // Each row binds the request and result payload digests on the correlated
 // native operation. Both methods rejected six malformed or failed replies.
-const observedLibrary = "d1e5399b8063b8269b61314f0f11b3d6eb3cfc33192b04c0a80c0a207df5328a";
+const observedLibrary = "2c4be6758b52e4c5139cda646ab1312ca6aa08cb0a3d2492f4250e4d0b10b94f";
 const localCalls = /** @type {const} */ ([
   ["verify_credential", 2000, "credential_validate",
     "88a45861b971dc955f08738d6c5c5a49902e7876a4b990ba105172c7670df037",
     "1e050af94512a9b84624bcd0e00784356bc0d7fbf19d6d67feaa634867cfb65c"],
   ["check_credential_status", 2001, "credential_check_status",
     "af43c440d97002b3a1651cc58c73db2b954b1cbb163a1542241dce2a567e5f10",
-    "277e1a1f5669cb1fcf9afda1bef2e5107fcaa53b5c7cb44b330a1929cf7eea37"],
+    "05736034ae1f5457536fba170317cacfe6b7993ddf08ac24d1acbb84ae54beec"],
 ]);
 
 // These two SDK methods share a Python spelling and result with Cloud.
@@ -179,7 +179,7 @@ function verifierRoutes(analysis, trackedFiles, inputs, generated, readText, pro
     }
   }
   if (replay.update(digest.digest("hex")).digest("hex") !==
-      "7d22ab0678652ce486b5fa8cae2404b1e7a97f11e4c321daeee2c2b02e4d025e") return;
+      "c6f6bc3cf087e8d1683919b37f8cfafcc121ce2fc25fbb778f5559e7da35edd7") return;
   const path = sdk + "verifier.py";
   const scope = analysis.scopes.get(path);
   if (!scope || scope.source !== readText(path)) return;
@@ -229,11 +229,15 @@ export function pythonOperationFinding(contract, path, line, operation, name) {
 // The count includes only native calls with matching correlated responses
 // and the same concrete value returned by the SDK method. Requests with
 // their own SDK model and methods returning a projection are ineligible.
-// All eight callers rejected malformed, unset, mismatched outcome, version
+// All nine callers rejected malformed, unset, mismatched outcome, version
 // and correlation responses and translated an explicit application error.
 // The alternate pinned SD-JWT validation branch uses the same field 2000.
 // This receipt cannot authorize codecs, provider access, FFI or field reads.
+// A projected argument is eligible only where it exhausts the generated
+// request, with no renaming, option, default or value transformation. Five
+// native returns, two native errors and a substituted URL were checked.
 const oneofRows = /** @type {const} */ ([
+  ["dids", "Dids", 468, "parse", 1000, "did_parse", "DidParseRequest", "DidParseResult", 5, "did_url"],
   ["dids", "Dids", 122, "discover_messaging_pre_keys", 1140, "did_discover_messaging_pre_keys", "DidDiscoverMessagingPreKeysRequest", "DidDiscoverMessagingPreKeysResult", 1],
   ["dids", "Dids", 155, "designate_messaging_pre_keys", 1141, "did_designate_messaging_pre_keys", "DidDesignateMessagingPreKeysRequest", "DidDesignateMessagingPreKeysResult", 1],
   ["dids", "Dids", 189, "rotate_messaging_pre_keys", 1142, "did_rotate_messaging_pre_keys", "DidRotateMessagingPreKeysRequest", "DidRotateMessagingPreKeysResult", 1],
@@ -244,7 +248,7 @@ const oneofRows = /** @type {const} */ ([
   ["trust", "Trust", 134, "evaluate", 5000, "trust_evaluate", "TrustEvaluateRequest", "TrustEvaluationResult", 11],
 ]);
 const failedReplies = ["malformed", "unset", "different-case", "wrong-version", "unrelated-id", "typed-error"];
-const observedGraph = "3d484015f6bb2136c5a1106d19ad53497c0eb5893c80be73814f714a7b062b28";
+const observedGraph = "5a1b2ef2a6c7e21a356519cb8ebf8eb31ac63165bb8c44488375adc3e8da67a0";
 /** @type {WeakMap<PythonAnalysis, Map<string, import("./protobuf-package-surface.mjs").PythonScope>>} */
 const verifiedOneofs = new WeakMap();
 
@@ -275,11 +279,14 @@ function registerOneofs(analysis, files, generated, readText, suite) {
   const proto = readText(schema);
   const stub = readText(binding + "identity_pb2.pyi");
   const scopes = new Map();
-  for (const [module, owner, line, method, number, route, input, output] of oneofRows) {
+  for (const row of oneofRows) {
+    const [module, owner, line, method, number, route, input, output, , field] = row;
     const path = packageRoot + module + ".py";
     const scope = analysis.scopes.get(path);
-    if (!scope || scope.source !== readText(path) || !scope.source.includes("class " + owner + ":") ||
-        scope.source.split("\n")[line - 1] !== "    def " + method + "(") return;
+    if (!scope || scope.source !== readText(path) || !scope.source.includes("class " + owner + ":")) return;
+    if (field) {
+      if (!didParseBinding(row, scope.parseDispatch, proto, stub)) return;
+    } else if (scope.source.split("\n")[line - 1] !== "    def " + method + "(") return;
     for (const [suffix, kind, type] of [["Request", "operation", input], ["Result", "result", output]]) {
       const envelope = "IdentityOperation" + suffix;
       const fields = proto.split("message " + envelope + " {")[1]?.split("\n}")[0]
@@ -302,6 +309,45 @@ export function installedOneofApi(analysis, path, line, name) {
       scope.localInputs.has(line)) return false;
   const types = scope.parameters.get(line);
   return types?.size === 2 && types.has("RequestContext") &&
-    oneofRows.some(([module, , at, method, , , request]) =>
-      path === packageRoot + module + ".py" && line === at && name === method && types.has(request));
+    oneofRows.some(([module, , at, method, , , request, , , field]) =>
+      path === packageRoot + module + ".py" && line === at && name === method &&
+      (field ? scope.parseDispatch === at && types.has("str") : types.has(request)));
+}
+
+// A separately checked AST supplies the sole straight-line dispatch. Require
+// the matching wire tags and generated attribute in both envelopes as well as
+// the precise request shape. Keep all other unpacked fields out of scope.
+/** @param {typeof oneofRows[number]} row @param {number|null|undefined} dispatch
+ * @param {string} proto @param {string} stub */
+function didParseBinding(row, dispatch, proto, stub) {
+  const [module, owner, line, method, number, route, input, output, , field] = row;
+  return line === dispatch && module === "dids" && owner === "Dids" && method === "parse" && number === 1000 &&
+    route === "did_parse" && input === "DidParseRequest" && output === "DidParseResult" &&
+    field === "did_url" && didParseSchema(proto, stub);
+}
+
+/** @param {string} proto @param {string} stub */
+export function didParseSchema(proto, stub) {
+  if (proto.includes("/*") || !proto.split("\n").includes("  IDENTITY_OPERATION_KIND_DID_PARSE = 1000;")) return false;
+  for (const [suffix, kind] of [["Request", "operation"], ["Result", "result"]]) {
+    const block = proto.split("\nmessage IdentityOperation" + suffix + " {\n");
+    const fields = block[1]?.split("\n}")[0]?.split("  oneof " + kind + " {\n");
+    const oneof = fields?.[1]?.split("\n  }");
+    if (block.length !== 2 || fields?.length !== 2 || oneof?.length !== 2 || oneof[1] !== "") return false;
+    const matches = oneof[0]?.split("\n").filter(line => /\b(?:did_parse|1000)\b/u.test(line) && !line.trim().startsWith("//"));
+    const variant = "    DidParse" + suffix + " did_parse = 1000 [debug_redact = true];";
+    if (matches?.length !== 1 || matches[0] !== variant) return false;
+  }
+  const request = proto.split("\nmessage DidParseRequest {\n");
+  const declaration = stub.split("\nclass DidParseRequest(_message.Message):\n");
+  if (request.length !== 2 || declaration.length !== 2) return false;
+  const fields = request[1]?.split("\n}")[0]?.split("\n").filter(row => !row.startsWith("  //"));
+  const member = "  string did_url = 1 [debug_redact = true, (google.api.field_behavior) = REQUIRED];";
+  if (fields?.length !== 1 || fields[0] !== member) return false;
+  return declaration[1]?.split("\n\n")[0] === [
+    '    __slots__ = ("did_url",)',
+    "    DID_URL_FIELD_NUMBER: _ClassVar[int]",
+    "    did_url: str",
+    "    def __init__(self, did_url: _Optional[str] = ...) -> None: ...",
+  ].join("\n");
 }

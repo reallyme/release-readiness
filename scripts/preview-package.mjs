@@ -4,7 +4,7 @@
 import { MAX_DEPTH } from "./protobuf-lex.mjs";
 import { previewCompilations, verifiedPreview } from "./javascript-test-programs.mjs";
 import { importedFunction, parseTool } from "./typescript-compiler.mjs";
-import { releaseObservations } from "./javascript-release-observations.mjs";
+import { licensingCheck, releaseObservations } from "./javascript-release-observations.mjs";
 import { installedPackage } from "./sdk-test-programs.mjs";
 
 /** @typedef {Parameters<typeof verifiedPreview>[0] & {commands?:ReadonlySet<string>}} Sources */
@@ -21,15 +21,20 @@ const packaging = new Map([
 ]);
 
 /** @param {Sources} sources @param {string} path */
+function releaseChecks(sources, path) {
+  const prior = path === "scripts/release-readiness/check.mjs"
+    ? installationChecks(sources, path) : releaseExercises(sources, path);
+  const observed = releaseObservations(sources, path);
+  if (!observed) return prior;
+  return { ...prior, sites: new Set([...prior?.sites ?? [], ...observed]),
+    independent: prior?.independent ?? new Set(), uncertain: prior?.uncertain ?? new Set() };
+}
+
+/** @param {Sources} sources @param {string} path */
 export function packageChecks(sources, path) {
   if (path === "scripts/generation/generate-wallet-views.mjs") return arrayType(sources, path);
-  if (path.startsWith("scripts/release-readiness/")) {
-    const prior = path === "scripts/release-readiness/check.mjs"
-      ? installationChecks(sources, path) : releaseExercises(sources, path);
-    const observed = releaseObservations(sources, path);
-    if (!observed) return prior;
-    return { ...prior, sites: new Set([...prior?.sites ?? [], ...observed]),
-      independent: prior?.independent ?? new Set(), uncertain: prior?.uncertain ?? new Set() };
+  if (path === licensingCheck || path.startsWith("scripts/release-readiness/")) {
+    return releaseChecks(sources, path);
   }
   const declarations = packaging.get(path);
   if (!declarations) return;

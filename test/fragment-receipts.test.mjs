@@ -16,6 +16,8 @@ import {
 import { provisionGenerator } from "./generator-fixtures.mjs";
 import { tokenize } from "../scripts/protobuf-lex.mjs";
 import { verifiedIndices } from "../scripts/mixed-projections.mjs";
+import { viewLiterals } from "../scripts/sdk-compiler-calls.mjs";
+import { parseTool } from "../scripts/typescript-compiler.mjs";
 
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const fragment = 'fs.writeFileSync("fragment-output/host.ts", schema)';
@@ -133,4 +135,56 @@ test("a nested method, a receiver or a sibling cannot inherit a projected method
     ["service.go", digest(source), digest(method), 0, method.length, [item]]);
   assert.deepEqual(check(row), new Set([0]));
   for (const name of ["Service", "Other", "done"]) assert.equal(check(row.with(3, name)), undefined);
+});
+
+test("view calls require the reviewed descriptor reader and both exact hosted union anchors", () => {
+  const driver = `
+    function descriptorFiles() {
+      return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, offset)));
+    }
+    function projectDocumentMembers() {
+      return [JSON.stringify(id.jsonName), JSON.stringify(forbidden), JSON.stringify(f.jsonName)];
+    }
+    function generateHostedResults() { return JSON.stringify(status); }
+  `;
+  const host = "packages/ts/src/hostedVerification.ts";
+  const document = "packages/ts/src/documentMembers.ts";
+  const members = 'export const forbidden = ["a", "b"] as const;';
+  const names = ["ReallyMeHostedVerificationResult", "ReallyMeHostedVerificationWaitResult"];
+  const expected = { driver: digest(driver), document: digest(members) };
+  function check({ tool = driver, labels = names, output = members, pins = expected,
+    generated = [document], issue = true } = {}) {
+    let body = "";
+    const rows = labels.map(label => {
+      const start = body.length;
+      const declaration = `export type ${label} = "ok" | "error";`;
+      body += declaration + "\n";
+      return [start, start + declaration.length, start, label, digest(declaration)];
+    });
+    const receipt = [host, digest(body), digest(body), 0, body.length, rows];
+    const proof = (source, live) => verifiedIndices(source, live, receipt);
+    return viewLiterals(parseTool(tool, 128), {
+      trackedFiles: new Set([document, host]), generated: new Set(generated),
+      projectedApi: new Map(issue ? [[host, proof]] : []),
+      readText: file => file === document ? output : body,
+    }, pins);
+  }
+  assert.equal(check()?.size, 5);
+  for (const labels of [names.slice(1), names.slice(0, 1), names.toReversed(),
+    names.with(0, "Other"), names.with(1, "Other"), [...names, "Extra"]]) {
+    assert.equal(check({ labels }), undefined);
+  }
+  assert.equal(check({ issue: false }), undefined);
+  assert.equal(check({ generated: [] }), undefined);
+  assert.equal(check({ generated: [document, host] }), undefined);
+  assert.equal(check({ output: members.replace('"b"', '"c"') }), undefined);
+  assert.equal(check({ tool: driver + "\n" }), undefined);
+  // Even a separately reviewed source digest cannot stand in for the exact
+  // fatal decoder, descriptor input, unshadowed builtins or individual sinks.
+  for (const [from, to] of [["true", "false"], ["offset", "limit"], ["status", "other"],
+    ["id.jsonName", "id.name"], ["f.jsonName", "f.name"], ["forbidden", "other"],
+    ["function descriptorFiles", "const JSON = fake; function descriptorFiles"]]) {
+    const tool = driver.replace(from, to);
+    assert.equal(check({ tool, pins: { ...expected, driver: digest(tool) } }), undefined);
+  }
 });

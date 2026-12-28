@@ -4,6 +4,8 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { parseTool } from "../scripts/typescript-compiler.mjs";
+import { dependencyExports, wasmExercise } from "../scripts/javascript-wasm-exercises.mjs";
 import { toolEvidence } from "../scripts/javascript-evidence.mjs";
 import { tokenize } from "../scripts/protobuf-lex.mjs";
 import { privateScriptHelpers } from "../scripts/protobuf-typescript.mjs";
@@ -210,4 +212,24 @@ test("a delegated native configuration still needs one tracked, unmodified runne
   assert.equal(observed(caller, source.replace("native(ctx);", "native(other);")), false);
   assert.equal(observed(caller, source + "native(other);"), false);
   assert.equal(observed(caller, source, '"lineLength": 80'), false);
+});
+
+test("the browser exercise reads a manifest field, without exporting its value", () => {
+  const source = `
+    import { readFile } from "node:fs/promises";
+    import { join } from "node:path";
+    const { exports } = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
+    for (const [name, entry] of Object.entries(exports)) {}
+  `;
+  const inspect = text => dependencyExports(parseTool(text, 100));
+  assert.equal(inspect(source)?.size, 3);
+  for (const [search, replacement] of [
+    ["const {", "let {"], ["{ exports }", "{ main: exports }"], ["{ exports }", "{ main, exports }"],
+    ["node:path", "./local.mjs"], ["node:fs/promises", "./local.mjs"], ["package.json", "user.json"],
+    ["Object.entries", "Object.values"], ["JSON.parse", "decode"], ["JSON.parse", "JSON.stringify"],
+    ["const {", "const JSON = {}; const {"], ["for (", "const Object = {}; for ("],
+    ["for (", "send(exports); for ("], ["for (", "export { exports }; for ("],
+  ]) assert.equal(inspect(source.replace(search, replacement)), undefined, replacement);
+  const path = "packages/ts/test/browser-wasm-replay.mjs";
+  assert.equal(wasmExercise({ trackedFiles: new Set([path]), readText: () => source }, path), undefined);
 });

@@ -18,7 +18,7 @@ const sdk = "packages/ts/";
 const src = sdk + "src/";
 const gen = "gen/typescript/";
 const build = ["package.json", "package-lock.json", "tsconfig.json", "tsconfig.generated.json", "scripts/clean-dist.mjs"];
-const reviewed = "718e0d07df0798dc23b5558690ff3a78d21f4cd8714275a7fd79dde1eb2886b8";
+const reviewed = "731a49b81841a838aac625169e715710219a98519f33d4b9ec24393701443deb";
 
 /** @param {{trackedFiles: ReadonlySet<string>, generated: ReadonlySet<string>, readText: (file: string) => string}} sources */
 export function compiledOverlay({ trackedFiles, generated, readText }) {
@@ -250,7 +250,8 @@ export function namedOverlayExports(files, generated, links, inspect) {
 
 /** @typedef {Readonly<{mode:"record"|"positional", fields:readonly (readonly [string,string])[]}>} Binding
  * @typedef {NonNullable<ReturnType<typeof parseTool>>} Tool
- * @typedef {Parameters<typeof compiledOverlay>[0] & {generatorInputs?: ReadonlySet<string>}} Sources */
+ * @typedef {Parameters<typeof compiledOverlay>[0] & {generatorInputs?: ReadonlySet<string>,
+ * projectedApi?: ReturnType<typeof import("./mixed-projections.mjs").projectedApi>}} Sources */
 
 /** @param {Sources} sources */
 export function operationExports(sources) {
@@ -457,7 +458,8 @@ const catalogFiles = [
 ];
 
 /** @param {Sources} sources */
-function templateCompiler({trackedFiles, generated, generatorInputs, readText}) {
+function templateCompiler(sources) {
+  const {trackedFiles, generated, generatorInputs, readText} = sources;
   /** @type {Map<string, ReturnType<typeof compilerSites>>} */
   const result = new Map();
   const lock = "contracts/sources/schemas.lock";
@@ -475,6 +477,6 @@ function templateCompiler({trackedFiles, generated, generatorInputs, readText}) 
   if (!tool) return result;
   const evidence = compilerSites(templates, tool);
   if (evidence.sites.size === 16 && !evidence.independent.size) result.set(templates, evidence);
-  for (const [path, proof] of sdkCompilerCalls({trackedFiles, generated, generatorInputs, readText})) result.set(path, proof);
+  for (const [path, proof] of sdkCompilerCalls(sources)) result.set(path, proof);
   return result;
 }

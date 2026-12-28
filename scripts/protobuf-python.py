@@ -19,7 +19,7 @@ from protobuf_python_entry import command_entry, command_roots, inventory_patter
 from protobuf_python_commands import command_metadata, dotted, json_consumers, resource_managers, stderr_paths
 from protobuf_python_calls import bound_pattern, function_body, functions, local_calls_only, module_nodes, rebound
 from protobuf_python_errors import local_error
-from protobuf_python_readers import delegated_readers, transport_callbacks
+from protobuf_python_readers import delegated_readers, parse_dispatch, transport_callbacks
 from protobuf_python_process import entry
 from protobuf_python_probes import probe_sources, static_text_sites
 from protobuf_python_generators import generator_roles, descriptor_sites, inventory_sites
@@ -457,7 +457,7 @@ def main():
         path = PurePosixPath(filename)
         tree = modules[path]
         if any(re.fullmatch("adapters?|wrappers?|facades?", p, re.I) for p in path.parts):
-            evidence.append([[], [], [], [], [], [], [], [], utf16_sites(source, json_consumers(tree, []))])
+            evidence.append([[], [], [], [], [], [], [], [], utf16_sites(source, json_consumers(tree, [])), None])
             continue
         ignored, private, quotes = classify(path, modules, tests, plugins, drivers, users, shapes, closed, internal, source)
         private.extend(collected.get(path, ()))
@@ -490,7 +490,7 @@ def main():
         managed = list(resource_managers(modules[path], modules, internal.get(path, ())))
         managed.extend(descriptor_indexes(path, modules, reviewed, internal))
         evidence.append([ignored, private, offsets, annotations, probes, managed, inputs.get(path, []), copies,
-                         utf16_sites(source, consumers)])
+                         utf16_sites(source, consumers), parse_dispatch(path, tree)])
     json.dump(evidence, sys.stdout)
 
 

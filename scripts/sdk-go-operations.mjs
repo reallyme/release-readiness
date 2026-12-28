@@ -127,9 +127,9 @@ function goReplay(src) {
         "6dde6904ac599ef5b9e24d6ce6e36c1dae03467d96cb376283a6ed48b4a1ba03") return false;
   const suite = verifiedInstalledGraph(src.trackedFiles, src.readText);
   if (!suite) return false;
-  // These client tests ran against the installed SDK37 library. A new
+  // These client tests ran against the installed SDK43 library. A new
   // native binary, call table or client requires a new paired replay.
-  const testedLibrary = "d1e5399b8063b8269b61314f0f11b3d6eb3cfc33192b04c0a80c0a207df5328a";
+  const testedLibrary = "2c4be6758b52e4c5139cda646ab1312ca6aa08cb0a3d2492f4250e4d0b10b94f";
   const testedProgram = "1144c17f25ae1875a59bc191c59422f05d3dc2f63bd06d1cbb79bbadcfb802d4";
   const issuerFixture = "7042eac1aecf014da46e8d77e5c9cd0c389ae5739a019b793c589c8c0704ca03";
   const digest = createHash("sha256").update(testedLibrary).update(testedProgram)
@@ -142,7 +142,7 @@ function goReplay(src) {
     digest.update(file).update("\0").update(createHash("sha256").update(src.readBytes(file)).digest());
   }
   return dispatchFingerprint("go", suite, digest.digest("hex")) ===
-    "0eb895c449542dedbdbc6d5167c5381729af751cb96ae864294af60cebfd7b25";
+    "e39011f4c63b14192082605882d064c215f7d7fafbae2e305b9e800497465688";
 }
 
 // Structural cross-check for a compiled receipt, never a reachability proof

@@ -79,9 +79,9 @@ function replay(src) {
       "6dde6904ac599ef5b9e24d6ce6e36c1dae03467d96cb376283a6ed48b4a1ba03") return false;
   const suite = verifiedInstalledGraph(src.trackedFiles, src.readText);
   if (!suite) return false;
-  // These client tests ran against the installed SDK37 library. A new
+  // These client tests ran against the installed SDK43 library. A new
   // native binary, call table or client requires a new paired replay.
-  const testedLibrary = "d1e5399b8063b8269b61314f0f11b3d6eb3cfc33192b04c0a80c0a207df5328a";
+  const testedLibrary = "2c4be6758b52e4c5139cda646ab1312ca6aa08cb0a3d2492f4250e4d0b10b94f";
   const testedProgram = "514ba8fc00ab9e98195773178ce7929c83e6d6b2a1fdbc11417685f44c1ea8cd";
   const graph = createHash("sha256").update(testedLibrary).update(testedProgram).update(JSON.stringify(methods));
   for (const file of [...src.trackedFiles].sort()) {
@@ -92,7 +92,7 @@ function replay(src) {
     graph.update(file).update("\0").update(createHash("sha256").update(src.readBytes(file)).digest());
   }
   return dispatchFingerprint("csharp", suite, graph.digest("hex")) ===
-    "55e40f181c4b5f5f581439d70f583080fb71aa14027d2e00dd05d46c2286ac7d";
+    "e4486294271c0dfaac50682b7537c3b5051b8b185a51e50c7662e0e5a18799ab";
 }
 
 /** @param {Sources} src @param {string} file @param {string[]} terms */

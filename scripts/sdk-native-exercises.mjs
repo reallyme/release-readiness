@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { csharpReceipts } from "./sdk-csharp-operations.mjs";
 import { tokenize } from "./protobuf-lex.mjs";
 import { reviewedGoOperations } from "./sdk-go-operations.mjs";
+import { swiftReceipts } from "./sdk-swift-operations.mjs";
 import { installedGraph } from "./sdk-test-programs.mjs";
 
 /** @typedef {{trackedFiles:ReadonlySet<string>, readText:(path:string)=>string, generated:ReadonlySet<string>,
@@ -230,7 +231,7 @@ function csharpClients(src, sites) {
 /** @param {Sources} src @param {Sites} sites */
 function javaAndKotlinClients(src, sites) {
   if (
-    !projected(src, /\.(?:java|kt)$/u, "baa5e09068f9c209777d7aa9e7b2c50a78a50e554411b715c986d090065a5f69") ||
+    !projected(src, /\.(?:java|kt)$/u, "da2e70bc6f154781f5f97e8fdbe220289822bf591607ee59697415fb41d41d37") ||
     !has(
       src,
       ci + "kotlin-jvm-package.yml",
@@ -357,5 +358,6 @@ export function nativeExercises(src) {
   goClients(src, sites);
   csharpClients(src, sites);
   javaAndKotlinClients(src, sites);
+  swiftReceipts(src, sites);
   return sites;
 }

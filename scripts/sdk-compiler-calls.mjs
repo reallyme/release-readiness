@@ -4,12 +4,14 @@
 
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
+import { tokenize } from "./protobuf-lex.mjs";
 import { installedGraph } from "./sdk-test-programs.mjs";
 import { builtinTargets } from "./javascript-module-scope.mjs";
-import { compiler, parseTool } from "./typescript-compiler.mjs";
+import { compiler, importedFunction, parseTool } from "./typescript-compiler.mjs";
 
 /** @typedef {NonNullable<ReturnType<typeof parseTool>>} Tool
- * @typedef {Parameters<typeof import("./typescript-overlay.mjs").compiledOverlay>[0] & {generatorInputs?: ReadonlySet<string>}} Sources */
+ * @typedef {Parameters<typeof import("./typescript-overlay.mjs").compiledOverlay>[0] & {generatorInputs?: ReadonlySet<string>,
+ * projectedApi?: ReturnType<typeof import("./mixed-projections.mjs").projectedApi>}} Sources */
 const src = "packages/ts/src/";
 
 // A local source export makes a function importable inside the package. The
@@ -258,7 +260,8 @@ export function internalCalls(program, roots, generated, reviewedBuild = false) 
 // build. Follow named imports from the actual driver and require direct
 // compiler-resolved calls. Keep publication and runtime codec checks intact.
 /** @param {Sources} sources */
-export function sdkCompilerCalls({ generated, generatorInputs, trackedFiles, readText }) {
+export function sdkCompilerCalls(sources) {
+  const { generated, generatorInputs, trackedFiles, readText } = sources;
   /** @type {Map<string, ReturnType<typeof import("./typescript-overlay.mjs").compilerSites>>} */
   const result = new Map();
   if (
@@ -281,7 +284,10 @@ export function sdkCompilerCalls({ generated, generatorInputs, trackedFiles, rea
     modules.set(path, tool);
     if (!directImports(path, tool, queue, calls, indirect)) return result;
   }
-  for (const [path, { ts, file }] of modules) {
+  const verified = viewLiterals(modules.get(entry), sources, reviewedViews);
+  if (verified) result.set(entry, { sites: verified, independent: new Set(), uncertain: new Set() });
+  for (const [path, tool] of modules) {
+    const { ts, file } = tool;
     const independent = new Set();
     for (const item of file.statements) {
       if (!ts.isFunctionDeclaration(item) || !item.name || !item.body || !calls.get(path)?.has(item.name.text))
@@ -290,7 +296,10 @@ export function sdkCompilerCalls({ generated, generatorInputs, trackedFiles, rea
       const exported = item.modifiers?.find((mod) => mod.kind === ts.SyntaxKind.ExportKeyword);
       if (exported && item.modifiers?.length === 1) independent.add(exported.getStart(file));
     }
-    if (independent.size) result.set(path, { independent, sites: new Set(), uncertain: new Set() });
+    if (independent.size) {
+      const sites = descriptorSites(path, tool, calls.get(path), independent);
+      result.set(path, { independent, sites, uncertain: new Set() });
+    }
   }
   return result;
 }
@@ -339,8 +348,125 @@ function verifiedPlan(inputs, outputs, tracked) {
       .update([...files].sort().join("\0"))
       .digest("hex");
   return (
-    stamp(inputs) === "4cf6b34a17fc4669c92289c9fa19e9a2ca259599d9b7f54dcdbfe19d63f13cc1" &&
-    stamp(outputs) === "498f6c22bf7d6266624bf9b16e05cf9843df2fdc2a6f882a1255856af7906667" &&
+    stamp(inputs) === "9b8f38fc76b9dbbcbe90a0a20b4b18a7149cd64dd2f3332109d71c3343d0ef6f" &&
+    stamp(outputs) === "ef86735821a3fc07de5e490a99c81f247d5a0190852fe366a3df8d3e0a43f54e" &&
     [...inputs, ...outputs].every((path) => tracked.has(path))
   );
+}
+
+/** @param {string} path @param {Tool} tool @param {ReadonlySet<string>|undefined} callers
+ * @param {ReadonlySet<number>} independent */
+function descriptorSites(path, tool, callers, independent) {
+  /** @type {Set<number>} */
+  const sites = new Set();
+  if (path !== "scripts/generation/generate-sdk-diagnostics.mjs" ||
+      !callers?.has("sdkDiagnostics") || independent.size !== 1) return sites;
+  const offset = descriptorHashSite(tool);
+  if (offset !== undefined) sites.add(offset);
+  return sites;
+}
+
+// This one string is consumed by the descriptor compatibility hash. No
+// serialized value is retained or written by the SDK. The generation plan
+// and installed graph bind the driver, the three outputs and all importers.
+/** @param {Tool} tool */
+function descriptorHashSite(tool) {
+  const { file, ts, references } = tool;
+  const functions = file.statements.filter(ts.isFunctionDeclaration);
+  const definition = functions.find(fn => fn.name?.text === "definition");
+  const block = functions.find(fn => fn.name?.text === "reasons")?.body;
+  if (!definition?.name || !block || builtinTargets(file.fileName, file.text)) return;
+  const [read, hash, guard] = block.statements;
+  if (!read || !hash || !guard || !ts.isVariableStatement(read) || !ts.isVariableStatement(hash) ||
+      !ts.isIfStatement(guard)) return;
+  if (read.getText(file) !== 'const sdk = definition(files, "reallyme/identity/native/v1/sdk.proto", "reallyme.identity.native.v1", "IdentitySdkErrorReason");' ||
+      hash.getText(file) !== 'const digest = createHash("sha256").update(JSON.stringify(sdk)).digest("hex");' ||
+      guard.expression.getText(file) !== 'digest !== "3da78dec9b51d134af3591a3ccf940ceaec0f1f38bb83989d8fb1c7aa9965556"' ||
+      guard.thenStatement.getText(file).trim() !== "{\n    throw new DiagnosticSchemaError();\n  }") return;
+  const init = read.declarationList.declarations[0]?.initializer;
+  if (!init || !ts.isCallExpression(init) || !ts.isIdentifier(init.expression) ||
+      !references(init.expression)?.includes(definition.name)) return;
+  return encodedDescriptor(tool, hash);
+}
+
+/** @param {Tool} tool @param {import("typescript-compiler-api").VariableStatement} hash */
+function encodedDescriptor(tool, hash) {
+  const { ts, file } = tool;
+  const digest = hash.declarationList.declarations[0]?.initializer;
+  if (!digest || !ts.isCallExpression(digest) || !ts.isPropertyAccessExpression(digest.expression)) return;
+  const update = digest.expression.expression;
+  if (!ts.isCallExpression(update) || !ts.isPropertyAccessExpression(update.expression)) return;
+  const sha = update.expression.expression;
+  const encoded = update.arguments[0];
+  if (ts.isCallExpression(sha) && importedFunction(tool, sha.expression, "node:crypto", "createHash") &&
+      encoded && ts.isCallExpression(encoded)) return encoded.getStart(file);
+}
+
+// The build reads a bounded Buf image from stdin. It quotes member names,
+// a closed array of forbidden keys and status labels into TypeScript source.
+// The driver, its two launchers and the descriptor helpers are bound by the
+// reviewed graph. Check the actual output bytes independently of the driver.
+const viewCalls = new Map([
+  ["descriptorFiles", new Set([
+    'JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, offset)))',
+  ])],
+  ["projectDocumentMembers", new Set([
+    "JSON.stringify(id.jsonName)", "JSON.stringify(forbidden)", "JSON.stringify(f.jsonName)",
+  ])],
+  ["generateHostedResults", new Set(["JSON.stringify(status)"])],
+]);
+
+const reviewedViews = Object.freeze({
+  document: "8ca7e2cfddf021d2d4c214f458f53f90c04d067e7092d790e2406bdd1197d312",
+  driver: "04430603c4247b8c02e9e8785216af91665d94743020e4b49c5c1ea6df80f3ab",
+});
+
+/** @typedef {{document:string, driver:string}} ViewDigests */
+/** @param {Sources} sources @param {ViewDigests} expected */
+function verifiedViewSinks({ trackedFiles, generated, readText, projectedApi }, expected) {
+  const document = src + "documentMembers.ts";
+  const host = src + "hostedVerification.ts";
+  if (!generated.has(document) || !trackedFiles.has(document) || !trackedFiles.has(host)) return false;
+  // This binds every entry, including the exact ordering of the readonly
+  // forbidden-key array. The two hosted unions need cold fragment receipts.
+  if (createHash("sha256").update(readText(document)).digest("hex") !==
+      expected.document) return false;
+  const proof = projectedApi?.get(host);
+  if (!proof || generated.has(host)) return false;
+  const source = readText(host);
+  let rejected = false;
+  const tokens = tokenize(source, "ts", () => { rejected = true; });
+  if (rejected) return false;
+  const sites = proof(source, tokens);
+  if (!sites || sites.size !== 2) return false;
+  const required = ["ReallyMeHostedVerificationResult", "ReallyMeHostedVerificationWaitResult"];
+  return [...sites].every((index, order) => tokens[index]?.value === "export" &&
+    tokens[index + 1]?.value === "type" && tokens[index + 2]?.value === required[order]);
+}
+
+/** @param {Tool|undefined} tool @param {Sources} sources @param {ViewDigests} expected */
+export function viewLiterals(tool, sources, expected) {
+  if (!tool || !verifiedViewSinks(sources, expected)) return;
+  const { file, ts, names, checker } = tool;
+  // Recheck the exact 4 MiB read loop, fatal decoder and 1..256 file
+  // checks even if the wider suite acquires a new importer fingerprint.
+  if (createHash("sha256").update(file.text).digest("hex") !==
+      expected.driver) return;
+  const builtins = new Set(["JSON", "TextDecoder", "Buffer", "Object", "Array"]);
+  if (names.some(id => builtins.has(id.text) && checker.getSymbolAtLocation(id)?.declarations?.length)) return;
+  const sites = new Set();
+  for (const statement of file.statements) {
+    if (!ts.isFunctionDeclaration(statement) || !statement.name || !statement.body) continue;
+    const required = viewCalls.get(statement.name.text);
+    if (!required) continue;
+    const missing = new Set(required);
+    /** @param {TNode} node */
+    function collect(node) {
+      if (ts.isCallExpression(node) && missing.delete(node.getText(file))) sites.add(node.getStart(file));
+      ts.forEachChild(node, collect);
+    }
+    collect(statement.body);
+    if (missing.size) return;
+  }
+  return sites.size === 5 ? sites : undefined;
 }

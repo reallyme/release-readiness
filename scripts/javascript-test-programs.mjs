@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createHash } from "node:crypto";
+import { wasmExercise } from "./javascript-wasm-exercises.mjs";
 import { exerciseExports, fixtureTest, installedPackage, requiredWasmSuites, snippetSites, testBody } from "./sdk-test-programs.mjs";
 import { posix } from "node:path";
 import { PolicyError, POLICY_ERROR_CODES } from "./diagnostics.mjs";
@@ -321,11 +322,10 @@ export function branchConfiguration(sources) {
     tokens.every((t, i) => policy[i]?.value === t.value && policy[i]?.literal === t.literal);
 }
 
-// The shared vector module must be loaded in both test and archive
-// programs. The test helpers must appear only in the former. Neither
-// role is available to a file reached from the published package.
+// Vector modules must be loaded in both test and archive programs.
 /** @param {Sources} sources @param {string} path @param {readonly Token[]} tokens */
 export function previewFixtureSites(sources, path, tokens) {
+  if (path.startsWith("packages/ts/test/")) return wasmExercise(sources, path);
   const vector = path === "integrations/mcp/test-vectors.ts";
   const declarations = privateFixtures.get(path);
   if ((!vector && !declarations) || !sources.trackedFiles.has("tsconfig.package.json")) return;

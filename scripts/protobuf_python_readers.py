@@ -346,3 +346,77 @@ def transport_callbacks(path, modules, generated, internal):
                 break
         else:
             yield fn.lineno
+
+
+# This is the entire executable path witnessed by the installed wheel. Match
+# statements rather than substrings: the guards must dominate the sole call,
+# and no other write, escape or return can intervene on either side of it.
+_PARSE = '''def parse(self, did_url: str, context: RequestContext | None = None) -> DidParseResult:
+    if not isinstance(did_url, str) or not 0 < len(did_url) <= MAX_IDENTIFIER_BYTES or not did_url.isascii():
+        raise ReallyMeError(ErrorCode.INVALID_INPUT)
+    parsed = self._operations.execute("did_parse", identity_pb2.DidParseRequest(did_url=did_url),
+                                      identity_pb2.DidParseResult, context)
+    if not _parse_result_matches_did_url(parsed, did_url):
+        raise ReallyMeError(ErrorCode.PROVIDER_FAILURE)
+    return parsed
+'''
+
+
+def parse_bindings(tree):
+    imports = {
+        "reallyme_identity._generated.reallyme.identity.v1": {"identity_pb2"},
+        "reallyme_identity.operations": {"RequestContext", "Operations"},
+        "reallyme_identity.errors": {"ErrorCode", "ReallyMeError"},
+    }
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom) and not stmt.level and stmt.module in imports:
+            for item in stmt.names:
+                if not item.asname and stable_fixture_binding(tree, item.name, item):
+                    imports[stmt.module].discard(item.name)
+    aliases = [s for s in tree.body if isinstance(s, ast.Assign)
+               and statement_is(s, "DidParseResult = identity_pb2.DidParseResult")]
+    validators = [s for s in tree.body if isinstance(s, ast.FunctionDef) and s.name == "_parse_result_matches_did_url"]
+    if len(validators) != 1 or validators[0].decorator_list or rebound(tree, validators[0].name, original=validators[0]):
+        return False
+    limits = [s for s in tree.body if isinstance(s, ast.AnnAssign)
+              and statement_is(s, "MAX_IDENTIFIER_BYTES: Final = 4096")]
+    if len(limits) != 1 or rebound(tree, "MAX_IDENTIFIER_BYTES", original=limits[0].target):
+        return False
+    return (not any(imports.values()) and len(aliases) == 1
+            and stable_fixture_binding(tree, "DidParseResult", aliases[0].targets[0])
+            and not any(rebound(tree, key) for key in ("isinstance", "len", "str")))
+
+
+def operations_receiver(tree, owner):
+    constructors = [s for s in owner.body if isinstance(s, ast.FunctionDef) and s.name == "__init__"]
+    if len(constructors) != 1 or not statement_is(constructors[0], """def __init__(
+        self, operations: Operations, executor: NativeExecutor | None = None) -> None:
+    self._operations = operations
+    self._executor = executor
+"""):
+        return False
+    write = constructors[0].body[0].targets[0]
+    for node in module_nodes(tree):
+        if isinstance(node, ast.Attribute) and node is not write and not isinstance(node.ctx, ast.Load):
+            if node.attr in {"_operations", "execute", "parse", "DidParseRequest", "DidParseResult"}:
+                return False
+    return all(not rebound(tree, name) for name in ("__getattribute__", "__getattr__", "__setattr__"))
+
+
+def parse_dispatch(path, tree):
+    if str(path) != "packages/python/src/reallyme_identity/dids.py":
+        return None
+    classes = [s for s in tree.body if isinstance(s, ast.ClassDef) and s.name == "Dids"]
+    if len(classes) != 1 or not parse_bindings(tree):
+        return None
+    owner, = classes
+    if owner.decorator_list or owner.bases or owner.keywords or getattr(owner, "type_params", ()):
+        return None
+    if rebound(tree, owner.name, original=owner) or not operations_receiver(tree, owner):
+        return None
+    methods = [s for s in owner.body if isinstance(s, ast.FunctionDef) and s.name == "parse"]
+    if len(methods) != 1 or rebound(tree, "parse", original=methods[0]):
+        return None
+    if statement_is(methods[0], _PARSE):
+        return methods[0].lineno
+    return None

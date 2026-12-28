@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import assert from "node:assert/strict";
-import { assertionOperand } from "../scripts/javascript-release-observations.mjs";
+import { assertionOperand, licensingSites, workspaceQuotes } from "../scripts/javascript-release-observations.mjs";
 import test from "node:test";
 import { classSurface, constructorService, previewContracts } from "../scripts/preview-contracts.mjs";
 import { observedReleaseImports, packageChecks } from "../scripts/preview-package.mjs";
@@ -217,4 +217,47 @@ test("release vector comparisons cannot authorize emitted bytes or a reusable ad
   const path = "scripts/release-readiness/validate_didme_vectors.mjs";
   const files = new Set([path]);
   assert.equal(packageChecks({ trackedFiles: files, commands: files, readText: () => compare }, path), undefined);
+});
+
+test("licensing sites require all seven local initializers and the exact quickstart search term", () => {
+  const declarations = [
+    'const matrix = JSON.parse(readFileSync(matrixPath, "utf8"));',
+    'const record = JSON.parse(readFileSync(resolve(root, path), "utf8"));',
+    'const metadata = JSON.parse(metadataResult.stdout);',
+    'const tsManifest = JSON.parse(readFileSync(resolve(root, "packages/ts/package.json"), "utf8"));',
+    'const npmLock = JSON.parse(readFileSync(resolve(root, "packages/ts/package-lock.json"), "utf8"));',
+    'const tsRuntimeManifest = JSON.parse(readFileSync(resolve(root, "packages/ts-runtime/package.json"), "utf8"));',
+    'const serializedTsManifest = JSON.stringify(tsManifest);',
+    'requireMetadata("examples/quickstart/typescript/package.json", [',
+    '  `"license": "SEE LICENSE IN ../../../${sdkLicenseFile}"`,',
+    ']);',
+  ].join("\n");
+  const inspect = source => licensingSites(parseTool(source, 128));
+  assert.equal(inspect(declarations)?.size, 8);
+  for (const [from, to] of [
+    ["const matrix", "let matrix"], ["metadataResult.stdout", "response.body"],
+    ["ts-runtime/package.json", "other/package.json"], ["stringify(tsManifest)", "stringify(body)"],
+    ["metadataResult.stdout)", "metadataResult.stdout, reviver)"], ["JSON.parse", "JSON?.parse"],
+    ["requireMetadata", "publish"], ["sdkLicenseFile", "userValue"],
+  ]) assert.equal(inspect(declarations.replace(from, to)), undefined, from);
+  assert.equal(inspect("const JSON = custom;\n" + declarations), undefined);
+  assert.ok(!inspect("JSON.parse(wire);\n" + declarations)?.has(0));
+});
+
+test("temporary Cargo paths require the two workspace positions and one private binding", () => {
+  const source = [
+    'const directory = `${entry.name}-${entry.version}`;',
+    'memberLines.push(`  ${JSON.stringify(directory)},`);',
+    'patchLines.push(`${entry.name} = { path = ${JSON.stringify(directory)} }`);',
+  ].join("\n");
+  const inspect = text => workspaceQuotes(parseTool(text, 128));
+  assert.equal(inspect(source)?.size, 2);
+  for (const change of [
+    source.replace("memberLines", "output"), source.replace("patchLines", "output"),
+    source.replace("const", "let"), source.replace("entry.version", "input"),
+    source.replace("JSON.stringify", "JSON.parse"), "const JSON = other;\n" + source,
+    "{ " + source.replace("memberLines.push", "voidFn.push") + " } { " +
+      source.replace("patchLines.push", "voidFn.push") + " }",
+    source + "\nsend(directory);", source.replace("memberLines", "return memberLines"),
+  ]) assert.equal(inspect(change), undefined);
 });

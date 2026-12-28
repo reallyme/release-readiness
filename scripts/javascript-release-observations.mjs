@@ -18,7 +18,7 @@ const manifestCheck = root + "verify_swift_release_artifact.mjs";
 const publisher = root + "publish_crates_in_order.mjs";
 const registry = root + "verify_contract_sources.mjs";
 const runner = root + "check.mjs";
-const sizes = new Map([[vectorCheck, 21], [runner, 8], [registry, 3], [manifestCheck, 1], [publisher, 1]]);
+const sizes = new Map([[vectorCheck, 21], [runner, 8], [registry, 3], [manifestCheck, 1], [publisher, 3]]);
 
 // Keep the exact commands, assertions, fixed inputs and CLI entry points
 // separate from the general package graph. Changing either requires review.
@@ -49,7 +49,7 @@ function reviewed(sources) {
       callers.update(file).update("\0").update(createHash("sha256").update(readText(file)).digest());
     }
   }
-  if (callers.digest("hex") !== "2bd0f8403a9324e09c17c257bb8890277564a666858f62dec746a7aef046035a") return false;
+  if (callers.digest("hex") !== "c3c58987032b92c0e9ad349b77b6349da154a3595dbd2b5add9ea504d93732e3") return false;
   const { commands } = sources;
   return commands?.has(vectorCheck) && commands.has(publisher) && installedPackage(sources);
 }
@@ -164,11 +164,13 @@ function assertionLiterals(tool, path) {
 
 /** @param {Sources} sources @param {string} path */
 export function releaseObservations(sources, path) {
+  if (path === licensingCheck) return licensingAssertions(sources);
   if (!sizes.has(path) || !reviewed(sources)) return;
   const tool = parseTool(sources.readText(path), MAX_DEPTH);
   if (!tool) return;
   const { ts } = tool;
-  const sites = assertionLiterals(tool, path);
+  const sites = path === publisher ? workspaceQuotes(tool) : assertionLiterals(tool, path);
+  if (!sites) return;
   for (const id of tool.names) {
     if (id.text !== "JSON" || tool.references(id) || !ts.isPropertyAccessExpression(id.parent)) continue;
     const call = id.parent.parent;
@@ -177,4 +179,110 @@ export function releaseObservations(sources, path) {
         id.parent.name.text === "parse" && privateRead(tool, path, call)) sites.add(id.getStart());
   }
   return sites.size === sizes.get(path) ? sites : undefined;
+}
+
+// The release runner starts the private licensing command as a child. It
+// reads only pinned local package policy and locked Cargo metadata. Keep
+// this closure separate from the release checks that do not consume it.
+export const licensingCheck = "scripts/check_licensing_boundaries.mjs";
+const licenseInputs = [
+  licensingCheck, "scripts/licensing/source_headers.mjs", "licensing/components.json",
+  "conformance/eudi-rust-test-selection.json", "conformance/identity-conformance-releases.json",
+  "contracts/coverage/taxonomy.lock.json", "packages/go/protobuf-sources.lock.json",
+  "packages/ts/package.json", "packages/ts/package-lock.json", "packages/ts-runtime/package.json",
+  "examples/quickstart/typescript/package.json", "Cargo.lock",
+];
+
+/** @param {Sources} sources */
+function licensingAssertions(sources) {
+  if (!reviewed(sources)) return;
+  const digest = createHash("sha256");
+  for (const file of licenseInputs) {
+    if (!sources.trackedFiles.has(file)) return;
+    digest.update(file).update("\0").update(createHash("sha256").update(sources.readText(file)).digest());
+  }
+  if (digest.digest("hex") !== "b333d35436952efdf5a8b79cbb58a1a034dd675ba52e216f3ad2a60edcc6506a") return;
+  const tool = parseTool(sources.readText(licensingCheck), MAX_DEPTH);
+  return tool && licensingSites(tool);
+}
+
+const manifestReads = new Map([
+  ["matrix", 'readFileSync(matrixPath, "utf8")'],
+  ["record", 'readFileSync(resolve(root, path), "utf8")'],
+  ["metadata", "metadataResult.stdout"],
+  ["tsManifest", 'readFileSync(resolve(root, "packages/ts/package.json"), "utf8")'],
+  ["npmLock", 'readFileSync(resolve(root, "packages/ts/package-lock.json"), "utf8")'],
+  ["tsRuntimeManifest", 'readFileSync(resolve(root, "packages/ts-runtime/package.json"), "utf8")'],
+  ["serializedTsManifest", "tsManifest"],
+]);
+
+/** @param {Tool} tool @param {Call} call */
+function localManifest(tool, call) {
+  const { ts } = tool;
+  const decl = call.parent;
+  if (!ts.isVariableDeclaration(decl) || decl.initializer !== call || !ts.isIdentifier(decl.name) ||
+      !ts.isVariableDeclarationList(decl.parent) || !(decl.parent.flags & ts.NodeFlags.Const) ||
+      !ts.isPropertyAccessExpression(call.expression) || !ts.isIdentifier(call.expression.expression) ||
+      call.expression.expression.text !== "JSON" || tool.references(call.expression.expression) ||
+      call.questionDotToken || call.expression.questionDotToken || call.arguments.length !== 1) return false;
+  const key = decl.name.text;
+  const method = key === "serializedTsManifest" ? "stringify" : "parse";
+  return call.expression.name.text === method && call.arguments[0]?.getText() === manifestReads.get(key);
+}
+
+/** @param {Tool} tool */
+export function licensingSites(tool) {
+  const { ts } = tool;
+  /** @type {Set<number>} */
+  const sites = new Set();
+  /** @type {Set<string>} */
+  const seen = new Set();
+  for (const name of tool.names) {
+    const call = name.parent;
+    if (ts.isVariableDeclaration(call) && call.name === name && call.initializer &&
+        ts.isCallExpression(call.initializer) && localManifest(tool, call.initializer)) {
+      seen.add(name.text);
+      sites.add(call.initializer.getStart());
+    }
+    if (name.text !== "requireMetadata" || !ts.isCallExpression(call) || call.expression !== name ||
+        call.arguments.length !== 2 || call.arguments[0]?.getText() !== '"examples/quickstart/typescript/package.json"') continue;
+    const terms = call.arguments[1];
+    if (!terms || !ts.isArrayLiteralExpression(terms) || terms.elements.length !== 1) continue;
+    const label = terms.elements[0];
+    if (label?.getText() === '`"license": "SEE LICENSE IN ../../../${sdkLicenseFile}"`') sites.add(label.getStart());
+  }
+  return seen.size === manifestReads.size && sites.size === seen.size + 1 ? sites : undefined;
+}
+
+// The archive checker places one directory in both the temporary Cargo
+// workspace and its sibling patch. Only quote the reviewed directory when
+// both TOML positions are present and the binding has no other readers.
+/** @param {Tool} tool */
+export function workspaceQuotes(tool) {
+  const { ts } = tool;
+  const declarations = tool.names.filter(id => id.text === "directory" &&
+    ts.isVariableDeclaration(id.parent) && id.parent.name === id &&
+    id.parent.parent.getText() === 'const directory = `${entry.name}-${entry.version}`');
+  if (declarations.length !== 1) return;
+  const targets = new Set([
+    'memberLines.push(`  ${JSON.stringify(directory)},`)',
+    'patchLines.push(`${entry.name} = { path = ${JSON.stringify(directory)} }`)',
+  ]);
+  /** @type {Set<number>} */
+  const sites = new Set();
+  for (const name of tool.names) {
+    if (name.text !== "JSON" || tool.references(name) || !ts.isPropertyAccessExpression(name.parent)) continue;
+    const call = name.parent.parent;
+    if (!ts.isCallExpression(call) || call.getText() !== "JSON.stringify(directory)") continue;
+    const span = call.parent;
+    if (!ts.isTemplateSpan(span) || !ts.isTemplateExpression(span.parent)) continue;
+    const push = span.parent.parent;
+    if (!ts.isCallExpression(push) || !ts.isExpressionStatement(push.parent) || !targets.delete(push.getText())) continue;
+    const directory = call.arguments[0];
+    if (!directory || !ts.isIdentifier(directory)) return;
+    const uses = tool.references(directory);
+    if (uses?.length !== 3 || !uses.some(id => id === declarations[0])) return;
+    sites.add(name.getStart());
+  }
+  return targets.size === 0 ? sites : undefined;
 }

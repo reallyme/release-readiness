@@ -12,7 +12,7 @@ import { importedFunction } from "./typescript-compiler.mjs";
 // Both installed-package suites rely on the reviewed build roots, package
 // selection, workflow and all potential test importers. Pin unfamiliar
 // source types too. The independent generator checks still apply to data.
-const graph = "a8dce84e8701bebd27ebf73ff8d38f79aaf9bdc7986d80c7ae7ca956247d638f";
+const graph = "51ab4d52d183a5b986bf3b3d3a46a969ad1514e2a42410d0a0840107ca3a5051";
 const projections = "04a8785b75c3f7e4c7e577380955e33085d044f432b0c44f94f3203d317b0234";
 
 /** @param {ReadonlySet<string>} files @param {(file:string)=>string} readText @param {ReadonlySet<string>} generated */
@@ -27,7 +27,7 @@ export function wheelSuite(files, readText, generated) {
 
 // Refreshing the package graph must not transfer a runtime observation
 // between builds or between language bindings.
-/** @param {"go"|"csharp"} language @param {string} suite @param {string} observation */
+/** @param {"go"|"csharp"|"swift"} language @param {string} suite @param {string} observation */
 export function dispatchFingerprint(language, suite, observation) {
   return createHash("sha256").update("identity/" + language + "-dispatch/v1\0")
     .update(suite).update("\0").update(observation).digest("hex");
@@ -89,7 +89,7 @@ export function signedWalletReplay(files, readText) {
     if (!cargo && !provider && !required.includes(file)) continue;
     digest.update(file).update("\0").update(createHash("sha256").update(readText(file)).digest());
   }
-  return digest.digest("hex") === "7d003858e3afb2a9939c105cc62060a7e450a00ff0a383f9d90e9e2161e34cb9";
+  return digest.digest("hex") === "a61eb63a6da1d5c768cafa98c56dabf4f9d32aeb19277737f79260726a8dd7cf";
 }
 
 // An installed SDK and its Node exercises can share a repository. Check
@@ -103,7 +103,7 @@ export function installedPackage(sources) {
   const projected = [...generated].filter(f => /\.(?:ts|m?js)$/u.test(f)).sort();
   if (projected.some(p => !trackedFiles.has(p)) ||
       createHash("sha256").update(projected.join("\0")).digest("hex") !==
-        "5845843f759adc17a7cca9b37bdd7bcc55e9d1e0497fbf7932b72bd51abb64ee") return false;
+        "9e4853340da151f5201d9609a6a666e3bc504106731f5a8bf9e946502f08be80") return false;
   return installedGraph(trackedFiles, readText);
 }
 
@@ -331,7 +331,7 @@ function fixtureInput(tool, value, env) {
 }
 
 /** @param {Tool} tool @param {Expression} options @param {ReadonlySet<string>} env */
-function fixtureOptions(tool, options, env) {
+export function fixtureOptions(tool, options, env) {
   const { ts } = tool;
   if (!ts.isObjectLiteralExpression(options)) return false;
   const [skip, timeout] = options.properties;

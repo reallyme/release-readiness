@@ -12,6 +12,7 @@ import { sdkCompilerCalls } from "../scripts/sdk-compiler-calls.mjs";
 import { csharpOperationSite } from "../scripts/sdk-csharp-operations.mjs";
 import { goDelegateCall, goOperationCall } from "../scripts/sdk-go-operations.mjs";
 import { dispatchFingerprint, verifiedInstalledGraph } from "../scripts/sdk-test-programs.mjs";
+import { swiftOperationSite } from "../scripts/sdk-swift-operations.mjs";
 import { nativeExercises } from "../scripts/sdk-native-exercises.mjs";
 
 test("documentation callers cannot authorize additional public Rust declarations", () => {
@@ -317,4 +318,54 @@ test("a dispatch replay cannot follow a suite refresh, client change or language
   assert.notEqual(receipts.go, receipts.csharp);
   const files = new Set(["bindings/ffi/src/lib.rs"]);
   assert.equal(verifiedInstalledGraph(files, () => "mod identity_operation;"), undefined);
+});
+
+test("Swift dispatch evidence requires the concrete typed error and both generated selectors", () => {
+  const parse = "public func parse(_ value: Request) throws(ReallyMeError) -> Parsed {\n" +
+    "  let response = try execute(.didParse(value), context: context)\n" +
+    "  guard case .result(let result) = response.outcome, case .didParse(let parsed)? = result.result\n" +
+    "  else { throw .providerFailure }\n  return parsed\n}";
+  const site = source => swiftOperationSite(source, 1, "parse", "didParse");
+  assert.equal(site(parse), 0);
+  for (const source of [
+    parse.replace("public", "private"),
+    parse.replace("throws(ReallyMeError)", "throws"),
+    parse.replace("execute(.didParse", "execute(.didValidate"),
+    parse.replace("case .didParse", "case .didValidate"),
+    parse.replace("execute(", "ignore("),
+    parse.replace("response.outcome", "other.outcome"),
+    parse.replace("result.result", "other.result"),
+    "public func parse() throws(ReallyMeError) {}\n" + parse,
+    "/* " + parse + " */",
+  ]) assert.equal(site(source), undefined);
+});
+
+test("Swift direct dispatch must send the same envelope whose slot was assigned", () => {
+  const source = "public func issue() throws(ReallyMeError) -> Result {\n" +
+    "  envelope.credentialIssue = request\n" +
+    "  let response = try operations.executeV1(envelope)\n" +
+    "  switch response.outcome { case .result(let result):\n" +
+    "    guard case .credentialIssue(let value)? = result.result else { throw .providerFailure }\n" +
+    "    return value\n  default: throw .providerFailure }\n}";
+  const site = text => swiftOperationSite(text, 1, "issue", "credentialIssue");
+  assert.equal(site(source), 0);
+  assert.equal(site(source.replace("executeV1(envelope)", "executeV1(unrelated)")), undefined);
+  assert.equal(site(source.replace("operations.", "other.")), undefined);
+  assert.notEqual(dispatchFingerprint("swift", "suite", "bytes"), dispatchFingerprint("go", "suite", "bytes"));
+});
+
+test("Swift document replies require an exercised helper with paired request and result tags", () => {
+  const source = "public func rotate() throws(ReallyMeError) -> Document {\n" +
+    "  try document(from: execute(.rotate(value), context: context), expected: .rotate)\n}";
+  const decoder = "func document(from response: ReallyMeIdentityProtoIdentityOperationResponse, " +
+    "expected: DocumentResult) throws(ReallyMeError) -> Document {\n" +
+    "  switch (expected, result.result) {\n" +
+    "  case (.rotate, .rotate(let value)?): guard value.hasDocument else { throw .providerFailure }\n" +
+    "    return value.document\n  default: throw .providerFailure }\n}";
+  const site = (method, helper) => swiftOperationSite(method, 1, "rotate", "rotate", helper);
+  assert.equal(site(source, decoder), 0);
+  assert.equal(site(source, ""), undefined);
+  assert.equal(site(source, decoder.replace(".rotate(let", ".other(let")), undefined);
+  assert.equal(site(source.replace("expected: .rotate", "expected: .other"), decoder), undefined);
+  assert.equal(site(source, decoder.replace("return value.document", "return fallback")), undefined);
 });

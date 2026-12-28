@@ -391,7 +391,10 @@ export function analyzeProtobufBindings(inputs,
     lex: (text) => tokenize(text, "ts", () => {}),
   });
   const commands = workflowCommands(trackedFiles, readText);
-  contract.scriptHelpers = privateScriptHelpers({ trackedFiles, generated, generatorInputs, readText, commands, rustTests: contract.rustTests });
+  contract.scriptHelpers = privateScriptHelpers({
+    trackedFiles, generated, generatorInputs, readText, commands, rustTests: contract.rustTests,
+    projectedApi: contract.projectedApi,
+  });
   Object.assign(contract, index ?? indexContracts(inputs), {
     nativeExercises: nativeExercises({ trackedFiles, readText, readBytes, generated, generatorInputs }),
   });

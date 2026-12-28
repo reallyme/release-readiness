@@ -5,7 +5,8 @@
 import { signedWalletReplay, verifiedWheelGraph } from "../scripts/sdk-test-programs.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { hostedFingerprint, installedOneofApi, pythonOperationFinding, pythonOperations } from "../scripts/protobuf-python-operations.mjs";
+import { pythonScopes } from "../scripts/protobuf-package-surface.mjs";
+import { didParseSchema, hostedFingerprint, installedOneofApi, pythonOperationFinding, pythonOperations } from "../scripts/protobuf-python-operations.mjs";
 
 const file = "packages/python/src/reallyme_identity/verifier.py";
 const name = "verify_credential";
@@ -167,5 +168,100 @@ test("hosted observations bind the installed suite and all root and nested locks
     assert.notEqual(fingerprint(entries.toSpliced(index, 1)), expected);
     assert.notEqual(fingerprint(entries.with(index, [path, bytes + "\n"])), expected);
     assert.notEqual(fingerprint(entries.with(index, ["other/" + path, bytes])), expected);
+  }
+});
+
+test("DID parse requires a reachable direct dispatch with the original inputs and untouched result", () => {
+  const path = "packages/python/src/reallyme_identity/dids.py";
+  const source = `from reallyme_identity._generated.reallyme.identity.v1 import identity_pb2
+from reallyme_identity.operations import RequestContext, Operations
+from reallyme_identity.errors import ErrorCode, ReallyMeError
+MAX_IDENTIFIER_BYTES: Final = 4096
+DidParseResult = identity_pb2.DidParseResult
+
+def _parse_result_matches_did_url(parsed, did_url):
+    return did_url == parsed.did
+
+class Dids:
+    def __init__(self, operations: Operations, executor: NativeExecutor | None = None) -> None:
+        self._operations = operations
+        self._executor = executor
+
+    def parse(self, did_url: str, context: RequestContext | None = None) -> DidParseResult:
+        if not isinstance(did_url, str) or not 0 < len(did_url) <= MAX_IDENTIFIER_BYTES or not did_url.isascii():
+            raise ReallyMeError(ErrorCode.INVALID_INPUT)
+        parsed = self._operations.execute(
+            "did_parse",
+            identity_pb2.DidParseRequest(did_url=did_url),
+            identity_pb2.DidParseResult,
+            context,
+        )
+        if not _parse_result_matches_did_url(parsed, did_url):
+            raise ReallyMeError(ErrorCode.PROVIDER_FAILURE)
+        return parsed`;
+  function dispatch(text) {
+    const result = pythonScopes({ trackedFiles: new Set([path]), readText: () => text }, new Set(), new Set());
+    assert.equal(result.failure, undefined);
+    return result.scopes.get(path)?.parseDispatch;
+  }
+  assert.equal(dispatch(source), 15);
+  const start = "parsed = self._operations.execute(";
+  const end = "if not _parse_result_matches_did_url";
+  const call = source.slice(source.indexOf(start), source.indexOf(end)).trimEnd();
+  const comment = call.split("\n").map(line => "# " + line).join("\n        ");
+  for (const [target, replacement] of [
+    [call, comment], [call, '"""' + call + '"""'], [start, "return None\n        " + start],
+    [call, "if False:\n            " + call], [start, "run = self._operations.execute\n        parsed = run("],
+    [start, "alias = did_url\n        " + start], [start, "self._operations = other\n        " + start],
+    ["def parse(", "@other\n    def parse("], ["class Dids:", "class Other:"],
+    ["did_url=did_url", "did_url=other"], ["did_parse", "did_resolve"], ["context,", "None,"],
+    ["context: RequestContext", "context: Other"], ["did_url: str", "did_url: bytes"],
+    ["did_url.isascii()", "True"], ["raise ReallyMeError(ErrorCode.INVALID_INPUT)", "pass"],
+    ["return parsed", "return parsed.did"], ["DidParseResult =", "Other ="],
+    ["import identity_pb2", "import identity_pb2 as alternate"], ["self._operations = operations", "self._operations = other"],
+    [end, "if False and not _parse_result_matches_did_url"],
+    [end, "parsed.did = other\n        " + end], [end, "alias = parsed\n        " + end],
+    ...["did_url", "context", "parsed"].flatMap(name =>
+      [start, end, "return parsed"].map(at => [at, name + " = other\n        " + at])),
+  ]) {
+    const changed = source.replace(target, replacement);
+    assert.notEqual(changed, source);
+    assert.equal(dispatch(changed), null, replacement);
+  }
+});
+
+test("DID parse is exactly one required generated string with the matching operation pair", () => {
+  const proto = `
+enum IdentityOperationKind {
+  IDENTITY_OPERATION_KIND_DID_PARSE = 1000;
+}
+message IdentityOperationRequest {
+  oneof operation {
+    DidParseRequest did_parse = 1000 [debug_redact = true];
+  }
+}
+message IdentityOperationResult {
+  oneof result {
+    DidParseResult did_parse = 1000 [debug_redact = true];
+  }
+}
+message DidParseRequest {
+  string did_url = 1 [debug_redact = true, (google.api.field_behavior) = REQUIRED];
+}`;
+  const stub = `
+class DidParseRequest(_message.Message):
+    __slots__ = ("did_url",)
+    DID_URL_FIELD_NUMBER: _ClassVar[int]
+    did_url: str
+    def __init__(self, did_url: _Optional[str] = ...) -> None: ...`;
+  assert.ok(didParseSchema(proto, stub));
+  for (const text of ["DID_PARSE = 1000", "oneof operation", "oneof result", "DidParseRequest did_parse = 1000",
+    "DidParseResult did_parse = 1000", "string did_url", "did_url = 1", "debug_redact = true", "REQUIRED"]) {
+    assert.equal(didParseSchema(proto.replace(text, text + "_other"), stub), false);
+  }
+  assert.equal(didParseSchema(proto.replace("string did_url", "int32 other = 2;\n  string did_url"), stub), false);
+  assert.equal(didParseSchema(proto.replace("oneof result", "/* oneof result") + "*/", stub), false);
+  for (const text of ["DidParseRequest", "did_url", "did_url: str", "_Optional[str]", "DID_URL_FIELD_NUMBER"]) {
+    assert.equal(didParseSchema(proto, stub.replace(text, text + "_other")), false);
   }
 });
