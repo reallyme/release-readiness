@@ -10,7 +10,7 @@ import { dirname, join, posix, relative, resolve } from "node:path";
 import { featureBuilds, verifyPartition } from "./rust-feature-batches.mjs";
 import { identityConfig, identityExecutable, nativeLibrary } from "./rust-identity-builds.mjs";
 import { authorizedTrust, reviewedTrust, trustBuilder, trustEnvironment, trustEvidence } from "./rust-trust-build.mjs";
-import { consumerDirectory, metadataFailure, workspaceLock } from "./rust-cargo-siblings.mjs";
+import { consumerDirectory, inheritedCargoConfig, metadataFailure, workspaceLock } from "./rust-cargo-siblings.mjs";
 import {
   stageWorkerInputs, workerBuilder, workerLock, workerOwner, workerPackage, workerProfiles, workerTargets,
 } from "./rust-worker-profile.mjs";
@@ -50,7 +50,7 @@ function unavailable(reason) {
 /** @param {string} dir @param {string[]} args @param {string} [profile] @param {boolean} [worker] @param {number} [deadline] @param {string} [archive] @param {ReturnType<typeof trustEnvironment>} [tools] */
 function cargo(dir, args, profile, worker = false, deadline = Infinity, archive, tools) {
   const timeout = Math.min(worker ? 1_200_000 : 900_000, Math.floor(deadline - performance.now()));
-  if (timeout <= 0 || tools && args.some(arg => arg.startsWith("--target"))) return null;
+  if (timeout <= 0 || tools && args.some(arg => arg.startsWith("--target")) || inheritedCargoConfig(dir)) return null;
   const { PATH, HOME, RUSTUP_HOME, CARGO_HOME } = process.env;
   // Clang and native build scripts need a writable temporary directory
   // even when the host default is unavailable to a sandboxed compiler.
@@ -394,6 +394,7 @@ function uniquePackage(packages, manifest) {
 /** @param {string} dir @param {Sources} sources @param {string} manifest @param {string} base
  * @param {Worker | undefined} worker @param {string} root @param {boolean} identity */
 function resolvePackage(dir, sources, manifest, base, worker, root, identity) {
+  if (inheritedCargoConfig(dir)) return unavailable("inherited Cargo configuration above the staged workspace");
   if (worker && worker.manifest !== manifest) return unavailable("unexpected Worker manifest");
   const args = ["--offline", "--manifest-path", manifest];
   const { owner, lock, locked } = worker

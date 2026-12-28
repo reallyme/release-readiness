@@ -3,8 +3,42 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { reviewedSdkConfig } from "../scripts/rust-cargo-siblings.mjs";
+import { check } from "./source-fixtures.mjs";
+
+test("Cargo evidence refuses inherited configuration above the temporary workspace", () => {
+  const previous = process.env.TMPDIR;
+  const root = mkdtempSync(join(tmpdir(), "cargo-parent-"));
+  const workspace = join(root, "scratch", "builds");
+  const inspect = () => check([
+    ["Cargo.toml", '[package]\nname="host"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nhelper={path="dep"}'],
+    ["dep/Cargo.toml", '[package]\nname="helper"\nversion="0.1.0"\nedition="2021"'],
+    ["dep/src/lib.rs", "pub use std::u8::MAX;"],
+    ["src/lib.rs", "mod internal { pub fn value() -> u8 { helper::MAX } }"],
+  ]);
+  try {
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(join(root, ".cargo"));
+    process.env.TMPDIR = workspace;
+    inspect();
+    for (const name of ["config", "config.toml"]) {
+      const file = join(root, ".cargo", name);
+      writeFileSync(file, '[alias]\nlocal = "check"\n');
+      assert.throws(inspect, /inherited Cargo configuration/u);
+      rmSync(file);
+    }
+    symlinkSync(join(root, "absent"), join(root, ".cargo", "config.toml"));
+    assert.throws(inspect, /inherited Cargo configuration/u);
+  } finally {
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("SDK patches bind the exact sibling revision and package paths independently of installation", () => {
   const plan = {

@@ -4,7 +4,7 @@
 
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 import { clientLock, clientManifest, dispatchSource, optionalLock } from "./rust-identity-builds.mjs";
@@ -14,6 +14,21 @@ import { reviewedWorkers, workerCertificate } from "./rust-worker-profile.mjs";
 /** @param {unknown} input @returns {input is Record<string,unknown>} */
 function record(input) {
   return input !== null && typeof input === "object" && !Array.isArray(input);
+}
+
+// Cargo merges configuration above the working directory even for locked
+// offline builds. Only the staged root may carry reviewed project settings.
+/** @param {string} dir Canonical working directory of the Cargo process. */
+export function inheritedCargoConfig(dir) {
+  let parent = dirname(dir);
+  while (true) {
+    for (const file of ["config", "config.toml"]) {
+      if (lstatSync(join(parent, ".cargo", file), { throwIfNoEntry: false })) return true;
+    }
+    const next = dirname(parent);
+    if (next === parent) return false;
+    parent = next;
+  }
 }
 
 /** @param {import("./rust-targets.mjs").Sources} sources @param {string} manifest */
