@@ -70,7 +70,7 @@ function sameCatalog(trackedFiles, readText, generatorInputs, generated) {
   const actual = digest.digest("hex");
   // Both transport deployments have the same file inventory. Bind the
   // single-type issuer to its own schema, generator and consumer bytes.
-  if (transport && actual === "51cffbead318163987b6e7d7f7d601c6989b0c39340ef2becd9f887a49b0104b") return true;
+  if (transport && actual === "ac1324a9fd4f61e0e8cacf3c6abaafc1ce89033427d316b5b4ef5c5206b55ccb") return true;
   return actual === catalogDigest;
 }
 

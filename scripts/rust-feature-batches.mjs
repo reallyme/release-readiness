@@ -43,7 +43,7 @@ export function featureBuilds(names, definitions = {}) {
 /** @type {Map<string,Partition>} */
 const plans = new Map([
   ["crates/application/Cargo.toml", {
-    manifest: "52523c0da65b92dd8870e53670dce49ce95206adfc49d6d14cb928c612834f8a",
+    manifest: "a5cbfc4640765ddca3256e0b9f378fb40e2b9e5befe83909230540bf4e1c7f8d",
     features: "58a43efcc5541ef482ab2abd55e2b0b1bdbb43e4125931b5257658a5a91f43d6",
     switches: ["default", "eudi-registrar-read", "tenant-read", "verifier-read", "wallet-session"],
     count: 8088,

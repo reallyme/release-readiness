@@ -411,3 +411,27 @@ test("paired Kani and test harnesses require the same exclusively owned child", 
     both.replace("mod checks", "mod other"), "wrap! { " + both + " }",
   ]) assert.ok(inspect(changed, [child]).failure, changed);
 });
+
+test("a server fallback requires both targets and keeps the underlying feature in scope", () => {
+  const fallback = '#[cfg(any(not(feature = "native-server"), target_arch = "wasm32"))]';
+  const server = '#[cfg(all(feature = "native-server", not(target_arch = "wasm32")))]';
+  const reversed = '#[cfg(all(not(target_arch = "wasm32"), feature = "native-server"))]';
+  for (const guard of [fallback, server, reversed]) {
+    for (const source of [
+      guard + " fn transport() {}",
+      "impl Host { " + guard + " fn transport(&self) {} }",
+      "fn run() { " + guard + " let value = transport(); }",
+    ]) {
+      assert.deepEqual(inspect(source), { failure: undefined, features: ["native-server"], wasm: true });
+    }
+  }
+  for (const altered of [
+    fallback.replace("wasm32", "wasm64"),
+    fallback.replace("target_arch", "target_os"),
+    fallback.replace("native-server", ""),
+    fallback.replace("not(feature", "any(feature"),
+    fallback.replace("wasm32\"", "wasm32\", another"),
+    fallback.replace("cfg(", "cfg_attr("),
+    fallback + " #[cfg(unreviewed)]",
+  ]) assert.ok(inspect(altered + " fn transport() {}").failure, altered);
+});

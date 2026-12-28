@@ -188,15 +188,14 @@ function verifiedCondition(tokens, i, stack, targets) {
 /** @param {Tokens} tokens @param {number} i @param {boolean} topLevel */
 function pairedTarget(tokens, i, topLevel) {
   const clause = tokens.slice(i, i + 24).map(t => t.literal === undefined ? t.value : JSON.stringify(t.literal)).join(" ");
-  // The native clock and the explicit Wasm adapter share private helpers.
-  // A test arm may also use them. Keep the target pair mandatory and let
-  // the enclosing scan collect the feature and inspect the entire item.
+  // Helpers shared between the native clock and Wasm adapter need both
+  // targets even when an additional test arm can reach them.
   if (topLevel && /^cfg \( any \( not \( target_arch = "wasm32" \) , feature = "wasm"(?: , test)? \) \) \] (?:fn|use) /u.test(clause)) return true;
+  // The portable fallback stays active on Wasm with the host feature enabled.
+  if (/^cfg \( any \( not \( feature = "[A-Za-z0-9_+.-]+" \) , target_arch = "wasm32" \) \) \]/u.test(clause)) return true;
   return /^cfg \( all \( feature = "native-transport" , not \( target_family = "wasm" \) \) \) \]/u.test(clause) ||
-      /^cfg \( all \( feature = "native" , not \( target_arch = "wasm32" \) \) \) \]/u.test(clause) ||
       /^cfg \( not \( all \( feature = "native" , not \( target_arch = "wasm32" \) \) \) \) \]/u.test(clause) ||
       /^cfg \( not \( target_arch = "wasm32" \) \) \]/u.test(clause) ||
-      /^cfg \( all \( not \( target_arch = "wasm32" \) , feature = "[A-Za-z0-9_+.-]+" \) \) \]/u.test(clause) ||
       /^cfg \( all \( target_arch = "wasm32" , feature = "[A-Za-z0-9_+.-]+" \) \) \]/u.test(clause) ||
       /^cfg \( all \( feature = "[A-Za-z0-9_+.-]+" , target_arch = "wasm32" \) \) \]/u.test(clause) ||
       /^cfg \( (?:not \( )?all \( target_arch = "wasm32" , target_os = "unknown" \) (?:\) )?\) \]/u.test(clause);
