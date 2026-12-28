@@ -305,7 +305,7 @@ export function cargoVisibility(sources, verify, flags) {
         if (!base) {
           base = realpathSync(mkdtempSync(join(tmpdir(), "cargo-visibility-")));
           const config = identityPatches(sources);
-          dir = consumerDirectory(base, !!targets, !!config);
+          dir = consumerDirectory(base, !!targets, !!config, sources);
           ready = !!dir && stage(dir, sources, config);
           identity = ready && !!config;
         }

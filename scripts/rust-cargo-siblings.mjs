@@ -132,10 +132,45 @@ function writeBlobs(dir, files, data) {
   return start === data.length;
 }
 
+const directoryLock = "conformance/native-directory-host/core/Cargo.lock";
+const dualAddressLock = "be23cc317316da6686a6d88713478a5aed523dd77a9455b6171869c205054729";
+const directoryLaunch = [
+  "conformance/native-directory-host/Cargo.toml",
+  "conformance/native-directory-host/core/Cargo.toml",
+  "conformance/native-directory-host/transparency/Cargo.toml",
+  "scripts/conformance/native_composition.sh",
+  "scripts/conformance/run_directory_core.sh",
+  "scripts/conformance/run_directory_resolution.sh",
+  "scripts/conformance/run_directory_transparency.sh",
+];
+
+// A path dependency's Git revision is absent from Cargo.lock. Require the
+// reviewed launch scripts and manifests as well as all operator-approved
+// lock bytes, before staging any sibling or running Cargo.
+/** @param {(path:string)=>string|undefined} fileHash @param {NodeJS.ProcessEnv} env */
+function directoryComposition(fileHash, env) {
+  const raw = env.RELEASE_READINESS_CI_CARGO_LOCKS;
+  if (!raw || env.RELEASE_READINESS_CI_CARGO_LOCK_SHA256 !== undefined) return false;
+  try {
+    /** @type {unknown} */
+    const pins = JSON.parse(raw);
+    if (!record(pins) || pins[directoryLock] !== dualAddressLock) return false;
+    const locks = Object.keys(pins).sort().map(path => [path, pins[path]]);
+    if (createHash("sha256").update(JSON.stringify(locks)).digest("hex") !==
+        "7bffb3106c1154709cc9c61947bf0c5c4db76cf62cced367df969e06c8b78499") return false;
+    if (!Object.keys(pins).every(path => fileHash(path) === pins[path])) return false;
+    const launch = directoryLaunch.map(path => [path, fileHash(path)]);
+    return createHash("sha256").update(JSON.stringify(launch)).digest("hex") ===
+      "7dd0e8d41d8929083cb6db1110731fc2126019ca2a17083c113ee4d44ed8a5fa";
+  } catch {
+    return false;
+  }
+}
+
 // The installation directory is machine-specific. Only the approved Git
 // commit and path set for each sibling may supply local Cargo patches.
-/** @param {unknown} input */
-export function reviewedIdentitySiblings(input) {
+/** @param {unknown} input @param {(path:string)=>string|undefined} [fileHash] @param {NodeJS.ProcessEnv} [env] */
+export function reviewedIdentitySiblings(input, fileHash, env = process.env) {
   if (!record(input) || Object.keys(input).length !== 2 || input.consumer !== "identity" || !record(input.repositories)) return false;
   const plan = [];
   for (const name of Object.keys(input.repositories).sort()) {
@@ -149,6 +184,14 @@ export function reviewedIdentitySiblings(input) {
   // application crates and Platform kit. Both plans retain the same roots
   // for the SDK. Each nested workspace still needs a separate lock approval.
   const digest = createHash("sha256").update(JSON.stringify(plan)).digest("hex");
+  if (digest === "f9c66b1c5dffcf6a78f98c08ff5005e313d2920a041b21d363f237397760bf26") {
+    return !!fileHash && directoryComposition(fileHash, env);
+  }
+  // Earlier Directory snapshots can resolve the same crate versions.
+  // Never let one of them satisfy the dual-address consumer's lock.
+  if (fileHash?.(directoryLock) === dualAddressLock ||
+      fileHash?.("conformance/native-directory-host/core/Cargo.toml") ===
+        "54a3ab97ea0124c076fdb44fbde047d3d6b0786eb7e6263c1a4be8e16dac2cc9") return false;
   return digest === "78083748310a7db089f0c6fc79562477e1f5ed1cd184ee81bfda9ea5ada1ad78" ||
     digest === "06a9b6cce88544dfc69823648298df4d25b744834db020716e61d0a203158e6c" ||
     digest === "2e9bd35b7f15e11856fdd9c911969041c1a909e1a2a58ddced844d0fa0c50ebb";
@@ -198,13 +241,17 @@ export function reviewedSdkConfig(input) {
   return config.join("\n") + "\n";
 }
 
-/** @param {string} base @param {boolean} workers @param {boolean} [identity] */
-export function consumerDirectory(base, workers, identity = false) {
+/** @param {string} base @param {boolean} workers @param {boolean} [identity]
+ * @param {import("./rust-targets.mjs").Sources} [sources] */
+export function consumerDirectory(base, workers, identity = false, sources) {
   const raw = process.env.RELEASE_READINESS_CI_CARGO_SIBLINGS;
   if (raw === undefined) return workers || identity ? undefined : base;
   /** @type {unknown} */
   const input = JSON.parse(raw);
-  if (identity && (workers || !reviewedIdentitySiblings(input))) return;
+  /** @param {string} path */
+  const fileHash = path => sources?.trackedFiles.has(path)
+    ? createHash("sha256").update(sources.readBytes?.(path) ?? sources.readText(path)).digest("hex") : undefined;
+  if (identity && (workers || !reviewedIdentitySiblings(input, fileHash))) return;
   if (workers && !reviewedWorkers(input, process.env.RELEASE_READINESS_CI_AUTHN_WORKER_LOCK_SHA256)) return;
   return stageConsumer(base, input, workers, identity);
 }

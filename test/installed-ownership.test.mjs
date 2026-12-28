@@ -110,3 +110,112 @@ test("Identity staging requires the exact ZK shim pair and cannot import adjacen
   assert.equal(siblingFiles(pair, true)?.size, 0);
   assert.equal(siblingFiles(pair, false, "buffa")?.size, 0);
 });
+
+// Git revisions for path dependencies do not appear in Cargo's lockfile.
+// Exercise the actual reviewed revisions with synthetic installation paths.
+test("Directory host compilation pairs the operator plan with the SDK launchers and local locks", () => {
+  const repositories = Object.fromEntries([
+    ["apps", "cb57562ce9a64b5d2481ff21e0b9cdf9a7e62972",
+      ["Cargo.toml", "apps/verification-codes"]],
+    ["buffa", "14b3e62037f976e55733fbf5ce5e17e96dd423b3",
+      [
+        "Cargo.lock", "Cargo.toml", "benchmarks", "buffa-build/Cargo.toml", "buffa-build/src",
+        "buffa-build/tests", "buffa-codegen/Cargo.toml", "buffa-codegen/src", "buffa-codegen/tests",
+        "buffa-descriptor/Cargo.toml", "buffa-descriptor/src", "buffa-descriptor/tests",
+        "buffa-proto-options/Cargo.toml", "buffa-proto-options/src", "buffa-remote-derive/Cargo.toml",
+        "buffa-remote-derive/src", "buffa-remote-derive/tests", "buffa-test",
+        "buffa-types/Cargo.toml", "buffa-types/benches", "buffa-types/src", "buffa-types/tests",
+        "buffa-yaml", "buffa/Cargo.toml", "buffa/examples", "buffa/src", "buffa/tests", "conformance",
+        "docs", "examples", "fuzz", "protoc-gen-buffa-packaging/Cargo.toml",
+        "protoc-gen-buffa-packaging/src", "protoc-gen-buffa-packaging/tests",
+        "protoc-gen-buffa/Cargo.toml", "protoc-gen-buffa/src", "protoc-gen-buffa/tests", "tests",
+      ]],
+    ["codec", "b7f905aad3e2cab7d45fb6dd821f344c6fb2f391",
+      ["Cargo.toml", "crates"]],
+    ["cose", "7e9353e622b555cbf7331198ef638fb9c6139bf1",
+      ["Cargo.toml", "crates"]],
+    ["crypto", "50bada90f44da6dad7779a38281eaf15a90e8bba",
+      ["Cargo.toml", "crates", "provider_manifest.json"]],
+    ["directory", "42b075bf10c22ae7f86db311ec0db1cfb49d7232",
+      ["Cargo.toml", "crates/directory", "crates/proto"]],
+    ["issuer", "e498bd46407f0f4450f788a4919b5971571e16fd",
+      ["Cargo.toml", "crates/application", "crates/proto"]],
+    ["jose", "0efbdd619804d6938964386b4f98d9da63ee542a",
+      ["Cargo.toml", "crates"]],
+    ["openid4vci", "4c220f618485d2c91c28872a96e9d11857f62cb2",
+      ["Cargo.toml", "crates"]],
+    ["openid4vp", "7c2c37b8b35f4ac9a092ff040a22c2f1f8e67af9",
+      ["Cargo.toml", "crates"]],
+    ["platform", "d7106ab98a4425490763a7f38ae62b367776c448",
+      ["conformance/contracts/vendor/connectrpc", "Cargo.toml", "kits/app"]],
+    ["rmdoc", "2e8b0add87d60a6a399f5a4ac672c207946cbdb0",
+      ["Cargo.toml", "crates"]],
+    ["rmrtd", "db5d0becb4e5627974562c78ec316282c4ffe439",
+      ["Cargo.toml", "crates"]],
+    ["ssi", "75be0cd361fe6764dcd07d1b344680d01b890dea",
+      ["Cargo.toml", "crates"]],
+    ["wallet", "bfb519a6f8b89221d2a21fe25ca9eb0818d43948",
+      ["Cargo.toml", "crates"]],
+    ["zk", "ea54bd9d7b972e0b384090269e86856bcd18df57",
+      ["Cargo.toml", "crates", "provider_manifest.json"]],
+  ].map(([name, commit, paths]) => [name, { root: "/checkout/" + name, commit, paths }]));
+  const locks = {
+    "Cargo.lock": "13553ccbaa8a1941228072bcae5d246b8c7ca914914e359be3dd8ea80b59a65b",
+    "conformance/native-directory-host/Cargo.lock": "c0625bbe81c376a960661bd39b54bc955e6cf1100dd0cc336439052db57a06a0",
+    "conformance/native-directory-host/core/Cargo.lock": "be23cc317316da6686a6d88713478a5aed523dd77a9455b6171869c205054729",
+    "conformance/native-directory-host/transparency/Cargo.lock": "7d816567753ee613e2fb6bb8282f14baf30a5baeb98902bb2165e56ced125bf9",
+    "conformance/native-issuer-offer-management/Cargo.lock": "5654816ef983bc93146207928e8bd8fda7db6209cc85b8e20d78c2a8ef85ea88",
+    "conformance/native-trusted-list-host/Cargo.lock": "d19ff2931b067b2b4d9c014a794e88640f3f37c55b965615673b231f23de20b7",
+    "conformance/native-trusted-list-host/host-only/Cargo.lock": "627c00cb783fa9ee35f1ceaff5d53ed33ea8f6fa827bf04cc8afe1b4deb8e591",
+    "conformance/native-zk-linked-tests/Cargo.lock": "b66fbdfa47310c2e86cd6b4a803f82b68cecbf820a0acc913a6f12c6be730089",
+    "conformance/passport-issuance-test/Cargo.lock": "acd81549f143f294e780f2763c3743ee759b428019166c0067aafbc26dedb823",
+    "examples/quickstart/rust/Cargo.lock": "0cd5d9bb3a728d7c998a72748f29f01f5f1fa6c7f08dd0f830eead9d0c45ae70",
+    "fuzz/Cargo.lock": "261cfe1ace2e5a6ed29ee2c22c5eff74a8c07dea189a66db4b9af03774a857fa"
+  };
+  const hashes = {
+    ...locks,
+    "conformance/native-directory-host/Cargo.toml": "6aa58f37ff23ef6c46491b5c327da45c860798fbf41c602c2b0ff1c03221c7c2",
+    "conformance/native-directory-host/core/Cargo.toml": "54a3ab97ea0124c076fdb44fbde047d3d6b0786eb7e6263c1a4be8e16dac2cc9",
+    "conformance/native-directory-host/transparency/Cargo.toml": "69907676ac585c8ccf369eade19af333ce3de0e9a3c8c5579574b5ee7e518196",
+    "scripts/conformance/native_composition.sh": "0018dd645476a28b88cb49263cff813cb85c23126cb899abc9768f943f5437a4",
+    "scripts/conformance/run_directory_core.sh": "273b9138bcd6e451c145418c5e83c8e4b73c0b1b07b4245f0132fd6f477a1bec",
+    "scripts/conformance/run_directory_resolution.sh": "1d5be096c474541a59fb7870ba01341cbf40c481731603cba2071a8c3cf29841",
+    "scripts/conformance/run_directory_transparency.sh": "f6625e56969fe92d09039416d78d75b5254fac13957d7229b1ecdd44e370fe2d",
+  };
+  const plan = { consumer: "identity", repositories };
+  const env = { RELEASE_READINESS_CI_CARGO_LOCKS: JSON.stringify(locks) };
+  const read = path => hashes[path];
+  const passport = "conformance/passport-issuance-test/Cargo.lock";
+  const stale = { ...locks, [passport]: "265b5e174a14c239c588ee30ef3d7fdd9c8b846fefbb63bd2b0dbbe52373fc63" };
+  assert.equal(reviewedIdentitySiblings(plan, path => path === passport ? stale[passport] : read(path), {
+    RELEASE_READINESS_CI_CARGO_LOCKS: JSON.stringify(stale),
+  }), false);
+  assert.equal(reviewedIdentitySiblings(plan, read, env), true);
+  assert.equal(reviewedIdentitySiblings(plan, undefined, env), false);
+  const directory = repositories.directory;
+  for (const commit of ["83d42f764be282d0b8e5aed24966675e5caf59c0", "c60e4d927c1f5d5c19f8fb37ea44f3944ca524c7"]) {
+    const mixed = { ...repositories, directory: { ...directory, commit } };
+    const crossed = { ...plan, repositories: mixed };
+    assert.equal(reviewedIdentitySiblings(crossed, read, env), false);
+    assert.equal(reviewedIdentitySiblings(crossed, path => path.endsWith("Cargo.lock") ? undefined : read(path), env), false);
+  }
+  for (const path of Object.keys(hashes)) {
+    for (const changed of [undefined, "0".repeat(64)]) {
+      assert.equal(reviewedIdentitySiblings(plan, file => file === path ? changed : read(file), env), false);
+    }
+  }
+  for (const name of Object.keys(repositories)) {
+    const entry = repositories[name];
+    for (const update of [{ commit: "0".repeat(40) }, { paths: entry.paths.slice(1) }]) {
+      const altered = { ...repositories, [name]: { ...entry, ...update } };
+      assert.equal(reviewedIdentitySiblings({ ...plan, repositories: altered }, read, env), false);
+    }
+  }
+  for (const raw of [undefined, "{", "null", "[]", "{}", JSON.stringify({ ...locks, extra: "" }),
+    JSON.stringify({ ...locks, "Cargo.lock": "0".repeat(64) })]) {
+    assert.equal(reviewedIdentitySiblings(plan, read, { RELEASE_READINESS_CI_CARGO_LOCKS: raw }), false);
+  }
+  assert.equal(reviewedIdentitySiblings(plan, read, {
+    ...env, RELEASE_READINESS_CI_CARGO_LOCK_SHA256: locks["Cargo.lock"],
+  }), false);
+});
