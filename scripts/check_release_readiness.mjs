@@ -138,7 +138,7 @@ if (JSON.stringify(packageJson.files) !== JSON.stringify([
     "scripts/rust-runtime-matrix.mjs", "scripts/rust-native-state.mjs",
     "scripts/rust-json-fixtures.mjs", "scripts/rust-native-selectors.mjs",
     "scripts/rust-provider-guards.mjs", "scripts/rust-document-delegation.mjs",
-    "scripts/rust-json-inspections.mjs", "scripts/rust-api-review.mjs",
+    "scripts/rust-json-inspections.mjs", "scripts/rust-api-review.mjs", "scripts/rust-adapter-consumers.mjs",
     "scripts/rust-native-declarations.mjs",
     "scripts/rust-native-evidence.mjs", "scripts/rust-service-roles.mjs",
     "scripts/rust-signatures.mjs", "scripts/rust-string-data.mjs",

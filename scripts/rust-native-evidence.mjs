@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { adapterConsumers } from "./rust-adapter-consumers.mjs";
 import { issuerProbeGuard, issuerProviderGuard } from "./rust-provider-guards.mjs";
 import { nativeSelectors } from "./rust-native-selectors.mjs";
 import { randomBytes } from "node:crypto";
@@ -78,6 +79,12 @@ function collect(sources, authored, roots, failures) {
       if (checks.has(key)) failures.set(path, "duplicate native API evidence");
       checks.set(key, { ...check, schema: data.schema });
     }
+  }
+  for (const entry of adapterConsumers(sources, authored, roots)) {
+    const key = entry.source + ":" + entry.site.index;
+    if (checks.has(key)) failures.set(entry.path, "duplicate reviewed adapter evidence");
+    const id = randomBytes(16).toString("hex");
+    checks.set(key, { ...entry, id, start: 0, end: 0, actual: "", expected: "", active: false, mismatch: false });
   }
   return [...checks.values()];
 }

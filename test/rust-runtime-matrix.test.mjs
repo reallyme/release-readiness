@@ -160,3 +160,52 @@ test("a matching member name and protected lock alone cannot authorize replaceme
     }
   }
 });
+
+test("a staged SD-JWT dependency needs the exact OpenID4VP plan and sibling directory", () => {
+  const key = "RELEASE_READINESS_CI_CARGO_SIBLINGS";
+  const original = process.env[key];
+  const plan = {
+    "consumer": "openid4vp",
+    "repositories": {
+      "ssi": {
+        "root": "/checkout/ssi",
+        "commit": "75be0cd361fe6764dcd07d1b344680d01b890dea",
+        "paths": [
+          "Cargo.toml",
+          "crates"
+        ]
+      }
+    },
+    "patches": {
+      "reallyme-credential-status": "ssi/crates/status",
+      "reallyme-mdoc": "ssi/crates/envelopes/mdoc",
+      "reallyme-openid4vc-profiles": "ssi/crates/profiles",
+      "reallyme-sd-jwt": "ssi/crates/envelopes/sd_jwt",
+      "reallyme-ssi-core": "ssi/crates/did/core/common",
+      "reallyme-ssi-proto": "ssi/crates/proto",
+      "reallyme-trust-x509": "ssi/crates/trust/x509"
+    }
+  };
+  const consumer = "/scratch/openid4vp";
+  const source = "/scratch/ssi/crates/envelopes/sd_jwt";
+  const registry = graph(verifier, ["native"]).replaceAll(dir + "/", consumer + "/");
+  const local = registry.replace("sd-jwt v0.10.0|", "sd-jwt v0.10.0 (" + source + ")|");
+  const accepts = output => missingVpRuntime(consumer, verifier, ["native"], output);
+  try {
+    delete process.env[key];
+    assert.equal(accepts(local), false);
+    process.env[key] = JSON.stringify(plan);
+    assert.equal(accepts(local), true);
+    assert.equal(accepts(registry), false);
+    assert.equal(accepts(local.replace(source, source + "/other")), false);
+    assert.equal(accepts(local.replace(source, "/checkout/ssi/crates/envelopes/sd_jwt")), false);
+    for (const raw of ["{", "null", JSON.stringify({ ...plan, consumer: "rmdoc" }),
+      JSON.stringify({ ...plan, patches: { ...plan.patches, "reallyme-sd-jwt": "ssi/other" } })]) {
+      process.env[key] = raw;
+      assert.equal(accepts(local), false);
+    }
+  } finally {
+    if (original === undefined) delete process.env[key];
+    else process.env[key] = original;
+  }
+});

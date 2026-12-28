@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { reviewedSdkConfig } from "./rust-cargo-siblings.mjs";
 import { approvedLock } from "./rust-cargo-visibility.mjs";
 import { wasmConfigurations } from "./rust-configuration.mjs";
 
@@ -30,7 +31,16 @@ const vpInputs = {
   "crates/openid4vp/src/lib.rs": "9ea8581d487f80b54ec8aa8a5be4103960654974feb583bf7c0e79bad8594757",
   "crates/openid4vp/src/sdk.rs": "dc02ea8cf2925abd7392f29d83bf9940bb80141842b92c308d3b874d745852df",
   "crates/verifier/src/lib.rs": "0fe753990b6d61b33aec3f36cb19b3392f888b578f5caa4afb211c5cb371978d",
-  "crates/verifier/src/response.rs": "9519f93d2b6666561ad5c934e6dbfa2ff41724ee1043295e67f7a6da7af82395",
+};
+// The callback moved into its consumer without changing the target
+// conditions. The older layout also needs the exact included declaration.
+const response = "crates/verifier/src/response.rs";
+const callback = "crates/verifier/src/response_policy_projection.rs";
+const inlinedVp = { ...vpInputs, [response]: "897370fb7badabcde3dc1e66d9bdd0b9401b1c07f96c835915f2ddda6fa3638e" };
+const projectedVp = {
+  ...vpInputs,
+  [response]: "9519f93d2b6666561ad5c934e6dbfa2ff41724ee1043295e67f7a6da7af82395",
+  [callback]: "1717cda0ace1e0b73d46e0c7cf221e65e023f85bc3897f03140924fc2ff13a1a",
 };
 const httpInputs = {
   "Cargo.toml": "ca846ccb85c024d7adafe3fd9feaa05347e0205657bf6349b053fa1acb31a4d4",
@@ -83,6 +93,24 @@ function uniqueDependency(lines, name, expected) {
   return matches[0] === expected && matches.slice(1).every(line => line === expected + " (*)");
 }
 
+// Cargo includes a source path for packages materialized by the launcher.
+// Only accept that path for the reviewed SDK plan. A registry build must
+// still reject a path substitution, even one with the same package version.
+/** @param {string} dir @param {string | undefined} raw */
+function sdJwtSource(dir, raw) {
+  if (raw === undefined) return "";
+  if (basename(dir) !== "openid4vp") return;
+  try {
+    /** @type {unknown} */
+    const input = JSON.parse(raw);
+    if (!input || typeof input !== "object" || !("consumer" in input) ||
+        input.consumer !== "openid4vp" || !reviewedSdkConfig(input)) return;
+    return " (" + join(dirname(dir), "ssi/crates/envelopes/sd_jwt") + ")";
+  } catch {
+    return;
+  }
+}
+
 /** @param {string} dir @param {string} manifest @param {string[]} enabled @param {string|undefined} output */
 export function missingVpRuntime(dir, manifest, enabled, output) {
   if (!output || !output.endsWith("\n") || enabled.includes("wasm")) return false;
@@ -98,10 +126,12 @@ export function missingVpRuntime(dir, manifest, enabled, output) {
   // The native backend lacks the JS entropy feature on this target. The
   // provider-free graph also cannot compile JOSE. Neither condition grants
   // authority to discard a failed Wasm build or a generic rustc error.
+  const source = sdJwtSource(dir, process.env.RELEASE_READINESS_CI_CARGO_SIBLINGS);
+  if (source === undefined) return false;
   const random = lines.filter(line => line.startsWith("getrandom v0.2."));
   return uniqueDependency(random, "getrandom", "getrandom v0.2.17|std") &&
     uniqueDependency(lines, "reallyme-jose", "reallyme-jose v0.10.1|" + jose) &&
-    uniqueDependency(lines, "reallyme-sd-jwt", "reallyme-sd-jwt v0.10.0|" + (native ? "native,sd-jwt-crypto" : "")) &&
+    uniqueDependency(lines, "reallyme-sd-jwt", "reallyme-sd-jwt v0.10.0" + source + "|" + (native ? "native,sd-jwt-crypto" : "")) &&
     ["0.4.2", "0.4.3"].some(version => uniqueDependency(lines, "reallyme-zk-api",
       "reallyme-zk-api v" + version + "|" + (native ? "native" : "")));
 }
@@ -124,7 +154,7 @@ function targetRows(files, features, runtime) {
   if (manifest === http) return raw === wallet && nativeHttp(files, sources) ? { workers } : undefined;
   if (manifest !== verifier && manifest !== facade) return { workers };
   const member = manifest === facade ? "openid4vp" : "verifier";
-  if (raw !== presentation || !files.has("crates/" + member + "/src/lib.rs") || !reviewed(sources, vpInputs)) return;
+  if (raw !== presentation || !files.has("crates/" + member + "/src/lib.rs") || !reviewed(sources, sources.trackedFiles.has(callback) ? projectedVp : inlinedVp)) return;
   // Restore every dual-provider row. Even native-only rows remain scheduled
   // until both the host build and matching target dependency proof exist.
   return { workers: features, manifest };
