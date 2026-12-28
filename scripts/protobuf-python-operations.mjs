@@ -56,8 +56,8 @@ const observed = /** @type {const} */ ([
 ]);
 /** @type {WeakMap<PythonAnalysis,object>} */
 const dispatches = new WeakMap();
-const observedWheel = "a81e9db1b95621b2da9f5b04290946d5ad196a0b84c61dfb760c30428e83b75b";
-const receipt = "52c5b5fd27d3fb8d6be4781d30c10c4fc1a114306f224403365d44e97596a4fc";
+const observedWheel = "7fb6cf2378b7796cc28f17c9b525e6d0977c19298918f965e88097518a0c9459";
+const receipt = "4c83ab150f31f2043189d6e100b0ee8a51e67194f6b452cfe5e627dccc04d342";
 const packageRoot = "packages/python/src/reallyme_identity/";
 const clientPath = packageRoot + "hosted_verifier.py";
 
@@ -129,14 +129,14 @@ function hostedDispatch(contract, path, line, operation, name) {
 // The installed local verifier replayed the signed credential-status fixture.
 // Each row binds the request and result payload digests on the correlated
 // native operation. Both methods rejected six malformed or failed replies.
-const observedLibrary = "5d8fdd36243fc51e5f08b95f5d6c3b483034331b279a8d3d00ec6c4664d5cf52";
+const observedLibrary = "c50c4008d646e423637c270d995e1e01481207441dca17f311610cf4597dc6ff";
 const localCalls = /** @type {const} */ ([
   ["verify_credential", 2000, "credential_validate",
     "88a45861b971dc955f08738d6c5c5a49902e7876a4b990ba105172c7670df037",
     "1e050af94512a9b84624bcd0e00784356bc0d7fbf19d6d67feaa634867cfb65c"],
   ["check_credential_status", 2001, "credential_check_status",
     "af43c440d97002b3a1651cc58c73db2b954b1cbb163a1542241dce2a567e5f10",
-    "3654fabe9fe075ba5b71fe5080359c78ff8bedcf3aa9a1d1a350c348559ee8be"],
+    "ccd03ac22d9feca176ca9d6aad57c684c75e139852161899dcb95428535ad351"],
 ]);
 
 // These two SDK methods share a Python spelling and result with Cloud.
@@ -179,7 +179,7 @@ function verifierRoutes(analysis, trackedFiles, inputs, generated, readText, pro
     }
   }
   if (replay.update(digest.digest("hex")).digest("hex") !==
-      "161fd11b9ca14a38eb20eddedf17680f2e267b41a6bbd09f9174d6f587d45f39") return;
+      "f5271e830a453dd1643cb983744d38c8453e5573bdcd42297be14dcf9cb63678") return;
   const path = sdk + "verifier.py";
   const scope = analysis.scopes.get(path);
   if (!scope || scope.source !== readText(path)) return;
@@ -237,7 +237,7 @@ export function pythonOperationFinding(contract, path, line, operation, name) {
 // request, with no renaming, option, default or value transformation. Five
 // native returns, two native errors and a substituted URL were checked.
 const oneofRows = /** @type {const} */ ([
-  ["dids", "Dids", 468, "parse", 1000, "did_parse", "DidParseRequest", "DidParseResult", 5, "did_url"],
+  ["dids", "Dids", 472, "parse", 1000, "did_parse", "DidParseRequest", "DidParseResult", 5, "did_url"],
   ["dids", "Dids", 122, "discover_messaging_pre_keys", 1140, "did_discover_messaging_pre_keys", "DidDiscoverMessagingPreKeysRequest", "DidDiscoverMessagingPreKeysResult", 1],
   ["dids", "Dids", 155, "designate_messaging_pre_keys", 1141, "did_designate_messaging_pre_keys", "DidDesignateMessagingPreKeysRequest", "DidDesignateMessagingPreKeysResult", 1],
   ["dids", "Dids", 189, "rotate_messaging_pre_keys", 1142, "did_rotate_messaging_pre_keys", "DidRotateMessagingPreKeysRequest", "DidRotateMessagingPreKeysResult", 1],
@@ -248,7 +248,7 @@ const oneofRows = /** @type {const} */ ([
   ["trust", "Trust", 134, "evaluate", 5000, "trust_evaluate", "TrustEvaluateRequest", "TrustEvaluationResult", 11],
 ]);
 const failedReplies = ["malformed", "unset", "different-case", "wrong-version", "unrelated-id", "typed-error"];
-const observedGraph = "c78f9a35cb0221b0913bda7b9fcf7c3bfb2f5ab7c53fad8b44d26227a7bf7760";
+const observedGraph = "e0b2aa9286af2bccfa6fd15b69a9bedc55cde0284ed94bb9a8dcf27b3f5f37f1";
 /** @type {WeakMap<PythonAnalysis, Map<string, import("./protobuf-package-surface.mjs").PythonScope>>} */
 const verifiedOneofs = new WeakMap();
 

@@ -375,7 +375,7 @@ def regex_positions(tree, source):
 def collected_cases(modules):
     """Match the pytest 9.2 collection, including the original source of each case.
 
-    The 322 parametrized items resolve to 193 distinct functions in the
+    The 325 parametrized items resolve to 196 distinct functions in the
     installed-wheel job. Only declaration lines within those functions are
     local. Module-level helpers, codecs and structural checks remain governed.
     """
@@ -397,7 +397,7 @@ def collected_cases(modules):
         evidence[path.name] = cases
         declarations[path] = {line for lines in cases.values() for line in lines}
     observation = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
-    if observation != "534fb5e96ae17c14aed759d12d82ccca4ec13aa3140b4a2e67da881b97c82918":
+    if observation != "72c19e3debd416250ec85e8420b8a83cc2131ac4271db22d415ed7f4d1575d78":
         return {}
     return declarations
 

@@ -373,11 +373,12 @@ export function sdkGenerationData(sources, wallet) {
   const rust = dir + "native-views.mjs";
   const driver = dir + "identity-platform-protos.sh";
   const nativeInputs = [
-    driver, did, rust, dir + "abi-status.mjs", dir + "eudi-requirements.mjs",
+    driver, did, rust, dir + "key-views.mjs", dir + "status-choices.mjs",
+    dir + "abi-status.mjs", dir + "eudi-requirements.mjs",
     "scripts/generation/verify-request-member.mjs",
   ];
   if (reproduced(sources, nativeInputs, native,
-    "bf9f480a0b18edf46ccf415e4579b7818b8cf969f2763b090e7b520e09042969")) {
+    "4f2d266fd571f5e16a315cf0455a2133bc94d38c3d0c0dd77ec4b71517c23a29")) {
     const first = sdkDescriptorOffset(sources.readText(did), "did");
     const second = sdkDescriptorOffset(sources.readText(rust), "native");
     if (first !== undefined) result.set(did, first);

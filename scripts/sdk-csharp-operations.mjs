@@ -81,7 +81,7 @@ function replay(src) {
   if (!suite) return false;
   // These client tests ran against the installed native library. A new
   // native binary, call table or client requires a new paired replay.
-  const testedLibrary = "5d8fdd36243fc51e5f08b95f5d6c3b483034331b279a8d3d00ec6c4664d5cf52";
+  const testedLibrary = "c50c4008d646e423637c270d995e1e01481207441dca17f311610cf4597dc6ff";
   const testedProgram = "514ba8fc00ab9e98195773178ce7929c83e6d6b2a1fdbc11417685f44c1ea8cd";
   const graph = createHash("sha256").update(testedLibrary).update(testedProgram).update(JSON.stringify(methods));
   for (const file of [...src.trackedFiles].sort()) {
@@ -92,7 +92,7 @@ function replay(src) {
     graph.update(file).update("\0").update(createHash("sha256").update(src.readBytes(file)).digest());
   }
   return dispatchFingerprint("csharp", suite, graph.digest("hex")) ===
-    "7f7475f7f3ff1d509a562165765911e8f842b23323e66dfa3a4075d37d8396e4";
+    "18bb2634ebeb0e03d6088321d31ebb0e6dd10c13428fbb0da82e0c0420f7ad4f";
 }
 
 /** @param {Sources} src @param {string} file @param {string[]} terms */
