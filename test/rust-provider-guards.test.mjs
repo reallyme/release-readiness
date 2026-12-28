@@ -218,6 +218,23 @@ test("a disabled issuer requires the exact rejection and the complementary imple
   assert.equal(check(source), "issuer");
   assert.equal(check(source, [event, jose()]), undefined);
   assert.equal(check(source, [event], new Set([root])), undefined);
+  const caller = "crates/issuer/src/operation_api_tests.rs";
+  const files = new Set([...trackedFiles, caller]);
+  const tested = source + "\n#[cfg(test)]\nmod operation_api_tests;\n";
+  assert.equal(check(tested, [event], files), "issuer");
+  assert.equal(check(tested), undefined);
+  assert.equal(check(tested, [event, jose()], files), undefined);
+  assert.equal(check(tested, [event], new Set([...files, caller.replace(".rs", "/mod.rs")])), undefined);
+  assert.equal(issuerProviderGuard({
+    trackedFiles: files, generated: new Set([caller]), readText: () => tested,
+  }), false);
+  for (const altered of [
+    tested.replace("#[cfg(test)]", ""), tested.replace("cfg(test)", "cfg(not(test))"),
+    tested.replace("cfg(test)", 'cfg(any(test, feature = "native"))'),
+    tested.replace("mod operation", "pub mod operation"), tested.replace("operation_api_tests", "other"),
+    tested.replace("mod operation", '#[path = "other.rs"]\nmod operation'),
+    tested + "pub fn other() {}\n", tested + "mod extra;\n",
+  ]) assert.equal(check(altered, [event], files), undefined);
   assert.equal(issuerProbeGuard(root, true), enabled + "\n");
   assert.equal(issuerProbeGuard(implementation, true), "");
   assert.equal(issuerProbeGuard(root, false), "");

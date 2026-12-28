@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { authnConsumers, registryConsumer } from "./rust-authn-consumers.mjs";
+import { authnConsumers, authnRuntimePorts, registryConsumer } from "./rust-authn-consumers.mjs";
 import { adapterConsumers } from "./rust-adapter-consumers.mjs";
 import { issuerProbeGuard, issuerProviderGuard } from "./rust-provider-guards.mjs";
 import { readerConsumers } from "./rust-rmdoc-consumers.mjs";
@@ -18,7 +18,7 @@ import { consumerProbe, declarationIndex, matchingSite, projectionImport } from 
  * @typedef {Map<string,Set<number>>} Sites
  * @typedef {ReturnType<ReturnType<typeof nativeEvidence>["finish"]>} NativeBindings
  * @typedef {import("./rust-native-declarations.mjs").Site} Site
- * @typedef {{source:string, root:string, path:string, schema:string, retired?:boolean, delegated?:boolean, site:Site, guard:string, declaration:string, probe:string, scope:string,
+ * @typedef {{source:string, root:string, path:string, schema:string, host?:string, retired?:boolean, delegated?:boolean, site:Site, guard:string, declaration:string, probe:string, scope:string,
  * id:string, start:number, end:number, actual:string, expected:string, active:boolean, mismatch:boolean}} Check
  * @typedef {{offset:number, text:string, mark:(key:string, offset:number)=>void}} Edit
  */
@@ -119,7 +119,15 @@ function collectAuthn(collection) {
       checks.set(key, { ...check, retired: true, schema: "" });
     }
   }
-  if (reviewed?.length) collectRegistry(collection);
+  if (reviewed?.length) {
+    collectRegistry(collection);
+    for (const entry of authnRuntimePorts(sources, authored, roots)) {
+      const key = entry.source + ":" + entry.site.index;
+      if (checks.has(key)) failures.set(entry.path, "duplicate authentication port evidence");
+      const id = randomBytes(16).toString("hex");
+      checks.set(key, { ...entry, id, start: 0, end: 0, actual: "", expected: "", active: false, mismatch: false });
+    }
+  }
 }
 
 /** @param {Collection} collection */
@@ -296,7 +304,8 @@ export function nativeEvidence(sources, authored, roots) {
       const schemas = new Map();
       for (const check of checks) {
         const { source, site, root, path } = check;
-        if (check.mismatch || !check.active || !internal.has(source) || unknown.has(source) || unknown.has(root)) {
+        if (check.mismatch || !check.active || !internal.has(source) || unknown.has(source) || unknown.has(root) ||
+            check.host && (!internal.has(check.host) || unknown.has(check.host))) {
           failures.set(path, "native API or its consumer probe lacks matching compiler evidence across supported configurations");
           continue;
         }

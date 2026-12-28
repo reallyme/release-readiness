@@ -101,6 +101,79 @@ const reviews = [
   },
 ];
 
+// Compare the complete opaque owner, field expression and declaration
+// with the published 0.5.1 Rust sources (VP 917bd07 and VCI 2d22b8b).
+// The caller files are separate reviewed inputs to the compiler check.
+/** @type {readonly Review[]} */
+const vpReaders = [
+  {
+    base: "crates/runtime/src/",
+    callers: ["operation_api_tests"],
+    tests: "bfabc980e77a8732a031438db9845c2615eb6a9225ff16eab63e727b06c7db62",
+    signatures: "fe2d39cbc1e81458653fc9f806f0cc2a18c717ced797a9abf3627b611fac0570",
+    methods: {
+      store_verified_authorization_response: ["ResponseCode::as_str"],
+    },
+  },
+  {
+    base: "crates/verifier/src/",
+    callers: ["operation_api_tests"],
+    tests: "f9799e4adee10d9335a8e2fc24a96d134305b538137417774efdb4870d4cd913",
+    signatures: "e373381a17559b3aef11722bbfc348031d17bf909593640aa85db1e64d734b28",
+    methods: {
+      response: ["VerifiedPresentation::presentation_sha256"],
+      session: [
+        "PostResponseRedirectUri::as_str",
+        "RetainedMdocSessionTranscript::as_bytes",
+      ],
+      verify_holder_binding: [
+        "VerifiedZkClaim::credential_binding",
+        "VerifiedZkClaim::session_link_commitment",
+        "VerifiedZkClaim::claim_name_hash",
+        "VerifiedZkClaim::claim_value",
+        "VerifiedZkPersonaCredentialEvidenceClaim::claim_name_hash",
+        "VerifiedZkPersonaCredentialEvidenceClaim::claim_value",
+        "VerifiedZkCommonCredentialRootClaim::claim_name_hash",
+        "VerifiedZkCommonCredentialRootClaim::claim_value",
+        "VerifiedZkCommonCredentialRootPresentation::verified_proof_count",
+      ],
+    },
+  },
+  {
+    base: "crates/wallet/src/",
+    callers: ["operation_api_tests"],
+    tests: "626a7cf248c7414f31f50eba7936d40c292b87deb5d7d07ae1f418d5c83e23ee",
+    signatures: "b23d92940d768b8b28208eab793f10e520852ed6065446184e56d0b45e1d5228",
+    methods: {
+      platform_origin: ["VerifiedPlatformOrigin::as_str"],
+      validate_endpoint_binding: [
+        "X509TrustDecisionContext::policy_version",
+        "X509TrustDecisionContext::source_snapshot_sha256",
+        "X509TrustDecisionContext::trust_anchor_sha256",
+        "X509TrustDecisionContext::evaluated_at_unix",
+        "X509TrustDecisionContext::valid_until_unix",
+        "VerifiedX509CertificateBinding::leaf_certificate_sha256",
+      ],
+    },
+  },
+];
+
+/** @type {readonly Review[]} */
+const vciReaders = [
+  {
+    base: "crates/wallet/src/",
+    callers: ["operation_api_tests"],
+    tests: "3d0b472626ed696b4db783c58655b83985f705b682e1df56ebdff33a75d15acc",
+    signatures: "ee76d8b78633d5d4b9f0c6d29b42efaab0c28055840af8c0d2724a3ec74c6baf",
+    methods: {
+      metadata: [
+        "SignedIssuerMetadataJwt::as_str",
+        "VerifiedSignedIssuerMetadata::issued_at",
+      ],
+    },
+  },
+];
+
 /** @param {string} value */
 function digest(value) {
   return createHash("sha256").update(value).digest("hex");
@@ -113,26 +186,44 @@ function read(sources, path) {
   return Buffer.byteLength(text) <= MAX_SOURCE_BYTES ? text : undefined;
 }
 
-// Bind the reviewed module routes, private field types and imports, schemas
-// and foreign bindings independently of the public signature comparison.
+// Check the module routes, imports, schemas and foreign bindings
+// independently of the signature comparison. Native SDKs without an FFI
+// surface must not acquire new exported symbols under a previous review.
 /** @param {Sources} sources */
 function reviewedBoundary(sources) {
-  if (!sources.generated?.has("crates/mdoc-ffi/src/define_transport_abi.rs") ||
-      !sources.generated.has("crates/proto/src/generated/reallyme.mdoc.v1.native_transport.rs")) return false;
+  const generated = sources.generated;
+  if (generated?.has("crates/mdoc-ffi/src/define_transport_abi.rs") &&
+      generated.has("crates/proto/src/generated/reallyme.mdoc.v1.native_transport.rs")) {
+    return boundary(sources, reviews, 103, "c8bdde0c0b6b8bab286a948bb134094d19f2363de4f1f9a9f4ee749fbe83cd33");
+  }
+  if (generated?.has("crates/proto/src/generated/buffa/reallyme.openid4vp.v1.openid4vp.rs")) {
+    return boundary(sources, vpReaders, 46, "dbadc30faf0308ebeff1d944f6ed08616afb85e59a3008776be97f3b85ae99d6");
+  }
+  if (generated?.has("crates/proto/src/generated/buffa/reallyme.openid4vci.v1.openid4vci.rs")) {
+    return boundary(sources, vciReaders, 42, "d301054f776ad5331ffe95d4b6b31fd1562d47b809ec657abd4980f826bdceb9");
+  }
+}
+
+/** @param {Sources} sources @param {readonly Review[]} selected @param {number} count @param {string} expected */
+function boundary(sources, selected, count, expected) {
   /** @type {string[][]} */
-  const boundary = [];
-  const modules = new Set(reviews.flatMap(review =>
+  const inputs = [];
+  const modules = new Set(selected.flatMap(review =>
     Object.keys(review.methods).map(name => review.base + name + ".rs")));
   for (const path of [...sources.trackedFiles].sort()) {
-    if (path !== "Cargo.toml" && !path.endsWith(".proto") && !modules.has(path) &&
-        !/^crates\/[^/]+\/(?:Cargo\.toml|src\/lib\.rs)$/u.test(path) &&
-        !/^crates\/mdoc-ffi\/.+\.(?:rs|swift|kt|h)$/u.test(path)) continue;
+    if (selected !== reviews && /(?:^|[^a-z0-9])ffi(?:$|[^a-z0-9])|wasm_bindgen|\.(?:h|hpp|hxx)$/iu.test(path)) return;
+    const pin = path === "Cargo.toml" || path.endsWith(".proto") || modules.has(path) ||
+      /^crates\/[^/]+\/(?:Cargo\.toml|src\/lib\.rs)$/u.test(path) ||
+      /^crates\/mdoc-ffi\/.+\.(?:rs|swift|kt|h)$/u.test(path);
+    const checkExports = selected !== reviews && /(?:\.rs|Cargo\.toml)$/u.test(path);
+    if (!pin && !checkExports) continue;
     const text = read(sources, path);
-    if (!text) return false;
-    boundary.push([path, digest(text)]);
-    if (boundary.length > 103) return false;
+    if (text === undefined || checkExports &&
+        /no_mangle|export_name|link_section|\bextern\b|wasm_bindgen|uniffi|\bcxx\b|staticlib|cdylib|proc-macro\s*=\s*true/u.test(text)) return;
+    if (pin) inputs.push([path, digest(text)]);
+    if (inputs.length > count) return;
   }
-  return digest(JSON.stringify(boundary)) === "c8bdde0c0b6b8bab286a948bb134094d19f2363de4f1f9a9f4ee749fbe83cd33";
+  if (inputs.length === count && digest(JSON.stringify(inputs)) === expected) return selected;
 }
 
 // Preserve the argument types, result types and lifetime relationships
@@ -201,8 +292,11 @@ function accessors(text) {
       if (!match || match.site.fn === undefined || match.site.unsafe) continue;
       const key = owner + "::" + match.site.name;
       const signature = words(tokens.slice(item.start, item.body));
-      const field = /^self \. (\w+)$/u.exec(words(tokens.slice(item.body + 1, item.end - 1)))?.[1];
-      const direct = /^# \[ must_use \] pub (?:const )?fn \w+ \( & self \) - > (?:bool|usize|u64|& ' a (?:str|\[ u8 \]))$/u.test(signature);
+      const body = words(tokens.slice(item.body + 1, item.end - 1));
+      const member = /^(?:(&) )?self \. (\w+)$/u.exec(body);
+      const field = member ? (member[1] ?? "") + member[2] : undefined;
+      const result = /^# \[ must_use \] pub (?:const )?fn \w+ \( & self \) - > (.+)$/u.exec(signature)?.[1] ?? "";
+      const direct = /^(?:bool|usize|u8|u32|u64|i64|& (?:' a )?(?:str|\[ u8 (?:; 3 2 )?\]))$/u.test(result);
       found.set(key, found.has(key) || !field || !direct ? undefined : { ...match, field, shape });
     }
   }
@@ -236,6 +330,7 @@ export function checkedReaderConsumers(sources, authored, review) {
 
 /** @param {Sources} sources @param {ReadonlySet<string>} authored @param {ReadonlyMap<string,unknown>} roots */
 export function readerConsumers(sources, authored, roots) {
-  if (!reviewedBoundary(sources)) return [];
-  return reviews.flatMap(review => roots.has(review.base + "lib.rs") ? checkedReaderConsumers(sources, authored, review) ?? [] : []);
+  const selected = reviewedBoundary(sources);
+  if (!selected) return [];
+  return selected.flatMap(review => roots.has(review.base + "lib.rs") ? checkedReaderConsumers(sources, authored, review) ?? [] : []);
 }

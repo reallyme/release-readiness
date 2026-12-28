@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
+import { consumerProbe, rustItems, rustTokenGroups, rustTokens } from "./rust-native-declarations.mjs";
 import { workerTargets } from "./rust-worker-profile.mjs";
 
 /** @typedef {import("./rust-targets.mjs").Sources & { checkoutRoot?: string }} Sources */
@@ -95,4 +96,110 @@ export function registryConsumer(sources) {
   const declaration = "impl SsoClientRegistry { pub fn from_json(document: &str, environment: DeploymentEnvironment, " +
     "credentials: &dyn ClientCredentialSource,) -> Result<Self, SsoError> {} }";
   return { path, root: "crates/authn-oidc/oauth/src/lib.rs", item: { source, guard: "", declaration, probe } };
+}
+
+// These are Rust-only dependency injection points. The pre-migration
+// grant_ports.rs and account_ports.rs at b9fddca supply the trait hashes.
+// The independent external callers at da99ff6 supply the call hashes.
+const grant = "crates/authn-grant-policy/";
+const account = "crates/authn-user/";
+const oauth = "integrations/workers/auth-oauth/src/";
+const ports = [
+  {
+    base: grant, name: "AuthorizationPolicyEngine", method: "evaluate",
+    signature: "7743959a2a217ffcf516e2656156327d773f3c6fc891a335507fc467b2a04763",
+    caller: "d07fd9222086d509746ac82d18dcb12d20966c72150969a28087d263f48ce9ea",
+    imports: "use crate::traits::AuthorizationPolicyEngine; use crate::error::GrantPolicyError; " +
+      "use crate::model::{PolicyDecision, PolicyEvaluationInput};",
+  },
+  {
+    base: account, name: "SubjectDirectory", method: "resolve_subject",
+    signature: "01de81fd9c6001872abf65cd3dc66977da96c436d77ff9545b556b1a0950e7c9",
+    caller: "133125a1c0b3529fef71199aeababb0616aa67c28e987f6089df61936367b706",
+    imports: "use ::authn_oidc_core::identifiers::SubjectId; use crate::{AuthnUserError, SubjectBinding, SubjectDirectory};",
+  },
+  {
+    base: account, name: "UserClaimsRepository", method: "get_claims",
+    signature: "1eed0099dc2afecddee7f65ccc6b58c872ebe3b0292e3c85ed04a17113e8fb43",
+    caller: "ea7330e4790f8192e489c5701cfb111660c54e40c10091a81bc7555152f09942",
+    imports: "use crate::{AuthnUserError, ClaimRecord, UserClaimsRepository, UserId};",
+  },
+  {
+    base: account, name: "UserStatusProvider", method: "get_status",
+    signature: "c3e38fab759615435d13bbae182027743428b9a688974fe39b068a0397089ca4",
+    caller: "9aadaa40412adf4abe00db3b93e13b7d70efe37b420e2cb3dd5a03c0194af0b0",
+    imports: "use crate::{AuthnUserError, UserId, UserStatus, UserStatusProvider};",
+  },
+];
+
+// Keep the macro, its ?Send argument, all parameter names and types, and
+// every trait item. Rustfmt removed a trailing parameter comma in two
+// declarations. No other punctuation can be elided, even inside a tuple.
+/** @param {string} name @param {string} text @param {string} tests */
+export function checkedRuntimePort(name, text, tests) {
+  const port = ports.find(entry => entry.name === name);
+  if (!port || Buffer.byteLength(text) > MAX_SOURCE_BYTES || Buffer.byteLength(tests) > MAX_SOURCE_BYTES) return;
+  const tokens = rustTokens(text), pairs = rustTokenGroups(tokens);
+  if (!pairs) return;
+  const items = [...rustItems(tokens, pairs, 0, tokens.length)].filter(({ item }) =>
+    tokens[item]?.value === "pub" && tokens[item + 1]?.value === "trait" && tokens[item + 2]?.value === name);
+  const [item] = items;
+  if (items.length !== 1 || !item || tokens[item.body + 4]?.value !== "(") return;
+  const close = pairs.get(item.body + 4);
+  const offset = tokens[item.item]?.offset;
+  if (close === undefined || offset === undefined) return;
+  const declaration = tokens.slice(item.start, item.end);
+  if (declaration.some(t => t.literal !== undefined)) return;
+  const shape = declaration.map(t => t.value);
+  if (tokens[close - 1]?.value === ",") shape.splice(close - 1 - item.start, 1);
+  const source = port.base + "src/traits.rs";
+  const identity = JSON.stringify([source, shape]);
+  if (digest(identity) !== port.signature) return;
+  const matches = [...tests.matchAll(/^async fn _\w+\([^{}]*\) -> [^{}]+\{[^{}]+^\}/gmu)]
+    .filter(match => digest(match[0]) === port.caller);
+  if (matches.length !== 1 || !matches[0]) return;
+  const probe = port.imports + "\n" + matches[0][0].replace(/^async fn _\w+/u, "async fn verify");
+  const site = { index: item.item, offset, name, kind: "trait", methods: [port.method] };
+  if (!consumerProbe(probe, site)) return;
+  const root = port.base + "src/lib.rs";
+  const path = port.base + (port.base === grant ? "tests/grant_api.rs" : "tests/account_api.rs");
+  const host = port.base === grant ? grant + "src/strict.rs" : oauth + "state/resolve_userinfo.rs";
+  return { root, source, path, host, probe, site, scope: root, declaration: identity, guard: "", retired: true, schema: "" };
+}
+
+// The approved implementations are the local policy evaluator and the
+// OAuth worker's directory and account adapters. Pin their module routes,
+// imports, model bindings and schemas independently of the trait hashes.
+// Only the four trait sites are eligible, never their models or codecs.
+/** @param {Sources} sources @param {ReadonlySet<string>} authored @param {ReadonlyMap<string,unknown>} roots */
+export function authnRuntimePorts(sources, authored, roots) {
+  const generated = ["grant_policy_records", "oidc_identifiers", "user_claims", "user_status"]
+    .map(name => transport + name + ".rs");
+  if (generated.some(path => !sources.generated?.has(path)) || !roots.has(oauth + "lib.rs")) return [];
+  const files = [
+    "Cargo.toml", ...generated, grant + "src/strict.rs", account + "src/service.rs",
+    oauth + "lib.rs", oauth + "state/mod.rs", oauth + "state/resolve_userinfo.rs",
+    "crates/authn-oidc/core/Cargo.toml", "crates/authn-oidc/core/src/lib.rs", "crates/authn-oidc/core/src/validate_identifiers.rs",
+    grant + "tests/grant_api.rs", account + "tests/account_api.rs",
+    ...[grant, account].flatMap(base =>
+      ["Cargo.toml", "src/lib.rs", "src/error.rs", "src/model.rs", "src/traits.rs"].map(path => base + path)),
+    ...[...sources.trackedFiles].filter(path => path.endsWith(".proto")),
+  ];
+  if (files.length !== 82) return [];
+  const inputs = [];
+  for (const path of files.sort()) {
+    if (!sources.trackedFiles.has(path) || (!generated.includes(path) && sources.generated?.has(path))) return [];
+    const text = sources.readText(path);
+    if (Buffer.byteLength(text) > MAX_SOURCE_BYTES) return [];
+    inputs.push([path, digest(text)]);
+  }
+  if (digest(JSON.stringify(inputs)) !== "a2fbc64a8025766556a34cec72051d43656d7925440382abd4054a69e636171c") return [];
+  const checks = [];
+  for (const { base, name } of ports) {
+    const test = base + (base === grant ? "tests/grant_api.rs" : "tests/account_api.rs");
+    const check = checkedRuntimePort(name, sources.readText(base + "src/traits.rs"), sources.readText(test));
+    if (!check || !roots.has(check.root) || !authored.has(check.source) || !authored.has(check.host)) return [];
+    checks.push(check);
+  }
+  return checks;
 }

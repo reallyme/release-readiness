@@ -183,17 +183,24 @@ export function walletProviderGuard(sources) {
     lines[11] === "compile_error!(" && lines[12] === '    "' + codecMessage + '"' && lines[13] === ");";
 }
 
-// The issuer's whole implementation is behind this include. Any additional
-// declaration, alternate include, or altered rejection invalidates the proof.
+// The complementary cfg covers every product item. The private caller
+// module can follow it only behind Rust's test gate. Its presence supplies
+// no evidence for a production declaration or an alternate implementation.
 /** @param {import("./rust-targets.mjs").Sources} sources */
 export function issuerProviderGuard(sources) {
   if (!sources.trackedFiles.has(issuerPath) || !sources.trackedFiles.has("crates/issuer/src/issuer_api.rs")) return false;
   const lines = sources.readText(issuerPath).split("\n");
-  return lines.slice(0, 12).every(line => !line.trim() || line.startsWith("//")) &&
-    lines.slice(12).join("\n") === [
-      '#[cfg(not(any(feature = "native", feature = "wasm")))]', issuerError, "",
-      issuerGuard, 'include!("issuer_api.rs");', "",
-    ].join("\n");
+  if (lines.slice(0, 12).some(line => line.trim() && !line.startsWith("//"))) return false;
+  const guard = [
+    '#[cfg(not(any(feature = "native", feature = "wasm")))]', issuerError, "",
+    issuerGuard, 'include!("issuer_api.rs");', "",
+  ].join("\n");
+  const body = lines.slice(12).join("\n");
+  if (body === guard) return true;
+  const caller = "crates/issuer/src/operation_api_tests.rs";
+  return body === guard + "\n#[cfg(test)]\nmod operation_api_tests;\n" &&
+    sources.trackedFiles.has(caller) && !sources.generated?.has(caller) &&
+    !sources.trackedFiles.has("crates/issuer/src/operation_api_tests/mod.rs");
 }
 
 // Keep the availability observation unconditional. Only the generated call

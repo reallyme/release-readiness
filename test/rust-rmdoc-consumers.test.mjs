@@ -93,3 +93,67 @@ test("a missing caller, modified test, generated substitute or untracked source 
   authored.delete(module);
   assert.equal(inspect(), undefined);
 });
+
+test("a borrowed digest retains the complete fixed-size result and private field", () => {
+  const { files, sources, authored } = fixture();
+  const program = "fn _digest(request: &crate::View) -> &[u8; 32] { crate::View::digest(request) }\n";
+  const text = "pub struct View { bytes: [u8; 32], }\n" +
+    "impl View { #[must_use] pub const fn digest(&self) -> &[u8; 32] { &self.bytes } }";
+  const identity = JSON.stringify([
+    JSON.stringify(["impl", "View"]),
+    JSON.stringify("# [ must_use ] pub const fn digest ( & self ) - > & [ u8 ; 3 2 ]".split(" ")),
+  ]);
+  const fields = "pub struct View { bytes : [ u8 ; 3 2 ] , }".split(" ");
+  const reference = {
+    ...reviewed, methods: { view: ["View::digest"] },
+    signatures: hash(JSON.stringify([[module, "View::digest", fields, identity, "&bytes"]])),
+    tests: hash(JSON.stringify([[path, hash(program)]])),
+  };
+  files.set(module, text);
+  files.set(path, program);
+  const check = () => checkedReaderConsumers(sources, authored, reference);
+  const [proof] = check();
+  assert.equal(proof.probe, program.trim().replace("_digest", "verify"));
+  assert.equal(proof.schema, "");
+  for (const change of [
+    text.replaceAll("32", "31"), text.replaceAll("32", "64"), text.replace("-> &[u8; 32]", "-> &[u8]"),
+    text.replace("&self.bytes", "self.bytes"), text.replace("&self.bytes", "&self.other"),
+    text.replace("bytes:", "pub bytes:"), text.replace("pub const", 'pub extern "C"'),
+    text.replace("&self.bytes", "encode(&self.bytes)"), text.replace("pub const", "pub unsafe"),
+  ]) {
+    files.set(module, change);
+    assert.equal(check(), undefined);
+  }
+  files.set(module, text);
+  files.set(path, program.replace("32", "31"));
+  assert.equal(check(), undefined);
+});
+
+test("a reviewed signed timestamp getter cannot substitute another integer or compute a value", () => {
+  const { files, sources, authored } = fixture();
+  const program = "fn _time(request: &crate::View) -> i64 { crate::View::time(request) }\n";
+  const text = "pub struct View { value: i64, }\n" +
+    "impl View { #[must_use] pub const fn time(&self) -> i64 { self.value } }";
+  const identity = JSON.stringify([
+    JSON.stringify(["impl", "View"]),
+    JSON.stringify("# [ must_use ] pub const fn time ( & self ) - > i64".split(" ")),
+  ]);
+  const fields = "pub struct View { value : i64 , }".split(" ");
+  const reference = {
+    ...reviewed, methods: { view: ["View::time"] },
+    signatures: hash(JSON.stringify([[module, "View::time", fields, identity, "value"]])),
+    tests: hash(JSON.stringify([[path, hash(program)]])),
+  };
+  files.set(path, program);
+  files.set(module, text);
+  const check = () => checkedReaderConsumers(sources, authored, reference);
+  assert.equal(check().length, 1);
+  for (const change of [
+    text.replaceAll("i64", "u64"), text.replace("self.value", "self.value + 1"),
+    text.replace("self.value", "self.value.into()"), text.replace("-> i64", "-> &i64"),
+    "#[derive(Serialize)]\n" + text, "#[repr(C)]\n" + text,
+  ]) {
+    files.set(module, change);
+    assert.equal(check(), undefined);
+  }
+});
