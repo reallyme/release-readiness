@@ -114,9 +114,9 @@ export function pythonRoleFinding({ file, reason, sites }) {
 }
 // Analyze the tracked Python graph in one isolated process. No imported user
 // modules, and no concessions if the evidence is incomplete or malformed.
-/** @param {Sources} sources @param {ReadonlySet<string>} shapes @param {ReadonlySet<string>} commands
+/** @param {Sources & {readBytes?:import("./provenance.mjs").ReadBytes}} sources @param {ReadonlySet<string>} shapes @param {ReadonlySet<string>} commands
  * @param {ReadonlySet<string>} [inputs] @param {ReadonlySet<string>} [generated] @returns {PythonAnalysis} */
-export function pythonScopes({ trackedFiles, readText }, shapes, commands, inputs = new Set(), generated = new Set()) {
+export function pythonScopes({ trackedFiles, readText, readBytes }, shapes, commands, inputs = new Set(), generated = new Set()) {
   const files = /** @type {Array<[string, string]>} */ ([]);
   let bytes = 0, closed = true;
   for (const path of trackedFiles) {
@@ -144,7 +144,7 @@ export function pythonScopes({ trackedFiles, readText }, shapes, commands, input
     if (code === "ETIMEDOUT") return incompletePython(first, "Python analysis timed out. Retry with sufficient resources.");
     return incompletePython(first, "The isolated Python analyzer failed. Check the Python installation and analyzer files.");
   }
-  return pythonOperations({ trackedFiles, readText, inputs, generated, installed }, decodePython(result.stdout, files, first));
+  return pythonOperations({ trackedFiles, readText, readBytes, inputs, generated, installed }, decodePython(result.stdout, files, first));
 }
 /** @param {string} stdout @param {Array<[string, string]>} files @param {string} first
  * @returns {PythonAnalysis} */

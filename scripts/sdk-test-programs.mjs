@@ -12,8 +12,8 @@ import { importedFunction } from "./typescript-compiler.mjs";
 // Both installed-package suites rely on the reviewed build roots, package
 // selection, workflow and all potential test importers. Pin unfamiliar
 // source types too. The independent generator checks still apply to data.
-const graph = "aa58f1be91e0f0e6038eafd57a88ca75a76c4e38ad1eae9a0739e098d1a76d6b";
-const projections = "b766644dcf2299db6addedab438c666b2a4946fb81bf3524c444ee62f00931c2";
+const graph = "a8dce84e8701bebd27ebf73ff8d38f79aaf9bdc7986d80c7ae7ca956247d638f";
+const projections = "04a8785b75c3f7e4c7e577380955e33085d044f432b0c44f94f3203d317b0234";
 
 /** @param {ReadonlySet<string>} files @param {(file:string)=>string} readText @param {ReadonlySet<string>} generated */
 export function wheelSuite(files, readText, generated) {
@@ -23,6 +23,19 @@ export function wheelSuite(files, readText, generated) {
   if (outputs.some(file => !files.has(file)) ||
       createHash("sha256").update(outputs.join("\0")).digest("hex") !== projections) return false;
   return installedGraph(files, readText);
+}
+
+// Refreshing the package graph must not transfer a runtime observation
+// between builds or between language bindings.
+/** @param {"go"|"csharp"} language @param {string} suite @param {string} observation */
+export function dispatchFingerprint(language, suite, observation) {
+  return createHash("sha256").update("identity/" + language + "-dispatch/v1\0")
+    .update(suite).update("\0").update(observation).digest("hex");
+}
+
+/** @param {ReadonlySet<string>} files @param {(file:string)=>string} readText */
+export function verifiedInstalledGraph(files, readText) {
+  return installedGraph(files, readText) ? graph : undefined;
 }
 
 /** @param {ReadonlySet<string>} files @param {(file:string)=>string} readText */
@@ -35,6 +48,13 @@ export function installedGraph(files, readText) {
     digest.update(file).update("\0").update(createHash("sha256").update(text).digest());
   }
   return digest.digest("hex") === graph;
+}
+
+// Dispatch observations must identify which reviewed suite produced them.
+// Return the pinned identity only after the complete suite check succeeded.
+/** @param {ReadonlySet<string>} files @param {(file:string)=>string} readText @param {ReadonlySet<string>} generated */
+export function verifiedWheelGraph(files, readText, generated) {
+  return wheelSuite(files, readText, generated) ? graph : undefined;
 }
 
 // The signed replay exercised these three suites (21, 7 and 7 cases, no
@@ -69,7 +89,7 @@ export function signedWalletReplay(files, readText) {
     if (!cargo && !provider && !required.includes(file)) continue;
     digest.update(file).update("\0").update(createHash("sha256").update(readText(file)).digest());
   }
-  return digest.digest("hex") === "362954faf5165c326dd5293d7f5d614eaa83ea4e1c50f8a781c143c244de74b8";
+  return digest.digest("hex") === "7d003858e3afb2a9939c105cc62060a7e450a00ff0a383f9d90e9e2161e34cb9";
 }
 
 // An installed SDK and its Node exercises can share a repository. Check

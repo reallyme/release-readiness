@@ -272,7 +272,7 @@ export function sdkCompilerCalls({ generated, generatorInputs, trackedFiles, rea
   const modules = new Map();
   /** @type {Map<string, Set<string>>} */
   const calls = new Map();
-  const queue = new Set([entry]);
+  const queue = new Set([entry, "scripts/generation/generate-native-views.mjs"]);
   const indirect = new Set();
   for (const path of queue) {
     if (!generatorInputs.has(path)) return result;
@@ -339,8 +339,8 @@ function verifiedPlan(inputs, outputs, tracked) {
       .update([...files].sort().join("\0"))
       .digest("hex");
   return (
-    stamp(inputs) === "257384fe5c3b98e4e1813ab5136a34753db47702e7bdac187704689e3d1c4a08" &&
-    stamp(outputs) === "6455a1fb53b7ed39f455807925d9cea3ac23962afd274af07f73daab9405e6f8" &&
+    stamp(inputs) === "4cf6b34a17fc4669c92289c9fa19e9a2ca259599d9b7f54dcdbfe19d63f13cc1" &&
+    stamp(outputs) === "498f6c22bf7d6266624bf9b16e05cf9843df2fdc2a6f882a1255856af7906667" &&
     [...inputs, ...outputs].every((path) => tracked.has(path))
   );
 }

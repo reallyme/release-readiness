@@ -2,10 +2,10 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { signedWalletReplay } from "../scripts/sdk-test-programs.mjs";
+import { signedWalletReplay, verifiedWheelGraph } from "../scripts/sdk-test-programs.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { pythonOperationFinding, pythonOperations } from "../scripts/protobuf-python-operations.mjs";
+import { hostedFingerprint, installedOneofApi, pythonOperationFinding, pythonOperations } from "../scripts/protobuf-python-operations.mjs";
 
 const file = "packages/python/src/reallyme_identity/verifier.py";
 const name = "verify_credential";
@@ -126,5 +126,46 @@ test("the signed replay binds Cargo locks and provider feature selection indepen
     const incomplete = new Set(inputs);
     incomplete.delete(missing);
     assert.equal(signedWalletReplay(incomplete, () => assert.fail("must reject incomplete input before reading")), false);
+  }
+});
+
+test("oneof parameter names and generated paths cannot substitute for an installed dispatch", () => {
+  const path = "packages/python/src/reallyme_identity/dids.py";
+  const line = 122;
+  const name = "discover_messaging_pre_keys";
+  const parameters = new Map([[line, new Set(["DidDiscoverMessagingPreKeysRequest", "RequestContext"])]]);
+  const scope = { source: "\n".repeat(line - 1) + "    def " + name + "(\n", parameters, localInputs: new Map() };
+  const parsed = { scopes: new Map([[path, scope]]) };
+  const root = "packages/python/src/reallyme_identity/_generated/reallyme/identity/v1/";
+  const generated = new Set(["identity_pb2", "issuer_trust_pb2"].flatMap(n => [root + n + ".py", root + n + ".pyi"]));
+  const inputs = new Set(["scripts/generation/generate-identity-platform-protos.sh"]);
+  const trackedFiles = new Set([path, ...inputs, ...generated, "crates/proto/proto/reallyme/identity/v1/identity.proto"]);
+  const readText = file => file === path ? scope.source : "";
+  assert.equal(verifiedWheelGraph(trackedFiles, readText, generated), undefined);
+  for (const installed of [false, true]) {
+    const result = pythonOperations({ trackedFiles, inputs, generated, installed, readText }, parsed);
+    assert.equal(installedOneofApi(result, path, line, name), false);
+    assert.equal(installedOneofApi({ ...result }, path, line, name), false);
+  }
+});
+
+test("hosted observations bind the installed suite and all root and nested locks", () => {
+  const entries = [
+    ["Cargo.lock", "root"],
+    ["conformance/passport-issuance-test/Cargo.lock", "host"],
+    ["packages/python/pyproject.toml", "package"],
+  ];
+  const fingerprint = (rows, proof = "suite") => {
+    const files = new Map(rows);
+    return hostedFingerprint(new Set(files.keys()), path => files.get(path), proof);
+  };
+  const expected = fingerprint(entries);
+  assert.equal(fingerprint([...entries].reverse()), expected);
+  assert.notEqual(fingerprint(entries, "other suite"), expected);
+  assert.notEqual(fingerprint([...entries, ["new/Cargo.lock", "host"]]), expected);
+  for (const [index, [path, bytes]] of entries.entries()) {
+    assert.notEqual(fingerprint(entries.toSpliced(index, 1)), expected);
+    assert.notEqual(fingerprint(entries.with(index, [path, bytes + "\n"])), expected);
+    assert.notEqual(fingerprint(entries.with(index, ["other/" + path, bytes])), expected);
   }
 });

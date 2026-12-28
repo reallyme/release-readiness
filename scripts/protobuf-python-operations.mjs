@@ -3,24 +3,28 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createHash } from "node:crypto";
-import { wheelSuite } from "./sdk-test-programs.mjs";
+import { verifiedWheelGraph } from "./sdk-test-programs.mjs";
 import { compilerDescriptors } from "./compiler-descriptors.mjs";
 import { distinctRequestInputs } from "./protobuf-ownership.mjs";
 
 /** @typedef {import("./protobuf-package-surface.mjs").PythonAnalysis} PythonAnalysis */
 
 /** @param {{trackedFiles:ReadonlySet<string>, readText:(path:string)=>string,
- *   inputs:ReadonlySet<string>, generated:ReadonlySet<string>, installed:boolean}} sources
+ *   readBytes?:import("./provenance.mjs").ReadBytes, inputs:ReadonlySet<string>, generated:ReadonlySet<string>, installed:boolean}} sources
  * @param {PythonAnalysis} parsed @returns {PythonAnalysis} */
-export function pythonOperations({ trackedFiles, readText, inputs, generated, installed }, parsed) {
+export function pythonOperations({ trackedFiles, readText, readBytes, inputs, generated, installed }, parsed) {
   const analysis = compilerDescriptors({ trackedFiles, readText, generatorInputs: inputs, generated }, parsed);
-  if (!installed || analysis.failure) return analysis;
-  const result = { ...analysis, verifierRoutes: verifierRoutes(analysis, trackedFiles, inputs, generated, readText) };
+  const suite = installed && !analysis.failure ? verifiedWheelGraph(trackedFiles, readText, generated) : undefined;
+  if (!suite) return { ...analysis, verifierRoutes: undefined };
+  const proof = "identity/python-verifier/v1\0" + suite + "\0" + observedWheel;
+  const result = { ...analysis, verifierRoutes: verifierRoutes(analysis, trackedFiles, inputs, generated, readText, proof, readBytes) };
   const scope = result.scopes.get(clientPath);
   // Source strings, copied analyses and public digest values cannot act as
   // receipts. Bind only the parsed instance that matched the installed run.
-  if (scope && hostedReceipt(result, trackedFiles, inputs, generated, readText) &&
-      wheelSuite(trackedFiles, readText, generated)) dispatches.set(result, scope);
+  if (scope && hostedReceipt(result, trackedFiles, inputs, generated, readText, proof)) dispatches.set(result, scope);
+  if (inputs.has("scripts/generation/generate-identity-platform-protos.sh")) {
+    registerOneofs(result, trackedFiles, generated, readText, suite);
+  }
   return result;
 }
 
@@ -52,15 +56,32 @@ const observed = /** @type {const} */ ([
 ]);
 /** @type {WeakMap<PythonAnalysis,object>} */
 const dispatches = new WeakMap();
-const receipt = "f1118943dbcfb5aaea39918748ca8e540235dc0e1502e615cd41c37690f396fd";
+const observedWheel = "b63092348feb74783c452c0a1de2ede0854c2c59bdb109b2e0d885f9323d0c29";
+const receipt = "16d1d75be852d05d793c61c6c95113fc8e72f4810bf6e42d1ed9cd0890fd38b5";
 const packageRoot = "packages/python/src/reallyme_identity/";
 const clientPath = packageRoot + "hosted_verifier.py";
 
+const generators = ["scripts/generation/generate-sdk-views.mjs", "scripts/generation/generate-verification-views.mjs"];
+
+// The installed suite covers source ownership. Bind dispatch observations to
+// the complete dependency selection as well, including standalone host locks.
+/** @param {ReadonlySet<string>} files @param {(file:string)=>string} readText @param {string} proof */
+export function hostedFingerprint(files, readText, proof) {
+  const selected = new Set([...generators, "contracts/public-api/operations.yaml", ".github/workflows/python-package.yml"]);
+  const digest = createHash("sha256").update(JSON.stringify(observed));
+  for (const path of [...files].sort()) {
+    if (!path.endsWith("Cargo.lock") && !selected.has(path) && !path.startsWith("packages/python/") &&
+        !path.startsWith("crates/proto/cloud-api/proto/") && !path.startsWith("crates/proto/proto/")) continue;
+    const source = readText(path);
+    digest.update(path).update("\0").update(createHash("sha256").update(source).digest());
+  }
+  return createHash("sha256").update(proof).update(digest.digest("hex")).digest("hex");
+}
+
 /** @param {PythonAnalysis} analysis @param {ReadonlySet<string>} files
  * @param {ReadonlySet<string>} inputs @param {ReadonlySet<string>} generated
- * @param {(file:string)=>string} readText */
-function hostedReceipt(analysis, files, inputs, generated, readText) {
-  const generators = ["scripts/generation/generate-sdk-views.mjs", "scripts/generation/generate-verification-views.mjs"];
+ * @param {(file:string)=>string} readText @param {string} proof */
+function hostedReceipt(analysis, files, inputs, generated, readText, proof) {
   const owners = ["reallyme/api/identity/v1/presentation", "reallyme/api/identity/v1/credential",
     "reallyme/identity/v1/identity", "identity/credential/v1/credential"];
   const projection = packageRoot + "_hosted_verification.py";
@@ -70,15 +91,8 @@ function hostedReceipt(analysis, files, inputs, generated, readText) {
         const path = packageRoot + "_generated/" + owner + "_pb2" + ext;
         return files.has(path) && generated.has(path);
       }))) return;
-  const selected = new Set([...generators, "contracts/public-api/operations.yaml", ".github/workflows/python-package.yml"]);
-  const digest = createHash("sha256").update(JSON.stringify(observed));
-  for (const path of [...files].sort()) {
-    if (!selected.has(path) && !path.startsWith("packages/python/") &&
-        !path.startsWith("crates/proto/cloud-api/proto/") && !path.startsWith("crates/proto/proto/")) continue;
-    const source = readText(path);
-    digest.update(path).update("\0").update(createHash("sha256").update(source).digest());
-  }
-  if (digest.digest("hex") !== receipt || analysis.scopes.get(clientPath)?.source !== readText(clientPath)) return;
+  if (analysis.scopes.get(clientPath)?.source !== readText(clientPath) ||
+      hostedFingerprint(files, readText, proof) !== receipt) return;
   const projectionLines = readText(projection).split("\n");
   for (const [name, path] of observed) {
     const assignment = "_" + name.toUpperCase() + "_PATH = (";
@@ -112,6 +126,19 @@ function hostedDispatch(contract, path, line, operation, name) {
     ![...rpcPairs].some(key => key.startsWith(prefix) && key !== pair);
 }
 
+// The installed local verifier replayed the signed credential-status fixture.
+// Each row binds the request and result payload digests on the correlated
+// native operation. Both methods rejected six malformed or failed replies.
+const observedLibrary = "d1e5399b8063b8269b61314f0f11b3d6eb3cfc33192b04c0a80c0a207df5328a";
+const localCalls = /** @type {const} */ ([
+  ["verify_credential", 2000, "credential_validate",
+    "88a45861b971dc955f08738d6c5c5a49902e7876a4b990ba105172c7670df037",
+    "1e050af94512a9b84624bcd0e00784356bc0d7fbf19d6d67feaa634867cfb65c"],
+  ["check_credential_status", 2001, "credential_check_status",
+    "af43c440d97002b3a1651cc58c73db2b954b1cbb163a1542241dce2a567e5f10",
+    "277e1a1f5669cb1fcf9afda1bef2e5107fcaa53b5c7cb44b330a1929cf7eea37"],
+]);
+
 // These two SDK methods share a Python spelling and result with Cloud.
 // The local verifier instead takes caller-supplied trust material and uses
 // IdentityOperationRequest/Result oneofs 2000 and 2001. Bind the reviewed
@@ -119,8 +146,9 @@ function hostedDispatch(contract, path, line, operation, name) {
 // from the installed graph so a routine suite refresh cannot change the proof.
 // This cannot authorize any API, method body, serializer or other caller.
 /** @param {PythonAnalysis} analysis @param {ReadonlySet<string>} trackedFiles @param {ReadonlySet<string>} inputs
- * @param {ReadonlySet<string>} generated @param {(file:string)=>string} readText */
-function verifierRoutes(analysis, trackedFiles, inputs, generated, readText) {
+ * @param {ReadonlySet<string>} generated @param {(file:string)=>string} readText @param {string} proof
+ * @param {import("./provenance.mjs").ReadBytes | undefined} readBytes */
+function verifierRoutes(analysis, trackedFiles, inputs, generated, readText, proof, readBytes) {
   const sdk = "packages/python/src/reallyme_identity/";
   const schemas = [
     "crates/proto/proto/reallyme/identity/v1/identity.proto",
@@ -142,7 +170,16 @@ function verifierRoutes(analysis, trackedFiles, inputs, generated, readText) {
     if (!trackedFiles.has(file)) return;
     digest.update(file).update("\0").update(createHash("sha256").update(readText(file)).digest());
   }
-  if (digest.digest("hex") !== "9c7fc30351104050b37f6f6d46bf1a915da29727ad18371012f94abd907896ce") return;
+  const fixture = "crates/proto/tests/fixtures/credential-status-v1.binpb";
+  if (!readBytes || !trackedFiles.has(fixture)) return;
+  const replay = createHash("sha256").update(proof).update(observedLibrary).update(JSON.stringify(localCalls));
+  for (const file of [...trackedFiles].sort()) {
+    if (file.endsWith("Cargo.lock") || file === fixture) {
+      replay.update(file).update("\0").update(createHash("sha256").update(file === fixture ? readBytes(file) : readText(file)).digest());
+    }
+  }
+  if (replay.update(digest.digest("hex")).digest("hex") !==
+      "7d22ab0678652ce486b5fa8cae2404b1e7a97f11e4c321daeee2c2b02e4d025e") return;
   const path = sdk + "verifier.py";
   const scope = analysis.scopes.get(path);
   if (!scope || scope.source !== readText(path)) return;
@@ -185,4 +222,86 @@ export function pythonOperationFinding(contract, path, line, operation, name) {
         ![...contract.rpcPairs].some(key => key.startsWith(prefix) && key !== pair)) return;
   }
   return "insufficient evidence to exclude a parallel protobuf operation";
+}
+
+// Installed CPython 3.11, mypy 2.4.1 --strict. Each row is the exact
+// request and returned message of the same numbered generated oneof.
+// The count includes only native calls with matching correlated responses
+// and the same concrete value returned by the SDK method. Requests with
+// their own SDK model and methods returning a projection are ineligible.
+// All eight callers rejected malformed, unset, mismatched outcome, version
+// and correlation responses and translated an explicit application error.
+// The alternate pinned SD-JWT validation branch uses the same field 2000.
+// This receipt cannot authorize codecs, provider access, FFI or field reads.
+const oneofRows = /** @type {const} */ ([
+  ["dids", "Dids", 122, "discover_messaging_pre_keys", 1140, "did_discover_messaging_pre_keys", "DidDiscoverMessagingPreKeysRequest", "DidDiscoverMessagingPreKeysResult", 1],
+  ["dids", "Dids", 155, "designate_messaging_pre_keys", 1141, "did_designate_messaging_pre_keys", "DidDesignateMessagingPreKeysRequest", "DidDesignateMessagingPreKeysResult", 1],
+  ["dids", "Dids", 189, "rotate_messaging_pre_keys", 1142, "did_rotate_messaging_pre_keys", "DidRotateMessagingPreKeysRequest", "DidRotateMessagingPreKeysResult", 1],
+  ["credentials", "Credentials", 306, "validate", 2000, "credential_validate", "CredentialValidateRequest", "CredentialValidateResult", 7],
+  ["verifier", "Verifier", 122, "check_credential_status", 2001, "credential_check_status", "CredentialCheckStatusRequest", "CredentialCheckStatusResult", 2],
+  ["verifier", "Verifier", 137, "request_presentation", 3000, "presentation_create_request", "PresentationCreateRequest", "PresentationCreateResult", 2],
+  ["verifier", "Verifier", 184, "evaluate_presentation_policy", 3002, "presentation_verify", "PresentationVerifyRequest", "PresentationVerifyResult", 6],
+  ["trust", "Trust", 134, "evaluate", 5000, "trust_evaluate", "TrustEvaluateRequest", "TrustEvaluationResult", 11],
+]);
+const failedReplies = ["malformed", "unset", "different-case", "wrong-version", "unrelated-id", "typed-error"];
+const observedGraph = "3d484015f6bb2136c5a1106d19ad53497c0eb5893c80be73814f714a7b062b28";
+/** @type {WeakMap<PythonAnalysis, Map<string, import("./protobuf-package-surface.mjs").PythonScope>>} */
+const verifiedOneofs = new WeakMap();
+
+/** @param {PythonAnalysis} analysis @param {ReadonlySet<string>} files
+ * @param {ReadonlySet<string>} generated @param {(path:string)=>string} readText @param {string} suite */
+function registerOneofs(analysis, files, generated, readText, suite) {
+  const schema = "crates/proto/proto/reallyme/identity/v1/identity.proto";
+  const binding = packageRoot + "_generated/reallyme/identity/v1/";
+  const outputs = ["identity_pb2", "issuer_trust_pb2"].flatMap(
+    file => [binding + file + ".py", binding + file + ".pyi"]);
+  if (!outputs.every(path => generated.has(path) && files.has(path)) || !files.has(schema)) return;
+  // A refreshed installed test graph alone cannot substitute for the
+  // signature, oneof and dispatch observations recorded for this wheel.
+  const digest = createHash("sha256").update(observedWheel).update(observedLibrary).update(JSON.stringify(oneofRows))
+    .update(JSON.stringify(failedReplies));
+  for (const path of [...files].sort()) {
+    if (path.startsWith("packages/python/") || path.startsWith("crates/proto/proto/") ||
+        path.endsWith("Cargo.lock") || path === "contracts/public-api/operations.yaml") {
+      digest.update(path).update("\0").update(createHash("sha256").update(readText(path)).digest());
+    }
+  }
+  // The narrower observation covers locks and Python artifacts. Seal it to
+  // the verified native sources as well, so a suite refresh after an FFI
+  // change cannot carry forward a dispatch witnessed on another wheel.
+  const bound = createHash("sha256").update("identity/python-dispatch/v1\0")
+    .update(suite).update("\0").update(digest.digest("hex")).digest("hex");
+  if (bound !== observedGraph) return;
+  const proto = readText(schema);
+  const stub = readText(binding + "identity_pb2.pyi");
+  const scopes = new Map();
+  for (const [module, owner, line, method, number, route, input, output] of oneofRows) {
+    const path = packageRoot + module + ".py";
+    const scope = analysis.scopes.get(path);
+    if (!scope || scope.source !== readText(path) || !scope.source.includes("class " + owner + ":") ||
+        scope.source.split("\n")[line - 1] !== "    def " + method + "(") return;
+    for (const [suffix, kind, type] of [["Request", "operation", input], ["Result", "result", output]]) {
+      const envelope = "IdentityOperation" + suffix;
+      const fields = proto.split("message " + envelope + " {")[1]?.split("\n}")[0]
+        ?.split("oneof " + kind + " {")[1]?.split("\n  }")[0]?.split("\n");
+      const members = stub.split("class " + envelope + "(_message.Message):")[1]?.split("\nclass ")[0];
+      const field = "    " + type + " " + route + " = " + number;
+      const target = module === "trust" ? "_issuer_trust_pb2." + type : type;
+      if (!fields?.some(value => value === field + ";" || value === field + " [debug_redact = true];") ||
+          !members?.includes("\n    " + route + ": " + target + "\n")) return;
+    }
+    scopes.set(path, scope);
+  }
+  verifiedOneofs.set(analysis, scopes);
+}
+
+/** @param {PythonAnalysis} analysis @param {string} path @param {number} line @param {string} name */
+export function installedOneofApi(analysis, path, line, name) {
+  const scope = analysis.scopes.get(path);
+  if (!scope || analysis.failure || verifiedOneofs.get(analysis)?.get(path) !== scope ||
+      scope.localInputs.has(line)) return false;
+  const types = scope.parameters.get(line);
+  return types?.size === 2 && types.has("RequestContext") &&
+    oneofRows.some(([module, , at, method, , , request]) =>
+      path === packageRoot + module + ".py" && line === at && name === method && types.has(request));
 }

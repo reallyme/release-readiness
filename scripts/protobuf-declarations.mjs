@@ -6,7 +6,7 @@ import { tokenize, MAX_DEPTH, hasUnreboundTomllib, checkJson, TYPE_KEYWORDS, nam
 import { certificateView } from "./protobuf-cose.mjs";
 import { distinctNativeState, matchingOwners, privateTransport } from "./rust-native-state.mjs";
 import { localModuleNames, roleExport } from "./javascript-roles.mjs";
-import { pythonOperationFinding } from "./protobuf-python-operations.mjs";
+import { pythonOperationFinding, installedOneofApi } from "./protobuf-python-operations.mjs";
 import { checkRecordShapes, runtimeEnum, pythonCodecSites, rpcBindingCandidate } from "./protobuf-ownership.mjs";
 export { indexContracts } from "./protobuf-schema.mjs";
 export { addSchema, ownershipEvidence, outputEvidence } from "./protobuf-ownership.mjs";
@@ -376,8 +376,8 @@ function goApi(tokens, { i, value, after }) {
 /** @param {Source} source @param {Site} site */
 function pythonApi({ path, contract }, { value, after, token }) {
   if ((value !== "def" && value !== "class") || !after || after.startsWith("_")) return false;
-  // Message ownership is checked on types. A compiler helper that consumes
-  // a message can share its name without defining a second message.
+  // A verified signature never covers a class, alias or nested definition.
+  if (value === "def" && installedOneofApi(contract.python, path, token.line, after)) return false;
   return !contract.python.scopes.get(path)?.implementation.has(token.line);
 }
 

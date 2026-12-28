@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import assert from "node:assert/strict";
+import { assertionOperand } from "../scripts/javascript-release-observations.mjs";
 import test from "node:test";
 import { classSurface, constructorService, previewContracts } from "../scripts/preview-contracts.mjs";
 import { observedReleaseImports, packageChecks } from "../scripts/preview-package.mjs";
@@ -179,4 +180,41 @@ test("a throw from an argument expression cannot prove the operation ran", () =>
     "...stable", "[...local]", "{ ...local }", "{ [throwing()]: 1 }", "{ n: [throwing()] }",
     "stable && throwing()", "new Error()", "1n / 0n",
   ]) assert.deepEqual(exercise(run(argument)), [], argument);
+});
+
+test("release vector comparisons cannot authorize emitted bytes or a reusable adapter", () => {
+  const used = source => {
+    const tool = parseTool("function check(label, ok, details) {}\n" + source, 100);
+    assert.ok(tool);
+    const id = tool.names.find(node => node.text === "JSON" && tool.ts.isPropertyAccessExpression(node.parent));
+    assert.ok(id && tool.ts.isCallExpression(id.parent.parent));
+    return assertionOperand(tool, id.parent.parent);
+  };
+  const compare = 'check("field order", JSON.stringify(keys) === expected);';
+  const helper = "const attNorm = arr => JSON.stringify(arr.map(a => a.sig));";
+  const calls = 'check("signatures", attNorm(doc) === attNorm(proof));';
+  assert.equal(used(compare), true);
+  assert.equal(used(helper + calls), true);
+  assert.equal(used('check("proof", complete, JSON.stringify(Object.keys(proof)));'), true);
+  for (const source of [
+    compare.replace("check(", "emit("),
+    compare.replace("stringify", "parse"),
+    compare.replace("stringify(keys)", "stringify(keys, replacer)"),
+    "check = emit; " + compare,
+    "const expose = check; " + compare,
+    "{ function check() {} " + compare + " }",
+    "function shadow(JSON) { " + compare + " }",
+    helper.replace("const", "let") + calls,
+    compare.replace(" === expected", ""),
+    compare.replace(" === expected", " == expected"),
+    compare.replace("JSON.stringify(keys)", "sign(JSON.stringify(keys))"),
+    'check("proof", complete, JSON.stringify(proof));',
+    'const encoded = JSON.stringify(keys); check("keys", encoded === expected);',
+    helper + calls + "emit(attNorm(item));",
+    helper + calls + "const escape = attNorm;",
+    helper + calls.replace("attNorm(doc)", "send(attNorm(doc))"),
+  ]) assert.equal(used(source), false);
+  const path = "scripts/release-readiness/validate_didme_vectors.mjs";
+  const files = new Set([path]);
+  assert.equal(packageChecks({ trackedFiles: files, commands: files, readText: () => compare }, path), undefined);
 });

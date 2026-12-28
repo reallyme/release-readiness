@@ -393,11 +393,11 @@ export function analyzeProtobufBindings(inputs,
   const commands = workflowCommands(trackedFiles, readText);
   contract.scriptHelpers = privateScriptHelpers({ trackedFiles, generated, generatorInputs, readText, commands, rustTests: contract.rustTests });
   Object.assign(contract, index ?? indexContracts(inputs), {
-    nativeExercises: nativeExercises({ trackedFiles, readText, generated }),
+    nativeExercises: nativeExercises({ trackedFiles, readText, readBytes, generated, generatorInputs }),
   });
   contract.kotlinTests = kotlinTestEvidence(trackedFiles, readText, commands);
   contract.typescript = typescriptBindings({ trackedFiles, generated, pending, readText, isVerificationSource, operations: contract.operations, surfaces: contract.packagePrivate });
-  const python = pythonScopes({ trackedFiles, readText }, new Set(contract.shapes.keys()), commands, generatorInputs, generated);
+  const python = pythonScopes({ trackedFiles, readText, readBytes }, new Set(contract.shapes.keys()), commands, generatorInputs, generated);
   contract.python = python;
   const sources = { checkoutRoot: inputs.root, trackedFiles, readText, readBytes, cargo, generated, generatorInputs,
     pinProject: contract.references.pinProject };

@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createHash } from "node:crypto";
+import { csharpReceipts } from "./sdk-csharp-operations.mjs";
 import { tokenize } from "./protobuf-lex.mjs";
+import { reviewedGoOperations } from "./sdk-go-operations.mjs";
 import { installedGraph } from "./sdk-test-programs.mjs";
 
-/** @typedef {{trackedFiles:ReadonlySet<string>, readText:(path:string)=>string, generated:ReadonlySet<string>}} Sources
+/** @typedef {{trackedFiles:ReadonlySet<string>, readText:(path:string)=>string, generated:ReadonlySet<string>,
+ * readBytes?:(path:string)=>Uint8Array, generatorInputs?:ReadonlySet<string>}} Sources
  * @typedef {Map<string,Set<number>>} Sites */
 
 // Each suite is separate from the packaged module. The graph covers both
@@ -94,9 +97,19 @@ function select(src, sites, path, pattern, names) {
   if (!invalid && !lines.size) sites.set(path, indices);
 }
 
+// Bridge return codes decide whether the SDK may consume native output.
+// The verified graph must include both ends of the status assignment.
+/** @param {Sources} src @param {string} client */
+function abiStatus(src, client) {
+  return src.generatorInputs?.has("scripts/generation/generate-abi-status.mjs") &&
+    src.generated.has("bindings/ffi/src/status.rs") && src.generated.has(client);
+}
+
 /** @param {Sources} src @param {Sites} sites */
 function goClients(src, sites) {
+  if (!abiStatus(src, "packages/go/abi_status.h")) return;
   if (!projected(src, /\.go$/u, "f8c791a42f5a660fc60b2204e7f1c2ddbabdf4d4861a700659847672274b97cb")) return;
+  if (!reviewedGoOperations(src, sites)) return;
   const job = ci + "go-package.yml";
   if (
     runner(src, "go") &&
@@ -134,7 +147,9 @@ function goClients(src, sites) {
 const csharp = /^    public (?:static )?(?:[\w.\[\]]+ )?(\w+)(?:\(| \{)/u;
 /** @param {Sources} src @param {Sites} sites */
 function csharpClients(src, sites) {
-  if (!projected(src, /\.cs$/u, "cc506cb2aaa92502066c5f48b3de29d4f87bab8d9aa0eb7df23494cf0f89db07")) return;
+  if (!abiStatus(src, "packages/csharp/src/ReallyMe.Identity/NativeExecutor.Status.cs")) return;
+  if (!projected(src, /\.cs$/u, "34461b297f47e5fbcadc21b02701fda9fdcf5f0898236f26027421b0a24e2751")) return;
+  if (!csharpReceipts(src, sites)) return;
   const job = ci + "dotnet-package.yml";
   if (!has(src, job, "dotnet pack packages/csharp/src/ReallyMe.Identity/ReallyMe.Identity.csproj")) return;
   if (

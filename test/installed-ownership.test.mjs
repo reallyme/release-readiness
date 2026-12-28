@@ -9,6 +9,9 @@ import { identityPatches } from "../scripts/rust-cargo-visibility.mjs";
 import { exampleFunction } from "../scripts/rust-targets.mjs";
 import { unsupportedSource } from "../scripts/rust-configuration.mjs";
 import { sdkCompilerCalls } from "../scripts/sdk-compiler-calls.mjs";
+import { csharpOperationSite } from "../scripts/sdk-csharp-operations.mjs";
+import { goDelegateCall, goOperationCall } from "../scripts/sdk-go-operations.mjs";
+import { dispatchFingerprint, verifiedInstalledGraph } from "../scripts/sdk-test-programs.mjs";
 import { nativeExercises } from "../scripts/sdk-native-exercises.mjs";
 
 test("documentation callers cannot authorize additional public Rust declarations", () => {
@@ -218,4 +221,71 @@ test("Directory host compilation pairs the operator plan with the SDK launchers 
   assert.equal(reviewedIdentitySiblings(plan, read, {
     ...env, RELEASE_READINESS_CI_CARGO_LOCK_SHA256: locks["Cargo.lock"],
   }), false);
+});
+
+test("Go operation receipts require the same receiver, call and generated response selector", () => {
+  const method = "func (d *DIDs) Parse() { result, err := d.operations.execute(x, context); " +
+    "if err != nil { return nil, err }; return result.GetDidParse(), nil }";
+  const site = source => goOperationCall(source, "DIDs", "Parse", "DidParse");
+  assert.equal(site(method), 0);
+  for (const changed of [
+    method + method, method.replace("Parse()", "Resolve()"), method.replace("*DIDs", "*Other"),
+    method.replace("d.operations", "x.operations"), method.replace("result.Get", "unrelated.Get"),
+    method.replace("GetDidParse", "GetDidResolve"), method.replace("execute", "bypass"),
+    method.replace("return result", "return nil }; func other() { return result"),
+    method.replace("return result.GetDidParse()", "return nil /* result.GetDidParse() */"),
+    method.replace("return result", "other, err := d.operations.execute(y, context); return result"),
+  ]) assert.equal(site(changed), undefined);
+});
+
+test("Go delegation requires the reviewed receiver and one local call", () => {
+  const proof = (body = "", extra = "") => goDelegateCall(
+    "func (i *Issuer) Suspend(r Request) Result { " + body + " }" + extra,
+    "Issuer", "Suspend", "credentials.Suspend",
+  );
+  const call = "i.credentials.Suspend(r)";
+  assert.equal(proof("return " + call), 0);
+  for (const body of [
+    "return i.other.Suspend(r)", "return other.credentials.Suspend(r)",
+    "return i.credentials.Revoke(r)", "return i.credentials.Suspend",
+    "return func() Result { return " + call + " }()", "if false { return " + call + " }",
+    call + "; return " + call, "/* return " + call + " */ return nil",
+  ]) assert.equal(proof(body), undefined);
+  assert.equal(proof("return " + call, "func (x *Issuer) Suspend(r Request) Result {}"), undefined);
+});
+
+test("C# operation selectors must agree inside the exercised overload", () => {
+  const method = "public Reply Resolve(Request request) {\n" +
+    "  return _operations.Execute(x => x.DidResolve = request, " +
+    "IdentityProto.IdentityOperationResult.ResultOneofCase.DidResolve, x => x.DidResolve, ctx);\n}";
+  const site = source => csharpOperationSite(source, 1, "Resolve", "DidResolve");
+  assert.equal(site(method), 0);
+  for (const edited of [
+    method.replace("public", "private"), method.replace("Resolve(", "Parse("),
+    method.replace("_operations", "other"), method.replace("x.DidResolve =", "x.DidParse ="),
+    method.replace("Case.DidResolve", "Case.DidParse"), method.replace("x.DidResolve,", "x.DidParse,"),
+    method.replace("x.DidResolve,", "other.DidResolve,"), method.replace("x => x.DidResolve =", "x => other.DidResolve ="),
+    method.replace("return _operations", "return null; } public Reply Other() { return _operations"),
+    method.replace("return _operations", "_operations.Execute(other); return _operations"),
+    method.replace("return _operations", "return null; /* _operations").replace("ctx);", "ctx); */"),
+    "\n" + method,
+  ]) assert.equal(site(edited), undefined);
+});
+
+test("a dispatch replay cannot follow a suite refresh, client change or language swap", () => {
+  const suite = "1".repeat(64);
+  const observation = "2".repeat(64);
+  const changed = "3".repeat(64);
+  const receipts = {
+    go: "5d58e16900ef3c2abe6316f34062dc2af019ec650364ddde2081ba27f400ff9d",
+    csharp: "d17af6febe292bb7dc30ac8f390806b732cd99b770db581ff392683a0f2e25e4",
+  };
+  for (const language of /** @type {const} */ (["go", "csharp"])) {
+    assert.equal(dispatchFingerprint(language, suite, observation), receipts[language]);
+    assert.notEqual(dispatchFingerprint(language, changed, observation), receipts[language]);
+    assert.notEqual(dispatchFingerprint(language, suite, changed), receipts[language]);
+  }
+  assert.notEqual(receipts.go, receipts.csharp);
+  const files = new Set(["bindings/ffi/src/lib.rs"]);
+  assert.equal(verifiedInstalledGraph(files, () => "mod identity_operation;"), undefined);
 });
