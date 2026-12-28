@@ -31,7 +31,7 @@ export function identityPatches(sources) {
  * @typedef {import("./rust-trust-build.mjs").Trust} Trust
  * @typedef {Record<string,unknown>} Entry
  * @typedef {{sites: Set<string>|null, reason: string|null, paired?:boolean}} Result
- * @typedef {(enabled: string[], probe: boolean, wasm: boolean) => {status: number, stderr: string, failure?: string, unsupportedProvider?:boolean, unsupportedJose?:boolean, requiresWasm?:boolean}|null} Compile
+ * @typedef {(enabled: string[], probe: boolean, wasm: boolean) => {status: number, stderr: string, failure?: string, unsupportedProvider?:boolean, unsupportedJose?:boolean, requiresWasm?:boolean|"binding"}|null} Compile
  */
 
 /** @param {unknown} input @returns {input is Entry} */

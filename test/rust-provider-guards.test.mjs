@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { configurationErrors, providerFreeRow, issuerProbeGuard, issuerProviderGuard, runtimeDisposition, walletProviderGuard } from "../scripts/rust-provider-guards.mjs";
+import { configurationErrors, productProvider, providerFreeRow, issuerProbeGuard, issuerProviderGuard, runtimeDisposition, walletProviderGuard } from "../scripts/rust-provider-guards.mjs";
 import { guardedExampleEdges } from "../scripts/rust-configuration.mjs";
 import { testIndices } from "../scripts/rust-visibility.mjs";
 import { rustTokens } from "../scripts/rust-native-declarations.mjs";
@@ -383,4 +383,52 @@ test("the Wasm entropy backend error cannot be attributed to a native provider r
   errors.observe({ reason: "build-finished", success: false });
   assert.equal(errors.rejection(), undefined);
   assert.deepEqual(runtimeDisposition("jose", 101, ["native", "wasm"], [], true, summary("getrandom")), {});
+});
+
+test("a sibling Crypto refusal must match the reviewed Identity build and original compiler span", () => {
+  const root = "/staging/crypto/crates/crypto";
+  const workspace = "/staging/identity";
+  const event = wasm();
+  event.package_id = "path+file://" + root + "#reallyme-crypto@0.6.1";
+  event.target.kind = ["lib"];
+  event.manifest_path = root + "/Cargo.toml";
+  event.target.src_path = root + "/src/lib.rs";
+  event.message.spans[0].file_name = event.target.src_path;
+  const check = (identity, events, base = workspace) => {
+    const errors = configurationErrors(base, { identity });
+    for (const item of events) errors.observe(item);
+    errors.observe({ reason: "build-finished", success: false });
+    return errors.rejection();
+  };
+  for (const id of ["wasm", "binding"]) {
+    assert.equal(check(id, [event]), id);
+    for (const events of [[wasm()], [event, event], [event, jose()], [event, codec()]]) {
+      assert.equal(check(id, events), undefined);
+    }
+    assert.equal(check(id, [event], "/other/identity"), undefined);
+    for (const mutate of [
+      e => e.package_id += "0", e => e.manifest_path += ".orig", e => e.target.kind.push("bin"),
+      e => e.target.name += "_shim", e => e.target.src_path += ".orig", e => e.message.message += " ",
+      e => e.message.spans[0].line_end++, e => e.message.spans[0].file_name += ".orig",
+      e => e.message.spans[0].text[1].text += " ", e => e.message.spans[0].expansion = {},
+    ]) {
+      const copy = structuredClone(event);
+      mutate(copy);
+      assert.equal(check(id, [copy]), undefined);
+    }
+  }
+  for (const other of [undefined, "provider", "jose", "unknown"]) assert.equal(check(other, [event]), undefined);
+});
+
+test("the optional reader cannot substitute one provider or target for another", () => {
+  for (const wasm of [true, false]) {
+    for (const row of [[], ["mdoc"]]) {
+      assert.equal(productProvider(row, wasm), "jose");
+      assert.equal(productProvider([...row, "wasm"], wasm), wasm ? undefined : "wasm");
+      for (const extra of ["native", "other", "default"]) {
+        assert.equal(productProvider([...row, extra], wasm), undefined);
+        assert.equal(productProvider([...row, extra, "wasm"], wasm), undefined);
+      }
+    }
+  }
 });

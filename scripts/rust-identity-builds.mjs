@@ -158,16 +158,35 @@ const standaloneMembers = new Map([
   ["dispatch", "3c4b02df98444ea413c81f37abd53014dc531abaab74c8a548882e3c0b2b1379"],
   ["provider", "fdafff57855e036bf8889651b2b28a07c463052873c4f50f9dfacbbc02096606"],
   ["mdoc", "c8933b0b3def4dcc40829000f215cfa5f41270059d7644c43a57937a8b776e0e"],
-  ["openid4vp-product", "bf45fea089af5cbf79929db6985ccfabeb4516bca2981a15c5785427904b2412"],
+]);
+
+// Both revisions resolve the same crate versions. Keep the target selectors
+// paired so a provider refusal cannot migrate to a different manifest.
+export const forwardedProduct = "501512245cd0901ff70eb7127b6060d2fa532389d35cb7a3bdead2a146376a40";
+const productHarnesses = new Map([
+  ["bf45fea089af5cbf79929db6985ccfabeb4516bca2981a15c5785427904b2412",
+    "a5192df2499e6bdc37e3571a343a8cc3599b8ec929d24d28ae8e9ae6d7f6b662"],
+  [forwardedProduct, "02e6e5e5a84ec71694c466bb28f2368caa4123cf3213fb6cb28ee3e88edda010"],
 ]);
 
 /** @param {Pick<import("./rust-targets.mjs").Sources, "trackedFiles" | "readText">} sources */
 function memberDigest(sources) {
   /** @param {string} name */
   return name => {
-    const path = "crates/" + name + "/Cargo.toml";
+    const parent = name === "oidf-wallet-harness" ? "conformance" : "crates";
+    const path = parent + "/" + name + "/Cargo.toml";
     if (sources.trackedFiles.has(path)) return createHash("sha256").update(sources.readText(path)).digest("hex");
   };
+}
+
+// Earlier lockfiles do not include all the Wasm entropy edges. Do not
+// transfer the reviewed target selection to a different dependency graph.
+/** @param {import("./rust-targets.mjs").Sources} sources */
+export function standaloneBackends(sources) {
+  if (!sources.trackedFiles.has("Cargo.lock") ||
+      createHash("sha256").update(sources.readText("Cargo.lock")).digest("hex") !== standaloneLock) return false;
+  const digest = memberDigest(sources);
+  return reviewedRuntime(standaloneLock, digest("runtime") ?? "", digest);
 }
 
 /** @param {import("./rust-targets.mjs").Sources} sources @param {string} name @param {string|undefined} previous */
@@ -176,6 +195,7 @@ export function providerManifest(sources, name, previous) {
   const lock = createHash("sha256").update(sources.readText("Cargo.lock")).digest("hex");
   const digest = memberDigest(sources);
   if (!reviewedRuntime(lock, digest("runtime") ?? "", digest)) return;
+  if (lock === standaloneLock && name === "openid4vp-product") return digest(name);
   if (lock === standaloneLock && standaloneMembers.has(name)) return standaloneMembers.get(name);
   return previous;
 }
@@ -196,7 +216,8 @@ export function reviewedRuntime(lock, manifest, digest) {
   if (lock === standaloneLock) {
     if (!digest || manifest !== runtimeManifests.wasmEntropy) return false;
     for (const [name, expected] of standaloneMembers) if (digest(name) !== expected) return false;
-    return true;
+    const harness = productHarnesses.get(digest("openid4vp-product") ?? "");
+    return harness !== undefined && digest("oidf-wallet-harness") === harness;
   }
   return lock === "32f5d52c8526a06be57e0c1d5204ddbd9ade41b746ca01ac908a27587abd3ff5" &&
     manifest === runtimeManifests.wasmEntropy;

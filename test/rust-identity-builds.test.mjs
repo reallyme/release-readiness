@@ -185,7 +185,7 @@ test("the JS entropy backend requires the matching reviewed manifest and lock to
   assert.ok(!reviewedRuntime(original, newManifest));
 });
 
-test("standalone Wasm support authenticates the runtime and each of the four affected packages together", () => {
+test("standalone Wasm support authenticates the runtime and each affected package together", () => {
   const lock = "13553ccbaa8a1941228072bcae5d246b8c7ca914914e359be3dd8ea80b59a65b";
   const runtime = "6449cfbd5ff3720e5f8043d399d88c003c76da0860f2e85cd8b63618b3f17fc3";
   const approved = new Map([
@@ -193,12 +193,21 @@ test("standalone Wasm support authenticates the runtime and each of the four aff
     ["provider", "fdafff57855e036bf8889651b2b28a07c463052873c4f50f9dfacbbc02096606"],
     ["mdoc", "c8933b0b3def4dcc40829000f215cfa5f41270059d7644c43a57937a8b776e0e"],
     ["openid4vp-product", "bf45fea089af5cbf79929db6985ccfabeb4516bca2981a15c5785427904b2412"],
+    ["oidf-wallet-harness", "a5192df2499e6bdc37e3571a343a8cc3599b8ec929d24d28ae8e9ae6d7f6b662"],
   ]);
   const digest = name => approved.get(name);
   assert.equal(reviewedRuntime(lock, runtime, digest), true);
   assert.equal(reviewedRuntime(lock, runtime), false);
   assert.equal(reviewedRuntime(lock.slice(1), runtime, digest), false);
   assert.equal(reviewedRuntime(lock, runtime.slice(1), digest), false);
+  const updated = new Map(approved);
+  updated.set("openid4vp-product", "501512245cd0901ff70eb7127b6060d2fa532389d35cb7a3bdead2a146376a40");
+  updated.set("oidf-wallet-harness", "02e6e5e5a84ec71694c466bb28f2368caa4123cf3213fb6cb28ee3e88edda010");
+  assert.equal(reviewedRuntime(lock, runtime, key => updated.get(key)), true);
+  for (const name of ["openid4vp-product", "oidf-wallet-harness"]) {
+    assert.equal(reviewedRuntime(lock, runtime, key => key === name ? digest(key) : updated.get(key)), false);
+    assert.equal(reviewedRuntime(lock, runtime, key => key === name ? undefined : updated.get(key)), false);
+  }
   for (const name of approved.keys()) {
     for (const altered of [undefined, "", "0".repeat(64), ...approved.values()]) {
       if (digest(name) === altered) continue;

@@ -4,7 +4,7 @@
 
 import { createHash } from "node:crypto";
 import { dirname } from "node:path";
-import { providerManifest, runtimeManifests } from "./rust-identity-builds.mjs";
+import { forwardedProduct, providerManifest, runtimeManifests, standaloneBackends } from "./rust-identity-builds.mjs";
 
 // A rejected build cannot prove an item private. Only a compiler rejection of
 // the configuration itself can put it outside the supported feature matrix.
@@ -25,13 +25,14 @@ const registry = "registry+https://github.com/rust-lang/crates.io-index#";
 // other's Cargo summaries. Only the Wallet codec can fail alongside JOSE.
 const rejectedPackages = {
   wasm: ["reallyme-crypto"],
+  binding: ["reallyme-crypto"],
   jose: ["reallyme-jose"],
   provider: ["reallyme-wallet-proto-codec"],
   "provider-jose": ["reallyme-wallet-proto-codec", "reallyme-jose"],
   issuer: ["openid4vci-issuer"],
 };
 /** @typedef {keyof typeof rejectedPackages} Rejection
- * @typedef {"jose"|"provider"} IdentityGuard
+ * @typedef {"jose"|"provider"|"wasm"|"binding"} IdentityGuard
  * @typedef {{wallet?:boolean, issuer?:boolean, identity?:IdentityGuard}} ProviderGuards */
 
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
@@ -47,8 +48,15 @@ function guardSite(span, line, lines) {
   return span.text.every((part, i) => object(part) && part.text === lines[i]);
 }
 
-// Only the specific provider-free rows reviewed with these manifests can
-// reject a lane. Every other feature combination must compile as before.
+// A Wasm backend cannot prove anything about visibility on the host.
+// A recognized host refusal requires a real build of the same feature
+// closure on the Wasm target, even when it was not initially scheduled.
+/** @param {readonly string[]} enabled @param {boolean} wasmTarget */
+function wasmBackend(enabled, wasmTarget) {
+  return wasmTarget === false && enabled.includes("wasm") && !enabled.includes("native");
+}
+
+// Only reviewed manifests can authorize a provider refusal.
 /** @param {import("./rust-targets.mjs").Sources} sources @param {string} manifest @param {string} root
  * @returns {((enabled:string[], wasmTarget:boolean)=>IdentityGuard|undefined)|undefined} */
 export function identityProvider(sources, manifest, root) {
@@ -59,23 +67,55 @@ export function identityProvider(sources, manifest, root) {
     ["openid4vp-product", "ff5492af20c5c07a3b8249dda95ad2bfd3f9e052c8d372b1862ee9c0b92d3abf"],
     ["provider", "103acd7407b883b7f9ec2ee157eea4e42c819d9b927afb43190116e71cccead3"],
   ]);
-  const name = manifest.split("/")[1];
-  if (!name || manifest !== "crates/" + name + "/Cargo.toml" ||
-      root !== "crates/" + name + "/src/lib.rs" || !sources.trackedFiles.has("Cargo.toml") ||
+  if (!sources.trackedFiles.has("Cargo.toml") ||
       !sources.trackedFiles.has(manifest) || !sources.trackedFiles.has(root) ||
       createHash("sha256").update(sources.readText("Cargo.toml")).digest("hex") !==
         "2ccb7696514162b50580d32e8e1451ccf4107971859eaed20dab2f45706a5a3f") return;
   const digest = createHash("sha256").update(sources.readText(manifest)).digest("hex");
+  const standalone = standaloneBackends(sources);
+  if (manifest === "bindings/wasm/Cargo.toml") {
+    if (!standalone || root !== "bindings/wasm/src/lib.rs" ||
+        digest !== "1c38771cc104e53882a0fe684288b672c31c3358987551b2e9f942cdc7bfcfca") return;
+    return (enabled, wasmTarget) => wasmTarget === false && bindingRow(enabled) ? "binding" : undefined;
+  }
+  const name = manifest.split("/")[1];
+  if (!name || manifest !== "crates/" + name + "/Cargo.toml" || root !== "crates/" + name + "/src/lib.rs") return;
   if (name === "identity" || name === "runtime") {
-    return (enabled, wasmTarget) => providerFreeRow(name, digest, enabled, wasmTarget) ? "jose" : undefined;
+    const expected = name === "identity" ? identityFacade : runtimeManifests.wasmEntropy;
+    return (enabled, wasmTarget) => {
+      if (standalone && digest === expected && wasmBackend(enabled, wasmTarget)) return "wasm";
+      return providerFreeRow(name, digest, enabled, wasmTarget) ? "jose" : undefined;
+    };
   }
   if (digest !== providerManifest(sources, name, members.get(name))) return;
-  return enabled => {
+  if (standalone && name === "openid4vp-product" && digest === forwardedProduct) return productProvider;
+  return (enabled, wasmTarget) => {
+    if (standalone && ["dispatch", "provider", "mdoc", "openid4vci-http-client"].includes(name) &&
+        wasmBackend(enabled, wasmTarget)) return "wasm";
     if (name === "mdoc") return enabled.includes("openid4vp") &&
       enabled.every(flag => flag === "openid4vp" || flag === "default") ? "jose" : undefined;
     if (enabled.length) return;
     return name === "provider" ? "provider" : "jose";
   };
+}
+
+// The optional reader now forwards the selected provider. An unsupported
+// provider-free mdoc build must fail in JOSE itself on each target.
+/** @param {readonly string[]} enabled @param {boolean} wasmTarget
+ * @returns {IdentityGuard|undefined} */
+export function productProvider(enabled, wasmTarget) {
+  if (typeof wasmTarget !== "boolean") return;
+  if (!enabled.length || enabled.length === 1 && enabled[0] === "mdoc") return "jose";
+  if (wasmBackend(enabled, wasmTarget) && (enabled.length === 1 ||
+      enabled.length === 2 && enabled[0] === "mdoc")) return "wasm";
+}
+
+// The binding enables Crypto's Wasm backend unconditionally, even when
+// the optional runtime is absent. These are its three closed Cargo rows.
+/** @param {readonly string[]} enabled */
+function bindingRow(enabled) {
+  return enabled.length === 0 || enabled.length === 1 && enabled[0] === "identity-runtime" ||
+    enabled.length === 2 && enabled[0] === "default" && enabled[1] === "identity-runtime";
 }
 
 // Match the complete Cargo feature closure, including implicit optional
@@ -95,7 +135,15 @@ export function providerFreeRow(member, digest, enabled, wasmTarget) {
     (enabled.length === 1 || enabled.length === 2 && enabled[1] === "mdoc-openid4vp");
 }
 
-// Identity uses two pinned path dependencies. Cargo reports their absolute
+const cryptoDependency = { path: "/crypto/crates/crypto", member: "reallyme-crypto@0.6.1" };
+const identityDependencies = {
+  jose: { path: "/jose/crates/jose", member: "reallyme-jose@0.10.1" },
+  provider: { path: "/wallet/crates/proto-codec", member: "reallyme-wallet-proto-codec@0.5.0" },
+  wasm: cryptoDependency,
+  binding: cryptoDependency,
+};
+
+// Identity uses pinned path dependencies. Cargo reports their absolute
 // source paths, unlike guards compiled inside the consumer workspace. The
 // caller has already authenticated the complete sibling plan and root lock.
 /** @param {IdentityGuard} expected @param {string} workspace
@@ -104,12 +152,13 @@ export function providerFreeRow(member, digest, enabled, wasmTarget) {
 function identityRejection(expected, workspace, event, target, message, span) {
   if (!workspace.endsWith("/identity") || !Array.isArray(target.kind) ||
       target.kind.length !== 1 || target.kind[0] !== "lib") return false;
-  const jose = expected === "jose";
-  const root = dirname(workspace) + (jose ? "/jose/crates/jose" : "/wallet/crates/proto-codec");
-  const member = jose ? "reallyme-jose@0.10.1" : "reallyme-wallet-proto-codec@0.5.0";
+  if (!Object.hasOwn(identityDependencies, expected)) return false;
+  const { path, member } = identityDependencies[expected];
+  const root = dirname(workspace) + path;
   if (event.package_id !== "path+file://" + root + "#" + member || event.manifest_path !== root + "/Cargo.toml" ||
       target.src_path !== root + "/src/lib.rs" || span.file_name !== target.src_path) return false;
-  if (jose) {
+  if (expected === "wasm" || expected === "binding") return cryptoSite(target, message, span) && expected;
+  if (expected === "jose") {
     return target.name === "reallyme_jose" && message.message === joseMessage &&
       guardSite(span, 32, ['compile_error!("' + joseMessage + '");']) && "jose";
   }
@@ -134,7 +183,7 @@ function providerRejection(event, workspace, identity) {
 function runtimeGuard(id, target, message, span, workspace) {
   if (typeof target.src_path !== "string") return false;
   if (id === registry + "reallyme-crypto@0.6.1") {
-    return cryptoGuard(target, message, span) ? "wasm" : false;
+    return target.src_path.endsWith("/reallyme-crypto-0.6.1/src/lib.rs") && cryptoSite(target, message, span) && "wasm";
   }
   if (id === registry + "reallyme-jose@0.10.1") {
     return target.name === "reallyme_jose" && target.src_path.endsWith("/reallyme-jose-0.10.1/src/lib.rs") &&
@@ -159,14 +208,14 @@ function workspaceGuard(id, target, message, span, workspace) {
 
 /** @param {Record<string,unknown>} target @param {Record<string,unknown>} message
  * @param {Record<string,unknown>} span */
-function cryptoGuard(target, message, span) {
+function cryptoSite(target, message, span) {
   const lines = [
     "reallyme-crypto's `wasm` backend lane must be checked with",
     "`--target wasm32-unknown-unknown`. Host builds should use the `native`",
     "backend lane, or include `native` when running all-feature host checks.",
   ];
   return target.name === "reallyme_crypto" && typeof target.src_path === "string" &&
-    target.src_path.endsWith("/reallyme-crypto-0.6.1/src/lib.rs") && span.file_name === target.src_path &&
+    span.file_name === target.src_path &&
     message.message === lines.join(" ") && guardSite(span, 28, [
       "compile_error!(", '    "' + lines[0] + " \\", "     " + lines[1] + " \\", "     " + lines[2] + '"', ");",
     ]);
@@ -237,6 +286,7 @@ export function configurationErrors(workspace, guards = {}) {
     /** @returns {Rejection|undefined} */
     rejection() {
       if (!finished || invalid || errors.has(false) || !errors.size) return;
+      if (errors.has("binding")) return errors.size === 1 ? "binding" : undefined;
       if (errors.has("wasm")) return errors.size === 1 ? "wasm" : undefined;
       if (errors.has("issuer")) return guards.issuer && errors.size === 1 ? "issuer" : undefined;
       if (!errors.has("provider")) return errors.has("jose") ? "jose" : undefined;
@@ -267,7 +317,12 @@ function matchingSummaries(rejection, stderr) {
  * @param {string[]} enabled @param {boolean} wasm @param {string} stderr */
 export function runtimeDisposition(rejection, status, features, enabled, wasm, stderr) {
   if (!rejection || status !== 101 || enabled.includes("native") || !matchingSummaries(rejection, stderr)) return {};
-  if (rejection === "wasm" && enabled.includes("wasm") && !wasm) return { requiresWasm: true };
+  if (rejection === "binding") {
+    if (wasm !== false || !bindingRow(enabled) || features.length !== 2 ||
+        !features.includes("default") || !features.includes("identity-runtime")) return {};
+    return { requiresWasm: /** @type {const} */ ("binding") };
+  }
+  if (rejection === "wasm" && wasmBackend(enabled, wasm)) return { requiresWasm: true };
   if (rejection !== "wasm" && features.includes("native") && !enabled.includes("wasm")) {
     return { unsupportedProvider: true, ...(rejection === "jose" ? { unsupportedJose: true } : {}) };
   }

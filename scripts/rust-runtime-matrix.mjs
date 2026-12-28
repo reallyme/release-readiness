@@ -175,6 +175,9 @@ export function runtimeMatrix(dir, files, features, runtime) {
   if (!plan) return;
   const { workers, manifest } = plan;
   const scheduled = new Set(workers);
+  // Once the host defers to Wasm, a second refusal cannot prove the row.
+  /** @type {Set<string[]>} */
+  const redirected = new Set();
   /** @type {Set<string[]>} */
   const candidates = new Set();
   // When every row needs both targets, surface a cross-build failure
@@ -187,16 +190,19 @@ export function runtimeMatrix(dir, files, features, runtime) {
     matrix,
     /** @param {string[]} enabled */
     excluded(enabled) {
-      return !!manifest && candidates.has(enabled) && missingVpRuntime(dir, manifest, enabled, runtime?.tree(enabled));
+      return !redirected.has(enabled) && !!manifest && candidates.has(enabled) && missingVpRuntime(dir, manifest, enabled, runtime?.tree(enabled));
     },
     // Only an authenticated host rejection can redirect a requested build.
     // The corresponding target must then produce its own positive evidence.
     /** @param {string[]} enabled @param {boolean} wasm @param {Result} result */
     rejected(enabled, wasm, result) {
+      if (wasm && redirected.has(enabled)) return false;
       if (manifest && !wasm && vpHostEvidence(enabled, result)) candidates.add(enabled);
       if (result.status !== 101 || enabled.includes("native")) return false;
       if (result.requiresWasm) {
-        if (wasm || result.unsupportedProvider || result.unsupportedJose || !enabled.includes("wasm")) return false;
+        if (wasm || result.unsupportedProvider || result.unsupportedJose) return false;
+        if (result.requiresWasm === "binding" ? !files.has("bindings/wasm/src/lib.rs") : !enabled.includes("wasm")) return false;
+        redirected.add(enabled);
         if (!scheduled.has(enabled)) {
           scheduled.add(enabled);
           matrix.push({ enabled, wasm: true });

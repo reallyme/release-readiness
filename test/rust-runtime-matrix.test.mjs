@@ -232,3 +232,28 @@ test("full host and Wasm matrices inspect the same row together without coalesci
   assert.equal(runtime.rejected(rows.find(row => row.includes("wasm")), false, crypto), true);
   assert.equal(runtime.matrix.length, 2 * rows.length);
 });
+
+test("the Wasm binding still needs a positive cross-build for every implicit backend row", () => {
+  const features = ["default", "identity-runtime"];
+  const rows = [[], ["identity-runtime"], features];
+  const member = "bindings/wasm/Cargo.toml";
+  const runtime = plan(member, "reallyme-identity-wasm", false, rows);
+  const unrelated = plan("crates/other/Cargo.toml", "other", false, rows);
+  const summary = "error: could not compile `reallyme-crypto` (lib) due to 1 previous error";
+  for (const row of rows) {
+    const result = { ...failed, ...runtimeDisposition("binding", 101, features, row, false, summary) };
+    assert.equal(runtime.rejected(row, false, crypto), false);
+    assert.equal(unrelated.rejected(row, false, result), false);
+    assert.equal(runtime.rejected(row, false, result), true);
+    assert.equal(runtime.rejected(row, false, result), true);
+    assert.equal(runtime.excluded(row), false);
+    for (const other of [failed, crypto, result, jose]) assert.equal(runtime.rejected(row, true, other), false);
+    assert.deepEqual(runtimeDisposition("binding", 101, features, row, true, summary), {});
+    assert.deepEqual(runtimeDisposition("binding", 101, names, row, false, summary), {});
+    assert.deepEqual(runtimeDisposition("binding", 101, features, row, false, summary + "\n" + summary), {});
+  }
+  assert.deepEqual(runtime.matrix.filter(entry => entry.wasm).map(entry => entry.enabled), rows);
+  for (const row of [["default"], ["native"], ["wasm"], ["other"], ["identity-runtime", "default"]]) {
+    assert.deepEqual(runtimeDisposition("binding", 101, features, row, false, summary), {});
+  }
+});
