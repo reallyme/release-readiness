@@ -144,3 +144,24 @@ test("development branch policy is a closed CLI input, never a runtime export", 
   assert.ok(findings(source.replace('ttl: "7d"', "ttl: JSON.parse(text)")).length);
   assert.ok(findings(source + "\nexport const settings = {};").length);
 });
+
+test("a literal timeout with direct cleanup is test-only and cannot mask skipped or forwarded callbacks", () => {
+  const valid = start.replace("async () => {", `{ timeout: 90_000 }, async (t) => {
+    t.after(async () => { await launch(); });
+    t.diagnostic("checking");`);
+  assert.deepEqual(errors(input().set(suite, valid)), []);
+  for (const change of [
+    "timeout: 0", "timeout: 2_147_483_648", "timeout: limit", "get timeout() { return 10; }",
+    "timeout: 10, skip: true", "timeout: 10, todo: true", "timeout: 1, ...extra", "[key]: 1",
+  ]) {
+    const findings = errors(input().set(suite, valid.replace("timeout: 90_000", change)));
+    assert.ok(findings.some(message => message.includes(fixture)), change);
+  }
+  for (const change of [
+    "t.skip()", "t.todo()", "t[method]()", "t.skip?.()", "const alias = t", "leak(t)",
+    "t.diagnostic.call(t)", "const { skip } = t", "const fn = t.after", "void { t }",
+  ]) {
+    const findings = errors(input().set(suite, valid.replace('t.diagnostic("checking")', change)));
+    assert.ok(findings.some(message => message.includes(fixture)), change);
+  }
+});

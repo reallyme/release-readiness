@@ -13,10 +13,13 @@ import { dirname, join, relative, resolve } from "node:path";
 
 // Bind the protected checkouts to the reviewed commit and path selections.
 // Absolute checkout paths are machine-specific and are never release inputs.
-const repositoriesDigest = "f552e380950b0b46286fcc5c7ed8f04c2c05a9447ba5f7b1526c5e75a4f12940";
-const inputsDigest = "cc8446cf3be6c410d5882b9731277c7b1cd54c19e74f2fa7910874787b136c2c";
-const lockDigest = "e2274909220a7d8474ae9ce3feaae929a8816994bcf70a17bed249d3bf566b4e";
+const repositoriesDigest = "90f62ff5f59c773184b511765df7224146d86017c9d24dfe730959bf0b35b682";
+const inputsDigest = "b5ff1bb484f2584d3287ca10720fcb959fac9d10cb0dd5055b0f7e1a7fa50aa5";
+const lockDigest = "2b42033f5a7486df019fefc7ff9c9b9ec70f8213b5d3f60b2719e1844678bb60";
 const inventory = "contract/src/generated/transport/worker.native-api.json";
+const exportGenerator = "scripts/worker_exports.py";
+const exportTable = "contract/src/generated/transport/worker_exports.tsv";
+const exportSchema = "contract/proto/reallyme/auth/native/v1/worker_exports.proto";
 const servers = "servers/crates/workers/";
 const profiles = "integrations/passkey/test/worker-profiles/";
 const adapter = "apps/apps/device-integrity/adapters/cloudflare/build.rs";
@@ -76,7 +79,12 @@ register("auth-webauthn/app-adapter", [
 
 /** @param {Sources} sources @returns {ReadonlyMap<string,Worker> | undefined} */
 export function workerTargets(sources) {
-  return sources.generated?.has(inventory) ? workers : undefined;
+  // The export table still identifies the Worker deployments after Rust
+  // adapters move out of the schema. It grants no ownership of Rust APIs.
+  if (sources.generated?.has(inventory)) return workers;
+  return sources.generated?.has(exportTable) && sources.generatorInputs?.has(exportGenerator) &&
+    sources.trackedFiles.has(exportGenerator) &&
+    sources.trackedFiles.has(exportTable) && sources.trackedFiles.has(exportSchema) ? workers : undefined;
 }
 
 /** @param {string} manifest */

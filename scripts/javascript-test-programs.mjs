@@ -150,7 +150,7 @@ function testGraph(sources, entry, allowed) {
     bytes += Buffer.byteLength(text);
     if (bytes > MAX_SOURCE_BYTES || pending.size > 128) return;
     const tool = parseTool(text, MAX_DEPTH, true);
-    if (!tool || file.endsWith(".test.ts") && !testCall(tool)) return;
+    if (!tool || file.endsWith(".test.ts") && !tool.file.statements.some(node => testBody(tool, node, false, true))) return;
     if (file === entry || file.endsWith(".test.ts")) {
       let valid = true;
       const tokens = tokenize(text, "ts", () => { valid = false; });

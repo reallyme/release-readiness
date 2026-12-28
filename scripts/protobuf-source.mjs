@@ -399,7 +399,8 @@ export function analyzeProtobufBindings(inputs,
   contract.typescript = typescriptBindings({ trackedFiles, generated, pending, readText, isVerificationSource, operations: contract.operations, surfaces: contract.packagePrivate });
   const python = pythonScopes({ trackedFiles, readText }, new Set(contract.shapes.keys()), commands, generatorInputs, generated);
   contract.python = python;
-  const sources = { trackedFiles, readText, readBytes, cargo, generated, generatorInputs, pinProject: contract.references.pinProject };
+  const sources = { checkoutRoot: inputs.root, trackedFiles, readText, readBytes, cargo, generated, generatorInputs,
+    pinProject: contract.references.pinProject };
   const review = reviewRustApi(sources, graph, authored, contract, inputs.root);
   if (review.invalid) reject(fail, "Cargo.toml", 1, "invalid independent Rust API reference", collector, "EVIDENCE-004");
   for (const file of review.drift) {

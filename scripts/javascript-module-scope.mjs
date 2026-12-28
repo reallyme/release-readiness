@@ -118,6 +118,19 @@ export function aliasExposures(config, source, candidates) {
  * @typedef {{trackedFiles: ReadonlySet<string>, readText: (name: string) => string}} Sources
  */
 
+// A historical pair covers the entire loader, including its release-specific
+// package table, and its one local dependency. Never accept the table alone.
+const reviewedLoaderPairs = [
+  "6fe613c5fa3a65ccda10a3f657d70500038189143f0304d379f0bba1fdd7ada3",
+  // Crypto pins release-readiness c493a43b743d8a6439a7eb5a2776cab0fafb6410.
+  "5de538afd6a0391db9ad9f7b24872561a93d0b7ddb46b658134546337618b44c",
+];
+
+/** @param {string} loader @param {string} reader @param {readonly string[]} digests */
+export function matchesLoaderPair(loader, reader, digests) {
+  return digests.includes(createHash("sha256").update(loader).update("\0").update(reader).digest("hex"));
+}
+
 // Pin the loader and its only non-builtin import. For the current loader,
 // reconstruct its table from this distribution to avoid a circular hash.
 // Its own table, a version string or the loader's filename cannot attest it.
@@ -128,9 +141,8 @@ function pinnedLoader({ trackedFiles, readText }, specifier) {
   const reader = "scripts/read_bounded_file.mjs";
   if (!trackedFiles.has(loader) || !trackedFiles.has(reader)) return false;
   const source = readText(loader);
-  /** @param {string} code */
-  const digest = code => createHash("sha256").update(code).update("\0").update(readText(reader)).digest("hex");
-  if (digest(source) === "6fe613c5fa3a65ccda10a3f657d70500038189143f0304d379f0bba1fdd7ada3") return true;
+  const boundedReader = readText(reader);
+  if (matchesLoaderPair(source, boundedReader, reviewedLoaderPairs)) return true;
   try {
     const base = new URL("../", import.meta.url);
     const manifest = readFileSync(new URL("package.json", base));
@@ -143,8 +155,10 @@ function pinnedLoader({ trackedFiles, readText }, specifier) {
       return '  ["' + file + '", "' + hash + '"],';
     });
     const table = "const packageFiles = [\n" + rows.join("\n") + "\n];";
-    return source.includes(table) && digest(source.replace(table, "const packageFiles = [];")) ===
-      "eee29db69b4504b8e0f2cddccc738a57265a02e881ebe25841fc63dab62008b7";
+    return source.includes(table) && matchesLoaderPair(
+      source.replace(table, "const packageFiles = [];"), boundedReader,
+      ["eee29db69b4504b8e0f2cddccc738a57265a02e881ebe25841fc63dab62008b7"],
+    );
   } catch {
     return false;
   }

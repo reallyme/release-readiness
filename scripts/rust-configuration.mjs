@@ -12,21 +12,34 @@ import { metadataDepth } from "./rust-targets.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens */
 
-// Stage only literal embedded resources referenced from tracked Rust. A
-// binary resource must reach rustc byte-for-byte, without UTF-8 conversion.
+// Preserve the bytes of literal resources referenced from tracked Rust.
 /** @param {string} file @param {string} source @param {Set<string>} resources */
 export function embeddedFiles(file, source, resources) {
   if (!/include_(?:bytes|str)/u.test(source)) return;
   const tokens = tokenize(source, "rs", () => {});
   for (const [i, { value }] of tokens.entries()) {
     if (value !== "include_bytes" && value !== "include_str") continue;
-    const literal = tokens[i + 3]?.literal;
-    if (!literal || /[\\:\x00-\x1f\x7f]/u.test(literal) || tokens[i + 1]?.value !== "!" || tokens[i + 2]?.value !== "(" ||
-        tokens[i + 4]?.value !== ")" || posix.isAbsolute(literal)) continue;
+    const literal = embeddedLiteral(tokens, i);
+    if (!literal) continue;
     const target = posix.join(posix.dirname(file), literal);
-    if (isSafeRepoPath(target) && (cargoResource(target) ||
+    if (isSafeRepoPath(target) && (cargoResource(target) || crateDocumentation(file, tokens, i) ||
         value === "include_bytes" && binaryInput(file, target))) resources.add(target);
   }
+}
+
+/** @param {Tokens} tokens @param {number} i */
+function embeddedLiteral(tokens, i) {
+  const literal = tokens[i + 3]?.literal;
+  if (!literal || /[\\:\x00-\x1f\x7f]/u.test(literal) || tokens[i + 1]?.value !== "!" || tokens[i + 2]?.value !== "(" ||
+      tokens[i + 4]?.value !== ")" || posix.isAbsolute(literal)) return;
+  return literal;
+}
+
+// Only a leading crate-level doc include has a fixed README anchor.
+/** @param {string} file @param {Tokens} tokens @param {number} i */
+function crateDocumentation(file, tokens, i) {
+  return i === 5 && /(?:^|\/)src\/lib\.rs$/u.test(file) && tokens[i + 3]?.literal === "../README.md" &&
+    tokens.slice(0, i + 6).map(token => token.value).join(" ") === "# ! [ doc = include_str ! ( <literal> ) ]";
 }
 
 // Stage only a referenced seed, never a corpus or a sibling checkout's data.
@@ -54,8 +67,7 @@ function stagedPath(literal, path, files, direct, data = false) {
 
 /** @param {Tokens} tokens @param {number[]} stack @param {number} depth */
 function nestedVectorInput(tokens, stack, depth) {
-  // A direct vec![parse(include_bytes!(...))] keeps its source anchor.
-  // Never grant this treatment to macro definitions or forwarded tokens.
+  // Only direct vec![parse(include_bytes!(...))] keeps its source anchor.
   const start = stack.length - depth;
   const open = stack[start];
   return open !== undefined && tokens[open]?.value === "[" && tokens[open - 1]?.value === "!" &&
@@ -67,21 +79,20 @@ function nestedVectorInput(tokens, stack, depth) {
  * @param {number} depth @param {number} braces @param {number[]} stack @param {ReadonlySet<string>} [tracked] */
 function supportedPath(tokens, i, path, files, depth, braces, stack, tracked) {
   if (tokens[i]?.value === "path") {
-    // The lexer splits the fat arrow in a macro matcher like
-    // `$source:path => $target:path`. It cannot assign a module path.
-    // Continue checking the expansion, which may contain real attributes.
+    // A matcher like `$source:path => $target:path` cannot assign a module path.
     if (tokens[i + 2]?.value === ">" && tokens[i - 1]?.value === ":" &&
         /^\$[A-Za-z_]\w*$/u.test(tokens[i - 2]?.value ?? "")) return true;
-    // Inline modules change the base directory. A macro can relocate its
-    // input. Only a direct, file-scope attribute has this known anchor.
+    // Only a direct file-scope attribute has a known base directory.
     const direct = depth === 1 && !braces && tokens[i - 2]?.value === "#" &&
       tokens[i - 1]?.value === "[" && tokens[i + 3]?.value === "]";
     return stagedPath(tokens[i + 2]?.literal, path, files, direct);
   }
-  if (tokens[i + 2]?.value !== "(" || tokens[i + 4]?.value !== ")") return false;
-  const literal = tokens[i + 3]?.literal;
-  if (!literal || posix.isAbsolute(literal) || /[\\:\x00-\x1f\x7f]/u.test(literal)) return false;
+  const literal = embeddedLiteral(tokens, i);
+  if (!literal) return false;
   const target = posix.join(posix.dirname(path), literal);
+  if (crateDocumentation(path, tokens, i)) {
+    return depth === 1 && !braces && !!tracked?.has(target) && tracked.has(posix.join(posix.dirname(target), "Cargo.toml"));
+  }
   if (binaryInput(path, target)) {
     if (!isSafeRepoPath(target) || !tracked?.has(target) || tokens[i]?.value !== "include_bytes") return false;
     if (depth === 0) return true;

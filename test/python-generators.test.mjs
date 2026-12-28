@@ -90,6 +90,47 @@ def handle(item):
     checks.replace("def require", "@capture\ndef require"),
     checks + "require = send\n",
   ]) assert.equal(accepted(changed), false);
+  const tokenPlugin = command.replace('{"core.native-api.json": native["build"](request, native["SOURCE"])}',
+    '{**native["sources"](request, request.proto_file)}');
+  const tokenHelper = `from google.protobuf import message_factory
+SOURCE = "api.proto"
+def require(valid):
+    if not valid:
+        raise ValueError("invalid option")
+def definitions(schema):
+    reader = message_factory.GetMessageClass(schema.containing_type)
+    metadata = reader.FromString(schema.options.SerializeToString())
+    if schema.name:
+        protected = metadata.Extensions[header]
+        require(protected == ${expected})
+    return profiles, budget, seconds, protected
+def token_projection(members, header):
+    protected = header.decode("ascii")
+    return "\\n".join([f'const PROTECTED_HEADER: &[u8] = br#"{protected}"#;'])
+def sources(request, files):
+    profiles, budget, seconds, protected = definitions(files[SOURCE])
+    return {"device_token.rs": token_projection(profiles["TOKEN"], protected)}
+`;
+  const tokenModule = "contract/src/generated/transport/device_token.rs";
+  function headerAccepted(sibling, outputs = [tokenModule], plugin = tokenPlugin) {
+    return scan({ plugin, sibling, outputs }).quotes.has(sibling.indexOf(expected) + 1);
+  }
+  assert.ok(headerAccepted(tokenHelper));
+  assert.ok(!headerAccepted(tokenHelper, []));
+  assert.ok(!headerAccepted(tokenHelper, ["unrelated/device_token.rs"]));
+  assert.ok(!headerAccepted(tokenHelper, [tokenModule], tokenPlugin.replace("request.proto_file)}",
+    'request.proto_file), "device_token.rs": "override"}')));
+  for (const changed of [
+    tokenHelper.replace("require(protected", "export(protected"),
+    tokenHelper.replace("protected == ", "protected != "),
+    tokenHelper.replace("metadata.Extensions[header]", "other"),
+    tokenHelper.replace("header.decode", "substitute.decode"),
+    tokenHelper.replace("return profiles, budget, seconds, protected", "return profiles, budget, seconds, other"),
+    tokenHelper.replace("{protected}", "{value}"),
+    tokenHelper.replace("    return {", "    protected = replacement\n    return {"),
+    tokenHelper.replace("    return {", "    send(protected)\n    return {"),
+    tokenHelper.replace('profiles["TOKEN"], protected', 'profiles["TOKEN"], other'),
+  ]) assert.equal(headerAccepted(changed), false, changed);
   const mixed = checks.replace(`require(header == ${expected})`, `require(header == ${expected}); send(${expected})`);
   assert.ok(accepted(mixed));
   assert.ok(!scan({ sibling: mixed }).quotes.has(mixed.lastIndexOf(expected) + 1));

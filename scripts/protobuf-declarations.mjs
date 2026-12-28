@@ -2,9 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import {
-  tokenize, MAX_DEPTH, hasUnreboundTomllib, checkJson, TYPE_KEYWORDS, nameKey, CONTRACT_SUFFIX,
-} from "./protobuf-lex.mjs";
+import { tokenize, MAX_DEPTH, hasUnreboundTomllib, checkJson, TYPE_KEYWORDS, nameKey, CONTRACT_SUFFIX } from "./protobuf-lex.mjs";
 import { certificateView } from "./protobuf-cose.mjs";
 import { distinctNativeState, matchingOwners, privateTransport } from "./rust-native-state.mjs";
 import { localModuleNames, roleExport } from "./javascript-roles.mjs";
@@ -101,6 +99,7 @@ function rustEvidence({ path, tokens, contract, rejectAt }) {
   const errors = errorVariantSites(tokens);
   return {
     runtime, tracing: (/** @type {number} */ i) => tracingFormat(runtime, i) && contract.references.tracingSubscriber(path),
+    verifiedOperation: (/** @type {number} */ i) => primitives.verified?.has(i) || contract.visibility.native.delegates?.get(path) === i,
     primitives, bindings, emitted, fixtures: rustTestFixtureIndices(tokens, contract.proofs?.has(path), contract.rustTests.has(path)),
     codec: (/** @type {number} */ i) => errors.has(i) || primitives.verified?.has(i) || emitted?.codecs.has(i),
     stringData: contract.stringData(path, tokens), fuzz: fuzzJsonUse(path, tokens, contract.fuzzManifest) };
@@ -443,7 +442,7 @@ function inspectOperation(source, evidence, state, site) {
   const { tokens, rejectAt, language, contract } = source;
   const { value, i, after, authorized, token } = site;
   if (!(FUNCTION_KEYWORDS.has(value) || (language === "py" && value === "def")) || !after || authorized) return;
-  if (!evidence.rust?.primitives.verified?.has(i) && !(token.offset !== undefined && evidence.python?.has(token.offset)) &&
+  if (!evidence.rust?.verifiedOperation(i) && !(token.offset !== undefined && evidence.python?.has(token.offset)) &&
       /^(?:to|from|parse|decode|encode|serialize|deserialize|build)_?json$/iu.test(after)) {
     rejectAt(token.line, "handwritten JSON codec", pendingGuard(evidence, i));
   }

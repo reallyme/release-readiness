@@ -134,21 +134,56 @@ function runtimeImport(tool, node, path, name) {
   return ts.isImportSpecifier(origin) && !origin.isTypeOnly && !origin.parent.parent.isTypeOnly;
 }
 
-/** @param {Tool} tool @param {Statement} statement @param {boolean} allowDefault */
-export function testBody(tool, statement, allowDefault) {
+// Node's development-only TypeScript suites can set a deadline and use the
+// context for cleanup and diagnostics. Reject every path that can pass the
+// context to another function, mark the test skipped or replace its options.
+/** @param {Tool} tool @param {Expression} options @param {Expression} action */
+function timedTest(tool, options, action) {
+  const { ts } = tool;
+  if (!ts.isObjectLiteralExpression(options) || options.properties.length !== 1 ||
+      !ts.isArrowFunction(action) || action.parameters.length !== 1) return false;
+  const [setting] = options.properties;
+  if (!setting || !ts.isPropertyAssignment(setting) || !ts.isIdentifier(setting.name) ||
+      setting.name.text !== "timeout" || !ts.isNumericLiteral(setting.initializer)) return false;
+  const ms = Number(setting.initializer.text);
+  if (!Number.isSafeInteger(ms) || ms < 1 || ms > 2_147_483_647) return false;
+  const [context] = action.parameters;
+  if (!context || !ts.isIdentifier(context.name) || context.initializer || context.dotDotDotToken ||
+      context.questionToken || context.modifiers) return false;
+  const name = context.name;
+  return tool.names.every(id => {
+    if (id === name || id.text !== name.text) return true;
+    const access = id.parent;
+    if (!ts.isPropertyAccessExpression(access) || access.expression !== id || access.questionDotToken ||
+        !["after", "diagnostic"].includes(access.name.text)) return false;
+    const call = access.parent;
+    return ts.isCallExpression(call) && call.expression === access && !call.questionDotToken &&
+      call.arguments.length === 1 && !!call.arguments[0] && !ts.isSpreadElement(call.arguments[0]);
+  });
+}
+
+/** @param {Tool} tool @param {readonly Expression[]} args @param {boolean} allowLifecycle */
+function testCallback(tool, args, allowLifecycle) {
+  const { ts } = tool;
+  const [label, second, third] = args;
+  const timed = allowLifecycle && args.length === 3 && second && third && timedTest(tool, second, third);
+  if (args.length !== 2 && !timed) return;
+  const action = timed ? third : second;
+  if (!label || !ts.isStringLiteral(label) || !label.text || !action) return;
+  if (!(ts.isArrowFunction(action) || ts.isFunctionExpression(action)) || action.asteriskToken ||
+      (!timed && action.parameters.length) || !ts.isBlock(action.body) || !action.body.statements.length) return;
+  return action.body;
+}
+
+/** @param {Tool} tool @param {Statement} statement @param {boolean} allowDefault @param {boolean} [allowLifecycle] */
+export function testBody(tool, statement, allowDefault, allowLifecycle = false) {
   const { ts } = tool;
   if (statement.parent !== tool.file || !ts.isExpressionStatement(statement)) return;
   const call = statement.expression;
-  // Options can skip the callback or mark it TODO. Only a direct, named
-  // top-level registration with an unconditional inline body is evidence.
-  if (!ts.isCallExpression(call) || call.questionDotToken || call.arguments.length !== 2) return;
-  const [label, action] = call.arguments;
-  if (!label || !ts.isStringLiteral(label) || !label.text || !action) return;
+  if (!ts.isCallExpression(call) || call.questionDotToken) return;
   if (!runtimeImport(tool, call.expression, "node:test", "test") &&
       !(allowDefault && runtimeImport(tool, call.expression, "node:test", "default"))) return;
-  if (!(ts.isArrowFunction(action) || ts.isFunctionExpression(action)) || action.asteriskToken ||
-      action.parameters.length || !ts.isBlock(action.body) || !action.body.statements.length) return;
-  return action.body;
+  return testCallback(tool, call.arguments, allowLifecycle);
 }
 
 /** @param {Tool} tool @param {Expression} expression */

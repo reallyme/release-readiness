@@ -92,3 +92,29 @@ test("Cargo stages tracked SQL, TSV and exact binary protobuf bytes only as embe
     ["data.pb", "../../outside.pb", "include_bytes"], ["data.sql", "../data.sql", "include"],
   ]) assert.match(scan(file, literal, macro), /insufficient compiler evidence/u);
 });
+
+test("only the crate's own tracked README may supply a leading doc include", () => {
+  const doc = '#![doc = include_str!("../README.md")]';
+  function scan(header, name = "README.md") {
+    const files = new Map([
+      ["api.proto", "message Entry {}"], ["Cargo.toml", pkg("docs")],
+      ["src/lib.rs", "// Legal header\n" + header + "\nmod inner;"],
+      ["src/inner.rs", "pub fn local() {}"], [name, "# Library\n"],
+    ]);
+    const errors = [];
+    analyzeProtobufBindings({
+      trackedFiles: new Set(files.keys()), readText: path => files.get(path),
+      readBytes: path => Buffer.from(files.get(path)), fail: message => errors.push(message),
+    }, new Set());
+    return errors.join("\n");
+  }
+  assert.equal(scan(doc), "");
+  assert.match(scan(doc, "docs/README.md"), /insufficient compiler evidence/u);
+  for (const bad of [
+    doc.replace("../", "../../"), doc.replace("README", "NOTES"),
+    doc.replace("include_str", "include_bytes"), doc.replace("include_str", "include"),
+    'const DATA: &str = include_str!("../README.md");', "mod other { " + doc + " }",
+    "macro_rules! docs { () => {" + doc + "} }",
+  ]) assert.match(scan(bad), /insufficient compiler evidence/u);
+  assert.match(scan(doc + "\npub use inner::local;"), /handwritten public API/u);
+});

@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { authnConsumers, registryConsumer } from "./rust-authn-consumers.mjs";
 import { adapterConsumers } from "./rust-adapter-consumers.mjs";
 import { issuerProbeGuard, issuerProviderGuard } from "./rust-provider-guards.mjs";
 import { nativeSelectors } from "./rust-native-selectors.mjs";
@@ -16,7 +17,7 @@ import { consumerProbe, declarationIndex, matchingSite, projectionImport } from 
  * @typedef {Map<string,Set<number>>} Sites
  * @typedef {ReturnType<ReturnType<typeof nativeEvidence>["finish"]>} NativeBindings
  * @typedef {import("./rust-native-declarations.mjs").Site} Site
- * @typedef {{source:string, root:string, path:string, schema:string, site:Site, guard:string, declaration:string, probe:string, scope:string,
+ * @typedef {{source:string, root:string, path:string, schema:string, retired?:boolean, delegated?:boolean, site:Site, guard:string, declaration:string, probe:string, scope:string,
  * id:string, start:number, end:number, actual:string, expected:string, active:boolean, mismatch:boolean}} Check
  * @typedef {{offset:number, text:string, mark:(key:string, offset:number)=>void}} Edit
  */
@@ -80,6 +81,7 @@ function collect(sources, authored, roots, failures) {
       checks.set(key, { ...check, schema: data.schema });
     }
   }
+  collectAuthn({ sources, authored, roots, failures, indices, checks });
   for (const entry of adapterConsumers(sources, authored, roots)) {
     const key = entry.source + ":" + entry.site.index;
     if (checks.has(key)) failures.set(entry.path, "duplicate reviewed adapter evidence");
@@ -87,6 +89,50 @@ function collect(sources, authored, roots, failures) {
     checks.set(key, { ...entry, id, start: 0, end: 0, actual: "", expected: "", active: false, mismatch: false });
   }
   return [...checks.values()];
+}
+
+/** @typedef {{sources: Sources, authored: ReadonlySet<string>, roots: ReadonlyMap<string,unknown>,
+ * failures: Map<string,string>, indices: Map<string,ReturnType<typeof declarationIndex>>, checks: Map<string,Check>}} Collection */
+
+/** @param {Collection} collection */
+function collectAuthn(collection) {
+  const { sources, authored, roots, failures, indices, checks } = collection;
+  const reviewed = authnConsumers(sources);
+  if (!reviewed) failures.set("Cargo.toml", "missing reviewed authentication consumers or independent signature baseline");
+  for (const { name, text } of reviewed ?? []) {
+    const data = nativeInventory(text);
+    if (!data || !tracked(data.root, ".rs", sources) || !roots.has(data.root) || !Array.isArray(data.items)) {
+      failures.set("Cargo.toml", "missing authentication library for approved consumer");
+      continue;
+    }
+    for (const item of data.items) {
+      if (name === "http" && record(item) && item.source === "src/ports/http_headers.rs" &&
+          item.declaration === "pub struct AuthnHttpHeader {}") continue;
+      const check = resolve(item, data.root, data.root, sources, authored, indices);
+      if (!check || check.site.unsafe || check.site.projected) {
+        failures.set(data.root, "authentication adapter changed from the approved public signature");
+        continue;
+      }
+      const key = check.source + ":" + check.site.index;
+      if (checks.has(key)) failures.set(data.root, "duplicate authentication adapter evidence");
+      checks.set(key, { ...check, retired: true, schema: "" });
+    }
+  }
+  if (reviewed?.length) collectRegistry(collection);
+}
+
+/** @param {Collection} collection */
+function collectRegistry({ sources, authored, roots, failures, indices, checks }) {
+  const registry = registryConsumer(sources);
+  const check = registry && roots.has(registry.root) &&
+    resolve(registry.item, registry.root, registry.path, sources, authored, indices);
+  if (!check || check.site.fn === undefined) {
+    failures.set("Cargo.toml", "unverified registry decoder or caller");
+  } else {
+    const key = check.source + ":" + check.site.index;
+    if (checks.has(key)) failures.set(check.path, "duplicate registry adapter evidence");
+    checks.set(key, { ...check, retired: true, delegated: true, schema: "" });
+  }
 }
 
 /** @param {unknown} item @param {string} root @param {string} path @param {Sources} sources
@@ -241,6 +287,8 @@ export function nativeEvidence(sources, authored, roots) {
     finish(internal, unknown) {
       /** @type {Sites} */
       const bindings = new Map();
+      /** @type {Map<string,number>} */
+      const delegates = new Map();
       /** @type {Map<string,Check>} */
       const handles = new Map();
       /** @type {Map<string,{roots:Set<string>,types:Set<string>}>} */
@@ -255,6 +303,10 @@ export function nativeEvidence(sources, authored, roots) {
         sites.add(site.index);
         if (site.fn !== undefined) sites.add(site.fn);
         bindings.set(source, sites);
+        if (check.delegated && site.fn !== undefined) delegates.set(source, site.fn);
+        // Historical signatures prove Rust availability only. They cannot
+        // authorize wire ownership, selectors, or serializer implementations.
+        if (check.retired) continue;
         const schema = schemas.get(check.schema) ?? { roots: new Set(), types: new Set() };
         schema.roots.add(root);
         schemas.set(check.schema, schema);
@@ -262,7 +314,7 @@ export function nativeEvidence(sources, authored, roots) {
         handles.set(source + ":" + site.index, check);
         schema.types.add(nameKey(site.name));
       }
-      const selectors = nativeSelectors(sources, checks);
+      const selectors = nativeSelectors(sources, checks.filter(check => !check.retired));
       // A name alone cannot link a handle to a selector in another API.
       // Both inventories must have passed the compiler checks.
       /** @param {string} source @param {number} index @param {import("./protobuf-lex.mjs").Tokens} tokens
@@ -281,7 +333,7 @@ export function nativeEvidence(sources, authored, roots) {
         const handle = handles.get(source + ":" + (index - 1));
         return !failures.size && !!handle && selectors.view(handle, owners);
       }
-      return { bindings, failures, separateHandle, accessorView };
+      return { bindings, delegates, failures, separateHandle, accessorView };
     },
   };
 }

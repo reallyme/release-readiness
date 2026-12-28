@@ -42,3 +42,177 @@ test("SDK patches bind the exact sibling revision and package paths independentl
     { ...plan, patches: { ...plan.patches, "reallyme-mdoc": 'ssi/x" }\n[build]' } },
   ]) assert.equal(reviewedSdkConfig(bad), undefined);
 });
+
+test("Cloud binds both lockfiles to reviewed Identity, signing and SDK providers", () => {
+  const repositories = {
+    identity: {
+      root: "/checkout/identity",
+      commit: "4a10e09ddfe0d680b53bd6097ce2f950ff8f0449",
+      paths: [
+        "Cargo.toml", "crates/dispatch", "crates/executor", "crates/openid4vp-product",
+        "crates/openid4vp-product-store", "crates/proto", "crates/proto-codec", "crates/provider",
+        "crates/runtime",
+      ],
+    },
+    openid4vci: {
+      root: "/checkout/openid4vci",
+      commit: "94640a401f4e00f01d9ce9b4d27c1b28f34cff14",
+      paths: [
+        "Cargo.toml", "crates/attestation", "crates/issuer", "crates/profiles", "crates/proto",
+        "crates/proto-codec", "crates/types", "crates/wallet",
+      ],
+    },
+    openid4vp: {
+      root: "/checkout/openid4vp",
+      commit: "bdae8d7308ed574b0d302c8a49411aa7b8df646c",
+      paths: [
+        "Cargo.toml", "crates/dc-api", "crates/dcql", "crates/formats", "crates/http", "crates/proto",
+        "crates/proto-codec", "crates/runtime", "crates/types", "crates/verifier", "crates/wallet",
+      ],
+    },
+    platform: {
+      root: "/checkout/platform",
+      commit: "d7106ab98a4425490763a7f38ae62b367776c448",
+      paths: [
+        "Cargo.toml", "conformance/contracts/vendor/connectrpc", "kits/app", "kits/hsm", "kits/mcp",
+        "kits/server",
+      ],
+    },
+    rmdoc: {
+      root: "/checkout/rmdoc",
+      commit: "7eeed0880f5ffb07fc700d9a9a9a49b8da20b1b5",
+      paths: [
+        "Cargo.toml", "crates/mdoc-core", "crates/proto", "crates/proto-codec",
+      ],
+    },
+    signing: {
+      root: "/checkout/signing",
+      commit: "fa05a249097177ec68e9a71a98af1bb9eb9df09f",
+      paths: [
+        "securosys-hsm",
+      ],
+    },
+    ssi: {
+      root: "/checkout/ssi",
+      commit: "75be0cd361fe6764dcd07d1b344680d01b890dea",
+      paths: [
+        "Cargo.toml", "crates/audit", "crates/claims", "crates/compression/brotli", "crates/credential",
+        "crates/did/core/api", "crates/did/core/common", "crates/did/core/engine", "crates/did/core/types",
+        "crates/did/methods/cheqd", "crates/did/methods/ebsi", "crates/did/methods/ion", "crates/did/methods/jwk",
+        "crates/did/methods/key", "crates/did/methods/me", "crates/did/methods/web", "crates/disclosure-policy",
+        "crates/envelopes/data_integrity", "crates/envelopes/mdoc", "crates/envelopes/sd_jwt",
+        "crates/eudi/etsi-eaa-conformance", "crates/keys", "crates/oauth", "crates/presentation/api",
+        "crates/presentation/core", "crates/presentation/policy", "crates/profiles", "crates/proto",
+        "crates/proto-codec", "crates/revocation", "crates/status", "crates/trust/core", "crates/trust/facade",
+        "crates/trust/x509",
+      ],
+    },
+    trust: {
+      root: "/checkout/trust",
+      commit: "4d0a3456daf867dc5b47f260133110f222277849",
+      paths: [
+        "Cargo.toml", "crates/trust",
+      ],
+    },
+    wallet: {
+      root: "/checkout/wallet",
+      commit: "7a4f9e8f8fe0b3ab2ba1090e547316fc93cb314a",
+      paths: [
+        "Cargo.toml", "crates/attestation", "crates/consent", "crates/flows", "crates/inventory",
+        "crates/keystore", "crates/lifecycle", "crates/log", "crates/proto", "crates/proto-codec",
+        "crates/provider", "crates/runtime", "crates/storage", "crates/types",
+      ],
+    },
+    zk: {
+      root: "/checkout/zk",
+      commit: "ea54bd9d7b972e0b384090269e86856bcd18df57",
+      paths: [
+        "Cargo.toml", "crates/api",
+      ],
+    },
+  };
+  const patches = {
+    "openid4vci-attestation": "openid4vci/crates/attestation",
+    "openid4vci-issuer": "openid4vci/crates/issuer",
+    "openid4vci-profiles": "openid4vci/crates/profiles",
+    "openid4vci-proto-codec": "openid4vci/crates/proto-codec",
+    "reallyme-app-kit": "platform/kits/app",
+    "reallyme-compression-brotli": "ssi/crates/compression/brotli",
+    "reallyme-credential": "ssi/crates/credential",
+    "reallyme-credential-audit": "ssi/crates/audit",
+    "reallyme-credential-claims": "ssi/crates/claims",
+    "reallyme-credential-status": "ssi/crates/status",
+    "reallyme-data-integrity": "ssi/crates/envelopes/data_integrity",
+    "reallyme-did-api": "ssi/crates/did/core/api",
+    "reallyme-did-core": "ssi/crates/did/core/engine",
+    "reallyme-did-method-cheqd": "ssi/crates/did/methods/cheqd",
+    "reallyme-did-method-ebsi": "ssi/crates/did/methods/ebsi",
+    "reallyme-did-method-ion": "ssi/crates/did/methods/ion",
+    "reallyme-did-method-jwk": "ssi/crates/did/methods/jwk",
+    "reallyme-did-method-key": "ssi/crates/did/methods/key",
+    "reallyme-did-method-me": "ssi/crates/did/methods/me",
+    "reallyme-did-method-web": "ssi/crates/did/methods/web",
+    "reallyme-did-types": "ssi/crates/did/core/types",
+    "reallyme-disclosure-policy": "ssi/crates/disclosure-policy",
+    "reallyme-etsi-eaa-conformance": "ssi/crates/eudi/etsi-eaa-conformance",
+    "reallyme-keys": "ssi/crates/keys",
+    "reallyme-mcp-kit": "platform/kits/mcp",
+    "reallyme-mdoc": "ssi/crates/envelopes/mdoc",
+    "reallyme-mdoc-reader-core": "rmdoc/crates/mdoc-core",
+    "reallyme-mdoc-reader-proto-codec": "rmdoc/crates/proto-codec",
+    "reallyme-openid-oauth": "ssi/crates/oauth",
+    "reallyme-openid4vc-profiles": "ssi/crates/profiles",
+    "reallyme-openid4vci-proto": "openid4vci/crates/proto",
+    "reallyme-openid4vci-types": "openid4vci/crates/types",
+    "reallyme-openid4vci-wallet": "openid4vci/crates/wallet",
+    "reallyme-openid4vp-dc-api": "openid4vp/crates/dc-api",
+    "reallyme-openid4vp-dcql": "openid4vp/crates/dcql",
+    "reallyme-openid4vp-formats": "openid4vp/crates/formats",
+    "reallyme-openid4vp-http": "openid4vp/crates/http",
+    "reallyme-openid4vp-proto": "openid4vp/crates/proto",
+    "reallyme-openid4vp-proto-codec": "openid4vp/crates/proto-codec",
+    "reallyme-openid4vp-runtime": "openid4vp/crates/runtime",
+    "reallyme-openid4vp-types": "openid4vp/crates/types",
+    "reallyme-openid4vp-verifier": "openid4vp/crates/verifier",
+    "reallyme-openid4vp-wallet": "openid4vp/crates/wallet",
+    "reallyme-revocation": "ssi/crates/revocation",
+    "reallyme-sd-jwt": "ssi/crates/envelopes/sd_jwt",
+    "reallyme-server-kit": "platform/kits/server",
+    "reallyme-ssi-core": "ssi/crates/did/core/common",
+    "reallyme-ssi-proto": "ssi/crates/proto",
+    "reallyme-ssi-proto-codec": "ssi/crates/proto-codec",
+    "reallyme-trust": "ssi/crates/trust/facade",
+    "reallyme-trust-core": "ssi/crates/trust/core",
+    "reallyme-trust-x509": "ssi/crates/trust/x509",
+    "reallyme-vp-api": "ssi/crates/presentation/api",
+    "reallyme-vp-core": "ssi/crates/presentation/core",
+    "reallyme-vp-policy": "ssi/crates/presentation/policy",
+    "reallyme-wallet-attestation": "wallet/crates/attestation",
+    "reallyme-wallet-consent": "wallet/crates/consent",
+    "reallyme-wallet-flows": "wallet/crates/flows",
+    "reallyme-wallet-keystore": "wallet/crates/keystore",
+    "reallyme-wallet-lifecycle": "wallet/crates/lifecycle",
+    "reallyme-wallet-log": "wallet/crates/log",
+    "reallyme-wallet-proto": "wallet/crates/proto",
+    "reallyme-wallet-proto-codec": "wallet/crates/proto-codec",
+    "reallyme-wallet-provider": "wallet/crates/provider",
+    "reallyme-wallet-runtime": "wallet/crates/runtime",
+    "reallyme-wallet-storage": "wallet/crates/storage",
+    "reallyme-wallet-types": "wallet/crates/types",
+    "reallyme-zk-api": "zk/crates/api",
+  };
+  const plan = { consumer: "cloud", repositories, patches };
+  const expected = Object.entries(patches).map(([name, directory]) => name + ' = { path = "../' + directory + '" }');
+  assert.equal(reviewedSdkConfig(plan), ["[patch.crates-io]", ...expected, ""].join("\n"));
+  for (const [name, repo] of Object.entries(repositories)) {
+    const relocated = { ...repo, root: "/mirror/" + name };
+    assert.equal(reviewedSdkConfig({ ...plan, repositories: { ...repositories, [name]: relocated } }), reviewedSdkConfig(plan));
+    for (const change of [{ commit: "0".repeat(40) }, { paths: repo.paths.slice(1) }]) {
+      assert.equal(reviewedSdkConfig({ ...plan, repositories: { ...repositories, [name]: { ...repo, ...change } } }), undefined);
+    }
+  }
+  for (const name of Object.keys(patches)) {
+    assert.equal(reviewedSdkConfig({ ...plan, patches: { ...patches, [name]: "other/crates/dispatch" } }), undefined);
+  }
+  assert.equal(reviewedSdkConfig({ ...plan, consumer: "identity" }), undefined);
+});

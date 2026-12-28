@@ -129,6 +129,7 @@ export function reviewedIdentitySiblings(input) {
 // sibling commits and staged subtrees. Only checkout locations vary by host.
 // Registry builds still require the separate, workspace-specific lock review.
 const sdkPlans = new Map([
+  ["cloud", "f651eb452c445ecbb48e7d4dd1d98fa378dbe9d4c8889d32b9f2673678296af3"],
   ["rmdoc", "c3c03deb700a7f1a9ac83a1dce0c7a94e23dcc390dc4a30b71c7ad4de75c405e"],
   ["openid4vp", "de395d7db46274374bf7aaccd179a15fbbdf9e8d87b4b81c92161060635773d1"],
   ["openid4vci", "57810a26a750ee7067c4526cf4f63c380727233eb6ddd1d73e133c8e4124dcb9"],

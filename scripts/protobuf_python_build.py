@@ -158,12 +158,20 @@ def generator_sites(path, modules, reviewed, internal, inventories):
     # This generator style is invoked both as a standalone Buf wrapper and
     # from the command checking stale output. Require both authenticated
     # inputs and a closed local caller graph, including the descriptor parser.
-    if (str(path) not in reviewed or not inventories or path not in internal
+    if (str(path) not in reviewed or path not in internal
             or not clean_module(modules[path], "json")):
         return
     tree = modules[path]
     owners = [fn for fn in tree.body if isinstance(fn, ast.FunctionDef) and fn.lineno in internal[path]]
-    yield from descriptor_sites(tree, owners)
+    # The compiler descriptor is an input even for generators that only
+    # emit wire views. Prove its caller independently of any inventory writer.
+    sites = descriptor_sites(tree, owners)
+    if sites and (inventories or any(
+            str(caller) in reviewed and any(imported_readers(caller, modules, reviewed, internal, path))
+            for caller in internal if caller != path and caller.parent == path.parent)):
+        yield from sites
+    if not inventories:
+        return
     if not import_name(tree, "pathlib", "Path") or "ROOT" not in repository_root(path, tree, modules):
         return
     if not all(clean_module(tree, name) for name in ("tempfile", "subprocess")):
@@ -177,12 +185,14 @@ def generator_sites(path, modules, reviewed, internal, inventories):
             yield from inventory_writer(tree, writer, helpers, reader, inventories)
 
 
-def imported_readers(path, modules, reviewed, internal):
+def imported_readers(path, modules, reviewed, internal, expected=None):
     tree = modules[path]
     for stmt in tree.body:
         if not isinstance(stmt, ast.ImportFrom) or stmt.level or not stmt.module:
             continue
         sibling = path.with_name(stmt.module + ".py")
+        if expected is not None and sibling != expected:
+            continue
         if str(sibling) not in reviewed or sibling not in internal:
             continue
         peer = modules[sibling]

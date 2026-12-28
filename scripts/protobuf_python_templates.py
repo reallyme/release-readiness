@@ -7,7 +7,7 @@
 import ast
 
 from protobuf_python_calls import function_body
-from protobuf_python_probes import constant
+from protobuf_python_probes import constant, option_assertions
 
 
 def only_return(fn):
@@ -93,3 +93,66 @@ def response_sites(fn, outputs, generated):
     line = loops[0].body[-1].value.args[0]
     # The source lexer records the quote after the single f prefix.
     return [(value.lineno, value.col_offset + 1) for value in (line, payload.value)]
+
+
+TOKEN = "device_token.rs"
+
+
+def token_output(fn, names, siblings):
+    if TOKEN not in names or TOKEN in siblings or not literal_outputs(fn):
+        return []
+    return [(TOKEN, fn.body[-1].value.values[names.index(TOKEN)])]
+
+
+def token_sites(tree, approved, outputs, generated):
+    """Only the comparison against decoded options is an assertion.
+
+    The signer consumes the descriptor bytes. Independent Rust generation
+    must still prove where those bytes go after the native inventory retires.
+    """
+    if TRANSPORT + TOKEN not in generated:
+        return []
+    functions = {fn.name: fn for fn in approved}
+    if len(functions) != len(approved) or not {"require", "definitions", "token_projection", "sources"} <= functions.keys():
+        return []
+    sources = functions["sources"]
+    definitions = functions["definitions"]
+    projection = functions["token_projection"]
+    if not all(only_return(fn) for fn in (sources, definitions, projection)):
+        return []
+    destinations = [value for name, value in outputs.get(sources) or () if name == TOKEN]
+    if len(destinations) != 1 or not same(ast.Expr(value=destinations[0]), 'token_projection(profiles["TOKEN"], protected)'):
+        return []
+    if len(sources.body) < 2 or not same(sources.body[-2],
+            "profiles, budget, seconds, protected = definitions(files[SOURCE])"):
+        return []
+    if sum(isinstance(node, ast.Name) and node.id == "protected" for node in ast.walk(sources)) != 2:
+        return []
+    if not same(definitions.body[-1], "return profiles, budget, seconds, protected"):
+        return []
+    if [arg.arg for arg in projection.args.args] != ["members", "header"]:
+        return []
+    decodes = [s for s in projection.body if same(s, 'protected = header.decode("ascii")')]
+    uses = [n.id for n in ast.walk(projection) if isinstance(n, ast.Name)]
+    if len(decodes) != 1 or uses.count("header") != 1 or uses.count("protected") != 2:
+        return []
+    result = projection.body[-1].value
+    if not (isinstance(result, ast.Call) and isinstance(result.func, ast.Attribute) and result.func.attr == "join"
+            and constant(result.func.value) == "\n" and len(result.args) == 1 and not result.keywords
+            and isinstance(result.args[0], ast.List)):
+        return []
+    expected = """f'const PROTECTED_HEADER: &[u8] = br#"{protected}"#;'"""
+    if not any(same(ast.Expr(value=member), expected) for member in result.args[0].elts):
+        return []
+    # Keep the rejection guard in the same lexical scope as the header
+    # lookup. A comparison with a second field cannot authenticate the token.
+    checks = [n for n in ast.walk(definitions) if isinstance(n, ast.If) and
+              any(same(stmt, "protected = metadata.Extensions[header]") for stmt in n.body)]
+    if len(checks) != 1:
+        return []
+    assertions = set(option_assertions(tree, {definitions, functions["require"]}))
+    return [(n.lineno, n.col_offset + 1) for stmt in checks[0].body if isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call) and len(stmt.value.args) == 1
+            and isinstance(stmt.value.args[0], ast.Compare) and isinstance(stmt.value.args[0].left, ast.Name)
+            and stmt.value.args[0].left.id == "protected" for n in stmt.value.args[0].comparators
+            if (n.lineno, n.col_offset + 1) in assertions]

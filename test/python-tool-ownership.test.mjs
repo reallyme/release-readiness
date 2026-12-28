@@ -291,6 +291,33 @@ def main() -> int:
 ${exit}
 `;
 
+test("a bounded Buf reader needs a reviewed private caller even when no inventory is emitted", () => {
+  // A command can reach the reader through a second reviewed module.
+  // A direct import already has a separate generator proof.
+  const bridge = "scripts/projection.py";
+  const entry = descriptor.replace(/from reader import[\s\S]+?(?=@dataclass)/u,
+    "from projection import read_descriptor\n\n");
+  const projection = descriptor.slice(descriptor.indexOf("from reader"), descriptor.indexOf("@dataclass"));
+  const reviewed = [script, bridge, reader];
+  function proven(source = descriptorReader, inputs = reviewed, extra = [], command = projection) {
+    const helpers = [[reader, source], [bridge, command], ...extra];
+    const result = scopes(entry, helpers, true, inputs).get(reader);
+    return result.quotes.has(source.indexOf("loads")) && result.quotes.has(source.indexOf("json"));
+  }
+  assert.ok(proven());
+  for (const inputs of [[], [reader], [bridge], [script, reader], [script, bridge]]) assert.ok(!proven(descriptorReader, inputs));
+  for (const change of [
+    descriptorReader.replace("stream.read(MAX_DESCRIPTOR_BYTES + 1)", "stream.read()"),
+    descriptorReader.replace("len(raw)", "len(other)"),
+    descriptorReader.replace("not files", "not descriptor"),
+    descriptorReader.replace("path.open", "incoming.open"),
+    descriptorReader + "json.loads(untrusted)\n",
+  ]) assert.ok(!proven(change), change);
+  assert.ok(!proven(descriptorReader, reviewed, [["json.py", "def loads(value): return value"]]));
+  assert.ok(!proven(descriptorReader, reviewed, [["api.py", "from scripts.reader import read_descriptor"]]));
+  assert.ok(!proven(descriptorReader, reviewed, [], projection.replace("return load_descriptor(path)", "return request()")));
+});
+
 test("a private compiler index must come from two typed descriptor collections in a reviewed generator", () => {
   function proven(text, inputs = [script, reader], extra = [], source = descriptorReader) {
     const line = text.split("\n").findIndex(s => s.includes("class CompilerContract")) + 1;

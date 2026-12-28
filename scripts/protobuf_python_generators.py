@@ -10,7 +10,7 @@ from pathlib import PurePosixPath
 from protobuf_python_calls import consumed_callback, joined_constants, module_nodes, rebound
 from protobuf_python_commands import clean_module, dotted
 from protobuf_python_probes import assignment, constant, option_assertions, repository_root
-from protobuf_python_templates import literal_outputs, only_return, response_sites, response_outputs
+from protobuf_python_templates import literal_outputs, only_return, response_sites, response_outputs, token_output, token_sites
 
 
 def inventory_outputs(mapping, value, sibling, known):
@@ -44,7 +44,7 @@ def inventory_outputs(mapping, value, sibling, known):
         return None
     writes = {target.id: (target, stmt.value) for stmt in sibling.body if (target := assignment(stmt))}
     names = [constant(key) for key in result.value.keys]
-    outputs = response_outputs(sibling, names, keys)
+    outputs = response_outputs(sibling, names, keys) + token_output(sibling, names, keys)
     for i, (name, read) in enumerate(zip(names, result.value.values)):
         if (not name.endswith(".native-api.json") or names.count(name) != 1
                 or name in keys or not all(names[i + 1:]) or not isinstance(read, ast.Name) or read.id not in writes):
@@ -466,6 +466,7 @@ def inventory_sites(path, modules, approved, inventories, entry, outputs):
     if any(p.stem in {"json", "pathlib"} or {"json", "pathlib"}.intersection(p.parts) for p in modules):
         return []
     templates = [site for fn in approved[path] for site in response_sites(fn, outputs.get(fn), inventories)]
+    templates.extend(token_sites(tree, approved[path], outputs, inventories))
     if not clean_module(tree, "json"):
         return templates
     inventories = [p for p in inventories if p.endswith(".native-api.json")]
