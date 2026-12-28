@@ -9,7 +9,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { siblingFiles, workspaceLock } from "../scripts/rust-cargo-siblings.mjs";
 import {
-  authorizedTrust, reviewedTrust, trustBuilder, trustDirectory, trustEvidence, trustPlan,
+  authorizedTrust, reviewedTrust, reviewedTrustArchive, trustBuilder, trustDirectory, trustEvidence, trustPlan,
 } from "../scripts/rust-trust-build.mjs";
 
 const owner = "conformance/native-trusted-list-host";
@@ -142,6 +142,21 @@ test("a successful Cargo build must show exactly the reviewed XMLSec linkage and
       linked_paths: event.linked_paths.with(0, "native=" + out) }), false);
   }
   assert.equal(trustEvidence(undefined).complete(), true);
+});
+
+test("the XMLSec archive must match a complete reviewed build under a normal or private umask", () => {
+  const normal = "938a4a14e103b0c31e21ad652714668a1d6c9bb700b610bc0c256a6a2681a1f2";
+  const privateMode = "23520ba27055462a1fbfbf31c1c8b050a5f03e3cb3ae4aac4e38ac00f81c17f8";
+  for (const hash of [normal, privateMode]) {
+    assert.equal(reviewedTrustArchive(hash), true);
+    assert.equal(reviewedTrustArchive(hash.slice(0, -1) + "0"), false);
+    assert.equal(reviewedTrustArchive(hash + "\n"), false);
+  }
+  // The same object with an unreviewed member mode (0666 or 0755) must fail.
+  for (const hash of [undefined, "", "44ea047d79140a08d8312e7128dba5e4557740171586c9de54f01a29c5b3b328",
+    "0e455a7ec32466ec4d7b165822314ccdcd4b0ba38a4a20708953b79414a958ae"]) {
+    assert.equal(reviewedTrustArchive(hash), false);
+  }
 });
 
 test("matching link flags cannot authorize a substituted object or a redirected output directory", t => {

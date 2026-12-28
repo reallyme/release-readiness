@@ -17,8 +17,16 @@ const sys = "identity-trust-tsl-xmlsec-sys";
 const outputs = [
   ["meid_xmlsec_wrapper.c", "b0b0248284a99f52e6cc0e0103fa94a83fd34248ea0a6d74d43291bfcb9d6811"],
   ["meid_xmlsec_wrapper.o", "78d6961d9b99dbd61adaae020f71a0ad1f2a9d133e3075d4586963001a444583"],
-  ["libmeid_xmlsec_wrapper.a", "938a4a14e103b0c31e21ad652714668a1d6c9bb700b610bc0c256a6a2681a1f2"],
 ];
+
+// Darwin ar retains the object member's permissions even with ZERO_AR_DATE.
+// Pin both complete archives (0644 and 0600) so a private umask can stay
+// in effect. The reviewed bytes differ only in that member's mode field.
+/** @param {string | undefined} hash */
+export function reviewedTrustArchive(hash) {
+  return hash === "938a4a14e103b0c31e21ad652714668a1d6c9bb700b610bc0c256a6a2681a1f2" ||
+    hash === "23520ba27055462a1fbfbf31c1c8b050a5f03e3cb3ae4aac4e38ac00f81c17f8";
+}
 
 // The compiler sees the reviewed Git tree, never an installed copy of the
 // wrapper. The build script reads three schemas outside its own package.
@@ -253,7 +261,9 @@ export function trustDirectory(trust, event) {
 /** @param {Trust} trust @param {Entry} event */
 function trustOutput(trust, event) {
   const out = trustDirectory(trust, event);
-  return !!out && realpathSync(out) === out && outputs.every(([name, expected]) => digest(join(out, name), 1048576) === expected);
+  return !!out && realpathSync(out) === out &&
+    outputs.every(([name, expected]) => digest(join(out, name), 1048576) === expected) &&
+    reviewedTrustArchive(digest(join(out, "libmeid_xmlsec_wrapper.a"), 1048576));
 }
 
 /** @param {Trust|undefined} trust */
