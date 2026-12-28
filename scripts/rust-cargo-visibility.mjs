@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve } from "node:path";
 import { featureBuilds, verifyPartition } from "./rust-feature-batches.mjs";
+import { identityConfig, identityExecutable, nativeLibrary } from "./rust-identity-builds.mjs";
 import { consumerDirectory } from "./rust-cargo-siblings.mjs";
 import {
   stageWorkerInputs, workerBuilder, workerLock, workerOwner, workerPackage, workerProfiles, workerTargets,
@@ -18,11 +19,16 @@ import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 
 export { featureBuilds };
 
+/** @param {Sources} sources */
+export function identityPatches(sources) {
+  return identityConfig(sources, approvedLock);
+}
+
 /** @typedef {import("./rust-targets.mjs").Sources} Sources
  * @typedef {import("./rust-worker-profile.mjs").Worker} Worker
  * @typedef {ReadonlyMap<string,string>} Files
  * @typedef {Record<string,unknown>} Entry
- * @typedef {{sites: Set<string>|null, reason: string|null}} Result
+ * @typedef {{sites: Set<string>|null, reason: string|null, paired?:boolean}} Result
  * @typedef {(enabled: string[], probe: boolean, wasm: boolean) => {status: number, stderr: string, failure?: string, unsupportedProvider?:boolean, unsupportedJose?:boolean, requiresWasm?:boolean}|null} Compile
  */
 
@@ -39,8 +45,8 @@ function unavailable(reason) {
 // Cargo must see a clean tree, never a consumer's build cache, wrappers,
 // target configuration or ambient RUSTFLAGS. Metadata precedes compilation
 // to reject local build scripts and procedural macros before execution.
-/** @param {string} dir @param {string[]} args @param {string} [profile] @param {boolean} [worker] @param {number} [deadline] */
-function cargo(dir, args, profile, worker = false, deadline = Infinity) {
+/** @param {string} dir @param {string[]} args @param {string} [profile] @param {boolean} [worker] @param {number} [deadline] @param {string} [archive] */
+function cargo(dir, args, profile, worker = false, deadline = Infinity, archive) {
   const timeout = Math.min(worker ? 1_200_000 : 900_000, Math.floor(deadline - performance.now()));
   if (timeout <= 0) return null;
   const { PATH, HOME, RUSTUP_HOME, CARGO_HOME } = process.env;
@@ -50,23 +56,10 @@ function cargo(dir, args, profile, worker = false, deadline = Infinity) {
   const result = spawnSync("cargo", args, {
     cwd: dir, encoding: "utf8", timeout, maxBuffer: 32 * 1024 * 1024,
     env: { PATH, HOME, TMPDIR, ...(profile ? { AUTHN_PROFILE_DIR: profile } : {}),
+      ...(archive ? { REALLYME_BARRETENBERG_LIB_DIR: archive } : {}),
       LC_ALL: "C", RUSTUP_HOME, CARGO_HOME, CARGO_NET_OFFLINE: "true", CARGO_INCREMENTAL: "0" },
   });
   return result.error || result.status === null ? null : { status: result.status, stdout: result.stdout, stderr: result.stderr };
-}
-
-// Authorize exactly the reviewed getrandom backend and path patches. The
-// generator and builder checks remain independent, including each nested lock.
-/** @param {Sources} sources */
-export function identityPatches({ trackedFiles, readText }) {
-  if (!trackedFiles.has(".cargo/config.toml") || !trackedFiles.has("Cargo.lock") ||
-      process.env.RELEASE_READINESS_CI_CARGO_LOCKS === undefined) return;
-  const lock = createHash("sha256").update(readText("Cargo.lock")).digest("hex");
-  if (lock !== "5c7418e45d05615c9b7e0569e59769cc3c18c1698e5a62124229d19ae30b4bd4" ||
-      !approvedLock("Cargo.lock", lock, process.env)) return;
-  const config = readText(".cargo/config.toml");
-  if (createHash("sha256").update(config).digest("hex") ===
-      "d8f96a54f5eef3b260ce635a946222828afede75b94975138f4541d0368b060a") return config;
 }
 
 /** @param {string} dir @param {Sources} sources @param {string | undefined} config */
@@ -153,8 +146,8 @@ export function pinnedCheckout(source, manifest, checked) {
 }
 
 /** @param {Entry} pkg @param {string} dir @param {boolean} locked @param {boolean} approved
- * @param {Map<string,boolean>} checked @param {boolean} worker */
-function safePackage(pkg, dir, locked, approved, checked, worker) {
+ * @param {Map<string,boolean>} checked @param {boolean} worker @param {Entry|undefined} identity */
+function safePackage(pkg, dir, locked, approved, checked, worker, identity) {
   if (typeof pkg.manifest_path !== "string" || !Array.isArray(pkg.targets)) return false;
   const manifest = pkg.manifest_path;
   const local = pkg.source === null;
@@ -167,9 +160,11 @@ function safePackage(pkg, dir, locked, approved, checked, worker) {
   }
   return pkg.targets.every((/** @type {unknown} */ target) => record(target) &&
     typeof target.src_path === "string" && (!local || isSafeRepoPath(relative(dir, target.src_path))) &&
-    Array.isArray(target.kind) && !target.kind.includes("proc-macro") &&
-    (!target.kind.includes("custom-build") || worker && local && approved && workerBuilder(manifest, target, dir)) &&
-    Array.isArray(target.crate_types) && !target.crate_types.includes("proc-macro"));
+    Array.isArray(target.kind) && Array.isArray(target.crate_types) && (
+      !target.kind.includes("proc-macro") && !target.crate_types.includes("proc-macro") &&
+      (!target.kind.includes("custom-build") || worker && local && approved && workerBuilder(manifest, target, dir)) ||
+      approved && !!identity && identityExecutable(identity, dir, pkg, target)
+    ));
 }
 
 // Inspect the resolved closure of this target. Another workspace member's
@@ -295,6 +290,7 @@ export function cargoVisibility(sources, verify, flags) {
   const pending = new Set(targets?.keys());
   let ready = false;
   let identity = false;
+  const library = nativeLibrary();
   return {
     /** @param {string} root @param {Files} files @param {string} manifest
      * @param {Set<string>} referenced @param {boolean} wasm @returns {Result} */
@@ -310,9 +306,11 @@ export function cargoVisibility(sources, verify, flags) {
         if (!dir) return unavailable("invalid or unavailable approved Cargo sibling snapshot");
         if (!ready) return unavailable("unsupported Cargo configuration or staging limit");
         const worker = targets?.get(root);
-        const inputs = resolvePackage(dir, sources, manifest, base, worker, root);
+        const inputs = resolvePackage(dir, sources, manifest, base, worker, root, identity);
         if ("reason" in inputs) return inputs;
         const { features, id, args, workspace } = inputs;
+        const directory = library(base, inputs.backend);
+        if (directory === null) return unavailable("unverified native build input");
         // Quoted generator output can contain features of a different crate.
         // Let rustc decide which attributes actually configure this target.
         const checkFeatures = [...referenced].some(name => !features.includes(name));
@@ -322,6 +320,11 @@ export function cargoVisibility(sources, verify, flags) {
         const member = identity && workspace === cwd && !worker
           ? identityProvider(sources, manifest, root) : undefined;
         let probeId = 0;
+        const compiledTargets = new Set();
+        /** @param {boolean} probe @param {number} code @param {boolean} target */
+        function observed(probe, code, target) {
+          if (!probe && code === 0) compiledTargets.add(target);
+        }
         const matrix = featureBuilds(features, inputs.definitions);
         /** @param {string[][]} matrix @param {import("./rust-feature-batches.mjs").Batch} [batch] */
         const run = (matrix, batch) => intersectProfiles(workerProfiles(worker, cwd), profile =>
@@ -331,7 +334,7 @@ export function cargoVisibility(sources, verify, flags) {
               // An inactive module is absent from Cargo's dep-info. Give each
               // probe a distinct compiler invocation even in that configuration.
               "--", ...(probe ? ["-Cmetadata=visibility_probe_" + ++probeId] : []),
-              ...check, ...flags(root), "--force-warn=unreachable-pub", "--force-warn=unnameable-types", "--allow=dead-code"], profile, !!worker, batch?.deadline);
+              ...check, ...flags(root), "--force-warn=unreachable-pub", "--force-warn=unnameable-types", "--allow=dead-code"], profile, !!worker, batch?.deadline, directory);
             if (!output) return null;
             const guard = !probe && member?.(enabled);
             const report = diagnostics(output.stdout, join(cwd, root), id, workspace, cwd,
@@ -339,6 +342,7 @@ export function cargoVisibility(sources, verify, flags) {
             // An inactive-item probe must have actually recompiled the changed file.
             if (!report || output.status === 0 && (!report.artifact || probe && report.fresh)) return null;
             if (!probe) batch?.observe(enabled, wasmTarget);
+            observed(probe, output.status, wasmTarget);
             if (checkFeatures && report.unexpectedCfg) {
               return { status: 1, stderr: "", failure: "source references a configuration missing from the Cargo package" };
             }
@@ -352,7 +356,7 @@ export function cargoVisibility(sources, verify, flags) {
         const result = matrix ? run(matrix) : verifyPartition(manifest, createHash("sha256").update(sources.readText(manifest)).digest("hex"),
           inputs.definitions, run, inputs.allowBatches);
         if (result.sites) pending.delete(root);
-        return result;
+        return !matrix && result.sites && compiledTargets.size === 2 ? { ...result, paired: true } : result;
       } catch {
         return unavailable("offline Cargo verification failed");
       }
@@ -388,8 +392,8 @@ function workspaceLock(sources, manifest) {
 }
 
 /** @param {string} dir @param {Sources} sources @param {string} manifest @param {string} base
- * @param {Worker | undefined} worker @param {string} root */
-function resolvePackage(dir, sources, manifest, base, worker, root) {
+ * @param {Worker | undefined} worker @param {string} root @param {boolean} identity */
+function resolvePackage(dir, sources, manifest, base, worker, root, identity) {
   if (worker && worker.manifest !== manifest) return unavailable("unexpected Worker manifest");
   const args = ["--offline", "--manifest-path", manifest];
   const { owner, lock, locked } = worker
@@ -405,17 +409,17 @@ function resolvePackage(dir, sources, manifest, base, worker, root) {
     record(entry) && entry.manifest_path === join(dir, manifest));
   if (!record(pkg) || typeof pkg.id !== "string" || !record(pkg.features)) return unavailable("missing Cargo package");
   if (worker && !workerPackage(worker, graph, pkg, join(dir, root))) return unavailable("invalid Worker target");
-  const verified = verifyDependencies(graph, graph.packages, pkg.id, base, locked, join(dir, lock), lock);
+  const verified = verifyDependencies(graph, graph.packages, pkg.id, base, locked, join(dir, lock), lock, identity && owner === ".");
   if ("reason" in verified) return verified;
   if (typeof pkg.name !== "string") return unavailable("missing Cargo package name");
   args.push("--package", pkg.name);
   return { args, definitions: pkg.features, features: Object.keys(pkg.features), id: pkg.id,
-    workspace: graph.workspace_root, allowBatches: verified.allowBatches };
+    workspace: graph.workspace_root, backend: verified.backend, allowBatches: verified.allowBatches };
 }
 
 /** @param {Entry} graph @param {unknown[]} packages @param {string} id
- * @param {string} dir @param {boolean} locked @param {string} lock @param {string} path */
-function verifyDependencies(graph, packages, id, dir, locked, lock, path) {
+ * @param {string} dir @param {boolean} locked @param {string} lock @param {string} path @param {boolean} identity */
+function verifyDependencies(graph, packages, id, dir, locked, lock, path, identity) {
   const needed = dependencies(graph, id);
   if (!needed) return unavailable("missing Cargo dependency graph");
   // Only an operator's reviewed lock digest can authorize executable
@@ -425,16 +429,19 @@ function verifyDependencies(graph, packages, id, dir, locked, lock, path) {
   const worker = workerLock(path, hash);
   const approved = worker || approvedLock(path, hash, process.env);
   const checked = new Map();
+  let backend = false;
   for (const entry of packages) {
     if (!record(entry) || typeof entry.id !== "string") return unavailable("invalid Cargo package");
-    if (needed.delete(entry.id) && !safePackage(entry, dir, locked, approved, checked, worker)) {
+    if (!needed.delete(entry.id)) continue;
+    if (!safePackage(entry, dir, locked, approved, checked, worker, identity ? graph : undefined)) {
       return unavailable("Cargo dependency graph requires trusted build evidence");
     }
+    if (identity && entry.manifest_path === join(dir, "zk/crates/backend-bb/Cargo.toml")) backend = true;
   }
   if (needed.size) return unavailable("incomplete Cargo dependency graph");
   // Larger matrices require the same reviewed root lock as the dependency
   // check. Never inherit a Worker exception or a partial target selection.
-  return { allowBatches: approved && !worker && locked && path === "Cargo.lock" &&
+  return { backend, allowBatches: approved && !worker && locked && path === "Cargo.lock" &&
     process.env.RELEASE_READINESS_CI_WASM_NATIVE === undefined };
 }
 

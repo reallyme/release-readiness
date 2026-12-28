@@ -177,7 +177,12 @@ export function runtimeMatrix(dir, files, features, runtime) {
   const scheduled = new Set(workers);
   /** @type {Set<string[]>} */
   const candidates = new Set();
-  const matrix = [...features.map(enabled => ({ enabled, wasm: false })), ...workers.map(enabled => ({ enabled, wasm: true }))];
+  // When every row needs both targets, surface a cross-build failure
+  // before spending the whole deadline on one host. Keep the host first
+  // for every pair and leave conditional target selection in its own order.
+  const matrix = workers === features
+    ? features.flatMap(enabled => [{ enabled, wasm: false }, { enabled, wasm: true }])
+    : [...features.map(enabled => ({ enabled, wasm: false })), ...workers.map(enabled => ({ enabled, wasm: true }))];
   return {
     matrix,
     /** @param {string[]} enabled */
@@ -201,4 +206,47 @@ export function runtimeMatrix(dir, files, features, runtime) {
       return result.unsupportedProvider === true && !enabled.includes("wasm");
     },
   };
+}
+
+/** @typedef {ReturnType<typeof import("./rust-targets.mjs").rustSourceGraph>} Graph */
+
+// A line shared by two active modules is ambiguous even if one instance
+// is private. Trace each path back to one file module at the library root.
+// Reject cycles, conditional relocation, macro expansion and alternate roots.
+/** @param {Graph} graph @param {string} root @param {string} path */
+function uniqueTarget(graph, root, path) {
+  const visited = new Set();
+  while (path !== root && !visited.has(path)) {
+    visited.add(path);
+    const routes = graph.inclusions.get(path);
+    if (!routes || graph.shared.has(path) || graph.tests.has(path)) return;
+    const active = routes.filter(edge => !edge.test);
+    const edge = active[0];
+    if (!edge || active.length !== 1 || edge.proof) return;
+    if (edge.parent === root && edge.stem && edge.target) {
+      if (routes.every(e => e.parent === root && e.stem === edge.stem)) return edge.target;
+      return;
+    }
+    if (routes.length !== 1 || !(edge.module || edge.relocated)) return;
+    path = edge.parent;
+  }
+}
+
+/** @param {Graph} graph @param {string} root @param {string} path */
+function separateTargets(graph, root, path) {
+  const routes = graph.inclusions.get(path);
+  if (routes?.length !== 2 || !routes.every(edge => edge.relocated && !edge.test && !edge.proof)) return false;
+  const owners = new Set(routes.map(edge => uniqueTarget(graph, root, edge.parent)));
+  return owners.has("host") && owners.has("wasm");
+}
+
+// Never change test, serialization or ownership reachability. Only the
+// visibility intersection of a complete paired compiler run can use this.
+/** @param {Graph} graph @param {string} root
+ * @param {{sites:ReadonlySet<string>|null, reason:string|null, paired?:boolean}} evidence */
+export function ambiguousSites(graph, root, evidence) {
+  if (!evidence.sites || evidence.reason !== null || evidence.paired !== true) return graph.shared;
+  const owners = graph.inclusions.get(root);
+  if (graph.unverified || owners?.length !== 1 || owners[0]?.parent !== "" || owners[0]?.test) return graph.shared;
+  return new Set([...graph.shared].filter(path => !separateTargets(graph, root, path)));
 }

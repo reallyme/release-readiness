@@ -216,6 +216,21 @@ function conditionalPaths(attr, conditional) {
   return true;
 }
 
+// Only accept a single, direct conjunction on a file module. An any(),
+// cfg_attr, macro argument or another attribute is not a routing proof.
+/** @param {Tokens} tokens @param {number} cursor */
+function moduleTarget(tokens, cursor) {
+  if (tokens[cursor]?.value !== "]") return;
+  let start = cursor;
+  while (start > 0 && tokens[start]?.value !== "[") start--;
+  if (tokens[start - 1]?.value !== "#" || tokens[start - 2]?.value === "]") return;
+  const shape = tokens.slice(start + 1, cursor).map(token =>
+    token.literal === "wasm32" ? '"wasm32"' : token.value).join(" ");
+  if (shape === 'cfg ( all ( feature = <literal> , target_arch = "wasm32" ) )') return "wasm";
+  if (shape === 'cfg ( all ( not ( target_arch = "wasm32" ) , feature = <literal> ) )' ||
+      shape === 'cfg ( all ( feature = <literal> , not ( target_arch = "wasm32" ) ) )') return "host";
+}
+
 // Only an unconditional test guard proves that this edge is absent in
 // production. cfg(any(test, feature = ...)) and cfg_attr cannot do so.
 /** @param {Tokens} tokens @param {number} index */
@@ -227,6 +242,7 @@ export function rustItemAttributes(tokens, index) {
   }
   if (tokens[cursor]?.value === "pub") cursor--;
   const attributed = tokens[cursor]?.value === "]";
+  const target = moduleTarget(tokens, cursor);
   let test = false;
   let proof = false;
   /** @type {string[]} */
@@ -255,7 +271,7 @@ export function rustItemAttributes(tokens, index) {
   }
   // Escaped literals may designate a different file after Rust decodes them.
   const unsafe = [...conditional, path].some(p => p && (posix.isAbsolute(p) || /[\\:\x00-\x1f\x7f]/u.test(p)));
-  return { test, proof, path, pathIndex, conditional, attributed, unresolved: unresolved || unsafe };
+  return { test, proof, path, pathIndex, conditional, attributed, target, unresolved: unresolved || unsafe };
 }
 
 // The second pass needs only sibling names. Keep the same per-item token

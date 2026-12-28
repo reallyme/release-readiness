@@ -11,7 +11,7 @@ import { installedGraph } from "./sdk-test-programs.mjs";
 import { MAX_SOURCE_BYTES, tokenize } from "./protobuf-lex.mjs";
 
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
- * @typedef {Readonly<{parent: string, test: boolean, module?: string, proof?: boolean, included?: boolean, relocated?: boolean, stem?: string}>} Edge
+ * @typedef {Readonly<{parent: string, test: boolean, module?: string, proof?: boolean, included?: boolean, relocated?: boolean, stem?: string, target?: string}>} Edge
  * @typedef {Map<string, Edge[]>} Graph
  * @typedef {Readonly<{trackedFiles: ReadonlySet<string>, readText: (path:string) => string,
  * readBytes?: import("./provenance.mjs").ReadBytes, staged?: import("./rust-fixtures.mjs").Tests, scopes?: import("./protobuf-package-surface.mjs").PythonAnalysis["scopes"],
@@ -99,7 +99,8 @@ function connectModule(graph, file, scope, name, attr, guarded, direct) {
     // Only direct, unconditional modules can prove the owner of a crate
     // import. Keep every conditional edge for reachability checks.
     const unique = direct && !attr.attributed && !(graph.has(flat) && graph.has(nested));
-    const edge = { parent: file, test: guarded, module: unique ? name : undefined, proof, stem: direct ? name : undefined };
+    const edge = { parent: file, test: guarded, module: unique ? name : undefined, proof, stem: direct ? name : undefined,
+      target: direct && !attr.unresolved && !attr.conditional.length && !(graph.has(flat) && graph.has(nested)) ? attr.target : undefined };
     for (const path of [flat, nested]) graph.get(path)?.push(edge);
   }
 }

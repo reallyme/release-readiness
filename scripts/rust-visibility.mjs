@@ -6,7 +6,7 @@ import { workerConfiguration, workerManifest, workerTargets } from "./rust-worke
 import { oracleSnapshot } from "./rust-fuzz-oracles.mjs";
 import { nativeEvidence } from "./rust-native-evidence.mjs";
 import { guardedExampleEdges, matrixBudgetMs, proofModule, unsupportedSource } from "./rust-configuration.mjs";
-import { runtimeMatrix } from "./rust-runtime-matrix.mjs";
+import { ambiguousSites, runtimeMatrix } from "./rust-runtime-matrix.mjs";
 import { cargoVisibility, featureBuilds, libraryRoots } from "./rust-cargo-visibility.mjs";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -29,7 +29,6 @@ import { documentedFixtures, metadataDepth, testModule } from "./rust-targets.mj
  */
 
 const MAX_CRATE_BYTES = 32 * 1024 * 1024;
-
 /** @param {unknown} value @returns {value is RecordValue} */
 function record(value) {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -377,7 +376,7 @@ function locateStaging(unknown, scopes) {
  * @param {ReturnType<typeof import("./rust-targets.mjs").rustSourceGraph>} graph @param {PythonScopes} scopes
  * @param {ReturnType<typeof import("./rust-build-evidence.mjs").compiledRoles>} [builds] */
 export function rustVisibility(sources, authored, graph, scopes, builds = []) {
-  const { shared, tests, reachable, unverified } = graph;
+  const { tests, reachable, unverified } = graph;
   const proofs = guardedExampleEdges(graph, new Set([...(graph.proofs ?? [])].filter(file => {
     if (unverified || tests.has(file) || !graph.inclusions.get(file)?.some(edge => edge.proof)) return false;
     let valid = true;
@@ -393,8 +392,7 @@ export function rustVisibility(sources, authored, graph, scopes, builds = []) {
   const snapshot = oracleSnapshot(sources, graph, native.snapshot);
   // An unresolved inclusion may add a route into any crate. It invalidates
   // a negative visibility proof without establishing a second inclusion.
-  const unresolved = unverified &&
-    "unresolved Rust module or inclusion at " + JSON.stringify(unverified.file) + ":" + unverified.line;
+  const unresolved = unverified && "unresolved Rust module or inclusion at " + JSON.stringify(unverified.file) + ":" + unverified.line;
   const prefixes = [...roots.keys()].map(root => posix.dirname(root) === "." ? "" : posix.dirname(root) + "/");
   const cargoProof = cargoVisibility(sources, (dir, files, matrix, compile, failure, wasmManifest, tree) => {
     // Each Cargo target must see its dependencies exactly as published.
@@ -418,8 +416,10 @@ export function rustVisibility(sources, authored, graph, scopes, builds = []) {
       const files = crateSourceFiles(root, prefixes, snapshot, tests);
       if (!native.required(root) && !/\bmod\b/u.test(sources.readText(root)) ||
           ![...files].some(([path, text]) => authored.has(path) && /\bpub\b/u.test(text))) continue;
-      const { sites, reason } = edition ? inspectCrate(root, files, edition, cargoProof, manifest, tests, proofs, sources.trackedFiles, sources.generated, native)
+      const result = edition ? inspectCrate(root, files, edition, cargoProof, manifest, tests, proofs, sources.trackedFiles, sources.generated, native)
         : { sites: null, reason: "missing or invalid edition in Cargo.toml" };
+      const { sites, reason } = result;
+      const shared = ambiguousSites(graph, root, result);
       for (const path of files.keys()) {
         if (!authored.has(path)) continue;
         if (!sites || shared.has(path) || unresolved) {

@@ -121,8 +121,12 @@ export function reviewedIdentitySiblings(input) {
         !entry.paths.every(isSafeRepoPath)) return false;
     plan.push([name, entry.commit, entry.paths]);
   }
-  return createHash("sha256").update(JSON.stringify(plan)).digest("hex") ===
-    "2e9bd35b7f15e11856fdd9c911969041c1a909e1a2a58ddced844d0fa0c50ebb";
+  // The directory, issuer and trust harnesses also require their private
+  // application crates and Platform kit. Both plans retain the same roots
+  // for the SDK. Each nested workspace still needs a separate lock approval.
+  const digest = createHash("sha256").update(JSON.stringify(plan)).digest("hex");
+  return digest === "06a9b6cce88544dfc69823648298df4d25b744834db020716e61d0a203158e6c" ||
+    digest === "2e9bd35b7f15e11856fdd9c911969041c1a909e1a2a58ddced844d0fa0c50ebb";
 }
 
 // Bind each offline SDK graph to its exact package-to-directory mapping,

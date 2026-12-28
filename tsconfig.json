@@ -55,6 +55,7 @@
     "scripts/provenance.mjs",
     "scripts/resource-guarantees.mjs",
     "scripts/rust-build-evidence.mjs",
+    "scripts/rust-identity-builds.mjs",
     "scripts/rust-cargo-visibility.mjs",
     "scripts/rust-feature-batches.mjs",
     "scripts/rust-worker-profile.mjs",

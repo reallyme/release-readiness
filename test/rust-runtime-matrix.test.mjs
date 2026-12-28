@@ -209,3 +209,26 @@ test("a staged SD-JWT dependency needs the exact OpenID4VP plan and sibling dire
     else process.env[key] = original;
   }
 });
+
+test("full host and Wasm matrices inspect the same row together without coalescing target evidence", t => {
+  const prior = process.env.RELEASE_READINESS_CI_WASM_NATIVE;
+  t.after(() => {
+    if (prior !== undefined) process.env.RELEASE_READINESS_CI_WASM_NATIVE = prior;
+  });
+  delete process.env.RELEASE_READINESS_CI_WASM_NATIVE;
+  const rows = featureBuilds(["native-server", "connect", "wasm"], { "native-server": ["connect"] });
+  const runtime = plan("crates/application/Cargo.toml", "application", true, rows);
+  assert.equal(runtime.matrix.length, 2 * rows.length);
+  for (const [index, enabled] of rows.entries()) {
+    const host = runtime.matrix[2 * index];
+    const worker = runtime.matrix[2 * index + 1];
+    assert.equal(host.enabled, enabled);
+    assert.equal(worker.enabled, enabled);
+    assert.equal(host.wasm, false);
+    assert.equal(worker.wasm, true);
+    assert.equal(runtime.excluded(enabled), false);
+    assert.equal(runtime.rejected(enabled, true, failed), false);
+  }
+  assert.equal(runtime.rejected(rows.find(row => row.includes("wasm")), false, crypto), true);
+  assert.equal(runtime.matrix.length, 2 * rows.length);
+});
