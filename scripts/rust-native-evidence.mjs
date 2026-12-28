@@ -5,6 +5,7 @@
 import { authnConsumers, registryConsumer } from "./rust-authn-consumers.mjs";
 import { adapterConsumers } from "./rust-adapter-consumers.mjs";
 import { issuerProbeGuard, issuerProviderGuard } from "./rust-provider-guards.mjs";
+import { readerConsumers } from "./rust-rmdoc-consumers.mjs";
 import { nativeSelectors } from "./rust-native-selectors.mjs";
 import { randomBytes } from "node:crypto";
 import { posix } from "node:path";
@@ -82,7 +83,7 @@ function collect(sources, authored, roots, failures) {
     }
   }
   collectAuthn({ sources, authored, roots, failures, indices, checks });
-  for (const entry of adapterConsumers(sources, authored, roots)) {
+  for (const entry of [...adapterConsumers(sources, authored, roots), ...readerConsumers(sources, authored, roots)]) {
     const key = entry.source + ":" + entry.site.index;
     if (checks.has(key)) failures.set(entry.path, "duplicate reviewed adapter evidence");
     const id = randomBytes(16).toString("hex");

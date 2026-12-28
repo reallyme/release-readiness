@@ -1,0 +1,33 @@
+{
+  "default": [],
+  "ed25519": [
+    "crypto-dispatch/ed25519"
+  ],
+  "ml-dsa-44": [
+    "crypto-dispatch/ml-dsa-44"
+  ],
+  "ml-dsa-65": [
+    "crypto-dispatch/ml-dsa-65"
+  ],
+  "ml-dsa-87": [
+    "crypto-dispatch/ml-dsa-87"
+  ],
+  "native": [
+    "crypto-dispatch/native"
+  ],
+  "p256": [
+    "crypto-dispatch/p256"
+  ],
+  "p384": [
+    "crypto-dispatch/p384"
+  ],
+  "p521": [
+    "crypto-dispatch/p521"
+  ],
+  "secp256k1": [
+    "crypto-dispatch/secp256k1"
+  ],
+  "wasm": [
+    "crypto-dispatch/wasm"
+  ]
+}

@@ -24,6 +24,7 @@ function combinations(graph) {
 
 for (const [name, crate, digest, count, batches] of [
   ["cloud", "application", "52523c0da65b92dd8870e53670dce49ce95206adfc49d6d14cb928c612834f8a", 8088, 32],
+  ["crypto-signer", "crypto/signer", "02e30ffea467c85e7cdee7906ab83daa2f43c8cf1a06fed22752e535d94000f7", 2048, 8],
   ["identity", "runtime", "f8439a0743e2fdbdd280086ee3c885b6daa4e0216569f168ce7d09b5ca2d4f20", 2884, 16],
 ]) {
   const path = "crates/" + crate + "/Cargo.toml";

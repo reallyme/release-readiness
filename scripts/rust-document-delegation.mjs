@@ -297,3 +297,135 @@ function validationModule(context) {
   if (entry.filter((t, i) => t.value === "mod" && entry[i + 1]?.value === "validation").length !== 1) return;
   return validation;
 }
+
+// A provider may borrow the generated claims trees. Check the complete
+// defaults too. A different body could use the same parameter list while
+// forwarding the document to an unverified reader.
+const statusInputs = new Set(["issuer_payload", "resolved_payload"]);
+const borrowed = rustTokens("(&self, issuer_payload: &JsonValue, resolved_payload: &JsonValue,");
+const statusCallbacks = new Map([
+  ["verify_credential_status", rustTokens(") -> Result<(), SdJwtFormatError>;")],
+  ["verify_credential_status_with_freshness", rustTokens(`_now_unix: u64,
+    ) -> Result<Option<NonZeroU64>, SdJwtFormatError> {
+      self.verify_credential_status(issuer_payload, resolved_payload)?;
+      Ok(None)
+    }`)],
+  ["verify_credential_status_with_evidence", rustTokens(`now_unix: u64,
+    ) -> Result<SdJwtStatusVerification, SdJwtFormatError> {
+      self.verify_credential_status_with_freshness(issuer_payload, resolved_payload, now_unix)
+        .map(|deadline| {
+          deadline.map_or(SdJwtStatusVerification::NoReceipt, SdJwtStatusVerification::FreshnessOnly,)
+        })
+    }`)],
+]);
+
+/** @param {Tokens} tokens @param {Map<number,number>} pairs @param {{body:number,end:number}} item */
+export function* borrowedStatusInputs(tokens, pairs, item) {
+  for (const method of rustItems(tokens, pairs, item.body + 1, item.end - 1)) {
+    if (method.start !== method.item || tokens[method.item]?.value !== "fn") continue;
+    const tail = statusCallbacks.get(tokens[method.item + 1]?.value ?? "");
+    const start = method.item + 2;
+    if (!tail || start + borrowed.length + tail.length !== method.end ||
+        !matches(tokens, start, borrowed) || !matches(tokens, start + borrowed.length, tail)) continue;
+    for (const [offset, token] of borrowed.entries()) if (token.value === "JsonValue") yield start + offset;
+  }
+}
+
+/** @param {Tokens} tokens @param {string} source */
+function topLevel(tokens, source) {
+  const pairs = rustTokenGroups(tokens);
+  if (!pairs) return false;
+  const expected = rustTokens(source);
+  return [...rustItems(tokens, pairs, 0, tokens.length)].filter(item =>
+    item.end - item.start === expected.length && matches(tokens, item.start, expected)).length === 1;
+}
+
+/** @param {Context} context */
+function statusReader({ path, graph, generated, read }) {
+  const owner = graph.inclusions.get(path);
+  const directory = posix.dirname(path);
+  const sibling = posix.join(directory, "sd_jwt_status_evidence.rs");
+  const reader = posix.join(directory, "status_claims_projection.rs");
+  const route = graph.inclusions.get(sibling);
+  const edge = graph.inclusions.get(reader);
+  const parent = owner?.[0]?.parent;
+  if (!parent || owner.length !== 1 || !owner[0]?.relocated ||
+      route?.length !== 1 || route[0]?.parent !== parent || !route[0].relocated ||
+      !generated.has(reader) || edge?.length !== 1 || !edge[0]?.included || edge[0].parent !== sibling) return false;
+  if (!topLevel(read(parent), '#[path = "sd_jwt_status_evidence.rs"] mod status_evidence;') ||
+      !topLevel(read(sibling), 'include!("status_claims_projection.rs");')) return false;
+  const model = read(reader);
+  if (!topLevel(model, `pub(super) struct StatusListReference<'a> {
+    pub(super) issuer: &'a str, pub(super) uri: &'a str, pub(super) index: u64,
+  }`)) return false;
+  const pairs = rustTokenGroups(model);
+  if (!pairs) return false;
+  const ownerHeader = rustTokens("impl<'a> StatusListReference<'a> {");
+  const methods = new Map([
+    ["signed_issuer", rustTokens("pub(super) fn signed_issuer(payload: &'a Value) -> Option<&'a str> {")],
+    ["from_payloads", rustTokens("pub(super) fn from_payloads(issuer_payload: &'a Value, resolved_payload: &Value,) -> Result<Self, SdJwtFormatError> {")],
+  ]);
+  for (const item of rustItems(model, pairs, 0, model.length)) {
+    if (!matches(model, item.start, ownerHeader)) continue;
+    for (const method of rustItems(model, pairs, item.body + 1, item.end - 1)) {
+      for (const [name, signature] of methods) if (matches(model, method.start, signature)) methods.delete(name);
+    }
+  }
+  return methods.size === 0;
+}
+
+// Account for each parameter and its complete use, including the
+// receiver of the call. An extra read or substitution invalidates the
+// proof even if the original statements are still present.
+const firstPair = rustTokens("issuer_payload: &Value, resolved_payload: &Value,");
+const linkedPair = rustTokens("issuer_payload: &'a Value, resolved_payload: &Value,");
+const forward = rustTokens("self.verify_list_entry(issuer_payload, resolved_payload, now_unix)");
+const issuer = rustTokens("StatusListReference::signed_issuer(issuer_payload)");
+const reference = rustTokens("StatusListReference::from_payloads(issuer_payload, resolved_payload)");
+
+/** @param {Tokens} tokens @param {{item:number, body:number, end:number}} method
+ * @param {boolean} leaf @param {Set<number>} consumed */
+function consumeClaims(tokens, method, leaf, consumed) {
+  const pair = leaf ? linkedPair : firstPair;
+  const remaining = new Set(leaf ? [issuer, reference] : [forward]);
+  const parameter = tokens.slice(method.item, method.body).findIndex(token => token.value === "issuer_payload");
+  const start = method.item + parameter;
+  if (parameter < 0 || !matches(tokens, start, pair)) return false;
+  for (let i = start; i < start + pair.length; i++) consumed.add(i);
+  for (let i = method.body + 1; i < method.end - 1; i++) {
+    for (const call of remaining) {
+      if (!matches(tokens, i, call)) continue;
+      if (tokens[i - 1]?.value === ":" || tokens[i - 1]?.value === ".") return false;
+      for (let offset = 0; offset < call.length; offset++) consumed.add(i + offset);
+      remaining.delete(call);
+      break;
+    }
+  }
+  return remaining.size === 0;
+}
+
+/** @param {Context} context @param {Tokens} tokens */
+export function forwardsStatusClaims(context, tokens) {
+  if (posix.basename(context.path) !== "sd_jwt_status_list.rs" ||
+      !topLevel(tokens, "use super::status_evidence::{invalid_status, status_unavailable, StatusListReference};") ||
+      !topLevel(tokens, "use serde_json::Value;") || !statusReader(context)) return false;
+  const pairs = rustTokenGroups(tokens);
+  if (!pairs) return false;
+  const remaining = new Set(["verify", "verify_with_publication_evidence", "verify_list_entry"]);
+  const imported = rustTokens("use serde_json::Value;");
+  const start = tokens.findIndex((token, i) => token.value === "use" && matches(tokens, i, imported));
+  if (start < 0) return false;
+  const consumed = new Set([start + imported.length - 2]);
+  const header = rustTokens("impl SdJwtStatusListVerification<'_> {");
+  for (const item of rustItems(tokens, pairs, 0, tokens.length)) {
+    if (!matches(tokens, item.start, header)) continue;
+    for (const method of rustItems(tokens, pairs, item.body + 1, item.end - 1)) {
+      const fn = method.item + Number(tokens[method.item]?.value === "pub");
+      const name = tokens[fn + 1]?.value;
+      if (!name || tokens[fn]?.value !== "fn" || !remaining.delete(name)) continue;
+      if (method.start !== method.item || !consumeClaims(tokens, method, name === "verify_list_entry", consumed)) return false;
+    }
+  }
+  return remaining.size === 0 && tokens.every(({ value }, i) =>
+    consumed.has(i) || value !== "Value" && !statusInputs.has(value));
+}

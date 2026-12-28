@@ -48,6 +48,12 @@ const plans = new Map([
     switches: ["default", "eudi-registrar-read", "tenant-read", "verifier-read", "wallet-session"],
     count: 8088,
   }],
+  ["crates/crypto/signer/Cargo.toml", {
+    manifest: "02e30ffea467c85e7cdee7906ab83daa2f43c8cf1a06fed22752e535d94000f7",
+    features: "1fc24c3406b81f539d370d46b987988f91e2628a79334a233966aff8a62c84fd",
+    switches: ["default", "native", "wasm"],
+    count: 2048,
+  }],
   ["crates/runtime/Cargo.toml", {
     manifest: "f8439a0743e2fdbdd280086ee3c885b6daa4e0216569f168ce7d09b5ca2d4f20",
     features: "85a33570bb179c8e461bae871e0dd259e72c52471dac9fa9ee0f01bfe1e44fb5",

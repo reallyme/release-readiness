@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { borrowedStatusInputs, forwardsStatusClaims } from "./rust-document-delegation.mjs";
 import { posix } from "node:path";
 import { rustItems, rustTokenGroups, rustTokens } from "./rust-native-declarations.mjs";
 
@@ -191,6 +192,10 @@ function declarations(tokens, pairs, evidence) {
   for (const item of items) {
     const header = tokens.slice(item.item, item.body).map(t => t.value).join(" ");
     const impl = /^impl (?:TryFrom < Value > for )?(\w+)$/u.exec(header)?.[1];
+    if (header === "pub trait SdJwtTrustProvider : Send + Sync" && item.start === item.item &&
+        evidence.alias === "JsonValue" && evidence.projection.has("VerifiedClaims") && evidence.projection.has(evidence.alias)) {
+      for (const index of borrowedStatusInputs(tokens, pairs, item)) signatures.add(index);
+    }
     const functions = header.startsWith("impl ")
       ? rustItems(tokens, pairs, item.body + 1, item.end - 1) : [item];
     for (const fn of functions) {
@@ -381,11 +386,11 @@ export function jsonInspections(context, tokens, references, native = false) {
       }`)) return [];
     return tokens.flatMap(({ value }, i) => ["serde_json", "JsonValue"].includes(value) ? [{ start: i, end: i + 1 }] : []);
   }
-  return inspectReferences(tokens, pairs, evidence, path);
+  return inspectReferences(tokens, pairs, evidence, context);
 }
 
-/** @param {Tokens} tokens @param {Map<number, number>} pairs @param {Evidence} evidence @param {string} path */
-function inspectReferences(tokens, pairs, evidence, path) {
+/** @param {Tokens} tokens @param {Map<number, number>} pairs @param {Evidence} evidence @param {Context} context */
+function inspectReferences(tokens, pairs, evidence, context) {
   if (evidence.extra.length && !evidence.projection.size) return [];
   const host = uses(tokens, pairs, evidence, false);
   if (!host) return [];
@@ -396,8 +401,8 @@ function inspectReferences(tokens, pairs, evidence, path) {
     host.count += fragment.count;
   }
   if (evidence.alias && !host.count) return [];
-  if (!evidence.included && evidence.alias === "Value" && !path.includes("/examples/") &&
-      !standaloneWalk(tokens)) return [];
+  if (!evidence.included && evidence.alias === "Value" && !context.path.includes("/examples/") &&
+      !standaloneWalk(tokens) && !forwardsStatusClaims(context, tokens)) return [];
   return host.sites;
 }
 

@@ -270,3 +270,119 @@ test("sealed document dispatch needs the reproduced model, reader and exact comp
   files.set(host, wrapper.replace("document.validate()?", "read_unchecked(body)?"));
   assert.deepEqual(indices(files, host, options), ["to_json"]);
 });
+
+test("read-only provider inputs need the generated claims owner and exact borrowed parameters", () => {
+  const projection = "struct VerifiedClaims(JsonValue);";
+  const source = `use serde_json::Value as JsonValue;
+    include!("model.rs");
+    pub trait SdJwtTrustProvider: Send + Sync {
+      fn verify_credential_status(&self, issuer_payload: &JsonValue, resolved_payload: &JsonValue,) -> Result<(), SdJwtFormatError>;
+    }`;
+  assert.deepEqual(inspect(source, {}, projection), ["serde_json", "JsonValue", "JsonValue", "JsonValue"]);
+  assert.deepEqual(inspect(source, { generated: [] }, projection), []);
+  assert.deepEqual(inspect(source, { registry: false }, projection), []);
+  assert.deepEqual(inspect(source, {}, "struct Other(JsonValue);"), []);
+  for (const edit of [
+    source.replace("issuer_payload", "request"),
+    source.replace("&JsonValue", "&mut JsonValue"),
+    source.replace("&JsonValue", "JsonValue"),
+    source.replace("Result<(), SdJwtFormatError>;", "Result<(), SdJwtFormatError> { inspect(issuer_payload, resolved_payload) }"),
+    source.replace("Result<(), SdJwtFormatError>;", "Result<(), SdJwtFormatError> { issuer_payload.get(\"status\").is_some() }"),
+    source.replace("Result<(), SdJwtFormatError>;", "Result<(), SdJwtFormatError> { resolved_payload.to_string().is_empty() }"),
+    source.replace("resolved_payload: &JsonValue,", "resolved_payload: &JsonValue, extra: &str,"),
+    source.replace("Result<(), SdJwtFormatError>;", "Result<(), SdJwtFormatError> { JsonValue::Null.is_null() }"),
+    source.replace("Result<(), SdJwtFormatError>;", "Result<(), SdJwtFormatError> { serde_json::from_str(input).is_ok() }"),
+    source.replace("fn verify", "#[cfg(unix)] fn verify"),
+    source.replace("Send + Sync", "Send"),
+    source + "pub fn encode(value: JsonValue) {}",
+  ]) assert.deepEqual(inspect(edit, {}, projection), [], edit);
+});
+
+test("borrowed claim defaults can only delegate to the reviewed predecessor with the same arguments", () => {
+  const projection = "struct VerifiedClaims(JsonValue);";
+  const source = `use serde_json::Value as JsonValue;
+    include!("model.rs");
+    pub trait SdJwtTrustProvider: Send + Sync {
+      fn verify_credential_status_with_freshness(
+        &self, issuer_payload: &JsonValue, resolved_payload: &JsonValue, _now_unix: u64,
+      ) -> Result<Option<NonZeroU64>, SdJwtFormatError> {
+        self.verify_credential_status(issuer_payload, resolved_payload)?;
+        Ok(None)
+      }
+      fn verify_credential_status_with_evidence(
+        &self, issuer_payload: &JsonValue, resolved_payload: &JsonValue, now_unix: u64,
+      ) -> Result<SdJwtStatusVerification, SdJwtFormatError> {
+        self.verify_credential_status_with_freshness(issuer_payload, resolved_payload, now_unix)
+          .map(|deadline| {
+            deadline.map_or(SdJwtStatusVerification::NoReceipt, SdJwtStatusVerification::FreshnessOnly,)
+          })
+      }
+    }`;
+  assert.deepEqual(inspect(source, {}, projection), ["serde_json", ...Array(5).fill("JsonValue")]);
+  for (const edit of [
+    source.replace("self.verify_credential_status(", "self.inspect("),
+    source.replace("Ok(None)", "inspect(resolved_payload)"),
+    source.replace("issuer_payload, resolved_payload", "resolved_payload, issuer_payload"),
+    source.replace("now_unix)", "0)"),
+    source.replace("deadline.map_or", "inspect(issuer_payload); deadline.map_or"),
+  ]) {
+    assert.notEqual(edit, source);
+    assert.deepEqual(inspect(edit, {}, projection), []);
+  }
+});
+
+test("status checks must forward both borrowed trees to the generated reader in the same module graph", () => {
+  const adapter = "src/sd_jwt_status_list.rs";
+  const sibling = "src/sd_jwt_status_evidence.rs";
+  const reader = "src/status_claims_projection.rs";
+  const files = new Map([
+    ["src/lib.rs", '#[path = "sd_jwt_status_list.rs"] mod status_list; #[path = "sd_jwt_status_evidence.rs"] mod status_evidence;'],
+    [sibling, 'include!("status_claims_projection.rs");'],
+    [reader, `pub(super) struct StatusListReference<'a> {
+      pub(super) issuer: &'a str, pub(super) uri: &'a str, pub(super) index: u64,
+    }
+    impl<'a> StatusListReference<'a> {
+      pub(super) fn signed_issuer(payload: &'a Value) -> Option<&'a str> { payload.as_str() }
+      pub(super) fn from_payloads(issuer_payload: &'a Value, resolved_payload: &Value,) -> Result<Self, SdJwtFormatError> {
+        read(issuer_payload, resolved_payload)
+      }
+    }`],
+    [adapter, `use serde_json::Value;
+      use super::status_evidence::{invalid_status, status_unavailable, StatusListReference};
+      impl SdJwtStatusListVerification<'_> {
+        pub fn verify(&self, issuer_payload: &Value, resolved_payload: &Value, now_unix: u64) {
+          self.verify_list_entry(issuer_payload, resolved_payload, now_unix)
+        }
+        pub fn verify_with_publication_evidence(&self, issuer_payload: &Value, resolved_payload: &Value, now_unix: u64) {
+          self.verify_list_entry(issuer_payload, resolved_payload, now_unix)
+        }
+        fn verify_list_entry<'a>(&self, issuer_payload: &'a Value, resolved_payload: &Value, now_unix: u64) {
+          let issuer = StatusListReference::signed_issuer(issuer_payload);
+          let reference = StatusListReference::from_payloads(issuer_payload, resolved_payload);
+        }
+      }`],
+  ]);
+  const generated = [reader];
+  assert.deepEqual(indices(files, adapter, { generated }), ["serde_json", ...Array(6).fill("Value")]);
+  assert.deepEqual(indices(files, adapter, { generated: [] }), []);
+  assert.deepEqual(indices(files, adapter, { generated, registry: false }), []);
+  for (const [path, original, altered] of [
+    [adapter, "issuer_payload: &Value", "issuer_payload: &mut Value"],
+    [adapter, "self.verify_list_entry", "other.verify_list_entry"],
+    [adapter, "from_payloads(issuer_payload", "from_payloads(resolved_payload"],
+    [adapter, "let issuer =", "publish(issuer_payload); let issuer ="],
+    [adapter, "let issuer =", "let other = Value::Null; let issuer ="],
+    [adapter, "let issuer =", "let other = serde_json::to_vec(input); let issuer ="],
+    [adapter, "super::status_evidence", "other::status_evidence"],
+    [reader, "fn signed_issuer", "fn other"],
+    [reader, "index: u64", "index: u32"],
+    [reader, "resolved_payload: &Value", "resolved_payload: &mut Value"],
+    [sibling, "include!", "#[cfg(unix)] include!"],
+    ["src/lib.rs", "mod status_evidence", "mod other"],
+  ]) {
+    const changed = new Map(files);
+    assert.ok(files.get(path).includes(original));
+    changed.set(path, files.get(path).replace(original, altered));
+    assert.deepEqual(indices(changed, adapter, { generated }), [], altered);
+  }
+});
