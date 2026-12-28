@@ -150,6 +150,23 @@ export function stageArchive(base, source) {
   }
 }
 
+// The additional dependency selects the workspace JS entropy backend only
+// on wasm32-unknown-unknown. Do not combine either lock with the other
+// manifest, even though their feature definitions are identical.
+export const runtimeManifests = Object.freeze({
+  original: "f8439a0743e2fdbdd280086ee3c885b6daa4e0216569f168ce7d09b5ca2d4f20",
+  wasmEntropy: "6449cfbd5ff3720e5f8043d399d88c003c76da0860f2e85cd8b63618b3f17fc3",
+});
+
+/** @param {string} lock @param {string} manifest */
+export function reviewedRuntime(lock, manifest) {
+  if (lock === "5c7418e45d05615c9b7e0569e59769cc3c18c1698e5a62124229d19ae30b4bd4") {
+    return manifest === runtimeManifests.original;
+  }
+  return lock === "32f5d52c8526a06be57e0c1d5204ddbd9ade41b746ca01ac908a27587abd3ff5" &&
+    manifest === runtimeManifests.wasmEntropy;
+}
+
 // Authorize exactly the reviewed getrandom backend and path patches. The
 // generator and builder checks remain independent, including each nested lock.
 /** @param {import("./rust-targets.mjs").Sources} sources
@@ -158,8 +175,9 @@ export function identityConfig({ trackedFiles, readText }, approvedLock) {
   if (!trackedFiles.has(".cargo/config.toml") || !trackedFiles.has("Cargo.lock") ||
       process.env.RELEASE_READINESS_CI_CARGO_LOCKS === undefined) return;
   const lock = createHash("sha256").update(readText("Cargo.lock")).digest("hex");
-  if (lock !== "5c7418e45d05615c9b7e0569e59769cc3c18c1698e5a62124229d19ae30b4bd4" ||
-      !approvedLock("Cargo.lock", lock, process.env)) return;
+  const runtime = "crates/runtime/Cargo.toml";
+  if (!trackedFiles.has(runtime) || !approvedLock("Cargo.lock", lock, process.env) ||
+      !reviewedRuntime(lock, createHash("sha256").update(readText(runtime)).digest("hex"))) return;
   const config = readText(".cargo/config.toml");
   if (createHash("sha256").update(config).digest("hex") ===
       "d8f96a54f5eef3b260ce635a946222828afede75b94975138f4541d0368b060a") return config;

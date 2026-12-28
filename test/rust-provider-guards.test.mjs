@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { configurationErrors, issuerProbeGuard, issuerProviderGuard, runtimeDisposition, walletProviderGuard } from "../scripts/rust-provider-guards.mjs";
+import { configurationErrors, providerFreeRow, issuerProbeGuard, issuerProviderGuard, runtimeDisposition, walletProviderGuard } from "../scripts/rust-provider-guards.mjs";
 import { guardedExampleEdges } from "../scripts/rust-configuration.mjs";
 import { testIndices } from "../scripts/rust-visibility.mjs";
 import { rustTokens } from "../scripts/rust-native-declarations.mjs";
@@ -327,4 +327,43 @@ test("an Identity provider refusal belongs to one authenticated sibling and cons
       assert.equal(check(consumer, expected, changed), undefined);
     }
   }
+});
+
+test("Identity runtime and facade guards match only reviewed provider-free feature closures", () => {
+  const runtime = [[], ["reallyme-trust"]];
+  const facade = [[], ["mdoc"], ["mdoc", "mdoc-openid4vp"]];
+  for (const [member, digest, accepted, cross] of [
+    ["identity", "11d823be8f13eb33454f39e453f29f426bc81cfd23b9d3feca92409b462b5d6d", facade, true],
+    ["runtime", "f8439a0743e2fdbdd280086ee3c885b6daa4e0216569f168ce7d09b5ca2d4f20", runtime, false],
+    ["runtime", "6449cfbd5ff3720e5f8043d399d88c003c76da0860f2e85cd8b63618b3f17fc3", runtime, true],
+  ]) {
+    const matches = (row, wasm) => providerFreeRow(member, digest, row, wasm);
+    for (const row of accepted) {
+      assert.equal(matches(row, false), true);
+      assert.equal(matches(row, true), cross);
+      assert.equal(matches(row, undefined), false);
+      assert.equal(providerFreeRow(member, digest.slice(1), row, false), false);
+      assert.equal(providerFreeRow(member === "identity" ? "runtime" : "identity", digest, row, false), false);
+      for (const flag of ["native", "wasm", "default", "sqlite-did-updates", "mdoc-crl", "other"]) {
+        for (const wasm of [false, true]) {
+          assert.equal(matches([flag, ...row], wasm), false);
+          assert.equal(matches([...row, flag], wasm), false);
+        }
+      }
+    }
+    for (const row of [["mdoc-openid4vp"], ["mdoc-openid4vp", "mdoc"], ["mdoc", "mdoc"],
+      ["reallyme-trust", "reallyme-trust"], ["mdoc", "reallyme-trust"], [member === "runtime" ? "mdoc" : "reallyme-trust"]]) {
+      for (const wasm of [false, true]) assert.equal(matches(row, wasm), false);
+    }
+  }
+});
+
+test("the Wasm entropy backend error cannot be attributed to a native provider refusal", () => {
+  const event = diagnostic("getrandom", registry + "getrandom@0.4.4", "/cache/getrandom-0.4.4/src/backends.rs",
+    1, "unsupported target", ['compile_error!("unsupported target");']);
+  const errors = configurationErrors("/staging/identity", { identity: "jose" });
+  errors.observe(event);
+  errors.observe({ reason: "build-finished", success: false });
+  assert.equal(errors.rejection(), undefined);
+  assert.deepEqual(runtimeDisposition("jose", 101, ["native", "wasm"], [], true, summary("getrandom")), {});
 });

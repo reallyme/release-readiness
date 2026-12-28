@@ -336,7 +336,7 @@ export function cargoVisibility(sources, verify, flags) {
               "--", ...(probe ? ["-Cmetadata=visibility_probe_" + ++probeId] : []),
               ...check, ...flags(root), "--force-warn=unreachable-pub", "--force-warn=unnameable-types", "--allow=dead-code"], profile, !!worker, batch?.deadline, directory);
             if (!output) return null;
-            const guard = !probe && member?.(enabled);
+            const guard = !probe && member?.(enabled, wasmTarget);
             const report = diagnostics(output.stdout, join(cwd, root), id, workspace, cwd,
               guard ? { identity: guard } : workspace === cwd ? providers : {});
             // An inactive-item probe must have actually recompiled the changed file.

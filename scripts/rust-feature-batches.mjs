@@ -2,12 +2,13 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { runtimeManifests } from "./rust-identity-builds.mjs";
 import { createHash } from "node:crypto";
 
 /** @typedef {Record<string,unknown>} Definitions
  * @typedef {{deadline:number, observe:(row:string[], wasm:boolean)=>void}} Batch
  * @typedef {{sites:Set<string>|null, reason:string|null}} Evidence
- * @typedef {{manifest:string, features:string, switches:string[], count:number}} Partition */
+ * @typedef {{manifests:readonly string[], features:string, switches:string[], count:number}} Partition */
 
 const limit = 768;
 
@@ -43,19 +44,19 @@ export function featureBuilds(names, definitions = {}) {
 /** @type {Map<string,Partition>} */
 const plans = new Map([
   ["crates/application/Cargo.toml", {
-    manifest: "a5cbfc4640765ddca3256e0b9f378fb40e2b9e5befe83909230540bf4e1c7f8d",
+    manifests: ["a5cbfc4640765ddca3256e0b9f378fb40e2b9e5befe83909230540bf4e1c7f8d"],
     features: "58a43efcc5541ef482ab2abd55e2b0b1bdbb43e4125931b5257658a5a91f43d6",
     switches: ["default", "eudi-registrar-read", "tenant-read", "verifier-read", "wallet-session"],
     count: 8088,
   }],
   ["crates/crypto/signer/Cargo.toml", {
-    manifest: "02e30ffea467c85e7cdee7906ab83daa2f43c8cf1a06fed22752e535d94000f7",
+    manifests: ["02e30ffea467c85e7cdee7906ab83daa2f43c8cf1a06fed22752e535d94000f7"],
     features: "1fc24c3406b81f539d370d46b987988f91e2628a79334a233966aff8a62c84fd",
     switches: ["default", "native", "wasm"],
     count: 2048,
   }],
   ["crates/runtime/Cargo.toml", {
-    manifest: "f8439a0743e2fdbdd280086ee3c885b6daa4e0216569f168ce7d09b5ca2d4f20",
+    manifests: Object.values(runtimeManifests),
     features: "85a33570bb179c8e461bae871e0dd259e72c52471dac9fa9ee0f01bfe1e44fb5",
     switches: ["default", "native-zk-verifier", "sqlite-did-updates", "sqlite-trust-list"],
     count: 2884,
@@ -68,7 +69,7 @@ const digest = text => createHash("sha256").update(text).digest("hex");
 /** @param {string} path @param {string} manifestDigest @param {Definitions} definitions */
 function featurePartition(path, manifestDigest, definitions) {
   const plan = plans.get(path);
-  if (!plan || manifestDigest !== plan.manifest) return;
+  if (!plan || !plan.manifests.includes(manifestDigest)) return;
   const names = Object.keys(definitions).sort();
   if (names.length >= limit) return;
   /** @type {Record<string,string[]>} */

@@ -4,6 +4,7 @@
 
 import { createHash } from "node:crypto";
 import { dirname } from "node:path";
+import { runtimeManifests } from "./rust-identity-builds.mjs";
 
 // A rejected build cannot prove an item private. Only a compiler rejection of
 // the configuration itself can put it outside the supported feature matrix.
@@ -12,6 +13,7 @@ import { dirname } from "node:path";
 const joseMessage = "reallyme-jose requires a supported runtime lane: enable feature `native` for native Rust cryptography or `wasm` for the WebAssembly lane with package-owned cryptography.";
 const codecMessage = "reallyme-wallet-proto-codec requires either the `native` or `wasm` runtime feature";
 const codecPath = "crates/proto-codec/src/lib.rs";
+const identityFacade = "11d823be8f13eb33454f39e453f29f426bc81cfd23b9d3feca92409b462b5d6d";
 const issuerPath = "crates/issuer/src/lib.rs";
 const issuerMessage = "openid4vci-issuer requires the `native` or `wasm` feature";
 const issuerGuard = '#[cfg(any(feature = "native", feature = "wasm"))]';
@@ -48,7 +50,7 @@ function guardSite(span, line, lines) {
 // Only the specific provider-free rows reviewed with these manifests can
 // reject a lane. Every other feature combination must compile as before.
 /** @param {import("./rust-targets.mjs").Sources} sources @param {string} manifest @param {string} root
- * @returns {((enabled:string[])=>IdentityGuard|undefined)|undefined} */
+ * @returns {((enabled:string[], wasmTarget:boolean)=>IdentityGuard|undefined)|undefined} */
 export function identityProvider(sources, manifest, root) {
   const members = new Map([
     ["dispatch", "a4d8670c9a17a8a6112ca6c7a0d30e27c6acbd665aa1d6f0befa419327cf2c7d"],
@@ -58,18 +60,39 @@ export function identityProvider(sources, manifest, root) {
     ["provider", "103acd7407b883b7f9ec2ee157eea4e42c819d9b927afb43190116e71cccead3"],
   ]);
   const name = manifest.split("/")[1];
-  if (!name || !members.has(name) || manifest !== "crates/" + name + "/Cargo.toml" ||
+  if (!name || manifest !== "crates/" + name + "/Cargo.toml" ||
       root !== "crates/" + name + "/src/lib.rs" || !sources.trackedFiles.has("Cargo.toml") ||
       !sources.trackedFiles.has(manifest) || !sources.trackedFiles.has(root) ||
       createHash("sha256").update(sources.readText("Cargo.toml")).digest("hex") !==
-        "2ccb7696514162b50580d32e8e1451ccf4107971859eaed20dab2f45706a5a3f" ||
-      createHash("sha256").update(sources.readText(manifest)).digest("hex") !== members.get(name)) return;
+        "2ccb7696514162b50580d32e8e1451ccf4107971859eaed20dab2f45706a5a3f") return;
+  const digest = createHash("sha256").update(sources.readText(manifest)).digest("hex");
+  if (name === "identity" || name === "runtime") {
+    return (enabled, wasmTarget) => providerFreeRow(name, digest, enabled, wasmTarget) ? "jose" : undefined;
+  }
+  if (digest !== members.get(name)) return;
   return enabled => {
     if (name === "mdoc") return enabled.includes("openid4vp") &&
       enabled.every(flag => flag === "openid4vp" || flag === "default") ? "jose" : undefined;
     if (enabled.length) return;
     return name === "provider" ? "provider" : "jose";
   };
+}
+
+// Match the complete Cargo feature closure, including implicit optional
+// dependencies. The facade's OpenID integration also activates mdoc.
+// A host JOSE refusal cannot explain a missing Wasm entropy backend.
+// These rows still need a real rejection at the pinned JOSE source site.
+/** @param {"identity"|"runtime"} member @param {string} digest
+ * @param {readonly string[]} enabled @param {boolean} wasmTarget */
+export function providerFreeRow(member, digest, enabled, wasmTarget) {
+  if (typeof wasmTarget !== "boolean") return false;
+  if (member === "runtime") {
+    if (digest !== runtimeManifests.wasmEntropy && (wasmTarget || digest !== runtimeManifests.original)) return false;
+    return !enabled.length || enabled.length === 1 && enabled[0] === "reallyme-trust";
+  }
+  if (member !== "identity" || digest !== identityFacade) return false;
+  return !enabled.length || enabled[0] === "mdoc" &&
+    (enabled.length === 1 || enabled.length === 2 && enabled[1] === "mdoc-openid4vp");
 }
 
 // Identity uses two pinned path dependencies. Cargo reports their absolute

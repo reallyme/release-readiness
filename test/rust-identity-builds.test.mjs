@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { executableGraph, identityExecutable, stageArchive } from "../scripts/rust-identity-builds.mjs";
+import { executableGraph, identityExecutable, reviewedRuntime, stageArchive } from "../scripts/rust-identity-builds.mjs";
 import { ambiguousSites } from "../scripts/rust-runtime-matrix.mjs";
 import { rustSourceGraph } from "../scripts/rust-targets.mjs";
 
@@ -169,4 +169,18 @@ test("a shared path cannot inherit an ambiguous, indirect or synthetic target gu
     { "src/browser/mod.rs": "" },
     { [lib]: host + " mod native; macro_rules! modules { () => { " + wasm + " mod browser; } }" },
   ]) assert.ok(ambiguousSites(moduleRoutes(host, wasm, mutation), lib, complete).has(common));
+});
+
+test("the JS entropy backend requires the matching reviewed manifest and lock together", () => {
+  const original = "5c7418e45d05615c9b7e0569e59769cc3c18c1698e5a62124229d19ae30b4bd4";
+  const revised = "32f5d52c8526a06be57e0c1d5204ddbd9ade41b746ca01ac908a27587abd3ff5";
+  const oldManifest = "f8439a0743e2fdbdd280086ee3c885b6daa4e0216569f168ce7d09b5ca2d4f20";
+  const newManifest = "6449cfbd5ff3720e5f8043d399d88c003c76da0860f2e85cd8b63618b3f17fc3";
+  for (const [lock, manifest] of [[original, oldManifest], [revised, newManifest]]) {
+    assert.ok(reviewedRuntime(lock, manifest));
+    assert.ok(!reviewedRuntime(lock.slice(1), manifest));
+    assert.ok(!reviewedRuntime(lock, manifest.slice(1)));
+  }
+  assert.ok(!reviewedRuntime(revised, oldManifest));
+  assert.ok(!reviewedRuntime(original, newManifest));
 });
