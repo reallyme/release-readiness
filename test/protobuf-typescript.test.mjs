@@ -361,3 +361,30 @@ test("unverified descriptors block their dependent exports without authorizing a
   assert.equal(actual.length, 2);
   assert.ok(actual.every(d => d.line === 2 && d.severity === "error"));
 });
+
+test("a type-only parse index never authorizes the matching runtime lookup", () => {
+  function inspect(source, path = "src/reader.ts") {
+    const failures = [];
+    const files = new Map([["schema.proto", "message Entry {}"], [path, source]]);
+    assertProtobufSources({
+      trackedFiles: new Set(files.keys()), readText: file => files.get(file),
+      fail: message => failures.push(message),
+    });
+    return failures.filter(message => message.includes("handwritten JSON"));
+  }
+  const typed = 'const parse: Methods["parse"] = async value => value;';
+  assert.deepEqual(inspect(typed), []);
+  assert.deepEqual(inspect("type Selected = Methods['parse'];"), []);
+  for (const input of [
+    'const parse = methods["parse"];',
+    'const parse = methods?.["parse"]?.(value);',
+    'const parse = ["parse"];',
+    'type Tuple = ["parse"];',
+    'const parse: Methods["parse"] = methods["parse"];',
+    typed + ' methods["parse"](value);',
+    typed + ' const result = JSON.parse(value);',
+    '/* type Selected = Methods["parse"]; */ methods["parse"](value);',
+    typed + ' const broken = ;',
+  ]) assert.ok(inspect(input).length > 0, input);
+  assert.ok(inspect(typed, "src/reader.js").length > 0);
+});

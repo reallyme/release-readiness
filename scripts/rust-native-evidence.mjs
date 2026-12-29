@@ -5,12 +5,14 @@
 import { authnConsumers, authnRuntimePorts, registryConsumer } from "./rust-authn-consumers.mjs";
 import { adapterConsumers } from "./rust-adapter-consumers.mjs";
 import { issuerProbeGuard, issuerProviderGuard } from "./rust-provider-guards.mjs";
+import { resourceConsumers } from "./rust-identity-resources.mjs";
 import { reasonConsumers } from "./rust-reason-access.mjs";
 import { identityAliases, identityOwners } from "./rust-identity-owners.mjs";
 import { loopbackConsumers } from "./rust-loopback-consumers.mjs";
 import { readerConsumers } from "./rust-rmdoc-consumers.mjs";
+import { recheckedProjection } from "./provenance.mjs";
 import { nativeSelectors } from "./rust-native-selectors.mjs";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { posix } from "node:path";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 import { CONTRACT_SUFFIX, MAX_SOURCE_BYTES, nameKey } from "./protobuf-lex.mjs";
@@ -21,7 +23,7 @@ import { consumerProbe, declarationIndex, matchingSite, projectionImport } from 
  * @typedef {Map<string,Set<number>>} Sites
  * @typedef {ReturnType<ReturnType<typeof nativeEvidence>["finish"]>} NativeBindings
  * @typedef {import("./rust-native-declarations.mjs").Site} Site
- * @typedef {{source:string, root:string, path:string, schema:string, host?:string, retired?:boolean, delegated?:boolean, site:Site, guard:string, declaration:string, probe:string, scope:string,
+ * @typedef {{source:string, root:string, path:string, schema:string, host?:string, retired?:boolean, messageAlias?:boolean, delegated?:boolean, site:Site, guard:string, declaration:string, probe:string, scope:string,
  * id:string, start:number, end:number, actual:string, expected:string, active:boolean, mismatch:boolean}} Check
  * @typedef {{offset:number, text:string, mark:(key:string, offset:number)=>void}} Edit
  */
@@ -88,7 +90,7 @@ function collect(sources, authored, roots, failures) {
   collectAuthn({ sources, authored, roots, failures, indices, checks });
   for (const entry of [...adapterConsumers(sources, authored, roots), ...readerConsumers(sources, authored, roots),
     ...identityOwners(sources, authored, roots), ...identityAliases(sources, authored, roots), ...reasonConsumers(sources, authored, roots),
-    ...loopbackConsumers(sources, authored, roots)]) {
+    ...loopbackConsumers(sources, authored, roots), ...resourceConsumers(sources, authored, roots)]) {
     const key = entry.source + ":" + entry.site.index;
     if (checks.has(key)) failures.set(entry.path, "duplicate reviewed adapter evidence");
     const id = randomBytes(16).toString("hex");
@@ -305,6 +307,8 @@ export function nativeEvidence(sources, authored, roots) {
       const delegates = new Map();
       /** @type {Map<string,Check>} */
       const handles = new Map();
+      /** @type {Map<string,Check>} */
+      const aliases = new Map();
       /** @type {Map<string,{roots:Set<string>,types:Set<string>}>} */
       const schemas = new Map();
       for (const check of checks) {
@@ -318,6 +322,7 @@ export function nativeEvidence(sources, authored, roots) {
         sites.add(site.index);
         if (site.fn !== undefined) sites.add(site.fn);
         bindings.set(source, sites);
+        if (check.messageAlias && site.kind === "type") aliases.set(source + ":" + (site.index + 1), check);
         if (check.delegated && site.fn !== undefined) delegates.set(source, site.fn);
         // Historical signatures prove Rust availability only. They cannot
         // authorize wire ownership, selectors, or serializer implementations.
@@ -336,6 +341,10 @@ export function nativeEvidence(sources, authored, roots) {
        * @param {readonly import("./protobuf-ownership.mjs").Owner[] | undefined} names */
       function separateHandle(source, index, tokens, names) {
         if (failures.size || !names?.length || !names[0]) return false;
+        if (tokens[index]?.value === "type") {
+          const alias = aliases.get(source + ":" + index);
+          return !!alias && sameMessageAlias(alias, tokens, index, names, sources, recheckedProjection(sources.generatorInputs));
+        }
         const handle = handles.get(source + ":" + (index - 1));
         if (handle && selectors.markers(handle, names)) return true;
         if (names.length !== 1) return false;
@@ -422,4 +431,32 @@ function disjointFields(tokens, i, owner) {
     if (tokens[j + 4]?.value === "}") return fields.size > 1;
   }
   return false;
+}
+
+// A direct alias introduces no fields. The exact schema declaration and the
+// compiler-checked public name must coincide, even under package collisions.
+/** @param {Pick<Check,"site"|"source"|"declaration"|"messageAlias">} alias
+ * @param {import("./protobuf-lex.mjs").Tokens} tokens @param {number} index
+ * @param {readonly import("./protobuf-ownership.mjs").Owner[]} names
+ * @param {Pick<Sources,"readText"|"trackedFiles">} sources
+ * @param {import("./regeneration-inventory.mjs").Receipt | undefined} receipt */
+export function sameMessageAlias(alias, tokens, index, names, sources, receipt) {
+  const { site, declaration, source } = alias;
+  const owner = names[0];
+  const schema = "crates/proto/proto/reallyme/identity/v1/identity.proto";
+  const digest = "6dde6904ac599ef5b9e24d6ce6e36c1dae03467d96cb376283a6ed48b4a1ba03";
+  const output = "crates/proto/src/generated/buffa/reallyme.identity.v1.identity.rs";
+  // Bind the schema and message implementation to the same clean rebuild.
+  if (receipt?.inputs[schema] !== digest ||
+      receipt.outputs[output] !== "b2f4db7df4f33409bf489c88b346b1876d582a27321eade08e90b241c0504013") return false;
+  if (!alias.messageAlias || site.kind !== "type" || site.index + 1 !== index ||
+      names.length !== 1 || owner?.path !== schema || owner.kind !== "message" ||
+      owner.name !== nameKey(site.name) || !sources.trackedFiles.has(schema)) return false;
+  if (tokens[index - 1]?.offset !== site.offset || tokens[index - 1]?.value !== "pub" ||
+      tokens[index]?.value !== "type" || tokens[index + 1]?.value !== site.name ||
+      declaration !== "pub type " + site.name + " = pb::" + site.name + ";" ||
+      sources.readText(source).slice(site.offset, site.offset + declaration.length) !== declaration) return false;
+  const text = sources.readText(schema);
+  return createHash("sha256").update(text).digest("hex") === digest &&
+    text.split("\n")[owner.line - 1] === "message " + site.name + " {";
 }

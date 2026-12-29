@@ -23,7 +23,7 @@ import { generatorDataExport } from "./javascript-generator-data.mjs";
 import { toolEvidence } from "./javascript-evidence.mjs";
 import { dedicatedTest } from "./protobuf-package-surface.mjs";
 import { exposedModules, javascriptRoles } from "./javascript-roles.mjs";
-import { importedFunction, parseTool } from "./typescript-compiler.mjs";
+import { importedFunction, typeIndexSites, parseTool } from "./typescript-compiler.mjs";
 import { MAX_DEPTH, nameKey, CONTRACT_SUFFIX, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
 import { previewContracts } from "./preview-contracts.mjs";
 import { packageChecks } from "./preview-package.mjs";
@@ -269,7 +269,7 @@ export function typescriptBindings(sources) {
       return names && !names.has(name) && tokens[i]?.value === "type" &&
         privateDisposition(sources.readText(path), tokens[i]?.offset, names);
     },
-    validators: (path, tokens) => validationSites(sources, path, tokens),
+    validators: (path, list, text) => typeIndexSites(text, path, list, MAX_DEPTH, validationSites(sources, path, list)),
     writer(path, tokens, lex) {
       if (path !== writerPath) return;
       return privateWriterExport({ ...inventory, tokens, lex });

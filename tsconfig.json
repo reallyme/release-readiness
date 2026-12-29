@@ -64,6 +64,7 @@
     "scripts/rust-reason-access.mjs",
     "scripts/rust-cargo-visibility.mjs",
     "scripts/rust-feature-batches.mjs",
+    "scripts/rust-identity-resources.mjs",
     "scripts/rust-worker-profile.mjs",
     "scripts/rust-cargo-siblings.mjs",
     "scripts/rust-configuration.mjs",

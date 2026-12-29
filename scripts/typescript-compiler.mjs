@@ -171,3 +171,28 @@ export function importedFunction({ ts, checker }, node, module, name) {
   if (!ts.isStringLiteral(specifier) || specifier.text !== module) return false;
   return named ? (declaration.propertyName ?? declaration.name).text === name : name === "default";
 }
+
+// A type index such as Methods["parse"] disappears during compilation. The
+// same literal in a runtime lookup is still a possible decoder, even on the
+// same line. Only credit the exact source offset in a clean typed parse.
+/** @param {string} text @param {string} path
+ * @param {readonly {literal?:string}[]} tokens @param {number} maxDepth
+ * @param {Set<number>|undefined} existing */
+export function typeIndexSites(text, path, tokens, maxDepth, existing) {
+  if (!/\.[cm]?ts$/u.test(path) || !tokens.some(t => t.literal === "parse")) return existing;
+  try {
+    const tool = parseTool(text, maxDepth, true);
+    if (!tool) return existing;
+    const { ts, strings } = tool;
+    const sites = new Set(existing);
+    for (const key of strings) {
+      if (key.text !== "parse" || !ts.isLiteralTypeNode(key.parent)) continue;
+      const index = key.parent.parent;
+      if (ts.isIndexedAccessTypeNode(index) && index.indexType === key.parent &&
+          ts.isTypeReferenceNode(index.objectType)) sites.add(key.getStart());
+    }
+    return sites;
+  } catch {
+    return existing;
+  }
+}

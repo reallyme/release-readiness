@@ -156,7 +156,8 @@ export function aliasConsumers(text, namespace) {
       let _: ::core::marker::PhantomData<crate::${namespace}::${name}> = ::core::marker::PhantomData::<${type}>;
     }
     let _ = verify;`;
-    checks.push({ declaration, site: { index, offset: token.offset, name, kind: "type" }, probe });
+    const messageAlias = prefix === identity && name === message;
+    checks.push({ declaration, site: { index, offset: token.offset, name, kind: "type" }, probe, messageAlias });
   }
   return checks;
 }

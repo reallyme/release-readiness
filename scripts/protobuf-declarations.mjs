@@ -124,8 +124,8 @@ function pathDiagnostics(path, tokens) {
   }
   return sites;
 }
-/** @param {Source} source */
-function declarationEvidence(source) {
+/** @param {Source} source @param {string} text */
+function declarationEvidence(source, text) {
   const { path, tokens, language, contract, rejectAt } = source;
   const javascript = /^[cm]?[jt]sx?$/u.test(language);
   const nextFile = javascript ? nextApplicationFile(path, contract.nextApplications) : undefined;
@@ -143,7 +143,7 @@ function declarationEvidence(source) {
     verifiedCalls: javascript ? pathDiagnostics(path, tokens) :
       contract.goDecoders?.get(path),
     python: language === "py" ? pythonCodecSites(contract.python.scopes.get(path), tokens) : undefined,
-    validators: javascript ? contract.typescript.validators(path, tokens) : undefined,
+    validators: javascript ? contract.typescript.validators(path, tokens, text) : undefined,
     javascript, nextFile, staticRoute: nextFile && nextStaticRoute(nextFile.file, tokens),
     swift: language === "swift" ? contract.references.swift(tokens) : undefined,
     kotlinTest: language === "kt" || language === "swift" ? contract.kotlinTests.get(path) : undefined,
@@ -468,7 +468,7 @@ function classLiteral({ language, tokens }, { value, i, before }) {
  */
 export function checkSource(path, tokens, language, contract, rejectAt, text = "") {
   const source = { path, tokens, language, contract, rejectAt };
-  const evidence = declarationEvidence(source);
+  const evidence = declarationEvidence(source, text);
   const projections = contract.projectedApi?.get(path)?.(text, tokens);
   /** @type {Scope} */
   const state = { scopes: [], parens: 0, restricted: false, override: false };
