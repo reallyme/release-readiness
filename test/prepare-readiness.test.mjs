@@ -25,7 +25,7 @@ test("the action accepts only supported repositories and disjoint generator and 
   for (const name of ["crypto", "other/crypto", "reallyme/crypto/extra", "reallyme/unknown"]) {
     assert.throws(() => review(name, "."), PolicyError);
   }
-  assert.deepEqual(Object.keys(approvals).sort(), ["authn", "authz", "cose", "crypto", "jose", "openid4vci", "openid4vp", "platform", "rmdoc", "ssi", "wallet"]);
+  assert.deepEqual(Object.keys(approvals).sort(), ["agents", "authn", "authz", "cose", "crypto", "jose", "openid4vci", "openid4vp", "platform", "rmdoc", "ssi", "wallet"]);
   for (const { outputs, generators, data, driver, digest, buf, config } of Object.values(approvals)) {
     assert.match(digest, /^[a-f0-9]{64}$/u);
     assert(generators.includes(config ?? buf ?? "buf.gen.yaml"));
@@ -45,7 +45,8 @@ test("the action accepts only supported repositories and disjoint generator and 
 
 test("plugin installation and regeneration require an exact reviewed Buffa version", () => {
   for (const approval of Object.values(approvals)) {
-    assert.equal(pluginVersion(approval), "0.1.7");
+    if (approval === approvals.agents) assert.throws(() => pluginVersion(approval), PolicyError);
+    else assert.equal(pluginVersion(approval), "0.1.7");
   }
   for (const buffa of [undefined, null, 7, "0.1.6", "0.2.0", "^0.1.7", "0.1.7-rc.1", "0.1.7+dev", "0.1.7\n"]) {
     assert.throws(() => pluginVersion({ buffa }), PolicyError);
@@ -232,7 +233,7 @@ test("SSI requires every reviewed schema family and rejects unbound modules", ()
 });
 
 test("SDK approval closes every schema root, including private descriptors", () => {
-  for (const project of ["openid4vci", "openid4vp", "rmdoc", "wallet"]) {
+  for (const project of ["agents", "openid4vci", "openid4vp", "rmdoc", "wallet"]) {
     const approval = approvals[project];
     const files = new Set([...approval.generators, ...approval.data, ...approval.outputs]);
     verifySdkSchemas(approval, files);

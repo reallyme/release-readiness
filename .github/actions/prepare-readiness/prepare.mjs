@@ -11,6 +11,7 @@ import { pathToFileURL } from "node:url";
 import { generatorEnvironment } from "../../../scripts/provenance.mjs";
 import { isSafeRepoPath } from "../../../scripts/isolated-regeneration.mjs";
 import { supportedBuffaVersion } from "../../../scripts/protobuf-buffa.mjs";
+import { checkedAgentDriver, stageAgents } from "./agents.mjs";
 import { approvals } from "./approvals.mjs";
 
 function requireInput(condition, message) {
@@ -67,7 +68,7 @@ export function review(repository, root) {
   const reviewed = verifyInputs(root, files, approval);
   if (approval.buf) verifyBufProfile(approval, files);
   if (project === "ssi") verifySsiSchemas(files);
-  if (["openid4vci", "openid4vp", "rmdoc", "wallet"].includes(project)) {
+  if (["agents", "openid4vci", "openid4vp", "rmdoc", "wallet"].includes(project)) {
     verifySdkSchemas(approval, files);
   }
   for (const file of approval.data) requireInput(files.has(file), "missing tracked data input: " + file);
@@ -183,6 +184,9 @@ export function verifyBufProfile({ buf, generators, outputs, driver, data }, fil
 // A reviewed compiler is built outside the checkout. Bind its sources to
 // the plan as well so role analysis sees the very same compiler inputs.
 function generatorSources(approval) {
+  // The isolated runner stages the entire tracked schema set separately.
+  // The Agents compiler review depends on precisely its extra input set.
+  if (approval === approvals.agents) return approval.generators.filter(file => !file.endsWith(".proto"));
   return [...approval.generators, ...(approval.driver ?? []).filter(file => file.endsWith(".rs"))];
 }
 
@@ -208,6 +212,15 @@ export function prepare(root, tools, { project, approval, files, reviewed }) {
       if (!/(?:^|\/)Cargo\.(?:toml|lock)$|\.rs$/u.test(file)) continue;
       if (!outputs.some(path => file === path || file.startsWith(path + "/"))) extraInputs.push(file);
     }
+  }
+  if (project === "agents") {
+    const environment = generatorEnvironment({
+      root, outputDirectories: outputs, extraInputs,
+      generators: [{ id: "node", executablePath: process.execPath, version: process.versions.node, configPath }],
+      commands: [[process.execPath, [checkedAgentDriver(tools)], { timeoutMs: 210000 }]],
+    });
+    verifyPlan(environment, reviewed, approval, configPath);
+    return environment;
   }
   const binaries = plugins.map(id => realpathSync(join(tools, "bin", id)));
   const script = join(import.meta.dirname, "regenerate.mjs");
@@ -238,6 +251,10 @@ function main() {
   requireInput(process.versions.node.startsWith("26."), "Node 26 is required");
   const reviewed = review(process.env.GITHUB_REPOSITORY, root);
   if (mode === "review") {
+    if (reviewed.project === "agents") {
+      stageAgents(root, tools, process.env.RUNNER_TEMP);
+      return;
+    }
     if (reviewed.project === "ssi") stageDidSchema(root, tools, process.env.RUNNER_TEMP);
     if (reviewed.project === "wallet" || (reviewed.approval.driver.length && reviewed.project !== "crypto")) {
       stageCompiler(root, tools, reviewed);

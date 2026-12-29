@@ -13,7 +13,9 @@ cd "$work"
 mkdir bin
 unset NODE_OPTIONS NODE_PATH CARGO_ENCODED_RUSTFLAGS RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
 buffa_version="$(node "$action/prepare.mjs" review "$workspace" "$work")"
-[[ "$buffa_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+if [[ "$GITHUB_REPOSITORY" != reallyme/agents ]]; then
+  [[ "$buffa_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+fi
 readonly buffa_version
 
 # Build outside the consumer tree so its npm, Swift and Cargo configuration
@@ -89,6 +91,13 @@ fi
 
 download bin/buf "https://github.com/bufbuild/buf/releases/download/v1.76.0/buf-$buf" "$buf_sha"
 chmod 755 bin/buf
+if [[ "$GITHUB_REPOSITORY" == reallyme/agents ]]; then
+  # Install only from the reviewed lock in an external, fresh directory.
+  npm ci --include=dev --ignore-scripts --no-audit --no-fund
+  ln -s "$(node -p 'process.execPath')" bin/node
+  ln -s "$(type -P dirname)" bin/dirname
+  exec node "$action/prepare.mjs" launch "$workspace" "$work"
+fi
 rustup toolchain install 1.100.1 --profile minimal --component rustfmt --no-self-update
 for tool in cargo cargo-fmt rustfmt rustc; do
   ln -s "$(rustup which --toolchain 1.100.1 "$tool")" "bin/$tool"

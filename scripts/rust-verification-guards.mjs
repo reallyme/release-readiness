@@ -409,3 +409,71 @@ export function privateProofChild(tokens, i, file, proofs, indices) {
   }
   return false;
 }
+
+// Keep marker names distinct from input tokens. Only feature names and
+// the single supported target can contribute atoms to these predicates.
+/** @param {Tokens} tokens */
+function featurePredicate(tokens) {
+  const parts = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const value = tokens[i]?.value;
+    if (value === "target_arch" || value === "feature") {
+      const name = tokens[i + 2]?.literal;
+      if (tokens[i + 1]?.value !== "=" || !name) return;
+      if (value === "feature" ? !/^[A-Za-z0-9_+.-]+$/u.test(name) : name !== "wasm32") return;
+      parts.push(value === "feature" ? "feature" : "wasm32");
+      i += 2;
+    } else if (value && ["all", "any", "not", "(", ")", ","].includes(value)) parts.push(value);
+    else return;
+  }
+  return parts.join("");
+}
+
+// These guards select a native implementation or a portable fallback.
+// They authorize scheduling both targets, never excluding a feature row.
+const portable = "not(all(feature,not(wasm32)))";
+const selected = "all(feature,any(feature,all(feature,wasm32)))";
+const paired = new Set([
+  "all(feature," + portable + ")", "not(any(feature,all(feature,not(wasm32))))",
+  "all(feature,not(wasm32),not(feature))", selected, "not(" + selected + ")",
+]);
+
+/** @param {Tokens} tokens @param {number} i @param {boolean} inner */
+export function pairedFeatures(tokens, i, inner) {
+  if (tokens[i]?.value !== "cfg" || tokens[i + 1]?.value !== "(") return false;
+  const length = tokens.slice(i, i + 64).findIndex(token => token.value === "]");
+  if (length < 4 || tokens[i + length - 1]?.value !== ")") return false;
+  const predicate = featurePredicate(tokens.slice(i + 2, i + length - 1));
+  if (!predicate) return false;
+  // A bare fallback is also the native-only harness guard. Keep its
+  // existing feature check unless it selects the reviewed Ed448 backend.
+  if (!inner && predicate === portable) return tokens[i + 8]?.literal === "ed448-openssl";
+  if (!inner) return paired.has(predicate);
+  return predicate === "any(feature,all(feature," + portable + "))" ||
+    predicate === "all(any(feature,feature),not(wasm32))";
+}
+
+// Only a mandatory Kani arm on the exact private module edge qualifies.
+// A group of features can further restrict that arm. Do not skip tokens
+// carrying feature names: the compiler still verifies each one in Cargo.
+/** @param {Tokens} tokens @param {number} path */
+export function proofGuardStart(tokens, path) {
+  let start = path - 1;
+  while (start >= 0 && path - start <= 64 && tokens[start]?.value !== "#") start--;
+  if (start < 0 || path - start > 64) return;
+  if (start && ![";", "}"].includes(tokens[start - 1]?.value ?? "")) {
+    // A single inner cfg can also precede the first item. Outer attributes
+    // could transform the private item, so never skip a general attribute list.
+    if (start > 96 || tokens.slice(0, 5).map(t => t.value).join(" ") !== "# ! [ cfg (" ||
+        tokens[start - 2]?.value !== ")" || tokens[start - 1]?.value !== "]" ||
+        !featurePredicate(tokens.slice(5, start - 2))) return;
+  }
+  const guard = tokens.slice(start, path);
+  const text = guard.map(token => token.value).join(" ");
+  if (text === "# [ cfg ( kani ) ]") return start;
+  if (!text.startsWith("# [ cfg ( all ( kani , ") || !text.endsWith(" ) ) ]")) return;
+  const tail = featurePredicate(guard.slice(8, -3));
+  if (!tail) return;
+  if (/^feature(?:,feature)*$/u.test(tail) || /^feature,any\(feature(?:,feature)+\)$/u.test(tail) ||
+      /^feature,feature,not\(any\(feature(?:,feature)+\)\)$/u.test(tail)) return start;
+}

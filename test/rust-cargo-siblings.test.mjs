@@ -7,7 +7,8 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { reviewedAliasSupplier, reviewedSdkConfig, stagedAliasSupplier } from "../scripts/rust-cargo-siblings.mjs";
+import { createHash } from "node:crypto";
+import { reviewedAliasSupplier, reviewedSdkConfig, stagedAliasSupplier, trackedLockDigest } from "../scripts/rust-cargo-siblings.mjs";
 import { check } from "./source-fixtures.mjs";
 
 test("Cargo evidence refuses inherited configuration above the temporary workspace", () => {
@@ -77,11 +78,56 @@ test("SDK patches bind the exact sibling revision and package paths independentl
   ]) assert.equal(reviewedSdkConfig(bad), undefined);
 });
 
-test("Cloud binds both lockfiles to reviewed Identity, signing and SDK providers", () => {
+test("Cloud lock evidence requires tracked bytes and preserves byte identity", () => {
+  const path = "conformance/sd-jwt-wallet/Cargo.lock";
+  const trackedFiles = new Set([path]);
+  const bytes = Uint8Array.of(0x80);
+  const digest = trackedLockDigest({ trackedFiles, readBytes: () => bytes });
+  const original = digest(path);
+  assert.equal(original, createHash("sha256").update(bytes).digest("hex"));
+  // Both bytes decode as the same replacement character in UTF-8.
+  bytes[0] = 0x81;
+  assert.notEqual(digest(path), original);
+  assert.equal(trackedLockDigest({ trackedFiles })(path), undefined);
+  trackedFiles.clear();
+  assert.equal(digest(path), undefined);
+});
+
+const graphs = [
+  {
+    commit: "4a10e09ddfe0d680b53bd6097ce2f950ff8f0449",
+    digest: "c494b90c56668149cfc2a91bf5de600e67300e5ab35fcacc2fd6eb0935437a6f",
+  },
+  {
+    commit: "ed322daa6423f5b0eb71da79c80fb487b7d3e8d7",
+    digest: "0dd5e5719b0cde617f5a63714a306fd1d935bff193ea9a13e8db105988da345c",
+  },
+  {
+    commit: "ed322daa6423f5b0eb71da79c80fb487b7d3e8d7",
+    digest: "0dd5e5719b0cde617f5a63714a306fd1d935bff193ea9a13e8db105988da345c",
+    host: "6b878d7e5ff4fab9c0ff397d64932e64a7ddaaee",
+  },
+  {
+    commit: "a4355d468fb5b0418ec4cfa93aa3122df8c98857",
+    digest: "05fac893ee47ff182c912f2aeb8888d44a5b9d50d37311b82b42a31891fc3c20",
+    host: "07622fcef9e4abbaf5e5bf93831ff0548b472d19",
+  },
+  {
+    commit: "a4355d468fb5b0418ec4cfa93aa3122df8c98857",
+    digest: "0a174fe2cdae95f958758c1d8cefadb41110ada382fdbeb3717fda03ee851b4e",
+    host: "47f4ca0512d5f64e1b4b5aa08aab39dae1743c4c",
+  },
+];
+for (const graph of graphs) {
+  const source = graph.host ? "private host " + graph.host.slice(0, 12) : "Identity " + graph.commit.slice(0, 12);
+  test("Cloud binds both locks to the exact sibling graph for " + source, () => verifyCloudProviders(graph));
+}
+
+function verifyCloudProviders({ commit, digest, host }) {
   const repositories = {
     identity: {
       root: "/checkout/identity",
-      commit: "4a10e09ddfe0d680b53bd6097ce2f950ff8f0449",
+      commit,
       paths: [
         "Cargo.toml", "crates/dispatch", "crates/executor", "crates/openid4vp-product",
         "crates/openid4vp-product-store", "crates/proto", "crates/proto-codec", "crates/provider",
@@ -235,21 +281,71 @@ test("Cloud binds both lockfiles to reviewed Identity, signing and SDK providers
     "reallyme-wallet-types": "wallet/crates/types",
     "reallyme-zk-api": "zk/crates/api",
   };
+  const original = structuredClone(repositories.ssi);
+  if (host) {
+    repositories.ssi.commit = "c56b45f687bc5d8c4c1c04020be2afe95ee4c8f1";
+    repositories.servers = {
+      root: "/checkout/servers",
+      commit: host,
+      paths: ["crates/reallyme-cloud-server"],
+    };
+  }
   const plan = { consumer: "cloud", repositories, patches };
+  const fixture = "512d55df69076cabe3ff8ce83834aeebfb70696836b275ead55217a1be24ffac";
+  const pins = { "Cargo.lock": digest, "conformance/sd-jwt-wallet/Cargo.lock": fixture };
+  const env = { RELEASE_READINESS_CI_CARGO_LOCKS: JSON.stringify(pins) };
+  const config = input => reviewedSdkConfig(input, env, path => pins[path]);
+  assert.equal(reviewedSdkConfig(plan, env), undefined);
+  for (const path of Object.keys(pins)) {
+    // Keep the reviewed operator values intact while changing one local input.
+    for (const tracked of [false, true]) {
+      const trackedFiles = new Set(Object.keys(pins));
+      if (!tracked) trackedFiles.delete(path);
+      const hash = trackedLockDigest({ trackedFiles, readBytes: () => Buffer.from("version = 4\n") });
+      assert.equal(reviewedSdkConfig(plan, env, key => key === path ? hash(key) : pins[key]), undefined);
+    }
+    assert.equal(reviewedSdkConfig(plan, env, key => {
+      if (key === path) throw new RangeError();
+      return pins[key];
+    }), undefined);
+  }
+  if (host) {
+    assert.equal(config({ ...plan, repositories: { ...repositories, ssi: original } }), undefined);
+    for (const other of graphs) {
+      if (!other.host || other.host === host) continue;
+      const swapped = structuredClone(plan);
+      swapped.repositories.servers.commit = other.host;
+      assert.equal(config(swapped), undefined);
+    }
+    const missing = structuredClone(plan);
+    delete missing.repositories.servers;
+    assert.equal(config(missing), undefined);
+  }
+  const other = graphs.filter(graph => graph.digest !== digest);
+  for (const bad of [
+    {}, { RELEASE_READINESS_CI_CARGO_LOCKS: "{" },
+    { ...env, RELEASE_READINESS_CI_CARGO_LOCK_SHA256: digest },
+    ...[
+      { "Cargo.lock": digest }, ...other.map(graph => ({ ...pins, "Cargo.lock": graph.digest })),
+      { ...pins, "Cargo.lock": fixture, "conformance/sd-jwt-wallet/Cargo.lock": digest },
+      { ...pins, "conformance/sd-jwt-wallet/Cargo.lock": "0".repeat(64) },
+      { ...pins, "extra/Cargo.lock": digest },
+    ].map(values => ({ RELEASE_READINESS_CI_CARGO_LOCKS: JSON.stringify(values) })),
+  ]) assert.equal(reviewedSdkConfig(plan, bad, path => pins[path]), undefined);
   const expected = Object.entries(patches).map(([name, directory]) => name + ' = { path = "../' + directory + '" }');
-  assert.equal(reviewedSdkConfig(plan), ["[patch.crates-io]", ...expected, ""].join("\n"));
+  assert.equal(config(plan), ["[patch.crates-io]", ...expected, ""].join("\n"));
   for (const [name, repo] of Object.entries(repositories)) {
     const relocated = { ...repo, root: "/mirror/" + name };
-    assert.equal(reviewedSdkConfig({ ...plan, repositories: { ...repositories, [name]: relocated } }), reviewedSdkConfig(plan));
+    assert.equal(config({ ...plan, repositories: { ...repositories, [name]: relocated } }), config(plan));
     for (const change of [{ commit: "0".repeat(40) }, { paths: repo.paths.slice(1) }]) {
-      assert.equal(reviewedSdkConfig({ ...plan, repositories: { ...repositories, [name]: { ...repo, ...change } } }), undefined);
+      assert.equal(config({ ...plan, repositories: { ...repositories, [name]: { ...repo, ...change } } }), undefined);
     }
   }
   for (const name of Object.keys(patches)) {
-    assert.equal(reviewedSdkConfig({ ...plan, patches: { ...patches, [name]: "other/crates/dispatch" } }), undefined);
+    assert.equal(config({ ...plan, patches: { ...patches, [name]: "other/crates/dispatch" } }), undefined);
   }
-  assert.equal(reviewedSdkConfig({ ...plan, consumer: "identity" }), undefined);
-});
+  assert.equal(config({ ...plan, consumer: "identity" }), undefined);
+}
 
 test("a local generated Identity file alone cannot authorize sibling message aliases", () => {
   const sources = { trackedFiles: new Set(), readText: () => "" };

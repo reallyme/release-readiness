@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createHash } from "node:crypto";
+import { verifiedPreview } from "./javascript-preview-review.mjs";
 import { wasmExercise } from "./javascript-wasm-exercises.mjs";
 import { exerciseExports, fixtureTest, installedPackage, requiredWasmSuites, snippetSites, testBody } from "./sdk-test-programs.mjs";
 import { posix } from "node:path";
@@ -412,19 +413,7 @@ function vectorOffsets(tokens) {
   return { independent, sites, uncertain: new Set() };
 }
 
-/** @param {Sources} sources */
-export function verifiedPreview({trackedFiles, readText}) {
-  if (!trackedFiles.has("integrations/mcp/test-vectors.ts")) return false;
-  const digest = createHash("sha256");
-  const metadata = new Set([".gitignore", "LICENSE-APACHE", "LICENSE-MIT", "NOTICE"]);
-  for (const file of [...trackedFiles].sort()) {
-    if (metadata.has(file) || file.endsWith(".md")) continue;
-    const text = readText(file);
-    if (Buffer.byteLength(text) > MAX_SOURCE_BYTES) return false;
-    digest.update(file).update("\0").update(createHash("sha256").update(text).digest());
-  }
-  return digest.digest("hex") === "1b793a703f8cd639f709857497d1941f65af245bd1826706e195fa7a3015667f";
-}
+export { verifiedPreview };
 
 /** @param {Sources} sources @param {string} root */
 function privateQuickstart(sources, root) {

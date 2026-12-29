@@ -269,3 +269,52 @@ export function ambiguousSites(graph, root, evidence) {
   if (graph.unverified || owners?.length !== 1 || owners[0]?.parent !== "" || owners[0]?.test) return graph.shared;
   return new Set([...graph.shared].filter(path => !separateTargets(graph, root, path)));
 }
+
+/** @param {string} file @param {string} source @param {ReadonlySet<string>} tracked */
+function crossesPackage(file, source, tracked) {
+  let directory = source;
+  if (tracked.has(directory + "Cargo.toml")) return true;
+  for (const part of file.slice(source.length).split("/").slice(0, -1)) {
+    directory += part + "/";
+    if (tracked.has(directory + "Cargo.toml")) return true;
+  }
+  return false;
+}
+
+/** @param {Graph} graph @param {string} source @param {ReadonlySet<string>} tracked */
+function productionChildren(graph, source, tracked) {
+  /** @type {Map<string, string[]>} */
+  const children = new Map();
+  for (const [file, edges] of graph.inclusions) {
+    if (!file.startsWith(source) || !tracked.has(file) || !file.endsWith(".rs") ||
+        edges.length !== 1 || graph.shared.has(file) || graph.tests.has(file)) continue;
+    const edge = edges[0];
+    if (!edge || edge.test || edge.proof || !edge.parent) continue;
+    const group = children.get(edge.parent) ?? [];
+    group.push(file);
+    children.set(edge.parent, group);
+  }
+  return children;
+}
+
+// A nested library root can import handwritten siblings via #[path].
+// Extend staging along unique production routes in the same Cargo package.
+// Neighbouring files and test-only imports cannot supply compiler evidence.
+/** @param {Graph} graph @param {string} root @param {string|undefined} manifest
+ * @param {ReadonlySet<string>} tracked */
+export function siblingModules(graph, root, manifest, tracked) {
+  const result = new Set();
+  if (!manifest || graph.unverified || graph.shared.has(root)) return result;
+  const source = manifest.slice(0, -"Cargo.toml".length) + "src/";
+  if (!root.startsWith(source) || root.indexOf("/", source.length) === -1) return result;
+  const children = productionChildren(graph, source, tracked);
+  const pending = new Set([root]);
+  for (const parent of pending) {
+    for (const file of children.get(parent) ?? []) {
+      if (crossesPackage(file, source, tracked)) continue;
+      pending.add(file);
+      result.add(file);
+    }
+  }
+  return result;
+}

@@ -576,13 +576,16 @@ test("Wasm-only re-exports cannot inherit privacy from a native Cargo build", ()
   const guarded = '#[cfg(all(feature="export", target_arch="wasm32"))] ';
   const reversed = '#[cfg(all(target_arch="wasm32", feature="export"))] ';
   const bare = '#[cfg(all(target_arch="wasm32", target_os="unknown"))] ';
+  // This combination is false in every host build, including all-features.
+  const worker = '#[cfg(all(feature="export",not(all(feature="export",not(target_arch="wasm32")))))] ';
   const libdir = execFileSync("rustc", ["--print", "target-libdir", "--target=wasm32-unknown-unknown"], { encoding: "utf8" }).trim();
   if (!existsSync(libdir)) {
     assert.throws(() => verify(guarded + "pub use private::help;"), /insufficient compiler evidence.*wasm32-unknown-unknown/u);
     return;
   }
   verify(bare + "fn read() -> u8 { private::help() }");
-  for (const cfg of [guarded, reversed, bare]) {
+  verify(worker + "fn read() -> u8 { private::help() }");
+  for (const cfg of [guarded, reversed, bare, worker]) {
     assert.throws(() => verify(cfg + "pub use private::help;"), /private.rs.*handwritten public API/u);
   }
 });

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ReallyMe Technologies Limited
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { agents } from "./agents-profile.mjs";
 import { authentication } from "./auth.mjs";
 import { openid4vci } from "./openid4vci.mjs";
 import { openid4vp } from "./openid4vp.mjs";
@@ -10,6 +11,7 @@ import { ssi } from "./ssi.mjs";
 
 // Only reviewed executable inputs and configurations may approve a generator.
 export const approvals = {
+  agents,
   ssi,
   ...authentication,
   openid4vci,

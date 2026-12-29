@@ -6,7 +6,7 @@ import { workerConfiguration, workerManifest, workerTargets } from "./rust-worke
 import { oracleSnapshot } from "./rust-fuzz-oracles.mjs";
 import { nativeEvidence } from "./rust-native-evidence.mjs";
 import { guardedExampleEdges, matrixBudgetMs, proofModule, unsupportedSource } from "./rust-configuration.mjs";
-import { ambiguousSites, moduleRoot, runtimeMatrix } from "./rust-runtime-matrix.mjs";
+import { ambiguousSites, moduleRoot, runtimeMatrix, siblingModules } from "./rust-runtime-matrix.mjs";
 import { cargoVisibility, featureBuilds, libraryRoots } from "./rust-cargo-visibility.mjs";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -323,19 +323,19 @@ function privateIndices(path, source, sites, native) {
   }
   return result;
 }
-/** @param {string} root @param {ReadonlyArray<string>} prefixes @param {Sources} sources @param {ReadonlySet<string>} tests */
-function crateSourceFiles(root, prefixes, sources, tests) {
+/** @param {string} root @param {ReadonlyArray<string>} prefixes @param {Sources} sources @param {ReadonlySet<string>} tests @param {ReadonlySet<string>} siblings */
+function crateSourceFiles(root, prefixes, sources, tests, siblings) {
   const { trackedFiles, readText } = sources;
   const prefix = posix.dirname(root) === "." ? "" : posix.dirname(root) + "/";
   const nested = prefixes.filter(other => other !== prefix && other.startsWith(prefix));
   const files = new Map();
   for (const path of trackedFiles) {
-    // A test-only module cannot supply production evidence. If rustc still
-    // needs it, compilation fails closed instead of granting privacy.
+    // Missing test-only code must fail compilation before it can grant privacy.
     if (!path.endsWith(".rs") || !path.startsWith(prefix) || tests.has(path)) continue;
     if (nested.some(other => path.startsWith(other))) continue;
     files.set(path, readText(path));
   }
+  for (const file of siblings) if (!files.has(file)) files.set(file, readText(file));
   for (const file of workerTargets(sources)?.get(root)?.extra ?? []) {
     if (trackedFiles.has(file) && !tests.has(file)) files.set(file, readText(file));
   }
@@ -395,9 +395,7 @@ export function rustVisibility(sources, authored, graph, scopes, builds = []) {
   const unresolved = unverified && "unresolved Rust module or inclusion at " + JSON.stringify(unverified.file) + ":" + unverified.line;
   const prefixes = [...roots.keys()].map(root => posix.dirname(root) === "." ? "" : posix.dirname(root) + "/");
   const cargoProof = cargoVisibility(sources, (dir, files, matrix, compile, failure, wasmManifest, tree) => {
-    // Each Cargo target must see its dependencies exactly as published.
-    // Diagnostic attributes from another crate can trip deny(warnings)
-    // or change which declaration a consumer sees as deprecated.
+    // Instrumenting dependencies could trip deny(warnings) or alter caller diagnostics.
     const originals = new Map();
     try {
       for (const [path, staged] of files) {
@@ -413,7 +411,8 @@ export function rustVisibility(sources, authored, graph, scopes, builds = []) {
   }, native.flags);
   try {
     for (const [root, { edition, crateName, manifest }] of roots) {
-      const files = crateSourceFiles(root, prefixes, snapshot, tests);
+      const siblings = siblingModules(graph, root, manifest, sources.trackedFiles);
+      const files = crateSourceFiles(root, prefixes, snapshot, tests, siblings);
       if (!native.required(root) && !moduleRoot(graph, root, files) ||
           ![...files].some(([path, text]) => authored.has(path) && /\bpub\b/u.test(text))) continue;
       const result = edition ? inspectCrate(root, files, edition, cargoProof, manifest, tests, proofs, sources.trackedFiles, sources.generated, native)

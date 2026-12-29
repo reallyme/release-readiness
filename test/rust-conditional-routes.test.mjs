@@ -435,3 +435,51 @@ test("a server fallback requires both targets and keeps the underlying feature i
     fallback + " #[cfg(unreviewed)]",
   ]) assert.ok(inspect(altered + " fn transport() {}").failure, altered);
 });
+
+test("feature conjunctions narrow only an exclusive private Kani path", () => {
+  const route = ["src/harness.rs"];
+  const feature = name => 'feature="' + name + '"';
+  const a = feature("first"), b = feature("second"), c = feature("third");
+  const module = guards => '#[cfg(all(kani,' + guards + '))] #[path="harness.rs"] mod proofs;';
+  const expected = { failure: undefined, features: ["first", "second", "third"], wasm: false };
+  for (const selection of [a + "," + b + "," + c, a + ",any(" + b + "," + c + ")",
+    a + "," + b + ",not(any(" + b + "," + c + "))"]) {
+    const item = module(selection);
+    assert.deepEqual(inspect(item, route), expected);
+    assert.deepEqual(inspect("#![cfg(any(" + a + "," + b + "))] " + item, route), expected);
+    assert.ok(inspect(item).failure);
+    for (const altered of [
+      item.replace("all(kani", "any(kani"), item.replace("kani", "not(kani)"),
+      item.replace(a, 'target_os="linux"'), item.replace(c, 'feature="../bad"'),
+      item.replace("mod proofs", "pub mod proofs"), "#[rewrite] " + item, "capture! {" + item + "}",
+      item.replace("harness.rs", "different.rs"),
+    ]) assert.ok(inspect(altered, route).failure, altered);
+  }
+});
+
+test("nested host and portable feature choices require the entire paired matrix", () => {
+  const a = 'feature="first"', b = 'feature="second"', c = 'feature="third"';
+  const wasm = 'target_arch="wasm32"';
+  const portable = "not(all(" + c + ",not(" + wasm + ")))";
+  const selected = "all(" + a + ",any(" + b + ",all(" + c + "," + wasm + ")))";
+  assert.match(inspect("#[cfg(" + portable + ")] pub mod service;").failure, /unverified conditional/u);
+  for (const [prefix, condition, names] of [
+    ["#!", "any(" + a + ",all(" + b + "," + portable + "))", ["first", "second", "third"]],
+    ["#!", "all(any(" + a + "," + b + "),not(" + wasm + "))", ["first", "second"]],
+    ["#", "all(" + b + "," + portable + ")", ["second", "third"]],
+    ["#", portable.replace("third", "ed448-openssl"), ["ed448-openssl"]],
+    ["#", selected, ["first", "second", "third"]],
+    ["#", "not(" + selected + ")", ["first", "second", "third"]],
+    ["#", "not(any(" + a + ",all(" + b + ",not(" + wasm + "))))", ["first", "second"]],
+    ["#", "all(" + a + ",not(" + wasm + "),not(" + b + "))", ["first", "second"]],
+  ]) {
+    const item = prefix + "[cfg(" + condition + ")] pub mod service;";
+    assert.deepEqual(inspect(item), { failure: undefined, features: names, wasm: true });
+    for (const altered of [
+      item.replace("target_arch", "target_os"), item.replace("wasm32", "wasm64"),
+      item.replace("feature=", "unknown="), item.replace("cfg(", "cfg_attr("),
+      item.replace(wasm, wasm + ", extra"), item + " #[cfg(elsewhere)] mod other;",
+      "capture! {" + item + "}", "macro_rules! capture { () => {" + item + "} }",
+    ]) assert.ok(inspect(altered).failure, altered);
+  }
+});

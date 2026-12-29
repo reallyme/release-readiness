@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { pairedHarness, privateProofChild } from "./rust-verification-guards.mjs";
+import { pairedFeatures, pairedHarness, privateProofChild, proofGuardStart } from "./rust-verification-guards.mjs";
 import { workerManifest } from "./rust-worker-profile.mjs";
 import { posix } from "node:path";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
@@ -164,7 +164,9 @@ function updateScope(stack, value, i) {
 function verifiedCondition(tokens, i, stack, targets) {
   if (knownConfiguration(tokens, i + 1)) return true;
   if (i === 3 && stack.length === 1 && tokens.slice(0, 3).map(t => t.value).join("") === "#![") {
-    return harnessCondition(tokens, i, targets);
+    if (!pairedFeatures(tokens, i, true)) return harnessCondition(tokens, i, targets);
+    targets.wasm = true;
+    return true;
   }
   if (tokens[i - 1]?.value !== "[" || tokens[i - 2]?.value !== "#") return false;
   // These proof-only derives leave the declaration in every release build.
@@ -178,7 +180,9 @@ function verifiedCondition(tokens, i, stack, targets) {
       prefix.startsWith(arbitrary + ") ] pub enum ") || prefix.startsWith(arbitrary + ", Zeroize ) ] pub enum ");
   }
   if (tokens[i]?.value !== "cfg") return false;
-  if (nativeFeatureGroup(tokens, i + 2) || pairedTarget(tokens, i, stack.length === 1)) {
+  if (nativeFeatureGroup(tokens, i + 2) || pairedTarget(tokens, i, stack.length === 1) ||
+      (stack.slice(0, -1).every(k => tokens[k]?.value !== "[" && tokens[k - 1]?.value !== "!" && tokens[k - 2]?.value !== "!") &&
+        pairedFeatures(tokens, i, false))) {
     targets.wasm = true;
     return true;
   }
@@ -387,15 +391,8 @@ export function proofModule(tokens, i, file, proofs, indices) {
   if (end === i && pairedHarness(tokens, i, file, proofs, indices)) return;
   const path = end - 6;
   if (path < 7 || tokens.slice(path, end).map(t => t.value).join(" ") !== "# [ path = <literal> ]") return;
-  // A conjunctive feature narrows the proof route. Disjunction or negation
-  // could expose the very same file to a regular Cargo build.
-  const plain = "# [ cfg ( kani ) ]";
-  const gated = "# [ cfg ( all ( kani , feature = <literal> ) ) ]";
-  const expected = tokens[path - 3]?.value === "kani" ? plain : gated;
-  const start = path - expected.split(" ").length;
-  if (start < 0 || (start > 0 && ![";", "}"].includes(tokens[start - 1]?.value ?? ""))) return;
-  const guard = tokens.slice(start, path).map(t => t.value).join(" ");
-  if (guard !== expected) return;
+  const start = proofGuardStart(tokens, path);
+  if (start === undefined) return;
   const literal = tokens[end - 2]?.literal;
   if (!literal || !literal.endsWith(".rs") || posix.isAbsolute(literal) || literal.includes("\\")) return;
   const child = posix.join(posix.dirname(file), literal);

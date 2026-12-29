@@ -233,12 +233,63 @@ export function reviewedIdentitySiblings(input, fileHash, env = process.env) {
 // sibling commits and staged subtrees. Only checkout locations vary by host.
 // Registry builds still require the separate, workspace-specific lock review.
 const sdkPlans = new Map([
-  ["cloud", "f651eb452c445ecbb48e7d4dd1d98fa378dbe9d4c8889d32b9f2673678296af3"],
   ["rmdoc", "c3c03deb700a7f1a9ac83a1dce0c7a94e23dcc390dc4a30b71c7ad4de75c405e"],
   ["openid4vp", "de395d7db46274374bf7aaccd179a15fbbdf9e8d87b4b81c92161060635773d1"],
   ["openid4vci", "57810a26a750ee7067c4526cf4f63c380727233eb6ddd1d73e133c8e4124dcb9"],
   ["wallet", "11a55314b0bd82ac02908344c8f788109409143edf7cdd622f0f45dbab826d9e"],
 ]);
+
+// The Wallet fixture has its own lock and does not use the Identity
+// runtime. The main graph, however, must include the Wasm entropy edge
+// exactly when the reviewed runtime requests it. Match the entire plan
+// before staging any sibling. A binary-only fixture may have no library
+// target, so the compiler sweep alone cannot authenticate its lock.
+const cloudLocks = new Map([
+  // The host, Identity manifests and entropy edges must be reviewed together.
+  ["a9c1105e53203126093473435a8d0d1bfd61067c4c4e5cf30325d845bc1fbc2d",
+    "0a174fe2cdae95f958758c1d8cefadb41110ada382fdbeb3717fda03ee851b4e"],
+  ["4218c567ac7d44822d29366e5e778d169e74a6545547b031c2e4f4e2da76fb14",
+    "05fac893ee47ff182c912f2aeb8888d44a5b9d50d37311b82b42a31891fc3c20"],
+  ["92a7a903a0eb25bff582ef2149368dc35108a1764cba6822a59bff341f137e5b",
+    "0dd5e5719b0cde617f5a63714a306fd1d935bff193ea9a13e8db105988da345c"],
+  ["f651eb452c445ecbb48e7d4dd1d98fa378dbe9d4c8889d32b9f2673678296af3",
+    "c494b90c56668149cfc2a91bf5de600e67300e5ab35fcacc2fd6eb0935437a6f"],
+  ["2222f7299c22e375278e9c32dc18a55a2f0fca1b0ec0c50c92f60beec4afc38a",
+    "0dd5e5719b0cde617f5a63714a306fd1d935bff193ea9a13e8db105988da345c"],
+]);
+
+/** @typedef {Pick<import("./rust-targets.mjs").Sources, "trackedFiles"|"readBytes">} LockSources
+ * @typedef {(path:string)=>string|undefined} LockDigest */
+
+// Hash the tracked bytes directly. Decoding text could normalize different
+// byte sequences and would lose the distinction between missing and empty.
+/** @param {LockSources} [sources] @returns {LockDigest} */
+export function trackedLockDigest(sources) {
+  return path => {
+    if (!sources?.trackedFiles.has(path) || !sources.readBytes) return;
+    const bytes = sources.readBytes(path);
+    if (bytes instanceof Uint8Array) return createHash("sha256").update(bytes).digest("hex");
+  };
+}
+
+/** @param {string} graph @param {NodeJS.ProcessEnv} env @param {LockDigest} [fileHash] */
+function cloudPair(graph, env, fileHash) {
+  const expected = cloudLocks.get(graph);
+  const locks = env.RELEASE_READINESS_CI_CARGO_LOCKS;
+  if (!expected || !locks || env.RELEASE_READINESS_CI_CARGO_LOCK_SHA256 !== undefined) return false;
+  try {
+    /** @type {unknown} */
+    const pins = JSON.parse(locks);
+    const fixture = "conformance/sd-jwt-wallet/Cargo.lock";
+    const fixtureDigest = "512d55df69076cabe3ff8ce83834aeebfb70696836b275ead55217a1be24ffac";
+    return record(pins) && Object.keys(pins).length === 2 &&
+      Object.hasOwn(pins, "Cargo.lock") && pins["Cargo.lock"] === expected &&
+      Object.hasOwn(pins, fixture) && pins[fixture] === fixtureDigest &&
+      fileHash?.("Cargo.lock") === expected && fileHash(fixture) === fixtureDigest;
+  } catch {
+    return false;
+  }
+}
 
 /** @param {Record<string, unknown>} entries */
 function reviewedRepositories(entries) {
@@ -253,10 +304,11 @@ function reviewedRepositories(entries) {
   return repositories;
 }
 
-/** @param {unknown} input */
-export function reviewedSdkConfig(input) {
+/** @param {unknown} input @param {NodeJS.ProcessEnv} [env] @param {LockDigest} [fileHash] */
+export function reviewedSdkConfig(input, env = process.env, fileHash) {
   if (!record(input) || Object.keys(input).length !== 3 || typeof input.consumer !== "string" ||
-      !sdkPlans.has(input.consumer) || !record(input.repositories) || !record(input.patches)) return;
+      (input.consumer !== "cloud" && !sdkPlans.has(input.consumer)) ||
+      !record(input.repositories) || !record(input.patches)) return;
   const repositories = reviewedRepositories(input.repositories);
   if (!repositories) return;
   const packages = [];
@@ -269,7 +321,8 @@ export function reviewedSdkConfig(input) {
     config.push(name + ' = { path = "../' + path + '" }');
   }
   const plan = JSON.stringify([input.consumer, repositories, packages]);
-  if (createHash("sha256").update(plan).digest("hex") !== sdkPlans.get(input.consumer)) return;
+  const graph = createHash("sha256").update(plan).digest("hex");
+  if (input.consumer === "cloud" ? !cloudPair(graph, env, fileHash) : graph !== sdkPlans.get(input.consumer)) return;
   return config.join("\n") + "\n";
 }
 
@@ -285,16 +338,18 @@ export function consumerDirectory(base, workers, identity = false, sources) {
     ? createHash("sha256").update(sources.readBytes?.(path) ?? sources.readText(path)).digest("hex") : undefined;
   if (identity && (workers || !reviewedIdentitySiblings(input, fileHash))) return;
   if (workers && !reviewedWorkers(input, process.env.RELEASE_READINESS_CI_AUTHN_WORKER_LOCK_SHA256)) return;
-  return stageConsumer(base, input, workers, identity);
+  return stageConsumer(base, input, workers, identity, trackedLockDigest(sources));
 }
 
-/** @param {string} base @param {unknown} input @param {boolean} workers @param {boolean} identity */
-function stageConsumer(base, input, workers, identity) {
+/** @param {string} base @param {unknown} input @param {boolean} workers @param {boolean} identity
+ * @param {LockDigest} fileHash */
+function stageConsumer(base, input, workers, identity, fileHash) {
   const name = /^[a-zA-Z0-9][\w.-]*$/u;
   if (!record(input) || typeof input.consumer !== "string" || !name.test(input.consumer) ||
       !record(input.repositories) || !Object.keys(input.repositories).length) return;
   const patched = Object.hasOwn(input, "patches");
-  const config = patched && !identity && !workers ? reviewedSdkConfig(input) : undefined;
+  if (input.consumer === "cloud" && !patched) return;
+  const config = patched && !identity && !workers ? reviewedSdkConfig(input, process.env, fileHash) : undefined;
   if (patched && !config) return;
   const dir = join(base, input.consumer);
   mkdirSync(dir);
