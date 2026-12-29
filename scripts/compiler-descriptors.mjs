@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createHash } from "node:crypto";
+import { checkoutRevision } from "./javascript-preview-review.mjs";
 import { rustTokens } from "./rust-native-declarations.mjs";
 import { cloudCommandGraph } from "./cloud-command-graph.mjs";
 import { calledByTest } from "./sdk-test-programs.mjs";
@@ -43,6 +44,23 @@ const tools = new Map([
     "dumps(tool)", "dumps(operation_id)"]],
 ]);
 
+const workflow = ".github/workflows/contracts.yml";
+const launcher = "scripts/release-readiness/check.sh";
+
+// The catalog cannot contain the future Git ID of the checker committing it.
+// Authenticate both references against that checkout, then replace only the
+// two revision literals. All surrounding workflow and launcher bytes still
+// contribute to the reviewed digest. A consumer cannot supply this revision.
+/** @param {string} file @param {string} text @param {string} revision */
+export function cloudPinSource(file, text, revision) {
+  if (!/^[0-9a-f]{40}$/u.test(revision)) return;
+  const prefix = file === workflow ? "          ref: " : file === launcher ? "readonly revision=" : undefined;
+  if (!prefix) return;
+  const parts = text.split("\n" + prefix + revision + "\n");
+  if (parts.length !== 2 || text.includes("<verified-revision>")) return;
+  return parts.join("\n" + prefix + "<verified-revision>\n");
+}
+
 /** @param {ReadonlySet<string>} trackedFiles @param {(path: string) => string} readText
  * @param {ReadonlySet<string>} generatorInputs @param {ReadonlySet<string>} generated */
 function sameCatalog(trackedFiles, readText, generatorInputs, generated) {
@@ -59,19 +77,35 @@ function sameCatalog(trackedFiles, readText, generatorInputs, generated) {
     split ? "8352459ac9d8185dc9989ad4b7603b92cecfed744c9ac941ddddcdbd7d58758c" : catalogVersions.get(outputSet);
   if (!transport && !split && inputSet !== "9a15966944b7e15c146a74437c1e8cc018b698bd42edba2d61524bb97ae42563" ||
       !catalogDigest) return false;
+  const { actual, references, bound } = catalogHashes(trackedFiles, readText, generatorInputs, transport);
+  // Both transport deployments have the same file inventory. Bind the
+  // single-type issuer to its own schema, generator and consumer bytes.
+  if (transport && actual === "ac1324a9fd4f61e0e8cacf3c6abaafc1ce89033427d316b5b4ef5c5206b55ccb") return true;
+  if (actual === catalogDigest) return true;
+  return transport && references === 2 && bound === "af109bf8d0aebc4a16b679e8064c98e171ce01143562dedd557f98c13a57444f";
+}
+
+/** @param {ReadonlySet<string>} trackedFiles @param {(path: string) => string} readText
+ * @param {ReadonlySet<string>} generatorInputs @param {boolean} transport */
+function catalogHashes(trackedFiles, readText, generatorInputs, transport) {
   const digest = createHash("sha256");
+  const revision = transport ? checkoutRevision() : undefined;
+  const bound = createHash("sha256");
+  let references = 0;
   for (const file of [...trackedFiles].sort()) {
     // Ignore only non-source resources. An unfamiliar executable or caller
     // needs review even if its language is new to this catalog.
     if (!generatorInputs.has(file) && (/^(?:\.gitignore|LICENSE|LICENSES\/LicenseRef-ReallyMe-Proprietary\.txt)$/u.test(file) ||
         /\.(?:md|binpb|bin|sd-jwt|sql|lock)$/u.test(file))) continue;
-    digest.update(file).update("\0").update(createHash("sha256").update(readText(file)).digest());
+    const text = readText(file);
+    const hash = createHash("sha256").update(text).digest();
+    digest.update(file).update("\0").update(hash);
+    if (!revision) continue;
+    const source = cloudPinSource(file, text, revision);
+    if (source !== undefined) references++;
+    bound.update(file).update("\0").update(source === undefined ? hash : createHash("sha256").update(source).digest());
   }
-  const actual = digest.digest("hex");
-  // Both transport deployments have the same file inventory. Bind the
-  // single-type issuer to its own schema, generator and consumer bytes.
-  if (transport && actual === "ac1324a9fd4f61e0e8cacf3c6abaafc1ce89033427d316b5b4ef5c5206b55ccb") return true;
-  return actual === catalogDigest;
+  return { actual: digest.digest("hex"), references, bound: bound.digest("hex") };
 }
 
 /**

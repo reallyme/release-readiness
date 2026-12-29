@@ -13,7 +13,7 @@ const metadata = new Set([".gitignore", "LICENSE-APACHE", "LICENSE-MIT", "NOTICE
 // The checker cannot include its own future commit ID in an approval.
 // Bind the two pins to the running checkout, never to the consumer's HEAD
 // or a revision supplied in an environment variable.
-function checkoutRevision() {
+export function checkoutRevision() {
   const directory = fileURLToPath(new URL("../", import.meta.url));
   const result = spawnSync("git", ["--no-replace-objects", "--no-optional-locks",
     "--git-dir=.git", "rev-parse", "--verify", "HEAD^{commit}"], {
