@@ -57,7 +57,7 @@ const observed = /** @type {const} */ ([
 /** @type {WeakMap<PythonAnalysis,object>} */
 const dispatches = new WeakMap();
 const observedWheel = "243c3e59b112b901d12f097bd539f128b52668b51b1eac6b55779a3ab209bc5e";
-const receipt = "6275cb57746d8dace2cc2b3fabbbc2c741d40bc88f3a9e82fcd1188a191f47c9";
+const receipt = "3bda781112618a888b97b36720796e91af392705f6326b73299632b3c7767a4f";
 const packageRoot = "packages/python/src/reallyme_identity/";
 const clientPath = packageRoot + "hosted_verifier.py";
 
@@ -179,7 +179,7 @@ function verifierRoutes(analysis, trackedFiles, inputs, generated, readText, pro
     }
   }
   if (replay.update(digest.digest("hex")).digest("hex") !==
-      "9d601ac30de285b37aa1b419e52cf4eb152501845253fec00354214da7bc6752") return;
+      "7639210fb7df2a6f5481aba945b6a335efcd26a3c547106ed88d463840554beb") return;
   const path = sdk + "verifier.py";
   const scope = analysis.scopes.get(path);
   if (!scope || scope.source !== readText(path)) return;
@@ -248,7 +248,7 @@ const oneofRows = /** @type {const} */ ([
   ["trust", "Trust", 134, "evaluate", 5000, "trust_evaluate", "TrustEvaluateRequest", "TrustEvaluationResult", 11],
 ]);
 const failedReplies = ["malformed", "unset", "different-case", "wrong-version", "unrelated-id", "typed-error"];
-const observedGraph = "5a8a177f6fab77f2ffa073279f1d2e358801598aa9212afeccc715855401331e";
+const observedGraph = "4fc52169b5ae59f479cf8f56f4e010fa21ec53cbb5ee8fe4923d4e73b8deafc2";
 /** @type {WeakMap<PythonAnalysis, Map<string, import("./protobuf-package-surface.mjs").PythonScope>>} */
 const verifiedOneofs = new WeakMap();
 

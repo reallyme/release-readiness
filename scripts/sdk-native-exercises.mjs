@@ -382,7 +382,7 @@ export function nativeExercises(src) {
   goClients(src, sites);
   csharpClients(src, sites);
   if (src.trackedFiles.size === 6791 &&
-      jvmExerciseFingerprint(src, suite) === "83bf1e1251577656a199cb97f65c3637c964e9c149d3cc053bf6db21bda55bf8")
+      jvmExerciseFingerprint(src, suite) === "6be4e39234457b59e740c4c88658e0d527373105ba7d49c55afd4ce10451919e")
     javaAndKotlinClients(src, sites);
   swiftReceipts(src, sites);
   return sites;

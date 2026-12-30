@@ -119,7 +119,7 @@ function exactReplay(src) {
         !Buffer.from(src.readText(file)).equals(bytes)) return false;
     digest.update(file).update("\0").update(createHash("sha256").update(bytes).digest());
   }
-  return digest.digest("hex") === "a353e9afcb660b5f251032a9b1382ae44b42330f82be6305f896436455a066aa";
+  return digest.digest("hex") === "cf1e43506b5e548316af4dbbb6320c08bb6ee8feceb6ef6ed2d83a06fff4c93c";
 }
 
 /** @param {Sources} src */

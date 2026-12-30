@@ -168,7 +168,7 @@ export function goReplay(src) {
     digest.update(file).update("\0").update(createHash("sha256").update(src.readBytes(file)).digest());
   }
   return dispatchFingerprint("go", suite, digest.digest("hex")) ===
-    "bfaacc30e82d4ef6b474a00e7774032cbb87976aee2378a31c14f5f9b0c02990";
+    "b33c56016b060cd0a690051a0d21a1df3125b10c75923ccc2c035d9d43a20346";
 }
 
 // Structural cross-check for a compiled receipt, never a reachability proof

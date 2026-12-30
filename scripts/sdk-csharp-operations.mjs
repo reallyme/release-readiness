@@ -92,7 +92,7 @@ function replay(src) {
     graph.update(file).update("\0").update(createHash("sha256").update(src.readBytes(file)).digest());
   }
   return dispatchFingerprint("csharp", suite, graph.digest("hex")) ===
-    "4dfa33290876273d18292fde2bf4fc569eaf75c1f0b9cea90466b26ff2ad8ed3";
+    "6bbd3ba5f51bdb4ad2d3ae8ac01ca40be1405e4b68df187ce241e9ac3f4d211f";
 }
 
 /** @param {Sources} src @param {string} file @param {string[]} terms */

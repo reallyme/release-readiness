@@ -166,6 +166,20 @@ const compositionInputs = [
   "scripts/conformance/run_directory_transparency.sh",
 ];
 
+// The library target does not compile the Issuer test dependency. Bind the
+// launch script and test manifest to the composition that stages exactly
+// the nine SQLite migrations from the reviewed Issuer revision.
+/** @param {(string | undefined)[][]} inputs @param {(path:string)=>string|undefined} fileHash */
+function issuerComposition(inputs, fileHash) {
+  const paths = [
+    "conformance/native-issuer-offer-management/Cargo.toml",
+    "scripts/conformance/run_issuer_offer_management.sh",
+  ];
+  const launch = [...inputs, ...paths.map(path => [path, fileHash(path)])];
+  return createHash("sha256").update(JSON.stringify(launch)).digest("hex") ===
+    "8c73eb18ac2f438b275045d4dc0e0942666ec90da6394e6660770ef91b34d20a";
+}
+
 // A path dependency's Git revision is absent from Cargo.lock. Require the
 // reviewed launch scripts and manifests as well as all operator-approved
 // lock bytes, before staging any sibling or running Cargo.
@@ -192,8 +206,10 @@ function directoryComposition(fileHash, env) {
     const inputs = compositionInputs.map(path => [path, fileHash(path)]);
     const revision = createHash("sha256").update(JSON.stringify(inputs)).digest("hex");
     if (!current && revision === "b9fc09970b8dccd409623d622799d1a14873ae90511a37a8a4eb8580ce0161c8") return true;
-    return revision === "ee9ab73d60ae870067d5faa1dfabd843db9a81eb767ccdcb1ffad58f583fc5ae" &&
-      dispatchSource(fileHash);
+    if (revision === "ee9ab73d60ae870067d5faa1dfabd843db9a81eb767ccdcb1ffad58f583fc5ae") {
+      return dispatchSource(fileHash);
+    }
+    return optional && issuerComposition(inputs, fileHash) && dispatchSource(fileHash);
   } catch {
     return false;
   }

@@ -240,6 +240,21 @@ test("Directory host compilation pairs the operator plan with the SDK launchers 
   const nested = { ...client, ...next, [vector]: "d1b6e09f00e9c655fc51d92dd81c66803db51aa83e8a4c60e9e93c529b3a89e1" };
   const settings = { RELEASE_READINESS_CI_CARGO_LOCKS: JSON.stringify(next) };
   assert.ok(reviewedIdentitySiblings(plan, file => nested[file], settings));
+  const issuer = {
+    ...nested,
+    "scripts/conformance/native_composition.sh": "da9e75b1d5455b7d18d21ce39c50aab82a0d01b9c72330bbea1486a794fb4507",
+    "conformance/native-issuer-offer-management/Cargo.toml": "e76ecb3e7d93d347cb1a55450ee2c3bf80e40b6a52f6e643d61b77de95a9c71a",
+    "scripts/conformance/run_issuer_offer_management.sh": "d299bae5cd38a5dd3898910225d5dcd55899f00dd9f07b3f98fc4513a3444ade",
+  };
+  assert.ok(reviewedIdentitySiblings(plan, file => issuer[file], settings));
+  const previous = { ...issuer, ...latest };
+  assert.ok(!reviewedIdentitySiblings(plan, file => previous[file], current));
+  for (const path of Object.keys(issuer)) {
+    for (const changed of [undefined, "0".repeat(64)]) {
+      const candidate = file => file === path ? changed : issuer[file];
+      assert.equal(reviewedIdentitySiblings(plan, candidate, settings), false, path);
+    }
+  }
   for (const path of Object.keys(nested))
     assert.ok(!reviewedIdentitySiblings(plan, file => file === path ? undefined : nested[file], settings));
   const linked = "conformance/native-zk-linked-tests/Cargo.lock";

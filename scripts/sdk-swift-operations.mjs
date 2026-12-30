@@ -317,11 +317,11 @@ function replay(src) {
     digest.update(file).update("\0").update(createHash("sha256").update(src.readBytes(file)).digest());
   }
   const original = dispatchFingerprint("swift", suite, digest.digest("hex"));
-  if (original !== "ab084b70b071d4b6b7e7b4dbe09e735715713dcbadad09fa63b822af58e2378a") return false;
+  if (original !== "5cb0b37ebf8192bcc1672d03340e28de6a6d16d78f5792b60a2b28e679c97d46") return false;
   const calls = "6be30e9d634fef4105facd82ed5e81012dca3cadafe53f14a8688a7e4c8f63f9";
   return createHash("sha256").update(["identity/swift-delegation/v1", suite, original, calls,
     JSON.stringify(delegated)].join("\0")).digest("hex") ===
-    "6c7ccb525c70944efdf87a4135de762b5a5f842745107149126a9ab186642271";
+    "aa55565484517e5ffc1d1e038b6f7d26c9e5237893668b31983d2610015e5656";
 }
 
 /** @param {Sources} src @param {string} file @param {string[]} terms */
