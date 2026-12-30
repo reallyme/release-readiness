@@ -81,8 +81,8 @@ function replay(src) {
   if (!suite) return false;
   // These client tests ran against the installed native library. A new
   // native binary, call table or client requires a new paired replay.
-  const testedLibrary = "c50c4008d646e423637c270d995e1e01481207441dca17f311610cf4597dc6ff";
-  const testedProgram = "514ba8fc00ab9e98195773178ce7929c83e6d6b2a1fdbc11417685f44c1ea8cd";
+  const testedLibrary = "12bf3b91a4e5c4dcae28c6089cf265867048da54ee605570fd08cbb26f63c98b";
+  const testedProgram = "e0118d513137d44646eab4b92b24ce9a2089927ba608e07135a0519914d3a9b3";
   const graph = createHash("sha256").update(testedLibrary).update(testedProgram).update(JSON.stringify(methods));
   for (const file of [...src.trackedFiles].sort()) {
     if (!file.endsWith("Cargo.lock") && !file.startsWith("bindings/ffi/") &&
@@ -92,7 +92,7 @@ function replay(src) {
     graph.update(file).update("\0").update(createHash("sha256").update(src.readBytes(file)).digest());
   }
   return dispatchFingerprint("csharp", suite, graph.digest("hex")) ===
-    "18bb2634ebeb0e03d6088321d31ebb0e6dd10c13428fbb0da82e0c0420f7ad4f";
+    "4dfa33290876273d18292fde2bf4fc569eaf75c1f0b9cea90466b26ff2ad8ed3";
 }
 
 /** @param {Sources} src @param {string} file @param {string[]} terms */

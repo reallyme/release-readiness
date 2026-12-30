@@ -17,13 +17,27 @@ function inventory(files) {
   return digest(JSON.stringify(Object.keys(files).sort().map(path => [path, files[path]])));
 }
 
+// The key generator also emits the prohibited member list in three SDKs.
+// The fragments stayed identical, but the generator and all whole-file
+// outputs must belong to the same independently reproduced build.
+const builds = new Map([
+  ["08a8f385ba9f842b483dd2a3b7214140d5d2e87912c3e8dcb580789c9fda20e8",
+    "0c35d1a02f4dcdfcbfb7f308f334ab4549b4c80da82537c45c33df333bd7354e"],
+  ["21c1969d938c502981b65b9ce77f994aacf77926dddfa27b30ba32e04e7191e2",
+    "7676300eebb2aa85b0c3e2717f96abe47c9af0a8b1a46b9a3cd7f9b958e3576d"],
+]);
+
+/** @param {string} inputs @param {string} outputs @param {string} fragments */
+export function reviewedProjectionBuild(inputs, outputs, fragments) {
+  return fragments === "d2d4326e11d5b48ad3126e8b0b0d715e5c9bc3583b6717933f4d09ce07db4c24" &&
+    builds.has(inputs) && builds.get(inputs) === outputs;
+}
+
 /** @param {import("./regeneration-inventory.mjs").Receipt} receipt */
 function verifiedReceipt(receipt) {
   return Object.isFrozen(receipt) && Object.isFrozen(receipt.inputs) &&
     Object.isFrozen(receipt.outputs) && Object.isFrozen(receipt.fragments) &&
-    inventory(receipt.inputs) === "08a8f385ba9f842b483dd2a3b7214140d5d2e87912c3e8dcb580789c9fda20e8" &&
-    inventory(receipt.outputs) === "0c35d1a02f4dcdfcbfb7f308f334ab4549b4c80da82537c45c33df333bd7354e" &&
-    inventory(receipt.fragments) === "d2d4326e11d5b48ad3126e8b0b0d715e5c9bc3583b6717933f4d09ce07db4c24";
+    reviewedProjectionBuild(inventory(receipt.inputs), inventory(receipt.outputs), inventory(receipt.fragments));
 }
 
 // Byte intervals are half open, in the independently rebuilt marker-only

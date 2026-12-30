@@ -12,7 +12,7 @@ import { importedFunction } from "./typescript-compiler.mjs";
 // Both installed-package suites rely on the reviewed build roots, package
 // selection, workflow and all potential test importers. Pin unfamiliar
 // source types too. The independent generator checks still apply to data.
-const graph = "6f712a56575a47abb9b300d0a2cdcf7b3e9e05125c5ea6b2f61023256f40847f";
+const graph = "8fc382959062bd06fbcef4b6231b49b723ff5de1e61f378d01a6962874186200";
 const projections = "04a8785b75c3f7e4c7e577380955e33085d044f432b0c44f94f3203d317b0234";
 
 /** @param {ReadonlySet<string>} files @param {(file:string)=>string} readText @param {ReadonlySet<string>} generated */
@@ -89,7 +89,7 @@ export function signedWalletReplay(files, readText) {
     if (!cargo && !provider && !required.includes(file)) continue;
     digest.update(file).update("\0").update(createHash("sha256").update(readText(file)).digest());
   }
-  return digest.digest("hex") === "1f15ddd90d2379490696f8c04ad82c6de0b34dada459263827ec0bed860f3883";
+  return digest.digest("hex") === "f6b761012dbbb61e5bb23c552e0e0a3e2421826cc998d8ca4011230f435d64db";
 }
 
 // An installed SDK and its Node exercises can share a repository. Check
@@ -465,7 +465,7 @@ const readerLoaders = new Map([
   ["packages/python/setup.py", "5bd0111b609a1fe76f174b19b7ac21eee42566791e3f31751b2b5b4c47401668"],
   ["packages/python/tests/test_credential_record_imports.py", "ed129208386522986993d01169ffab51f19a7d685e6e0e6688dff82bb69aab3c"],
   ["packages/python/tests/test_wheel_tag.py", "77db4e25785bc9fbcce9ad0fa2ea7c15af4a124283703fb97ab377559398a230"],
-  ["scripts/conformance/test_run_eudi_rust_tests.py", "2b6c35ca60cc89945ff2d9274803ca8db841d3e5eb28ecf15443bda496ac6e38"],
+  ["scripts/conformance/test_run_eudi_rust_tests.py", "4a2e816285e787718401e5f9e5d1429dd1cbe1f450a41ea24b6faff793e84600"],
   ["scripts/generation/test_normalize_mcp_protojson.py", "46db19f9e972649d19dbbb474bf70f0be232b010de00cf88e09e3d0f795e3604"],
 ]);
 

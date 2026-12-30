@@ -15,7 +15,7 @@ import {
 } from "../scripts/provenance.mjs";
 import { provisionGenerator } from "./generator-fixtures.mjs";
 import { tokenize } from "../scripts/protobuf-lex.mjs";
-import { verifiedIndices } from "../scripts/mixed-projections.mjs";
+import { reviewedProjectionBuild, verifiedIndices } from "../scripts/mixed-projections.mjs";
 import { viewLiterals } from "../scripts/sdk-compiler-calls.mjs";
 import { parseTool } from "../scripts/typescript-compiler.mjs";
 
@@ -186,5 +186,26 @@ test("view calls require the reviewed descriptor reader and both exact hosted un
     ["function descriptorFiles", "const JSON = fake; function descriptorFiles"]]) {
     const tool = driver.replace(from, to);
     assert.equal(check({ tool, pins: { ...expected, driver: digest(tool) } }), undefined);
+  }
+});
+
+test("identical mixed fragments cannot authorize a different key generator or output inventory", () => {
+  const fragments = "d2d4326e11d5b48ad3126e8b0b0d715e5c9bc3583b6717933f4d09ce07db4c24";
+  const builds = [
+    ["08a8f385ba9f842b483dd2a3b7214140d5d2e87912c3e8dcb580789c9fda20e8",
+      "0c35d1a02f4dcdfcbfb7f308f334ab4549b4c80da82537c45c33df333bd7354e"],
+    ["21c1969d938c502981b65b9ce77f994aacf77926dddfa27b30ba32e04e7191e2",
+      "7676300eebb2aa85b0c3e2717f96abe47c9af0a8b1a46b9a3cd7f9b958e3576d"],
+  ];
+  for (const [inputs, outputs] of builds) {
+    for (const [candidate, artifacts] of builds) {
+      assert.equal(reviewedProjectionBuild(inputs, artifacts, fragments), candidate === inputs);
+    }
+    for (const missing of [undefined, "", "f".repeat(64), inputs + "\n"]) {
+      assert.equal(reviewedProjectionBuild(missing, outputs, fragments), false);
+      assert.equal(reviewedProjectionBuild(inputs, missing, fragments), false);
+      assert.equal(reviewedProjectionBuild(inputs, outputs, missing), false);
+      assert.equal(reviewedProjectionBuild(missing, missing, fragments), false);
+    }
   }
 });
