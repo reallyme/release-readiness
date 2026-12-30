@@ -358,10 +358,10 @@ export function jvmExerciseFingerprint(src, suite) {
   if (!src.readBytes || !/^[0-9a-f]{64}$/u.test(suite)) return;
   let remaining = 128 * 1024 * 1024;
   const digest = createHash("sha256").update("identity/jvm-exercises/v1\0")
-    .update("ef9824a3f3772a9c34d30d700cb1ac98dba9f07d8b88ab3477015364ecbbfd22", "hex")
-    .update("d3b936fa2d95758d0d342aff3def4843ed845628bbbd864aa9d884b657c9da04", "hex")
-    .update("197c91e84670079ade443c782cd80fb76c89b2aeb3f7b0daeea522a8a0177793", "hex")
-    .update("4fd864214f2a41f845df38e91a2d0fb69dc4c34f4cafb4b47598cacacf1ec2a4", "hex")
+    .update("be04804f83ba752ec248f78b7ebb08bbcec3690099037ff9c32abab073e3d924", "hex")
+    .update("8027af15c7745582096f6809b83a3d680d6fb8816f7de4f46d98a0dd5860fa2a", "hex")
+    .update("3ab3195a5ad5e9b639bc6432f6660db2f79860c71b67731c75b0f1ee272b023e", "hex")
+    .update("bb20a2b22acede95f61ca54c3e976ef546b6be2f8ef081edcd01bf08da304684", "hex")
     .update(suite, "hex");
   for (const path of [...src.trackedFiles].sort()) {
     const bytes = src.readBytes(path);
@@ -381,8 +381,8 @@ export function nativeExercises(src) {
   if (!suite) return sites;
   goClients(src, sites);
   csharpClients(src, sites);
-  if (src.trackedFiles.size === 6787 &&
-      jvmExerciseFingerprint(src, suite) === "10e344ad41d89686808f490418ce40e8a28e76eec864ba574894023fe25542da")
+  if (src.trackedFiles.size === 6791 &&
+      jvmExerciseFingerprint(src, suite) === "83bf1e1251577656a199cb97f65c3637c964e9c149d3cc053bf6db21bda55bf8")
     javaAndKotlinClients(src, sites);
   swiftReceipts(src, sites);
   return sites;

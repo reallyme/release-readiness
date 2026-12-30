@@ -109,9 +109,9 @@ function exactReplay(src) {
   // A later refresh of the generic package suite cannot renew these sites.
   const digest = createHash("sha256").update("identity/go-unmarshal/v1\0").update(suite).update("\0")
     .update(JSON.stringify(observations)).update("\0")
-    .update("f11002ec239b713957c201bcc170bc0448fdbc31ad1a79347376634060255dc5")
-    .update("ffabeed9cd5102a5483ee0081ca5bdda9713f05ad4a5d45e4ad3dea98aa8fbe2")
-    .update("4b72bbfcec39487a908bb364625195502d7a9b1f05a11b49d97e08d159761c2a");
+    .update("f7d4ddb52e42c3f2fa7da8b3803aaafad90d0c79c64dbe7fbb03e10f0c602ab2")
+    .update("26b8bc86484a2d94e62309bd59b722acc926df36152601d77ae8b81d948bcaeb")
+    .update("808c232321646a15f452a2b39b3ce8d55ee7098c2cc14761364a16f9fd1d93c8");
   for (const file of [...src.trackedFiles].sort()) {
     if (!file.endsWith("Cargo.lock") && !file.startsWith(root)) continue;
     const bytes = src.readBytes(file);
@@ -119,7 +119,7 @@ function exactReplay(src) {
         !Buffer.from(src.readText(file)).equals(bytes)) return false;
     digest.update(file).update("\0").update(createHash("sha256").update(bytes).digest());
   }
-  return digest.digest("hex") === "8eb4786b289b25a61ec6c21e8ba668305e4cd150d00d8132116f8a28cfb77fef";
+  return digest.digest("hex") === "a353e9afcb660b5f251032a9b1382ae44b42330f82be6305f896436455a066aa";
 }
 
 /** @param {Sources} src */

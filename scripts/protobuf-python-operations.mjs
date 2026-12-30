@@ -136,7 +136,7 @@ const localCalls = /** @type {const} */ ([
     "1e050af94512a9b84624bcd0e00784356bc0d7fbf19d6d67feaa634867cfb65c"],
   ["check_credential_status", 2001, "credential_check_status",
     "af43c440d97002b3a1651cc58c73db2b954b1cbb163a1542241dce2a567e5f10",
-    "ccd03ac22d9feca176ca9d6aad57c684c75e139852161899dcb95428535ad351"],
+    "568e433bba02244541cb8d3903ef312bdfde0b14131becc6f666ebb1362e8339"],
 ]);
 
 // These two SDK methods share a Python spelling and result with Cloud.
@@ -179,7 +179,7 @@ function verifierRoutes(analysis, trackedFiles, inputs, generated, readText, pro
     }
   }
   if (replay.update(digest.digest("hex")).digest("hex") !==
-      "f5271e830a453dd1643cb983744d38c8453e5573bdcd42297be14dcf9cb63678") return;
+      "9d601ac30de285b37aa1b419e52cf4eb152501845253fec00354214da7bc6752") return;
   const path = sdk + "verifier.py";
   const scope = analysis.scopes.get(path);
   if (!scope || scope.source !== readText(path)) return;

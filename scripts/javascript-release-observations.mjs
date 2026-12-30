@@ -49,7 +49,7 @@ function reviewed(sources) {
       callers.update(file).update("\0").update(createHash("sha256").update(readText(file)).digest());
     }
   }
-  if (callers.digest("hex") !== "5fa8c64acc06aa5df4f51e894516e915c62662b5230ad4c60f2f07e79481a3d5") return false;
+  if (callers.digest("hex") !== "f2e8e7b3e35e31b64fecc216624d93cd0108c05293c28f47457d091f16a5d4f2") return false;
   const { commands } = sources;
   return commands?.has(vectorCheck) && commands.has(publisher) && installedPackage(sources);
 }
