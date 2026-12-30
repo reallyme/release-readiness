@@ -34,7 +34,7 @@ export function reviewedProjectionBuild(inputs, outputs, fragments) {
 }
 
 /** @param {import("./regeneration-inventory.mjs").Receipt} receipt */
-function verifiedReceipt(receipt) {
+export function verifiedReceipt(receipt) {
   return Object.isFrozen(receipt) && Object.isFrozen(receipt.inputs) &&
     Object.isFrozen(receipt.outputs) && Object.isFrozen(receipt.fragments) &&
     reviewedProjectionBuild(inventory(receipt.inputs), inventory(receipt.outputs), inventory(receipt.fragments));

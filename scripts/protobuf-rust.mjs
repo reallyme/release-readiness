@@ -423,7 +423,11 @@ export function joseRustBindings(files, generated, native, readText, lex, reject
  * @param {import("./protobuf-declarations.mjs").Scope} state
  * @param {number} i @param {string} name @param {boolean} hasRecord */
 export function rustRecordRole({ contract, path, tokens }, state, i, name, hasRecord) {
+  if (tokens[i]?.value === "type") {
+    return contract.visibility.native.unownedAlias?.(path, i, tokens, contract.names) ? undefined : "suffix";
+  }
   if (!hasRecord && contract.reviewedRust.get(path)?.has(i - 1)) return;
+  if (!hasRecord && contract.visibility.native.cleanupOwner?.(path, i, tokens)) return;
   const views = contract.names.get(nameKey(name + "View"));
   if (views && /(?:Request|Payload)$/u.test(name) && contract.visibility.native.accessorView(path, i, views)) return;
   const internal = state.pending === "privateStruct";

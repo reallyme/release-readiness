@@ -78,3 +78,77 @@ test("direct, indirect and ambiguous Python consumers invalidate the reader quot
     "importlib.import_module(dynamic)", "runpy.run_path('scripts/conformance/run_mdoc_reader_tests.py')",
   ]) assert.deepEqual(positions(driver, [["other.py", other]]), [], other);
 });
+
+test("only isolated CLI calls qualify inside the separately packaged SDK", () => {
+  const command = `import argparse
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+def prepare(stage):
+    return stage / "Cargo.lock"
+
+def main() -> int:
+    argparse.ArgumentParser().parse_args()
+    with tempfile.TemporaryDirectory(prefix="test-") as directory:
+        stage = Path(directory)
+        prepare(stage)
+        subprocess.run(["cargo", "update", "--offline", "--workspace"], cwd=stage, check=True)
+        subprocess.run(["cargo", "test"], cwd=stage, check=True)
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+`;
+  const path = "scripts/conformance/exercise.py";
+  const files = new Map([[path, command], ["packages/python/pyproject.toml", "[project]"]]);
+  // A package configuration on its own provides no installation proof.
+  const { scopes } = pythonScopes({ trackedFiles: new Set(files.keys()), readText: f => files.get(f) }, new Set(), new Set());
+  assert.equal(scopes.get(path).implementation.size, 0);
+
+  const checks = String.raw`
+import ast, json, runpy, sys
+from pathlib import PurePosixPath
+worker = runpy.run_path("scripts/protobuf-python.py")
+from protobuf_python_cargo import temporary_runners
+filename, code = json.load(sys.stdin)
+def roles(source, other="", name=filename):
+    path = PurePosixPath(name)
+    tree = ast.parse(source)
+    modules = {path: tree}
+    if other:
+        modules[PurePosixPath("app.py")] = ast.parse(other)
+    users = worker["dependents"](modules)
+    options = worker["references"], worker["exposes_names"]
+    roots = worker["command_roots"](modules, (), worker["entry"], *options)
+    private, _ = worker["command_scope"](modules, roots, users, {p: set() for p in modules}, *options)
+    return temporary_runners(modules, roots, users, private).get(path, set())
+
+assert roles(code) == {7, 10}
+assert not roles(code, name="packages/python/exercise.py")
+for importer in ["from scripts.conformance.exercise import prepare", "import exercise as cli",
+                 "__import__(dynamic)", "importlib.import_module('exercise')"]:
+    assert not roles(code, importer)
+for old, new in [
+    ("def prepare", "@register\ndef prepare"),
+    ("def main", "publish = prepare\ndef main"),
+    ("def main", "__all__ = ['prepare']\ndef main"),
+    ("def main", "prepare = alias\ndef main"),
+    ("def main", "danger = globals()\ndef main"),
+    ("def main", "subprocess.run = other\ndef main"),
+    ("def main", "Path = factory\ndef main"),
+    ("def main", "def main_copy(prepare): pass\ndef main"),
+    ("        prepare(stage)", "        submit(prepare)"),
+    ("        prepare(stage)", "        def callback(): prepare(stage)"),
+    ("        prepare(stage)", "        stage = other\n        prepare(stage)"),
+    ("TemporaryDirectory", "nullcontext"), ("update", "build"), ("--offline", "--other"),
+    ('"test"', '"build"'), ("check=True", "check=False"), ("check=True", "check=True, shell=True"),
+    ("raise SystemExit(main())", "publish(main)"), ("return 0", "return stage"),
+]:
+    assert old in code and not roles(code.replace(old, new)), (old, new)
+`;
+  execFileSync("python3", ["-I", "-S", "-B", "-c", checks], {
+    cwd: new URL("../", import.meta.url), input: JSON.stringify([path, command]), timeout: 10_000,
+  });
+});

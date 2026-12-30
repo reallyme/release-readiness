@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { workerConfiguration, workerManifest, workerTargets } from "./rust-worker-profile.mjs";
+import { reviewedExamples } from "./rust-example-consumers.mjs";
 import { oracleSnapshot } from "./rust-fuzz-oracles.mjs";
 import { nativeEvidence } from "./rust-native-evidence.mjs";
 import { guardedExampleEdges, matrixBudgetMs, proofModule, unsupportedSource } from "./rust-configuration.mjs";
@@ -16,7 +17,6 @@ import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 import { tokenize, MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
 import { commandOptions, proofOperations, stagedInputs } from "./rust-fixtures.mjs";
 import { documentedFixtures, metadataDepth, testModule } from "./rust-targets.mjs";
-
 /** @typedef {import("./protobuf-lex.mjs").Tokens} Tokens
  * @typedef {ReadonlyMap<string,string>} Files
  * @typedef {import("./rust-cargo-visibility.mjs").Compile} Compile
@@ -446,6 +446,7 @@ export function rustVisibility(sources, authored, graph, scopes, builds = []) {
   const options = commandOptions(graph, builds);
   const evidence = native.finish(internal, unknown, cargoProof.statusVerified);
   cargoProof.reportIncompleteWorkers(evidence.failures);
+  reviewedExamples(sources, graph, internal, unknown, evidence.failures);
   return { internal, unknown, roots, staged, options, native: evidence, oracles: snapshot.oracleSites(internal) };
 }
 /** @param {ReadonlyMap<string, UnknownVisibility>} unknown @param {ReadonlySet<string>} pending */

@@ -123,6 +123,7 @@
     "scripts/rust-reason-access.mjs",
     "scripts/rust-cargo-siblings.mjs",
     "scripts/rust-configuration.mjs",
+    "scripts/rust-example-consumers.mjs",
     "scripts/rust-fixture-readers.mjs",
     "scripts/rust-fixtures.mjs",
     "scripts/rust-generated-json.mjs",

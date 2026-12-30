@@ -68,8 +68,7 @@ export { projectedApi } from "./mixed-projections.mjs";
 /** @param {Source} source @param {Scope} state @param {number} i @param {string} name @param {boolean} hasRecord */
 function contractMatch(source, state, i, name, hasRecord) {
   const { contract, tokens, language, path } = source, { names } = contract;
-  const key = nameKey(name);
-  const base = key.replace(/(?:dto|model|wire|record|data)$/u, "");
+  const key = nameKey(name), base = key.replace(/(?:dto|model|wire|record|data)$/u, "");
   const owners = matchingOwners(names, key, base);
   if (owners && distinctNativeState(source, i, name, owners)) return;
   if (base !== key && names.has(base)) return "schema";
@@ -77,7 +76,7 @@ function contractMatch(source, state, i, name, hasRecord) {
   if (!CONTRACT_SUFFIX.test(name) || privateTransport(source, i, name)) return;
   if (contract.typescript.disposition(path, tokens, i, name)) return;
   if (runtimeEnum(language, tokens, i, names, () => contract.references.parentTokens(path))) return;
-  if (language === "rs" && tokens[i]?.value === "struct") return rustRecordRole(source, state, i, name, hasRecord);
+  if (language === "rs" && ["type", "struct"].includes(tokens[i]?.value ?? "")) return rustRecordRole(source, state, i, name, hasRecord);
   if (language === "py" && /(?:Policy|Contract)$/u.test(name) && contract.python.scopes.get(path)?.managed.has(tokens[i]?.line ?? 0)) return;
   if (!state.scopes.length && runtimeNamespace(language, tokens, i)) return;
   return "suffix";

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createHash } from "node:crypto";
+import { CONTRACT_SUFFIX, nameKey } from "./protobuf-lex.mjs";
 import { identityDelegates } from "./rust-identity-delegates.mjs";
 import { reviewedAliasSupplier } from "./rust-cargo-siblings.mjs";
 import { declarationIndex, rustItems, rustTokenGroups, rustTokens } from "./rust-native-declarations.mjs";
@@ -157,7 +158,114 @@ export function aliasConsumers(text, namespace) {
     }
     let _ = verify;`;
     const messageAlias = prefix === identity && name === message;
-    checks.push({ declaration, site: { index, offset: token.offset, name, kind: "type" }, probe, messageAlias });
+    checks.push({ declaration, site: { index, offset: token.offset, name, kind: "type" }, probe, messageAlias, aliasTarget: type });
   }
   return checks;
+}
+
+// The suffix of a Rust alias does not create a new wire message. Only the
+// reviewed identityAliases inventory can supply a live compiler witness.
+// A collision, including a service, still requires separate ownership proof.
+/** @param {{site:import("./rust-native-declarations.mjs").Site, source:string, declaration:string,
+ * probe:string, aliasTarget?:string, messageAlias?:boolean}} alias
+ * @param {import("./protobuf-lex.mjs").Tokens} tokens @param {number} index
+ * @param {ReadonlyMap<string,unknown>} names
+ * @param {Pick<Sources,"readText"|"trackedFiles">} sources
+ * @param {import("./regeneration-inventory.mjs").Receipt | undefined} receipt */
+export function unownedMessageAlias(alias, tokens, index, names, sources, receipt) {
+  const { source, site, aliasTarget } = alias;
+  if (!receipt || !aliasTarget || alias.messageAlias !== false || site.kind !== "type" ||
+      !CONTRACT_SUFFIX.test(site.name) || names.has(nameKey(site.name)) || !source.startsWith(sdk) || !sources.trackedFiles.has(source)) return false;
+  if (!matchesAlias(alias, tokens, index, sources.readText(source))) return false;
+  const schema = "crates/proto/proto/reallyme/identity/v1/identity.proto";
+  if (!sources.trackedFiles.has(schema) || !sources.trackedFiles.has(operation)) return false;
+  const text = sources.readText(schema);
+  if (receipt.inputs[schema] !== createHash("sha256").update(text).digest("hex") ||
+      receipt.outputs[operation] !== createHash("sha256").update(sources.readText(operation)).digest("hex")) return false;
+  // SSI's generated module chain is authenticated twice, in the operator
+  // checkout and at the unique dependency actually selected by Cargo.
+  return aliasTarget.startsWith("::reallyme_ssi_proto::") || aliasTarget.startsWith(identity) &&
+    text.split("\n").includes("message " + aliasTarget.slice(identity.length) + " {");
+}
+
+/** @param {Parameters<typeof unownedMessageAlias>[0]} alias
+ * @param {import("./protobuf-lex.mjs").Tokens} tokens @param {number} index @param {string} code */
+function matchesAlias(alias, tokens, index, code) {
+  const { source, site, declaration, aliasTarget } = alias;
+  if (index !== site.index + 1 || tokens[index - 1]?.offset !== site.offset ||
+      tokens[index - 1]?.value !== "pub" || tokens[index]?.value !== "type" ||
+      tokens[index + 1]?.value !== site.name) return false;
+  const namespace = source.slice(sdk.length).split("/")[0];
+  if (namespace !== "credentials" && namespace !== "dids") return false;
+  const matches = aliasConsumers(code, namespace).filter(item => item.site.name === site.name);
+  const found = matches[0];
+  if (!found || matches.length !== 1 || found.site.index !== site.index || found.site.offset !== site.offset ||
+      found.aliasTarget !== aliasTarget || found.probe !== alias.probe || found.declaration !== declaration) return false;
+  const expected = rustTokens(declaration);
+  return expected.length > 0 && expected.every((token, offset) => token.value === tokens[index - 1 + offset]?.value);
+}
+
+// A cleanup owner can coincide with a contract suffix without defining
+// another payload. Match every item, including Debug, and bind all three
+// declarations to independently observed compiler sites. The caller also
+// verifies the pinned cleanup sources, schema and freshly generated output.
+/** @param {import("./protobuf-lex.mjs").Tokens} tokens @param {number} index
+ * @param {ReadonlySet<number>} sites */
+export function cleanupOwner(tokens, index, sites) {
+  const owner = tokens[index + 1]?.value;
+  const qualified = messages.find(candidate => candidate.startsWith(identity) &&
+    "Sensitive" + candidate.slice(identity.length) === owner);
+  if (!qualified) return false;
+  const message = qualified.slice(identity.length);
+  const role = /(Request|Response)$/u.exec(message)?.[1];
+  if (!role) return false;
+  const wipe = "zeroize_" + role.toLowerCase();
+  const expected = rustTokens(`
+    pub struct ${owner} { inner: pb::${message}, }
+    impl ${owner} {
+      #[must_use] pub fn from_proto(inner: pb::${message}) -> Self { Self { inner } }
+      #[must_use] pub fn as_proto(&self) -> &pb::${message} { &self.inner }
+    }
+    impl fmt::Debug for ${owner} {
+      fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("${owner}(<redacted>)")
+      }
+    }
+    impl Zeroize for ${owner} {
+      fn zeroize(&mut self) { ${wipe}(&mut self.inner); }
+    }
+    impl Drop for ${owner} {
+      fn drop(&mut self) { self.zeroize(); }
+    }
+    impl ZeroizeOnDrop for ${owner} {}
+  `);
+  if (index < 1 || !expected.length) return false;
+  return expected.every((t, n) => {
+    const position = index - 1 + n, actual = tokens[position];
+    return actual?.value === t.value && actual.literal === t.literal &&
+      (t.value !== "pub" || sites.has(position));
+  });
+}
+
+/** @param {Sources} sources @param {string} path
+ * @param {import("./protobuf-lex.mjs").Tokens} tokens @param {number} index
+ * @param {ReadonlySet<number> | undefined} sites
+ * @param {import("./regeneration-inventory.mjs").Receipt | undefined} receipt */
+export function ownsGeneratedOperation(sources, path, tokens, index, sites, receipt) {
+  const schema = "crates/proto/proto/reallyme/identity/v1/identity.proto";
+  if (path !== source || !sites || !receipt || !sources.trackedFiles.has(schema) ||
+      receipt.inputs[schema] !== "6dde6904ac599ef5b9e24d6ce6e36c1dae03467d96cb376283a6ed48b4a1ba03" ||
+      receipt.outputs[operation] !== "b2f4db7df4f33409bf489c88b346b1876d582a27321eade08e90b241c0504013" ||
+      !cleanupOwner(tokens, index, sites)) return false;
+  const text = reviewedSource(sources);
+  if (!text || createHash("sha256").update(sources.readText(schema)).digest("hex") !== receipt.inputs[schema]) return false;
+  // Use the very same adoption and borrow registrations as the public API
+  // probes. A native declaration from a different inventory cannot substitute.
+  const probes = ownerProbes(text);
+  const start = probes.findIndex(p => p.site.kind === "struct" && p.site.index === index - 1);
+  if (start < 0 || start + 3 > probes.length ||
+      !probes.slice(start, start + 3).every(p => sites.has(p.site.index))) return false;
+  const actual = rustTokens(text);
+  return actual.length === tokens.length && actual.every((t, i) =>
+    t.value === tokens[i]?.value && t.literal === tokens[i]?.literal && t.offset === tokens[i]?.offset);
 }

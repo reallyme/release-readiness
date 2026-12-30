@@ -3,13 +3,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { executorSetters, resourcePair } from "../scripts/rust-identity-resources.mjs";
 import { sameMessageAlias } from "../scripts/rust-native-evidence.mjs";
 import { rustTokens } from "../scripts/rust-native-declarations.mjs";
 import { nameKey } from "../scripts/protobuf-lex.mjs";
 import { reasonPair } from "../scripts/rust-reason-access.mjs";
-import { aliasConsumers, identityOwners, ownerProbes } from "../scripts/rust-identity-owners.mjs";
+import { aliasConsumers, identityOwners, ownerProbes, unownedMessageAlias, cleanupOwner, ownsGeneratedOperation } from "../scripts/rust-identity-owners.mjs";
 
 const root = "crates/proto-codec/src/lib.rs";
 const source = "crates/proto-codec/src/operation/own_proto.rs";
@@ -209,4 +210,119 @@ test("a type alias needs a single matching message in the verified generator inp
   assert.equal(check([owner], sources, proof.site.index), false);
   const changed = file => file === path ? "message DidParseResult {\n}" : code;
   assert.equal(check([owner], { ...sources, readText: changed }), false);
+});
+
+test("a contract suffix on a direct alias requires an unclaimed name and the exact compiler probe", () => {
+  const sdk = "crates/identity/src/";
+  const schema = "crates/proto/proto/reallyme/identity/v1/identity.proto";
+  const files = new Map([
+    [schema, "package reallyme.identity.v1;\nmessage StatusQuery {\n}"],
+    [operation, "pub struct StatusQuery {}"],
+  ]);
+  const digest = path => createHash("sha256").update(files.get(path)).digest("hex");
+  const receipt = { inputs: { [schema]: digest(schema) }, outputs: { [operation]: digest(operation) }, fragments: {} };
+  const pb = "use reallyme_identity_proto::generated::proto::reallyme::identity::v1 as pb;\n";
+  const did = "reallyme_ssi_proto::generated::proto::meid::did::v1::";
+  for (const [namespace, code] of [
+    ["credentials", pb + "pub type SelectedRequest = pb::StatusQuery;"],
+    ["dids", "pub type SelectedPolicy = " + did + "UpdatePolicy;"],
+    ["dids", "pub type AnotherService = " + did + "Service;"],
+  ]) {
+    const source = sdk + namespace + "/types.rs";
+    files.set(source, code);
+    const sources = { trackedFiles: new Set(files.keys()), readText: name => files.get(name) };
+    const [probe] = aliasConsumers(code, namespace);
+    const alias = { ...probe, source };
+    const tokens = rustTokens(code);
+    const index = probe.site.index + 1;
+    const names = new Map();
+    const accepts = (candidate, input, sites, owners, verified) =>
+      unownedMessageAlias(candidate, sites, index, owners, input, verified);
+    assert.ok(accepts(alias, sources, tokens, names, receipt));
+    for (const kind of ["message", "enum", "service"]) {
+      const conflict = new Map([[nameKey(probe.site.name), [{ kind }]]]);
+      assert.equal(accepts(alias, sources, tokens, conflict, receipt), false);
+    }
+    for (const result of [undefined, { ...receipt, inputs: {} }, { ...receipt, outputs: {} }]) {
+      assert.equal(accepts(alias, sources, tokens, names, result), false);
+    }
+    for (const other of [{ ...alias, source: "outside.rs" }, { ...alias, probe: "" },
+      { ...alias, aliasTarget: "::unrelated" }, { ...alias, declaration: code + " " },
+      { ...alias, site: { ...alias.site, offset: 1 } }, { ...alias, messageAlias: true }]) {
+      assert.equal(accepts(other, sources, tokens, names, receipt), false);
+    }
+    for (const changed of [code + "\n" + code, code.replace(" = ", " = &"), code.replace("pub type", "pub struct"),
+      code.replace("::v1", "::v2"), code.replace("pub type", "#[cfg(test)] pub type")]) {
+      const input = { ...sources, readText: path => path === source ? changed : files.get(path) };
+      assert.equal(accepts(alias, input, tokens, names, receipt), false);
+    }
+    assert.equal(accepts(alias, sources, rustTokens(code.replace(" = ", " = &")), names, receipt), false);
+    for (const path of [source, operation, schema]) {
+      sources.trackedFiles.delete(path);
+      assert.equal(accepts(alias, sources, tokens, names, receipt), false);
+      sources.trackedFiles.add(path);
+    }
+  }
+});
+
+function operationOwner(direction) {
+  const type = "IdentityOperation" + direction;
+  const owner = "Sensitive" + type;
+  return `pub struct ${owner} { inner: pb::${type}, }
+    impl ${owner} {
+      #[must_use] pub fn from_proto(inner: pb::${type}) -> Self { Self { inner } }
+      #[must_use] pub fn as_proto(&self) -> &pb::${type} { &self.inner }
+    }
+    impl fmt::Debug for ${owner} {
+      fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("${owner}(<redacted>)")
+      }
+    }
+    impl Zeroize for ${owner} {
+      fn zeroize(&mut self) { zeroize_${direction.toLowerCase()}(&mut self.inner); }
+    }
+    impl Drop for ${owner} {
+      fn drop(&mut self) { self.zeroize(); }
+    }
+    impl ZeroizeOnDrop for ${owner} {}`;
+}
+
+test("a sole generated operation owner requires all three compiler observations and cleanup provenance", () => {
+  for (const direction of ["Request", "Response"]) {
+    const body = operationOwner(direction);
+    const tokens = rustTokens(body);
+    const sites = new Set(tokens.flatMap((token, i) => token.value === "pub" ? [i] : []));
+    assert.equal(sites.size, 3);
+    assert.equal(cleanupOwner(tokens, 1, sites), true);
+    assert.equal(cleanupOwner(tokens, 0, sites), false);
+    for (const site of sites) {
+      const missing = new Set(sites);
+      missing.delete(site);
+      assert.equal(cleanupOwner(tokens, 1, missing), false);
+    }
+    const sources = { trackedFiles: new Set([source, operation]), generated: new Set([operation]), readText: () => body };
+    assert.equal(ownsGeneratedOperation(sources, source, tokens, 1, sites, undefined), false);
+    assert.equal(ownsGeneratedOperation(sources, source, tokens, 1, sites, { inputs: {}, outputs: {} }), false);
+  }
+});
+
+test("the cleanup role cannot cover new fields, mutable access, data disclosure or incomplete wiping", () => {
+  for (const direction of ["Request", "Response"]) {
+    const body = operationOwner(direction);
+    for (const [from, to] of [
+      ["inner:", "pub inner:"], ["inner:", "id: u64, inner:"], ["pb::", "other::"],
+      ["Self { inner }", "Self { inner: replacement() }"], ["&self.inner", "&self.other"],
+      ["&self.inner", "&mut self.inner"], ["as_proto", "take"], ["<redacted>", "unexpected"],
+      ["impl fmt::Debug", "impl Alternate"], ["&mut self.inner", "&mut self.copy"],
+      ["self.zeroize();", ""], ["impl Drop", "impl Other"], ["ZeroizeOnDrop", "Clone"],
+      ["impl Zeroize", "#[cfg(test)] impl Zeroize"], ["zeroize_", "discard_"],
+      ["pub struct", "#[derive(Serialize)] pub struct"],
+    ]) {
+      const changed = body.replace(from, to);
+      assert.notEqual(body, changed);
+      const tokens = rustTokens(changed);
+      const sites = new Set(tokens.flatMap((token, i) => token.value === "pub" ? [i] : []));
+      assert.equal(cleanupOwner(tokens, 1, sites), false, to);
+    }
+  }
 });

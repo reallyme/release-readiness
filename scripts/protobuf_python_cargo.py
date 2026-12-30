@@ -10,7 +10,7 @@ import re
 from protobuf_python_calls import function_body, module_nodes, rebound
 from protobuf_python_commands import clean_module, dotted, statement_is, statements_in
 from protobuf_python_probes import assignment, constant
-from protobuf_python_tools import expression, only_use, site
+from protobuf_python_tools import expression, only_use, reflective_access, site
 
 
 def cargo_path(fn, call):
@@ -390,3 +390,91 @@ def reader_path(path, tree, users, source):
     if len(calls) != 1 or uses != [calls[0].func.value]:
         return []
     return [site(calls[0])]
+
+
+def checked_child(statement):
+    if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)):
+        return None
+    call = statement.value
+    if (dotted(call.func) != "subprocess.run" or len(call.args) != 1 or not isinstance(call.args[0], ast.List)
+            or not all(k.arg in {"cwd", "env", "check"} for k in call.keywords)
+            or len(call.keywords) != len({k.arg for k in call.keywords})):
+        return None
+    options = {k.arg: k.value for k in call.keywords}
+    if not expression(options.get("check"), "True") or not isinstance(options.get("cwd"), ast.Name):
+        return None
+    return call.args[0].elts, options["cwd"].id
+
+
+def cargo_runner(main):
+    if len(main.body) < 2 or not statement_is(main.body[-1], "return 0"):
+        return False
+    block = main.body[-2]
+    if not (isinstance(block, ast.With) and len(block.items) == 1 and len(block.body) >= 3):
+        return False
+    owner = block.items[0]
+    context = owner.context_expr
+    if (not isinstance(context, ast.Call) or dotted(context.func) != "tempfile.TemporaryDirectory"
+            or context.args or len(context.keywords) != 1 or context.keywords[0].arg != "prefix"
+            or not constant(context.keywords[0].value) or not isinstance(owner.optional_vars, ast.Name)):
+        return False
+    if not statement_is(block.body[0], f"stage = Path({owner.optional_vars.id})"):
+        return False
+    if rebound(main, "stage", original=assignment(block.body[0])) or rebound(
+            main, owner.optional_vars.id, original=owner.optional_vars):
+        return False
+    runs = [run for statement in block.body if (run := checked_child(statement))]
+    if len(runs) < 2 or not checked_child(block.body[-1]):
+        return False
+    update, root = runs[0]
+    last, target = runs[-1]
+    if (root != target or len(update) < 4 or constant(update[1]) != "update"
+            or [constant(arg) for arg in update[-2:]] != ["--offline", "--workspace"]):
+        return False
+    if root != "stage":
+        first = block.body[1]
+        if not statement_is(first, f"{root} = stage / 'identity'") or rebound(main, root, original=assignment(first)):
+            return False
+    if constant(update[0]) == "cargo":
+        return [constant(arg) for arg in last[:2]] == ["cargo", "test"]
+    # A wrapper can run a specific test executable returned by the build.
+    return (isinstance(update[0], ast.Starred) and dotted(update[0].value) == "cargo"
+            and any(statement_is(n, 'cargo = ["cargo"]') for n in main.body)
+            and any(statement_is(n, 'tests = compile_tests(stage, cargo, env)') for n in block.body)
+            and bool(last) and expression(last[0], "str(tests)"))
+
+
+def temporary_runners(modules, roots, users, local):
+    # Only declarations reached through direct calls in a closed CLI graph.
+    # Data definitions and uses of JSON inside these functions remain subject
+    # to their own checks, including Cargo's machine-readable diagnostics.
+    result = {}
+    required = {"argparse", "sys", "subprocess", "tempfile"}
+    if users["*"] or any((required | {"pathlib"}).intersection((*p.parts, p.stem)) for p in modules):
+        return result
+    for path in roots:
+        tree = modules[path]
+        if (path.parent.parts != ("scripts", "conformance") or users[path.stem] or not local.get(path)
+                or reflective_access(tree) or not all(clean_module(tree, name) for name in required)
+                or any(p / "__init__.py" in modules for p in path.parents)):
+            continue
+        paths = [a for n in tree.body if isinstance(n, ast.ImportFrom) and n.module == "pathlib" and not n.level
+                 for a in n.names if a.name == "Path" and not a.asname]
+        if len(paths) != 1 or rebound(tree, "Path", original=paths[0]) or tree.body[-1] not in roots[path]:
+            continue
+        functions = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
+        main = [fn for fn in functions if fn.name == "main"]
+        if len(main) != 1 or not cargo_runner(main[0]) or main[0].lineno not in local[path]:
+            continue
+        calls = {n.func for fn in [tree.body[-1], *functions] for n in function_body(fn) if isinstance(n, ast.Call)}
+        lines = set()
+        for fn in functions:
+            if fn.decorator_list or fn.lineno not in local[path] or rebound(tree, fn.name, original=fn):
+                break
+            reads = {n for n in module_nodes(tree) if isinstance(n, ast.Name) and n.id == fn.name}
+            if not reads or not reads <= calls:
+                break
+            lines.add(fn.lineno)
+        if len(lines) == len(functions):
+            result[path] = lines
+    return result

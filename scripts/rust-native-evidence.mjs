@@ -8,7 +8,7 @@ import { issuerProbeGuard, issuerProviderGuard } from "./rust-provider-guards.mj
 import { resourceConsumers } from "./rust-identity-resources.mjs";
 import { reasonConsumers } from "./rust-reason-access.mjs";
 import { statusConsumers } from "./rust-status-delegation.mjs";
-import { identityAliases, identityOwners } from "./rust-identity-owners.mjs";
+import { identityAliases, identityOwners, unownedMessageAlias, ownsGeneratedOperation } from "./rust-identity-owners.mjs";
 import { loopbackConsumers } from "./rust-loopback-consumers.mjs";
 import { readerConsumers } from "./rust-rmdoc-consumers.mjs";
 import { recheckedProjection } from "./provenance.mjs";
@@ -24,7 +24,7 @@ import { consumerProbe, declarationIndex, matchingSite, projectionImport } from 
  * @typedef {Map<string,Set<number>>} Sites
  * @typedef {ReturnType<ReturnType<typeof nativeEvidence>["finish"]>} NativeBindings
  * @typedef {import("./rust-native-declarations.mjs").Site} Site
- * @typedef {{source:string, root:string, path:string, schema:string, host?:string, retired?:boolean, messageAlias?:boolean, delegated?:boolean, status?:readonly number[], site:Site, guard:string, declaration:string, probe:string, scope:string,
+ * @typedef {{source:string, root:string, path:string, schema:string, host?:string, retired?:boolean, messageAlias?:boolean, aliasTarget?:string, delegated?:boolean, status?:readonly number[], site:Site, guard:string, declaration:string, probe:string, scope:string,
  * id:string, start:number, end:number, actual:string, expected:string, active:boolean, mismatch:boolean}} Check
  * @typedef {{offset:number, text:string, mark:(key:string, offset:number)=>void}} Edit
  */
@@ -276,6 +276,13 @@ function activeMarkers(output, ids) {
   return active;
 }
 
+/** @param {Check} check @param {Sites} internal @param {ReadonlyMap<string,unknown>} unknown */
+function unresolvedCheck(check, internal, unknown) {
+  const { source, root, host } = check;
+  return check.mismatch || !check.active || !internal.has(source) || unknown.has(source) || unknown.has(root) ||
+    host && (!internal.has(host) || unknown.has(host));
+}
+
 /** @param {Sources} sources @param {ReadonlySet<string>} authored @param {ReadonlyMap<string,unknown>} roots */
 export function nativeEvidence(sources, authored, roots) {
   /** @type {Map<string,string>} */
@@ -318,8 +325,7 @@ export function nativeEvidence(sources, authored, roots) {
       const schemas = new Map();
       for (const check of checks) {
         const { source, site, root, path } = check;
-        if (check.mismatch || !check.active || !internal.has(source) || unknown.has(source) || unknown.has(root) ||
-            check.host && (!internal.has(check.host) || unknown.has(check.host))) {
+        if (unresolvedCheck(check, internal, unknown)) {
           failures.set(path, "native API or its consumer probe lacks matching compiler evidence across supported configurations");
           continue;
         }
@@ -333,7 +339,7 @@ export function nativeEvidence(sources, authored, roots) {
         sites.add(site.index);
         if (site.fn !== undefined) sites.add(site.fn);
         bindings.set(source, sites);
-        if (check.messageAlias && site.kind === "type") aliases.set(source + ":" + (site.index + 1), check);
+        if (check.aliasTarget && check.retired && site.kind === "type") aliases.set(source + ":" + (site.index + 1), check);
         if (check.delegated && site.fn !== undefined) delegates.set(source, site.fn);
         // Historical signatures prove Rust availability only. They cannot
         // authorize wire ownership, selectors, or serializer implementations.
@@ -368,7 +374,19 @@ export function nativeEvidence(sources, authored, roots) {
         const handle = handles.get(source + ":" + (index - 1));
         return !failures.size && !!handle && selectors.view(handle, owners);
       }
-      return { bindings, delegates, failures, separateHandle, accessorView, borrowedStatus: verifiedBorrows(stagedStatus, borrowedStatus) };
+      /** @param {string} source @param {number} index @param {import("./protobuf-lex.mjs").Tokens} tokens
+       * @param {ReadonlyMap<string,unknown>} names */
+      function unownedAlias(source, index, tokens, names) {
+        const alias = aliases.get(source + ":" + index);
+        return !failures.size && !!alias && unownedMessageAlias(alias, tokens, index, names, sources,
+          recheckedProjection(sources.generatorInputs));
+      }
+      /** @param {string} path @param {number} index @param {import("./protobuf-lex.mjs").Tokens} tokens */
+      function cleanupOwner(path, index, tokens) {
+        return !failures.size && ownsGeneratedOperation(sources, path, tokens, index, bindings.get(path),
+          recheckedProjection(sources.generatorInputs));
+      }
+      return { bindings, delegates, failures, separateHandle, unownedAlias, accessorView, cleanupOwner, borrowedStatus: verifiedBorrows(stagedStatus, borrowedStatus) };
     },
   };
 }

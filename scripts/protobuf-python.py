@@ -27,7 +27,7 @@ from protobuf_python_roles import command_scope, test_cases
 from protobuf_python_qualification import qualify_programs
 from protobuf_python_receivers import local_declarations, parameter_annotations
 from protobuf_python_tools import collected_cases, fixture_literals, installed_example_calls, regex_positions, utf16_sites
-from protobuf_python_cargo import reader_path
+from protobuf_python_cargo import reader_path, temporary_runners
 from protobuf_python_build import descriptor_indexes, private_build_sites
 
 
@@ -437,6 +437,14 @@ def main():
             drivers.add(path)
     eligible = command_roots(modules, commands, entry, references, exposes_names) if closed else {}
     internal, inputs = command_scope(modules, eligible, users, tests, references, exposes_names)
+    # The installed wheel fixes package discovery even when the repository
+    # also contains standalone test runners. Keep this evidence separate
+    # from the command graph used for codecs, staging and generator roles.
+    runners = {}
+    if not closed and installed is True and collected:
+        roots = command_roots(modules, (), entry, references, exposes_names)
+        local, _ = command_scope(modules, roots, users, tests, references, exposes_names)
+        runners = temporary_runners(modules, roots, users, local)
     approved, outputs = generator_roles(modules, reviewed, tests, users, entry, references, reachable,
                                         exposes_names, plugins) if closed else ({}, {})
     evidence = []
@@ -448,6 +456,7 @@ def main():
             continue
         ignored, private, quotes = classify(path, modules, tests, plugins, drivers, users, shapes, closed, internal, source)
         private.extend(collected.get(path, ()))
+        private.extend(runners.get(path, ()))
         if installed and collected and not exposes_names(tree):
             private.extend(local_declarations(tree))
         if path in approved:
