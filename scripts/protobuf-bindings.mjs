@@ -414,8 +414,8 @@ function registryDependency(files, manifests, directory, name) {
   }
 }
 
-export function generatedBindings(files, readText, cargo, lex, inputs, generated) {
-  const services = catalogServices(files, readText, inputs, generated);
+export function generatedBindings(files, readText, cargo, lex, inputs, generated, readBytes) {
+  const services = catalogServices(files, readText, inputs, generated, readBytes);
   const outputs = new Set();
   const symbols = new Map();
   const swiftConsts = new Map();
@@ -423,7 +423,7 @@ export function generatedBindings(files, readText, cargo, lex, inputs, generated
   const serializers = new Set();
   const registryAt = (path, name) => registryDependency(files, cargo(), sourceDirectory(path), name);
   return {
-    catalog: catalogRoles(files, readText, inputs, generated),
+    catalog: catalogRoles(files, readText, inputs, generated, readBytes),
     runtimeScope: (path, tokens) => runtimeScope(path, tokens, outputs, readText),
     parentTokens(path) {
       const parent = posix.dirname(path) + ".rs";

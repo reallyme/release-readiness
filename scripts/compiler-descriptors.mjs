@@ -4,6 +4,7 @@
 
 import { createHash } from "node:crypto";
 import { checkoutRevision } from "./javascript-preview-review.mjs";
+import { reviewedCloudCatalog, trackedLockDigest } from "./rust-cargo-siblings.mjs";
 import { rustTokens } from "./rust-native-declarations.mjs";
 import { cloudCommandGraph } from "./cloud-command-graph.mjs";
 import { calledByTest } from "./sdk-test-programs.mjs";
@@ -62,12 +63,20 @@ export function cloudPinSource(file, text, revision) {
 }
 
 /** @param {ReadonlySet<string>} trackedFiles @param {(path: string) => string} readText
- * @param {ReadonlySet<string>} generatorInputs @param {ReadonlySet<string>} generated */
-function sameCatalog(trackedFiles, readText, generatorInputs, generated) {
+ * @param {ReadonlySet<string>} generatorInputs @param {ReadonlySet<string>} generated
+ * @param {import("./provenance.mjs").ReadBytes} [readBytes] */
+function sameCatalog(trackedFiles, readText, generatorInputs, generated, readBytes) {
   // Bind both authenticated sets. Unchanged files that have merely been
   // removed from the regeneration plan cannot supply compiler evidence.
   const inputSet = createHash("sha256").update([...generatorInputs].sort().join("\0")).digest("hex");
   const outputSet = createHash("sha256").update([...generated].sort().join("\0")).digest("hex");
+  // The current receipt names all 24 inputs, including the driver and the
+  // six schemas. Never let this profile inherit an older unbound approval.
+  if (inputSet === "1cbefddcc81cbfe85ef98455e4d3017af21b0357d334b8c409440ec125485f43" && outputSet === transportCatalog) {
+    const { references, bound } = catalogHashes(trackedFiles, readText, generatorInputs, true);
+    return references === 2 && bound === "c5c660b44f73138654990f1770dcedeca7ca43ad329f30bb8fcbb00b562f1c4f" &&
+      reviewedCloudCatalog(trackedLockDigest({ trackedFiles, readBytes }));
+  }
   // Keep the prior profile usable while the new guarded bindings roll out.
   // Pair each output inventory with its own reviewed inputs and consumers.
   // The split test module is a formatting input, never a generated output.
@@ -110,12 +119,12 @@ function catalogHashes(trackedFiles, readText, generatorInputs, transport) {
 
 /**
  * @param {{trackedFiles: ReadonlySet<string>, readText: (path: string) => string,
- *   generated: ReadonlySet<string>, generatorInputs?: ReadonlySet<string>}} sources
+ *   readBytes?: import("./provenance.mjs").ReadBytes, generated: ReadonlySet<string>, generatorInputs?: ReadonlySet<string>}} sources
  * @param {import("./protobuf-package-surface.mjs").PythonAnalysis} analysis
  */
-export function compilerDescriptors({trackedFiles, readText, generated, generatorInputs}, analysis) {
+export function compilerDescriptors({trackedFiles, readText, readBytes, generated, generatorInputs}, analysis) {
   if (analysis.failure || !generatorInputs?.has(driver) || !outputs.every(file => generated.has(file))) return analysis;
-  if (!sameCatalog(trackedFiles, readText, generatorInputs, generated)) return analysis;
+  if (!sameCatalog(trackedFiles, readText, generatorInputs, generated, readBytes)) return analysis;
   const scopes = new Map(analysis.scopes);
   for (const tool of tools.keys()) {
     if (tool === "generate-host-api" && !generated.has("crates/proto/src/generated/transport.rs")) continue;
@@ -159,11 +168,11 @@ export function descriptorOffsets(tool, source) {
 // roots, the package contents, workflow, and every caller. Only the named
 // helper exports are internal. File handling and decoding remain checked.
 /** @param {Parameters<typeof compilerDescriptors>[0]} sources */
-export function loopbackHelpers({trackedFiles, readText, generated, generatorInputs}) {
+export function loopbackHelpers({trackedFiles, readText, readBytes, generated, generatorInputs}) {
   /** @type {Map<string, Set<number>>} */
   const result = new Map();
   if (!generatorInputs?.has(driver) || !outputs.every(file => generated.has(file))) return result;
-  if (!sameCatalog(trackedFiles, readText, generatorInputs, generated)) return result;
+  if (!sameCatalog(trackedFiles, readText, generatorInputs, generated, readBytes)) return result;
   const groups = new Map([
     ["verification-handoff", ["loadLaunch", "saveLaunch", "loadReceipt", "saveReceipt"]],
     ["suspension-issuance-localhost", ["agentsIssuanceFailureCode"]],
@@ -215,13 +224,14 @@ const services = [
 ];
 
 /** @param {ReadonlySet<string>} files @param {(path:string) => string} readText
- * @param {ReadonlySet<string> | undefined} inputs @param {ReadonlySet<string> | undefined} generated */
-export function catalogServices(files, readText, inputs, generated) {
+ * @param {ReadonlySet<string> | undefined} inputs @param {ReadonlySet<string> | undefined} generated
+ * @param {import("./provenance.mjs").ReadBytes} [readBytes] */
+export function catalogServices(files, readText, inputs, generated, readBytes) {
   /** @type {Map<string, string>} */
   const result = new Map();
   const base = "crates/proto/src/generated/";
   if (!generated || !inputs?.has(driver) || !files.has(base + "connect/mod.rs") ||
-      !sameCatalog(files, readText, inputs, generated)) return result;
+      !sameCatalog(files, readText, inputs, generated, readBytes)) return result;
   for (const [host, name, trait, stem] of services) {
     if (!host || !name || !trait || !stem) return new Map();
     const path = adapters + host + ".rs";
@@ -409,8 +419,9 @@ function catalogLiterals(read, template) {
 }
 
 /** @param {ReadonlySet<string>} files @param {(path:string) => string} read
- * @param {ReadonlySet<string>|undefined} inputs @param {ReadonlySet<string>|undefined} generated */
-export function catalogRoles(files, read, inputs, generated) {
+ * @param {ReadonlySet<string>|undefined} inputs @param {ReadonlySet<string>|undefined} generated
+ * @param {import("./provenance.mjs").ReadBytes} [readBytes] */
+export function catalogRoles(files, read, inputs, generated, readBytes) {
   // The earlier inventory certifies the service adapters alone. A
   // different catalog must never inherit this host and caller review.
   if (!inputs || !generated) return;
@@ -420,7 +431,7 @@ export function catalogRoles(files, read, inputs, generated) {
   const template = "scripts/generate-hosted-codecs.py";
   if (!inputs.has(template) || !generated.has(claims) || !generated.has("conformance/connect-request.ts") ||
       ![...generated, ...inputs].every(file => files.has(file)) ||
-      catalogServices(files, read, inputs, generated).size !== services.length || !statusMapping(read)) return;
+      catalogServices(files, read, inputs, generated, readBytes).size !== services.length || !statusMapping(read)) return;
   const application = "crates/application/src/";
   const host = "crates/loopback/src/presentation.rs";
   /** @type {Map<string, HostItem>} */

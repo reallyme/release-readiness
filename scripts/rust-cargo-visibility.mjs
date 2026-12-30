@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve } from "node:path";
-import { featureBuilds, verifyPartition } from "./rust-feature-batches.mjs";
+import { featureBuilds } from "./rust-feature-batches.mjs";
 import { identityConfig, identityExecutable, nativeLibrary } from "./rust-identity-builds.mjs";
 import { authorizedTrust, reviewedTrust, trustBuilder, trustEnvironment, trustEvidence } from "./rust-trust-build.mjs";
 import { consumerDirectory, inheritedCargoConfig, metadataFailure, stagedAliasSupplier, workspaceLock } from "./rust-cargo-siblings.mjs";
@@ -19,6 +19,7 @@ import { configurationErrors, identityProvider, issuerProviderGuard, providerArg
 import { cargoResource, embeddedFiles } from "./rust-configuration.mjs";
 import { isSafeRepoPath } from "./isolated-regeneration.mjs";
 
+import { dispatchPartitions } from "./rust-feature-pool.mjs";
 export { featureBuilds };
 
 /** @param {Sources} sources */
@@ -34,12 +35,10 @@ export function identityPatches(sources) {
  * @typedef {{sites: Set<string>|null, reason: string|null, paired?:boolean}} Result
  * @typedef {(enabled: string[], probe: boolean, wasm: boolean) => {status: number, stderr: string, failure?: string, unsupportedProvider?:boolean, unsupportedJose?:boolean, requiresWasm?:boolean|"binding"}|null} Compile
  */
-
 /** @param {unknown} input @returns {input is Entry} */
 function record(input) {
   return input !== null && typeof input === "object" && !Array.isArray(input);
 }
-
 /** @param {string} reason @returns {Result} */
 function unavailable(reason) {
   return { sites: null, reason };
@@ -48,8 +47,8 @@ function unavailable(reason) {
 // Cargo must see a clean tree, never a consumer's build cache, wrappers,
 // target configuration or ambient RUSTFLAGS. Metadata precedes compilation
 // to reject local build scripts and procedural macros before execution.
-/** @param {string} dir @param {string[]} args @param {string} [profile] @param {boolean} [worker] @param {number} [deadline] @param {string} [archive] @param {ReturnType<typeof trustEnvironment>} [tools] */
-function cargo(dir, args, profile, worker = false, deadline = Infinity, archive, tools) {
+/** @param {string} dir @param {string[]} args @param {string} [profile] @param {boolean} [worker] @param {number} [deadline] @param {string} [archive] @param {ReturnType<typeof trustEnvironment>} [tools] @param {boolean} [laneBuild] */
+function cargo(dir, args, profile, worker = false, deadline = Infinity, archive, tools, laneBuild = false) {
   const timeout = Math.min(worker ? 1_200_000 : 900_000, Math.floor(deadline - performance.now()));
   if (timeout <= 0 || tools && args.some(arg => arg.startsWith("--target")) || inheritedCargoConfig(dir)) return null;
   const { PATH, HOME, RUSTUP_HOME, CARGO_HOME } = process.env;
@@ -60,11 +59,10 @@ function cargo(dir, args, profile, worker = false, deadline = Infinity, archive,
     cwd: dir, encoding: "utf8", timeout, maxBuffer: 32 * 1024 * 1024,
     env: { PATH, HOME, TMPDIR, ...tools?.env, ...(profile ? { AUTHN_PROFILE_DIR: profile } : {}),
       ...(archive ? { REALLYME_BARRETENBERG_LIB_DIR: archive } : {}),
-      LC_ALL: "C", RUSTUP_HOME, CARGO_HOME, CARGO_NET_OFFLINE: "true", CARGO_INCREMENTAL: "0" },
+      ...(laneBuild ? { CARGO_BUILD_JOBS: "1" } : {}), LC_ALL: "C", RUSTUP_HOME, CARGO_HOME, CARGO_NET_OFFLINE: "true", CARGO_INCREMENTAL: "0" },
   });
   return result.error || result.status === null ? null : { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
-
 /** @param {string} dir @param {Sources} sources @param {string | undefined} config */
 function stage(dir, sources, config) {
   const { trackedFiles, readText, readBytes } = sources;
@@ -147,7 +145,6 @@ export function pinnedCheckout(source, manifest, checked) {
   checked.set(key, valid);
   return valid;
 }
-
 /** @param {Entry} pkg @param {string} dir @param {boolean} locked @param {boolean} approved
  * @param {Map<string,boolean>} checked @param {boolean} worker @param {Entry|undefined} identity @param {Trust|undefined} trust */
 function safePackage(pkg, dir, locked, approved, checked, worker, identity, trust) {
@@ -205,7 +202,6 @@ function buildIssue(event) {
   if (typeof message.message === "string" && /^couldn't (?:find file|read) /u.test(message.message)) return "missing";
   if (typeof code === "string" && /^E[0-9]{4}$/u.test(code)) return code;
 }
-
 /** @param {string} output @param {string} root @param {string} id @param {string} workspace @param {string} snapshot @param {import("./rust-provider-guards.mjs").ProviderGuards} providers @param {ReturnType<typeof trustEnvironment>} trust */
 function diagnostics(output, root, id, workspace, snapshot, providers, trust) {
   const native = trustEvidence(trust);
@@ -284,8 +280,10 @@ function wasmTree(cwd, args, enabled) {
 // within this verification. No artifact from a previous checkout is read.
 /** @param {Sources} sources
  * @param {(dir:string, files:Files, features:string[][] | null, compile:Compile, failure:string, wasmManifest:string|undefined, wasmTree:(enabled:string[])=>string|undefined) => Result} verify
- * @param {(root:string)=>string[]} flags */
-export function cargoVisibility(sources, verify, flags) {
+ * @param {(root:string)=>string[]} flags
+ * @param {import("./rust-feature-pool.mjs").Observer} [observe]
+ * @param {import("./rust-feature-pool.mjs").Lane} [lane] */
+export function cargoVisibility(sources, verify, flags, observe, lane) {
   /** @type {string | undefined} */
   let dir;
   /** @type {string | undefined} */ let base;
@@ -318,8 +316,7 @@ export function cargoVisibility(sources, verify, flags) {
         const directory = library(base, inputs.backend);
         const tools = inputs.trust ? trustEnvironment(inputs.trust) ?? null : undefined;
         if (directory === null || tools === null) return unavailable("unverified native build input");
-        // Quoted generator output can contain features of a different crate.
-        // Let rustc decide which attributes actually configure this target.
+        // Generated text may quote another crate’s features. Only rustc can resolve these.
         const checkFeatures = [...referenced].some(name => !features.includes(name));
         const values = features.map(name => JSON.stringify(name)).join(",");
         const check = checkFeatures ? ["--force-warn=unexpected-cfgs", "--check-cfg=cfg(feature,values(" + values + "))"] : [];
@@ -336,13 +333,14 @@ export function cargoVisibility(sources, verify, flags) {
         /** @param {string[][]} matrix @param {import("./rust-feature-batches.mjs").Batch} [batch] */
         const run = (matrix, batch) => intersectProfiles(workerProfiles(worker, cwd), profile =>
           verify(cwd, files, matrix, (enabled, probe, wasmTarget) => {
+            if (lane?.ready() === false) return null;
             const guard = !probe && member?.(enabled, wasmTarget);
             const output = cargo(cwd, ["rustc", ...providerArguments(guard), ...args, ...(wasmTarget ? ["--target=wasm32-unknown-unknown"] : []), "--locked", "--profile", "check", "--lib",
               "--message-format=json", "--color=never", "--no-default-features", ...enabled.flatMap(name => ["--features", name]),
               // An inactive module is absent from Cargo's dep-info. Give each
               // probe a distinct compiler invocation even in that configuration.
               "--", ...(probe ? ["-Cmetadata=visibility_probe_" + ++probeId] : []),
-              ...check, ...flags(root), "--force-warn=unreachable-pub", "--force-warn=unnameable-types", "--allow=dead-code"], profile, !!worker, batch?.deadline, directory, tools);
+              ...check, ...flags(root), "--force-warn=unreachable-pub", "--force-warn=unnameable-types", "--allow=dead-code"], profile, !!worker, batch?.deadline, directory, tools, !!lane);
             if (!output) return null;
             const report = diagnostics(output.stdout, join(cwd, root), id, workspace, cwd,
               guard ? { identity: guard } : workspace === cwd ? providers : {}, tools);
@@ -360,8 +358,10 @@ export function cargoVisibility(sources, verify, flags) {
               ...(report.missingInput ? { failure: "Cargo compilation requires a file missing from the tracked snapshot" } : {}),
             };
           }, "offline Cargo library compilation failed", worker || wasm || batch ? manifest : undefined, enabled => wasmTree(cwd, args, enabled)));
-        const result = matrix ? run(matrix) : verifyPartition(manifest, createHash("sha256").update(sources.readText(manifest)).digest("hex"),
-          inputs.definitions, run, inputs.allowBatches);
+        const result = matrix ? run(matrix) : dispatchPartitions({
+          manifest, sources, root, referenced, wasm, files, flags: flags(root), observe, lane,
+          definitions: inputs.definitions, authorized: inputs.allowBatches, run,
+        });
         if (result.sites) { pending.delete(root); statusVerified ||= inputs.status; }
         return !matrix && result.sites && compiledTargets.size === 2 ? { ...result, paired: true } : result;
       } catch {

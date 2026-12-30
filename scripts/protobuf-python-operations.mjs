@@ -13,7 +13,7 @@ import { distinctRequestInputs } from "./protobuf-ownership.mjs";
  *   readBytes?:import("./provenance.mjs").ReadBytes, inputs:ReadonlySet<string>, generated:ReadonlySet<string>, installed:boolean}} sources
  * @param {PythonAnalysis} parsed @returns {PythonAnalysis} */
 export function pythonOperations({ trackedFiles, readText, readBytes, inputs, generated, installed }, parsed) {
-  const analysis = compilerDescriptors({ trackedFiles, readText, generatorInputs: inputs, generated }, parsed);
+  const analysis = compilerDescriptors({ trackedFiles, readText, readBytes, generatorInputs: inputs, generated }, parsed);
   const suite = installed && !analysis.failure ? verifiedWheelGraph(trackedFiles, readText, generated) : undefined;
   if (!suite) return { ...analysis, verifierRoutes: undefined };
   const proof = "identity/python-verifier/v1\0" + suite + "\0" + observedWheel;

@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createHash } from "node:crypto";
-import { reviewedAliasSupplier, reviewedSdkConfig, stagedAliasSupplier, trackedLockDigest } from "../scripts/rust-cargo-siblings.mjs";
+import { reviewedAliasSupplier, reviewedCloudCatalog, reviewedSdkConfig, stagedAliasSupplier, trackedLockDigest } from "../scripts/rust-cargo-siblings.mjs";
 import { check } from "./source-fixtures.mjs";
 
 test("Cargo evidence refuses inherited configuration above the temporary workspace", () => {
@@ -295,6 +295,19 @@ function verifyCloudProviders({ commit, digest, host }) {
   const pins = { "Cargo.lock": digest, "conformance/sd-jwt-wallet/Cargo.lock": fixture };
   const env = { RELEASE_READINESS_CI_CARGO_LOCKS: JSON.stringify(pins) };
   const config = input => reviewedSdkConfig(input, env, path => pins[path]);
+  const catalog = (raw, hash = path => pins[path]) => reviewedCloudCatalog(hash, {
+    ...env, RELEASE_READINESS_CI_CARGO_SIBLINGS: raw,
+  });
+  const encoded = JSON.stringify(plan);
+  assert.equal(catalog(encoded), host === "47f4ca0512d5f64e1b4b5aa08aab39dae1743c4c");
+  for (const raw of [undefined, "{", "null", encoded.replace(commit, "0".repeat(40))]) {
+    assert.equal(catalog(raw), false);
+  }
+  for (const path of Object.keys(pins)) {
+    for (const changed of [undefined, "0".repeat(64)]) {
+      assert.equal(catalog(encoded, key => key === path ? changed : pins[key]), false);
+    }
+  }
   assert.equal(reviewedSdkConfig(plan, env), undefined);
   for (const path of Object.keys(pins)) {
     // Keep the reviewed operator values intact while changing one local input.

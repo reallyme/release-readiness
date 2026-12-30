@@ -196,9 +196,9 @@ function compileConfigurations(dir, root, files, features, edition, native) {
 export { matrixBudgetMs };
 
 /** @param {string} dir @param {Files} files @param {string[][] | null} features
- * @param {Compile} compile @param {string} failure @param {Native} native
+ * @param {Compile} compile @param {string} failure @param {Pick<Native,"observe">} native
  * @param {import("./rust-runtime-matrix.mjs").Runtime} [runtime] */
-function verifyConfigurations(dir, files, features, compile, failure, native, runtime) {
+export function verifyConfigurations(dir, files, features, compile, failure, native, runtime) {
   const generated = runtime?.sources.generated;
   const builds = [];
   /** @type {Set<string>} */
@@ -408,7 +408,7 @@ export function rustVisibility(sources, authored, graph, scopes, builds = []) {
     } finally {
       for (const [target, original] of originals) writeFileSync(target, original);
     }
-  }, native.flags);
+  }, native.flags, native.observe);
   try {
     for (const [root, { edition, crateName, manifest }] of roots) {
       const siblings = siblingModules(graph, root, manifest, sources.trackedFiles);

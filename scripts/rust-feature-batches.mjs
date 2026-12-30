@@ -116,17 +116,31 @@ function closeBatch(assignment, definitions, remaining) {
   return [...rows.values()];
 }
 
-/** @param {string} path @param {string} manifestDigest @param {Definitions} definitions
- * @param {(rows:string[][], batch:Batch) => Evidence} run @param {boolean} authorized @returns {Evidence} */
-export function verifyPartition(path, manifestDigest, definitions, run, authorized) {
+/** @typedef {{jobs:string[][][], count:number, deadline:number}} Schedule
+ * @typedef {(rows:string[][], batch:Batch)=>Evidence} Run */
+
+/** @param {string} path @param {string} manifestDigest @param {Definitions} definitions @param {boolean} authorized */
+export function schedule(path, manifestDigest, definitions, authorized) {
   const plan = authorized && featurePartition(path, manifestDigest, definitions);
-  const incomplete = { sites: null, reason: "incomplete feature partition" };
-  if (!plan) return { sites: null, reason: "distinct feature configurations exceed the verification budget" };
+  if (!plan) return;
   const deadline = performance.now() + 3_600_000;
-  let seen = 0;
-  let common;
+  const jobs = [];
   for (const assignment of plan.assignments) {
     const rows = closeBatch(assignment, plan.definitions, plan.remaining);
+    if (!rows?.length || rows.length * 2 > limit) return;
+    jobs.push(rows);
+  }
+  if (jobs.reduce((sum, rows) => sum + rows.length, 0) !== plan.count) return;
+  return { jobs, deadline, count: plan.count };
+}
+
+/** @param {Schedule} plan @param {Run} run */
+export function consume(plan, run) {
+  const incomplete = { sites: null, reason: "incomplete feature partition" };
+  const { deadline } = plan;
+  let seen = 0;
+  let common;
+  for (const rows of plan.jobs) {
     if (!rows?.length || rows.length * 2 > limit || performance.now() >= deadline) return incomplete;
     const count = rows.length;
     const expected = new Set(rows.flatMap(row => [JSON.stringify([row, false]), JSON.stringify([row, true])]));
@@ -146,4 +160,12 @@ export function verifyPartition(path, manifestDigest, definitions, run, authoriz
     else for (const site of common) if (!evidence.sites.has(site)) common.delete(site);
   }
   return common && seen === plan.count && performance.now() < deadline ? { sites: common, reason: null } : incomplete;
+}
+
+/** @param {string} path @param {string} manifestDigest @param {Definitions} definitions
+ * @param {(rows:string[][], batch:Batch) => Evidence} run @param {boolean} authorized @returns {Evidence} */
+export function verifyPartition(path, manifestDigest, definitions, run, authorized) {
+  const plan = schedule(path, manifestDigest, definitions, authorized);
+  if (!plan) return { sites: null, reason: "distinct feature configurations exceed the verification budget" };
+  return consume(plan, run);
 }

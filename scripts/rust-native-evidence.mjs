@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { activeMarkerLines } from "./rust-feature-receipts.mjs";
 import { authnConsumers, authnRuntimePorts, registryConsumer } from "./rust-authn-consumers.mjs";
 import { adapterConsumers } from "./rust-adapter-consumers.mjs";
 import { issuerProbeGuard, issuerProviderGuard } from "./rust-provider-guards.mjs";
@@ -257,8 +258,7 @@ function primarySpan(span) {
 /** @param {string} output @param {ReadonlyMap<string,Check>} ids */
 function activeMarkers(output, ids) {
   const active = new Set();
-  for (const line of output.split("\n")) {
-    if (!line.includes("unknown_lints") && !line.includes("native_")) continue;
+  for (const line of activeMarkerLines(output)) {
     /** @type {unknown} */
     const message = JSON.parse(line);
     if (!record(message) || !record(message.code) || message.level !== "warning" ||

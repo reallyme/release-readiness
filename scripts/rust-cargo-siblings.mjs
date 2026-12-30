@@ -260,9 +260,10 @@ const sdkPlans = new Map([
 // exactly when the reviewed runtime requests it. Match the entire plan
 // before staging any sibling. A binary-only fixture may have no library
 // target, so the compiler sweep alone cannot authenticate its lock.
+const catalogGraph = "a9c1105e53203126093473435a8d0d1bfd61067c4c4e5cf30325d845bc1fbc2d";
 const cloudLocks = new Map([
   // The host, Identity manifests and entropy edges must be reviewed together.
-  ["a9c1105e53203126093473435a8d0d1bfd61067c4c4e5cf30325d845bc1fbc2d",
+  [catalogGraph,
     "0a174fe2cdae95f958758c1d8cefadb41110ada382fdbeb3717fda03ee851b4e"],
   ["4218c567ac7d44822d29366e5e778d169e74a6545547b031c2e4f4e2da76fb14",
     "05fac893ee47ff182c912f2aeb8888d44a5b9d50d37311b82b42a31891fc3c20"],
@@ -320,8 +321,29 @@ function reviewedRepositories(entries) {
   return repositories;
 }
 
+// A matching root lock alone cannot identify the descriptor supplier or the
+// private host. The catalog is reviewed for one complete composition only.
+/** @param {LockDigest} fileHash @param {NodeJS.ProcessEnv} [env] */
+export function reviewedCloudCatalog(fileHash, env = process.env) {
+  try {
+    const raw = env.RELEASE_READINESS_CI_CARGO_SIBLINGS;
+    if (!raw) return false;
+    /** @type {unknown} */
+    const input = JSON.parse(raw);
+    return configForGraph(input, env, fileHash, catalogGraph) !== undefined;
+  } catch {
+    return false;
+  }
+}
+
 /** @param {unknown} input @param {NodeJS.ProcessEnv} [env] @param {LockDigest} [fileHash] */
 export function reviewedSdkConfig(input, env = process.env, fileHash) {
+  return configForGraph(input, env, fileHash);
+}
+
+/** @param {unknown} input @param {NodeJS.ProcessEnv} env @param {LockDigest|undefined} fileHash
+ * @param {string} [requiredGraph] */
+function configForGraph(input, env, fileHash, requiredGraph) {
   if (!record(input) || Object.keys(input).length !== 3 || typeof input.consumer !== "string" ||
       (input.consumer !== "cloud" && !sdkPlans.has(input.consumer)) ||
       !record(input.repositories) || !record(input.patches)) return;
@@ -338,6 +360,7 @@ export function reviewedSdkConfig(input, env = process.env, fileHash) {
   }
   const plan = JSON.stringify([input.consumer, repositories, packages]);
   const graph = createHash("sha256").update(plan).digest("hex");
+  if (requiredGraph && graph !== requiredGraph) return;
   if (input.consumer === "cloud" ? !cloudPair(graph, env, fileHash) : graph !== sdkPlans.get(input.consumer)) return;
   return config.join("\n") + "\n";
 }

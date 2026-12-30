@@ -362,7 +362,7 @@ export function analyzeProtobufBindings(inputs,
       return [];
     }
     return tokenize(source, language, rejectAt);
-  }, generatorInputs, generated);
+  }, generatorInputs, generated, readBytes);
   const authored = new Set();
   const reported = checkProjectionInventories({ trackedFiles, readText, contract, generated, fail, collector,
     pending, provenanceManifestPath, generationFailure });
