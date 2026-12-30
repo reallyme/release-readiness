@@ -378,7 +378,7 @@ import ast
 import runpy
 from pathlib import PurePosixPath
 worker = runpy.run_path("scripts/protobuf-python.py")
-from protobuf_python_qualification import ROOT, signed_wallet_commands, qualify_programs, exercise_helpers
+from protobuf_python_qualification import ROOT, signed_wallet_commands, qualify_programs, exercise_helpers, helper_inventory
 
 # A constructor may be reachable only beyond a fixture-dependent skip.
 case = PurePosixPath("packages/python/tests/test_wallet_credential_request.py")
@@ -396,6 +396,18 @@ def test_deferred():
 args = suite, worker["dependents"](suite), {case: {7}}, worker["references"], worker["reachable"]
 assert not exercise_helpers(*args)
 assert exercise_helpers(*args, signed=True) == {case: {1, 2, 3, 4, 5}}
+observed = exercise_helpers(*args, signed=True)
+receipt = helper_inventory(suite, observed)
+assert receipt and receipt != helper_inventory(suite, {case: {1, 2, 3, 4}})
+assert helper_inventory(suite, {case: {1, 2, 3, 4, 5, 99}}) is None
+assert receipt != helper_inventory({case.with_name("other.py"): suite[case]},
+                                   {case.with_name("other.py"): observed[case]})
+# Even if the callback keeps its name and line, changing its owner is a different observation.
+callback = {case: {5}}
+other = {case: ast.parse("class Other:\n\n\n\n    def close(self): pass")}
+assert helper_inventory(suite, callback) != helper_inventory(other, callback)
+assert helper_inventory({case: ast.parse("class Same: pass")}, {case: {1}}) != helper_inventory(
+    {case: ast.parse("def Same(): pass")}, {case: {1}})
 qualify_programs(*args, signed=True)
 assert args[2] == {case: {7}}
 

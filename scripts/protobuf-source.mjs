@@ -400,7 +400,10 @@ export function analyzeProtobufBindings(inputs,
     nativeExercises: nativeExercises({ trackedFiles, readText, readBytes, generated, generatorInputs }),
   });
   contract.kotlinTests = kotlinTestEvidence(trackedFiles, readText, commands);
-  contract.typescript = typescriptBindings({ trackedFiles, generated, pending, readText, isVerificationSource, operations: contract.operations, surfaces: contract.packagePrivate });
+  contract.typescript = typescriptBindings({
+    trackedFiles, generated, pending, readText, isVerificationSource, operations: contract.operations,
+    surfaces: contract.packagePrivate, projectedApi: contract.projectedApi,
+  });
   const python = pythonScopes({ trackedFiles, readText, readBytes }, new Set(contract.shapes.keys()), commands, generatorInputs, generated);
   contract.python = python;
   const sources = { checkoutRoot: inputs.root, trackedFiles, readText, readBytes, cargo, generated, generatorInputs,

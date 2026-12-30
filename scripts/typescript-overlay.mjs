@@ -4,6 +4,7 @@
 
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
+import { projectedTypeExport } from "./mixed-projections.mjs";
 import { installedGraph } from "./sdk-test-programs.mjs";
 import { presetAssertion } from "./compiler-descriptors.mjs";
 import { internalCalls, sdkCompilerCalls } from "./sdk-compiler-calls.mjs";
@@ -20,8 +21,9 @@ const gen = "gen/typescript/";
 const build = ["package.json", "package-lock.json", "tsconfig.json", "tsconfig.generated.json", "scripts/clean-dist.mjs"];
 const reviewed = "e2ab58c82c2a196c1cc6634c530bcc8923cf1766d1c322001e8c9ad92ec868cd";
 
-/** @param {{trackedFiles: ReadonlySet<string>, generated: ReadonlySet<string>, readText: (file: string) => string}} sources */
-export function compiledOverlay({ trackedFiles, generated, readText }) {
+/** @typedef {ReturnType<typeof import("./mixed-projections.mjs").projectedApi>} Projections
+ * @param {{projectedApi?: Projections, trackedFiles: ReadonlySet<string>, generated: ReadonlySet<string>, readText: (file: string) => string}} sources */
+export function compiledOverlay({ trackedFiles, generated, readText, projectedApi }) {
   const inputs = build.map(name => sdk + name);
   if (!inputs.every(file => trackedFiles.has(file))) return;
   const files = new Map();
@@ -46,7 +48,7 @@ export function compiledOverlay({ trackedFiles, generated, readText }) {
   let calls = new Map();
   const sites = namedOverlayExports(files, generated, links, program => {
     calls = internalCalls(program, entries, generated, true);
-  });
+  }, projectedApi);
   if (sites) return { sites, links, calls };
 }
 
@@ -106,8 +108,9 @@ function declarationSite(declaration, target, name) {
  * @param {ReadonlySet<string>} generated
  * @param {ExportLinks} [links]
  * @param {(program:import("typescript-compiler-api").Program) => void} [inspect]
+ * @param {Projections} [projections]
  */
-export function namedOverlayExports(files, generated, links, inspect) {
+export function namedOverlayExports(files, generated, links, inspect, projections) {
   const ts = compiler();
   const options = {
     strict: true, noLib: true, types: [], noEmit: true,
@@ -190,7 +193,17 @@ export function namedOverlayExports(files, generated, links, inspect) {
     const declaration = owner.declarations?.[0];
     if (!declaration) return false;
     const path = declaration.getSourceFile().fileName.slice(1);
-    if (path === file || !generated.has(path)) return false;
+    if (path === file) return false;
+    if (!generated.has(path)) {
+      const source = program.getSourceFile("/" + file);
+      if (!source || competingDeclaration(source, name) || (owner.flags & ts.SymbolFlags.Value)) return false;
+      if (!path.startsWith(src) || path.endsWith(".d.ts") ||
+          !(ts.isInterfaceDeclaration(declaration) || ts.isTypeAliasDeclaration(declaration)) ||
+          declaration.name.text !== name || !declarationSite(declaration, path, name)) return false;
+      const link = uniqueForward(source, name);
+      return !!link && !link.value && resolveOverlay(file, link.spec) === path &&
+        projectedTypeExport(projections, path, declaration);
+    }
     if (path.startsWith(src) && (path.endsWith(".d.ts") || !declarationSite(declaration, path, name))) return false;
     return directOwner(file, name, 0, !!(owner.flags & ts.SymbolFlags.Value)) === path;
   }

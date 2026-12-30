@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { createHash } from "node:crypto";
+import { verifiedIndices } from "../scripts/mixed-projections.mjs";
 import assert from "node:assert/strict";
 import { internalCalls } from "../scripts/sdk-compiler-calls.mjs";
 import test from "node:test";
@@ -445,4 +447,34 @@ test("a value forwarded through a type-only edge cannot prove a direct package c
       extras: [["packages/ts/src/relay.ts", relay]],
     }), undefined, relay);
   }
+});
+
+function mixedOverlay({ prefix = "// Δ🌍\n", body = "export interface Entry { field: string }",
+  suffix = "\nexport interface Other {}", source = 'export type { Entry } from "./facade.js";',
+  stale = false, proof = true, extra = [] } = {}) {
+  const text = prefix + body + suffix;
+  const size = Buffer.byteLength(body);
+  const digest = value => createHash("sha256").update(value).digest("hex");
+  const receipt = [facade, digest(text), digest(body), Buffer.byteLength(prefix), size,
+    [[0, size, 0, "Entry", digest(body)]]];
+  const files = new Map([[root, source], [facade, stale ? text + "\n" : text], ...extra]);
+  const projected = new Map([[facade, (host, tokens, span) => verifiedIndices(host, tokens, receipt, span)]]);
+  return namedOverlayExports(files, new Set(), undefined, undefined, proof ? projected : undefined)?.get(root);
+}
+
+test("direct type forwards require the whole declaration inside the mixed receipt", () => {
+  assert.deepEqual(mixedOverlay(), new Set([0]));
+  assert.deepEqual(mixedOverlay({ source: '// Δ\nexport { type Entry } from "./facade.js";',
+    body: "export type Entry = Readonly<{ value: string }>;" }), new Set([5]));
+  for (const change of [
+    { proof: false }, { stale: true }, { suffix: "\nexport interface Entry { extra: number }" },
+    { suffix: "\nexport const Entry = 3;" }, { suffix: "\nexport * from './other.js';" },
+    { body: "export type Entry = { field: string }", suffix: " & { extra: boolean };" },
+    { extra: [["gen/typescript/facade.ts", "export type Entry = string;"]] },
+    { source: 'export type { Entry } from "./facade.js"; export type Entry = string;' },
+    { source: 'export type { Entry } from "./facade.js"; export type { Entry } from "./facade.js";' },
+    { source: 'export type * from "./facade.js";' },
+    ...["{ Entry }", "type { Entry as Alias }", "type { Other }", "type { Entry, Other }",
+      "type { Entry, Entry }", "type { Entry, Missing }"].map(list => ({ source: "export " + list + ' from "./facade.js";' })),
+  ]) assert.equal(mixedOverlay(change), undefined, JSON.stringify(change));
 });

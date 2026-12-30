@@ -45,6 +45,7 @@ function verifiedReceipt(receipt) {
 /** @typedef {readonly [number, number, number, string, string]} Declaration
  * @typedef {readonly [string, string, string, number, number, readonly Declaration[]]} Receipt
  * @typedef {ReadonlyArray<import("./protobuf-lex.mjs").Token>} Tokens
+ * @typedef {Readonly<{start:number, end:number, name:string}>} TypeSpan
  * @typedef {{byte:number, value:string, literal?:string, quote?:string}} Positioned
  * @type {readonly Receipt[]} */
 const reviews = [
@@ -220,8 +221,18 @@ function covered(tokens, language, wire, origin, item) {
   return anchor >= 0 && declarationHead(sequence, language, name, anchor) ? first + anchor : undefined;
 }
 
-/** @param {string} source @param {Tokens} live @param {Receipt} receipt */
-export function verifiedIndices(source, live, receipt) {
+/** @param {string} language @param {number} origin
+ * @param {readonly Declaration[]} declarations @param {TypeSpan} span */
+function matchesSpan(language, origin, declarations, span) {
+  // A forwarding module needs proof of the complete compiler declaration.
+  // A valid export token alone cannot rule out a handwritten continuation.
+  return language === "ts" && declarations.some(([start, end, site, name]) =>
+    start === site && name === span.name && origin + start === span.start && origin + end === span.end);
+}
+
+/** @param {string} source @param {Tokens} live @param {Receipt} receipt
+ * @param {TypeSpan} [span] */
+export function verifiedIndices(source, live, receipt, span) {
   const [file, host, fragment, origin, length, declarations] = receipt;
   if (digest(source) !== host || !Number.isSafeInteger(origin) || origin < 0 ||
       !Number.isSafeInteger(length) || length <= 0 || !declarations.length) return;
@@ -247,6 +258,7 @@ export function verifiedIndices(source, live, receipt) {
     limit = entry[1];
     sites.add(index);
   }
+  if (span && !matchesSpan(language, origin, declarations, span)) return;
   return sites;
 }
 
@@ -263,7 +275,7 @@ export function projectedApi({ trackedFiles, generated, generatorInputs }, proof
     "gen/typescript/ssi/reallyme/identity/v1/identity_pb.ts", "packages/ts/src/operationViews.ts"]) {
     if (!generated.has(path) || !trackedFiles.has(path)) return;
   }
-  /** @type {Map<string, (source:string, live:Tokens) => Set<number>|undefined>} */
+  /** @type {Map<string, (source:string, live:Tokens, span?:TypeSpan) => Set<number>|undefined>} */
   const approved = new Map();
   for (const receipt of reviews) {
     const [file] = receipt;
@@ -274,7 +286,26 @@ export function projectedApi({ trackedFiles, generated, generatorInputs }, proof
       if (!trackedFiles.has(writer) || !generatorInputs.has(writer) ||
           !trackedFiles.has(schema) || !generated.has(schema)) continue;
     }
-    approved.set(file, (source, live) => verifiedIndices(source, live, receipt));
+    approved.set(file, (source, live, span) => verifiedIndices(source, live, receipt, span));
   }
   return approved;
+}
+
+// A generated fragment in a handwritten module can own one interface
+// without owning its siblings. Match the compiler span in receipt bytes,
+// then confirm that its export is the exact token the source pass checked.
+/** @param {ReturnType<typeof projectedApi>} projections @param {string} path
+ * @param {import("typescript-compiler-api").InterfaceDeclaration | import("typescript-compiler-api").TypeAliasDeclaration} declaration */
+export function projectedTypeExport(projections, path, declaration) {
+  const proof = projections?.get(path);
+  if (!proof) return false;
+  const tree = declaration.getSourceFile();
+  const start = declaration.getStart(tree);
+  const tokens = scan(tree.text, "ts", false);
+  if (!tokens) return false;
+  const sites = proof(tree.text, tokens, {
+    name: declaration.name.text, start: Buffer.byteLength(tree.text.slice(0, start)),
+    end: Buffer.byteLength(tree.text.slice(0, declaration.getEnd())),
+  });
+  return !!sites && [...sites].some(i => tokens[i]?.offset === start && tokens[i]?.value === "export");
 }

@@ -466,16 +466,30 @@ if __name__ == "__main__":
     return evidence
 
 
+def helper_inventory(modules, evidence):
+    # Method names recur across doubles. Bind each observed call to its
+    # declaring class and distinguish a constructor from a same-name function.
+    records = []
+    for path, lines in evidence.items():
+        for node in modules[path].body:
+            is_class = isinstance(node, ast.ClassDef)
+            if (is_class or isinstance(node, ast.FunctionDef)) and node.lineno in lines:
+                records.append((path.name, node.name, node.lineno, is_class))
+            if is_class:
+                records.extend((path.name, f"{node.name}.{method.name}", method.lineno, False)
+                               for method in node.body if isinstance(method, ast.FunctionDef) and method.lineno in lines)
+    if len(records) != sum(map(len, evidence.values())):
+        return None
+    return hashlib.sha256(json.dumps(sorted(records)).encode()).hexdigest()
+
+
 def qualify_programs(modules, users, collected, references, reachable, *, signed=False):
     """Bind private helper locations to the executed test run on the reviewed tree."""
     commands = signed_wallet_commands(modules, users) if signed else {}
     evidence = exercise_helpers(modules, users, collected, references, reachable, signed=bool(commands))
-    records = sorted((path.name, fn.name, fn.lineno)
-                     for path, lines in evidence.items() for fn in module_nodes(modules[path])
-                     if isinstance(fn, (ast.FunctionDef, ast.ClassDef)) and fn.lineno in lines)
-    digest = hashlib.sha256(json.dumps(records).encode()).hexdigest()
-    expected = ("5e1141c5c5791aeb115b9b20316a137219850fbbfe307454c3c7bd86fb72a658" if commands else
-                "8b3e5a91c5f5017f936dc295c8181c8847523d17882c2e72c0f7aa810f2b6e22")
+    digest = helper_inventory(modules, evidence)
+    expected = ("b0ff9f68ba0cc16f7d2999a3f05a6a2b1b10b621da5e915dbe702a480a1eed7f" if commands else
+                "0ff0352e83cb0ceccaa5a40cb6d37f707b6f54f4a1a6886d13c3327b2be17298")
     if digest == expected:
         for path, lines in evidence.items():
             collected[path].update(lines)
