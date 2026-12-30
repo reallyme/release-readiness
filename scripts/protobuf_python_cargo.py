@@ -356,3 +356,37 @@ def cargo_sources(path, modules, internal):
                 found.add(name)
     if found == {"cargo_metadata", "published_revision"}:
         yield site(decoder.body[0].body[1].value)
+
+
+def reader_path(path, tree, users, source):
+    """Accept a path quote only in the two statements inside the verified launcher."""
+    if (path.as_posix() != "scripts/conformance/run_mdoc_reader_tests.py" or users["*"]
+            or users[path.stem] or not clean_module(tree, "json")):
+        return []
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "prepare_test"]
+    if len(functions) != 1 or len(functions[0].body) < 3:
+        return []
+    assign, write, following = functions[0].body[:3]
+    # The start and end delimiters of the variable region must be actual
+    # statements. Strings, comments and trailing code cannot move either edge.
+    start = source.find("    patches = identity")
+    end = source.find("    crate = identity")
+    if (start < 0 or end <= start or source[start - 1] != "\n" or source[end - 1] != "\n"
+            or (assign.lineno, assign.col_offset) != (source.count("\n", 0, start) + 1, 4)
+            or (following.lineno, following.col_offset) != (source.count("\n", 0, end) + 1, 4)
+            or not statement_is(assign, 'patches = identity / "reader-patches.toml"')
+            or not statement_is(following, 'crate = identity / "crates/mdoc"')):
+        return []
+    # AST equality covers every formatted expression, conversion flag and
+    # format specifier, as well as the map iterator and the only write sink.
+    if not statement_is(write, r'''patches.write_text(
+        "[patch.crates-io]\n" + "".join(
+            f"{package} = {{ path = {json.dumps(str(reader / 'crates' / crate))} }}\n"
+            for package, crate in READER_PATCHES.items()
+        ), encoding="utf-8")'''):
+        return []
+    calls = [n for n in ast.walk(write) if isinstance(n, ast.Call) and dotted(n.func) == "json.dumps"]
+    uses = [n for n in module_nodes(tree) if isinstance(n, ast.Name) and n.id == "json"]
+    if len(calls) != 1 or uses != [calls[0].func.value]:
+        return []
+    return [site(calls[0])]

@@ -117,6 +117,7 @@
     "scripts/rust-identity-builds.mjs",
     "scripts/rust-identity-delegates.mjs",
     "scripts/rust-identity-owners.mjs",
+    "scripts/rust-status-delegation.mjs",
     "scripts/rust-cargo-visibility.mjs",
     "scripts/rust-worker-profile.mjs",
     "scripts/rust-reason-access.mjs",

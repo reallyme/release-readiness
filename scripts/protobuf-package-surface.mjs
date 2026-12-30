@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { pythonOperations } from "./protobuf-python-operations.mjs";
-import { signedWalletReplay, wheelSuite } from "./sdk-test-programs.mjs";
+import { readerProgram, signedWalletReplay, wheelSuite } from "./sdk-test-programs.mjs";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -136,7 +136,7 @@ export function pythonScopes({ trackedFiles, readText, readBytes }, shapes, comm
   const result = spawnSync("python3", ["-I", "-S", "-B", worker], {
     input: JSON.stringify([files, closed, [...shapes], [...commands], [...inputs].filter(p => p.endsWith(".py")),
       [...generated].filter(p => p.endsWith(".native-api.json") || /\/(?:binding_failure|challenge_rejection|device_token)\.rs$/u.test(p)),
-      [...generated].filter(p => p.endsWith(".py")), installed, installed && signedWalletReplay(trackedFiles, readText)]), encoding: "utf8", timeout: 10_000, maxBuffer: MAX_SOURCE_BYTES,
+      [...generated].filter(p => p.endsWith(".py")), installed, installed && signedWalletReplay(trackedFiles, readText), readerProgram(trackedFiles, readText)]), encoding: "utf8", timeout: 10_000, maxBuffer: MAX_SOURCE_BYTES,
   });
   if (result.status !== 0 || result.error) {
     const code = result.error && "code" in result.error && result.error.code;

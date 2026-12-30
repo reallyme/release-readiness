@@ -454,3 +454,41 @@ function afterHook(tool, factory, receiver) {
   return !!hook && ts.isArrowFunction(hook) && !hook.parameters.length && ts.isBlock(hook.body) &&
     hook.body.statements.length > 0 && !tool.names.some(node => ["eval", "arguments", "Function"].includes(node.text));
 }
+
+// The reader driver is a standalone command alongside separately packaged
+// Python code. Bind the temporary workspace, package map, sole caller and
+// Cargo argument flow. Only the two path statements vary under AST review.
+const reader = "scripts/conformance/run_mdoc_reader_tests.py";
+const readerLoaders = new Map([
+  ["examples/quickstart/python/pyproject.toml", "faf7a540f4275f6b7460028013115ed86d859099e556b31b9197cd59d038f91f"],
+  ["packages/python/pyproject.toml", "5adc6c02abf0d5f35b7cd48f34f223541aaaf7a014e235eaf10fc0a3640accf0"],
+  ["packages/python/setup.py", "5bd0111b609a1fe76f174b19b7ac21eee42566791e3f31751b2b5b4c47401668"],
+  ["packages/python/tests/test_credential_record_imports.py", "ed129208386522986993d01169ffab51f19a7d685e6e0e6688dff82bb69aab3c"],
+  ["packages/python/tests/test_wheel_tag.py", "77db4e25785bc9fbcce9ad0fa2ea7c15af4a124283703fb97ab377559398a230"],
+  ["scripts/conformance/test_run_eudi_rust_tests.py", "2b6c35ca60cc89945ff2d9274803ca8db841d3e5eb28ecf15443bda496ac6e38"],
+  ["scripts/generation/test_normalize_mcp_protojson.py", "46db19f9e972649d19dbbb474bf70f0be232b010de00cf88e09e3d0f795e3604"],
+]);
+
+/** @param {ReadonlySet<string>} files @param {(path:string)=>string} read */
+export function readerProgram(files, read) {
+  if (!files.has(reader) || !files.has("crates/mdoc/tests/support/test_native_reader_loopback.rs")) return false;
+  const text = read(reader);
+  const start = text.indexOf("    patches = identity");
+  const end = text.indexOf("    crate = identity");
+  if (start < 0 || end <= start || createHash("sha256").update(text.slice(0, start) + text.slice(end))
+    .digest("hex") !== "610c25378373a5d1c7dcb114a4435ddd4fe81ff8f37d82c05f199127764bff26") return false;
+  for (const path of files) {
+    if (path === reader) continue;
+    if (/^(?:scripts\/(?:conformance\/)?)?(?:__init__|json|pathlib|argparse|shutil|subprocess|sys|tarfile|tempfile)(?:\.|\/)/iu.test(path) ||
+        /(?:^|\/)(?:sitecustomize|usercustomize)\.py$|\.(?:pth|pyz)$/iu.test(path)) return false;
+    const python = /\.pyi?$/iu.test(path);
+    const packaging = /(?:^|\/)(?:pyproject\.toml|setup\.py|setup\.cfg)$/iu.test(path);
+    if (!python && !packaging && !/\.(?:sh|ya?ml|mjs|js|ts|toml)$/iu.test(path)) continue;
+    const source = read(path);
+    if (/run_mdoc_reader_tests|reader-patches\.toml/iu.test(source)) return false;
+    if (packaging || python && /\b(?:runpy|importlib|__import__|exec|eval|load_module|spec_from_file_location)\b/u.test(source)) {
+      if (createHash("sha256").update(source).digest("hex") !== readerLoaders.get(path)) return false;
+    }
+  }
+  return true;
+}

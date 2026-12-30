@@ -13,19 +13,47 @@ const owner = "conformance/native-trusted-list-host";
 const trustManifest = owner + "/Cargo.toml";
 const shim = "ssi/crates/trust/tsl-xmlsec-sys";
 const sys = "identity-trust-tsl-xmlsec-sys";
-/** @type {ReadonlyArray<readonly [string, string]>} */
-const outputs = [
-  ["meid_xmlsec_wrapper.c", "b0b0248284a99f52e6cc0e0103fa94a83fd34248ea0a6d74d43291bfcb9d6811"],
-  ["meid_xmlsec_wrapper.o", "78d6961d9b99dbd61adaae020f71a0ad1f2a9d133e3075d4586963001a444583"],
-];
+const wrapper = "b0b0248284a99f52e6cc0e0103fa94a83fd34248ea0a6d74d43291bfcb9d6811";
 
-// Darwin ar retains the object member's permissions even with ZERO_AR_DATE.
-// Pin both complete archives (0644 and 0600) so a private umask can stay
-// in effect. The reviewed bytes differ only in that member's mode field.
-/** @param {string | undefined} hash */
-export function reviewedTrustArchive(hash) {
-  return hash === "938a4a14e103b0c31e21ad652714668a1d6c9bb700b610bc0c256a6a2681a1f2" ||
-    hash === "23520ba27055462a1fbfbf31c1c8b050a5f03e3cb3ae4aac4e38ac00f81c17f8";
+// The SDK, compiler, XMLSec headers and library form a single build input.
+// Never accept a link path or output from a different toolchain. Each pair
+// of deterministic archives differs only in the object's mode (0644 or 0600).
+const builds = {
+  "27.2": {
+    version: "1.3.13", abi: "10313",
+    headers: "69e8529fe1e002a9ae45c07bbb903c65d88e75299ddfa3341277b5eef7e382a1",
+    binaries: "c0f49a532b81276554d57f41bcd6a93f2f42047443d8c0b9b1fe901057603a42",
+    descriptors: "c6675d5612078e083c5aab5ec743c89889f7b74e517c1d0d2ab6a77b36e2be4c",
+    object: "78d6961d9b99dbd61adaae020f71a0ad1f2a9d133e3075d4586963001a444583",
+    archives: [
+      "938a4a14e103b0c31e21ad652714668a1d6c9bb700b610bc0c256a6a2681a1f2",
+      "23520ba27055462a1fbfbf31c1c8b050a5f03e3cb3ae4aac4e38ac00f81c17f8",
+    ],
+  },
+  "27.3": {
+    version: "1.3.14", abi: "10314",
+    headers: "20aac8eafc30780abb45c685e8f0efdf3fd5edde81acd7e42525d465b05f08bf",
+    binaries: "b96b10fdd084601741a34b238cf265156fe7ede8cbe92bdd81956efff18a3220",
+    descriptors: "304f8cca5c9bc8bc5b1ba8a7d7ed1f84e9ba437f6b5f8f0331372aee2f85ebec",
+    object: "8de4ce346960a49e2649a4439d79c3340ce238cd8498456d22a07685be35cf64",
+    archives: [
+      "3182b7ead779b980f4c4a8d38ff830876c432931d48bcccb191c8cb8b5859c6d",
+      "17463622f8019f5fbe8faedb25262e19e2caf23b7c3b9deedae262ba929d10e8",
+    ],
+  },
+};
+/** @typedef {keyof typeof builds} Release */
+/** @typedef {Trust & {readonly release: Release}} NativeTrust */
+
+/** @param {string | undefined} hash @param {Release} release */
+export function reviewedTrustArchive(hash, release) {
+  return !!hash && Object.hasOwn(builds, release) && builds[release].archives.includes(hash);
+}
+
+/** @param {Release} release @param {string|undefined} source
+ * @param {string|undefined} object @param {string|undefined} archive */
+export function reviewedTrustOutput(release, source, object, archive) {
+  return source === wrapper && reviewedTrustArchive(archive, release) && builds[release].object === object;
 }
 
 // The compiler sees the reviewed Git tree, never an installed copy of the
@@ -149,30 +177,39 @@ export function trustBuilder(trust, pkg, target) {
 const developer = "/Applications/Xcode.app/Contents/Developer";
 const tools = developer + "/Toolchains/XcodeDefault.xctoolchain/usr/bin";
 const cellar = "/opt/homebrew/Cellar";
-const xml = cellar + "/libxmlsec1/1.3.13";
+/** @param {Release} release */
+function xmlRoot(release) {
+  return cellar + "/libxmlsec1/" + builds[release].version;
+}
 const libxml = cellar + "/libxml2/2.15.4";
 const openssl = cellar + "/openssl@4/4.1.1";
 const pkgconf = cellar + "/pkgconf/3.0.11";
 const sdkPackages = "/opt/homebrew/Library/Homebrew/os/mac/pkgconfig/27";
-const host = Object.freeze({
-  SDKROOT: developer + "/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk",
-  CC: tools + "/clang",
-  AR: tools + "/ar",
-  OTOOL: tools + "/llvm-otool",
-  PKG_CONFIG: pkgconf + "/bin/pkgconf",
-  ZERO_AR_DATE: "1",
-  CARGO_BUILD_JOBS: "2",
-});
-const binaries = [
-  host.CC, host.AR, host.OTOOL, host.PKG_CONFIG, host.SDKROOT + "/SDKSettings.json",
-  pkgconf + "/lib/libpkgconf.8.dylib", xml + "/lib/libxmlsec1.10313.dylib",
-  xml + "/lib/libxmlsec1-openssl.10313.dylib", openssl + "/lib/libcrypto.4.dylib",
-  cellar + "/libxml2/2.15.4/lib/libxml2.16.dylib",
-];
-const descriptors = [
-  xml + "/lib/pkgconfig/xmlsec1-openssl.pc", sdkPackages + "/libxml-2.0.pc", sdkPackages + "/libxslt.pc",
-  ...["openssl", "libcrypto", "libssl"].map(name => openssl + "/lib/pkgconfig/" + name + ".pc"),
-];
+/** @param {Release} release */
+function toolchain(release) {
+  const build = builds[release];
+  const xml = xmlRoot(release);
+  const host = Object.freeze({
+    SDKROOT: developer + "/Platforms/MacOSX.platform/Developer/SDKs/MacOSX" + release + ".sdk",
+    CC: tools + "/clang",
+    AR: tools + "/ar",
+    OTOOL: tools + "/llvm-otool",
+    PKG_CONFIG: pkgconf + "/bin/pkgconf",
+    ZERO_AR_DATE: "1",
+    CARGO_BUILD_JOBS: "2",
+  });
+  const binaries = [
+    host.CC, host.AR, host.OTOOL, host.PKG_CONFIG, host.SDKROOT + "/SDKSettings.json",
+    pkgconf + "/lib/libpkgconf.8.dylib", xml + "/lib/libxmlsec1." + build.abi + ".dylib",
+    xml + "/lib/libxmlsec1-openssl." + build.abi + ".dylib", openssl + "/lib/libcrypto.4.dylib",
+    cellar + "/libxml2/2.15.4/lib/libxml2.16.dylib",
+  ];
+  const descriptors = [
+    xml + "/lib/pkgconfig/xmlsec1-openssl.pc", sdkPackages + "/libxml-2.0.pc", sdkPackages + "/libxslt.pc",
+    ...["openssl", "libcrypto", "libssl"].map(name => openssl + "/lib/pkgconfig/" + name + ".pc"),
+  ];
+  return { host, binaries, descriptors, xml, build };
+}
 
 // Include search order matters. An additional header can shadow an SDK
 // header even when none of the previously selected files has changed.
@@ -194,7 +231,8 @@ function headers(directory, depth, names) {
   }
 }
 
-function verifiedHeaders() {
+/** @param {string} xml @param {string} expected */
+function verifiedHeaders(xml, expected) {
   /** @type {string[]} */
   const files = [];
   for (const root of [xml, libxml, openssl]) {
@@ -203,19 +241,29 @@ function verifiedHeaders() {
     if (!headers(root + "/include", 0, names)) return false;
     files.push(...names.sort());
   }
-  return fingerprint("/", files, 1048576) === "69e8529fe1e002a9ae45c07bbb903c65d88e75299ddfa3341277b5eef7e382a1";
+  return fingerprint("/", files, 1048576) === expected;
+}
+
+/** @param {ReturnType<typeof toolchain>} tools */
+function verifiedLibraries({ xml, build, binaries }) {
+  return realpathSync("/opt/homebrew/opt/libxml2") === libxml &&
+    realpathSync("/opt/homebrew/opt/openssl@4") === openssl &&
+    realpathSync(xml + "/lib/libxmlsec1.dylib") === xml + "/lib/libxmlsec1." + build.abi + ".dylib" &&
+    realpathSync(xml + "/lib/libxmlsec1-openssl.dylib") === xml + "/lib/libxmlsec1-openssl." + build.abi + ".dylib" &&
+    realpathSync(libxml + "/lib/libxml2.dylib") === libxml + "/lib/libxml2.16.dylib" &&
+    realpathSync(openssl + "/lib/libcrypto.dylib") === openssl + "/lib/libcrypto.4.dylib" &&
+    verifiedHeaders(xml, build.headers) && fingerprint("/", binaries, 134217728) === build.binaries;
 }
 
 /** @param {Trust} trust */
 export function trustEnvironment(trust) {
-  if (process.platform !== "darwin" || process.arch !== "arm64" ||
-      realpathSync("/opt/homebrew/opt/libxml2") !== libxml ||
-      realpathSync("/opt/homebrew/opt/openssl@4") !== openssl ||
-      realpathSync(xml + "/lib/libxmlsec1.dylib") !== xml + "/lib/libxmlsec1.10313.dylib" ||
-      realpathSync(xml + "/lib/libxmlsec1-openssl.dylib") !== xml + "/lib/libxmlsec1-openssl.10313.dylib" ||
-      realpathSync(libxml + "/lib/libxml2.dylib") !== libxml + "/lib/libxml2.16.dylib" ||
-      realpathSync(openssl + "/lib/libcrypto.dylib") !== openssl + "/lib/libcrypto.4.dylib" ||
-      !verifiedHeaders() || fingerprint("/", binaries, 134217728) !== "c0f49a532b81276554d57f41bcd6a93f2f42047443d8c0b9b1fe901057603a42") return;
+  if (process.platform !== "darwin" || process.arch !== "arm64") return;
+  const root = realpathSync("/opt/homebrew/opt/libxmlsec1");
+  /** @type {Release} */
+  const release = root === xmlRoot("27.3") ? "27.3" : "27.2";
+  const tools = toolchain(release);
+  if (root !== tools.xml || !verifiedLibraries(tools)) return;
+  const { build, host, descriptors } = tools;
   const directory = mkdtempSync(join(trust.workspace, ".native-"));
   const names = [];
   for (const file of descriptors) {
@@ -232,8 +280,8 @@ export function trustEnvironment(trust) {
       closeSync(fd);
     }
   }
-  if (fingerprint(directory, names, 8192) !== "c6675d5612078e083c5aab5ec743c89889f7b74e517c1d0d2ab6a77b36e2be4c") return;
-  return { ...host, PKG_CONFIG_LIBDIR: directory };
+  if (fingerprint(directory, names, 8192) !== build.descriptors) return;
+  return { ...trust, release, env: { ...host, PKG_CONFIG_LIBDIR: directory } };
 }
 
 /** @param {unknown} actual @param {string[]} expected */
@@ -245,28 +293,34 @@ function matches(actual, expected) {
 // A successful Rust metadata build alone is not evidence that the native
 // verifier was enabled. Check the exact emitted link plan and the actual
 // wrapper, object and deterministic archive, including on cache hits.
-/** @param {Trust} trust @param {Entry} event */
+/** @param {NativeTrust} trust @param {Entry} event */
 export function trustDirectory(trust, event) {
-  if (event.reason !== "build-script-executed" || event.package_id !== trust.id ||
+  if (!Object.hasOwn(builds, trust.release) || event.reason !== "build-script-executed" || event.package_id !== trust.id ||
       typeof event.out_dir !== "string" || !matches(event.cfgs, []) || !matches(event.env, [])) return false;
   const root = join(trust.workspace, "target/debug/build", sys) + "/";
   const out = event.out_dir;
   if (!out.startsWith(root) || !/^[a-f0-9]{16}\/out$/u.test(out.slice(root.length)) ||
       !matches(event.linked_libs, ["static=meid_xmlsec_wrapper", "xmlsec1-openssl", "xmlsec1", "crypto", "xslt", "xml2"]) ||
       !matches(event.linked_paths, ["native=" + out, "native=/opt/homebrew/opt/libxml2/lib",
-        "native=" + xml + "/lib", "native=/opt/homebrew/opt/openssl@4/lib"])) return false;
+        "native=" + xmlRoot(trust.release) + "/lib", "native=/opt/homebrew/opt/openssl@4/lib"])) return false;
   return out;
 }
 
-/** @param {Trust} trust @param {Entry} event */
+/** @param {NativeTrust} trust @param {Entry} event */
 function trustOutput(trust, event) {
   const out = trustDirectory(trust, event);
-  return !!out && realpathSync(out) === out &&
-    outputs.every(([name, expected]) => digest(join(out, name), 1048576) === expected) &&
-    reviewedTrustArchive(digest(join(out, "libmeid_xmlsec_wrapper.a"), 1048576));
+  if (!out) return false;
+  try {
+    return realpathSync(out) === out &&
+      reviewedTrustOutput(trust.release, digest(join(out, "meid_xmlsec_wrapper.c"), 1048576),
+        digest(join(out, "meid_xmlsec_wrapper.o"), 1048576), digest(join(out, "libmeid_xmlsec_wrapper.a"), 1048576));
+  } catch {
+    // The compiler can report an output directory with incomplete artifacts.
+    return false;
+  }
 }
 
-/** @param {Trust|undefined} trust */
+/** @param {NativeTrust|undefined} trust */
 export function trustEvidence(trust) {
   let observed = 0;
   let verified = false;

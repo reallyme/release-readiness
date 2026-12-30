@@ -13,7 +13,7 @@ import { MAX_SOURCE_BYTES } from "./protobuf-lex.mjs";
  * @typedef {ReturnType<typeof import("./rust-targets.mjs").rustSourceGraph>} Graph
  * @typedef {(path:string) => Tokens} Read
  * @typedef {{references:Parameters<typeof jsonInspections>[2],
- * visibility:{native:{bindings:ReadonlyMap<string, ReadonlySet<number>>}}}} Contract
+ * visibility?:{native:{borrowedStatus?:ReadonlyMap<string,readonly number[]>, bindings:ReadonlyMap<string, ReadonlySet<number>>}}}} Contract
  * @typedef {{names:Set<string>, blocked:Set<string>, imports:Set<number>, excluded:Set<number>, local:Map<string,Array<[number, number]>>}} Scope
  */
 
@@ -392,12 +392,15 @@ function codecSites(context, tokens, contract, sources) {
   if (!contract) return [];
   const sites = [];
   if (tokens.some(t => ["serde_json", "JsonValue", "Deserializer", "Serializer"].includes(t.value))) {
+    for (const start of contract.visibility?.native.borrowedStatus?.get(context.path) ?? []) {
+      if (tokens[start]?.value === "JsonValue") sites.push({ start, end: start + 1 });
+    }
     sites.push(...verificationJson(context, tokens, contract.references, sources));
     sites.push(...jsonInspections(context, tokens, contract.references, nativeHarness(context, sources)));
   }
   if (tokens.some(t => t.value === "parse_json" || t.value === "to_json") &&
       contract.references.hasSerde(context.path)) {
-    const bindings = contract.visibility.native.bindings.get(context.path);
+    const bindings = contract.visibility?.native.bindings.get(context.path);
     sites.push(...documentDelegation(context, tokens, bindings));
   }
   return sites;

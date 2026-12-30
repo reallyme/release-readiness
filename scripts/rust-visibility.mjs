@@ -444,7 +444,7 @@ export function rustVisibility(sources, authored, graph, scopes, builds = []) {
   }
   const staged = stagedInputs(sources, graph, scopes, builds, unknown);
   const options = commandOptions(graph, builds);
-  const evidence = native.finish(internal, unknown);
+  const evidence = native.finish(internal, unknown, cargoProof.statusVerified);
   cargoProof.reportIncompleteWorkers(evidence.failures);
   return { internal, unknown, roots, staged, options, native: evidence, oracles: snapshot.oracleSites(internal) };
 }

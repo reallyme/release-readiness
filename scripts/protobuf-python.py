@@ -26,7 +26,8 @@ from protobuf_python_generators import generator_roles, descriptor_sites, invent
 from protobuf_python_roles import command_scope, test_cases
 from protobuf_python_qualification import qualify_programs
 from protobuf_python_receivers import local_declarations, parameter_annotations
-from protobuf_python_tools import collected_cases, fixture_literals, installed_example_calls, regex_positions
+from protobuf_python_tools import collected_cases, fixture_literals, installed_example_calls, regex_positions, utf16_sites
+from protobuf_python_cargo import reader_path
 from protobuf_python_build import descriptor_indexes, private_build_sites
 
 
@@ -405,24 +406,10 @@ def classify(path, modules, tests, plugins, drivers, dependents_by_name, shapes,
     return sorted(ignored), sorted(private), quotes
 
 
-def utf16_sites(source, positions):
-    # CPython reports byte columns, while the source scanner uses UTF-16.
-    if not positions:
-        return []
-    raw = source.encode()
-    starts = [0, *(i + 1 for i, byte in enumerate(raw) if byte == 10)]
-    # Walk the bytes once, even with many expressions on the same line.
-    offsets = [0] * len(positions)
-    cursor = units = 0
-    for index, (line, column) in sorted(enumerate(positions), key=lambda pair: pair[1]):
-        end = starts[line - 1] + column
-        units += len(raw[cursor:end].decode().encode("utf-16-le")) // 2
-        offsets[index] = units
-        cursor = end
-    return offsets
-
 def main():
-    sources, closed, shapes, commands, reviewed, inventories, generated, installed, *signed = json.load(sys.stdin)
+    sources, closed, shapes, commands, reviewed, inventories, generated, installed, *options = json.load(sys.stdin)
+    # Only a complete, typed pair can enable either independent capability.
+    signed, reader = options if len(options) == 2 and all(type(x) is bool for x in options) else (False, False)
     generated = set(map(PurePosixPath, generated))
     modules = {}
     for index, (filename, source) in enumerate(sources):
@@ -439,7 +426,7 @@ def main():
         collected.update(installed_example_calls(modules, collected))
     users = dependents(modules)
     if installed and collected:
-        qualify_programs(modules, users, collected, references, reachable, signed=len(signed) == 1 and signed[0] is True)
+        qualify_programs(modules, users, collected, references, reachable, signed=signed)
     for path, tree in modules.items():
         isolated = closed and not users["*"] and not (users[path.stem] - {path}) and not exposes_names(tree)
         tests[path] = test_cases(tree, path, isolated, modules)
@@ -482,6 +469,8 @@ def main():
                     private.append(fn.lineno)
             quotes.extend(stderr_paths(modules[path], modules))
             quotes.extend(command_metadata(path, modules, internal, tests, source))
+        if reader:
+            quotes.extend(reader_path(path, tree, users, source))
         quotes.extend(static_text_sites(tree))
         consumers = json_consumers(tree, quotes, tests[path])
         lines = source.split("\n")

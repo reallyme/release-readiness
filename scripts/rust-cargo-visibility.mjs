@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { stagedStatus } from "./rust-status-delegation.mjs";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -57,7 +58,7 @@ function cargo(dir, args, profile, worker = false, deadline = Infinity, archive,
   const TMPDIR = mkdtempSync(join(dir, ".compiler-"));
   const result = spawnSync("cargo", args, {
     cwd: dir, encoding: "utf8", timeout, maxBuffer: 32 * 1024 * 1024,
-    env: { PATH, HOME, TMPDIR, ...tools, ...(profile ? { AUTHN_PROFILE_DIR: profile } : {}),
+    env: { PATH, HOME, TMPDIR, ...tools?.env, ...(profile ? { AUTHN_PROFILE_DIR: profile } : {}),
       ...(archive ? { REALLYME_BARRETENBERG_LIB_DIR: archive } : {}),
       LC_ALL: "C", RUSTUP_HOME, CARGO_HOME, CARGO_NET_OFFLINE: "true", CARGO_INCREMENTAL: "0" },
   });
@@ -205,7 +206,7 @@ function buildIssue(event) {
   if (typeof code === "string" && /^E[0-9]{4}$/u.test(code)) return code;
 }
 
-/** @param {string} output @param {string} root @param {string} id @param {string} workspace @param {string} snapshot @param {import("./rust-provider-guards.mjs").ProviderGuards} providers @param {Trust|undefined} trust */
+/** @param {string} output @param {string} root @param {string} id @param {string} workspace @param {string} snapshot @param {import("./rust-provider-guards.mjs").ProviderGuards} providers @param {ReturnType<typeof trustEnvironment>} trust */
 function diagnostics(output, root, id, workspace, snapshot, providers, trust) {
   const native = trustEvidence(trust);
   const lines = [];
@@ -287,17 +288,16 @@ function wasmTree(cwd, args, enabled) {
 export function cargoVisibility(sources, verify, flags) {
   /** @type {string | undefined} */
   let dir;
-  /** @type {string | undefined} */
-  let base;
+  /** @type {string | undefined} */ let base;
   const targets = workerTargets(sources);
   const providers = { wallet: walletProviderGuard(sources), issuer: issuerProviderGuard(sources) };
   // A removed module, a local substitute manifest or a root with no visible
   // declarations must not silently drop a required deployment from the run.
   const pending = new Set(targets?.keys());
-  let ready = false;
-  let identity = false;
+  let ready = false, identity = false, statusVerified = false;
   const library = nativeLibrary();
   return {
+    get statusVerified() { return statusVerified; },
     /** @param {string} root @param {Files} files @param {string} manifest
      * @param {Set<string>} referenced @param {boolean} wasm @returns {Result} */
     inspect(root, files, manifest, referenced, wasm) {
@@ -345,7 +345,7 @@ export function cargoVisibility(sources, verify, flags) {
               ...check, ...flags(root), "--force-warn=unreachable-pub", "--force-warn=unnameable-types", "--allow=dead-code"], profile, !!worker, batch?.deadline, directory, tools);
             if (!output) return null;
             const report = diagnostics(output.stdout, join(cwd, root), id, workspace, cwd,
-              guard ? { identity: guard } : workspace === cwd ? providers : {}, inputs.trust);
+              guard ? { identity: guard } : workspace === cwd ? providers : {}, tools);
             // An inactive-item probe must have actually recompiled the changed file.
             if (!report || output.status === 0 && (!report.artifact || probe && report.fresh)) return null;
             if (!probe) batch?.observe(enabled, wasmTarget);
@@ -362,7 +362,7 @@ export function cargoVisibility(sources, verify, flags) {
           }, "offline Cargo library compilation failed", worker || wasm || batch ? manifest : undefined, enabled => wasmTree(cwd, args, enabled)));
         const result = matrix ? run(matrix) : verifyPartition(manifest, createHash("sha256").update(sources.readText(manifest)).digest("hex"),
           inputs.definitions, run, inputs.allowBatches);
-        if (result.sites) pending.delete(root);
+        if (result.sites) { pending.delete(root); statusVerified ||= inputs.status; }
         return !matrix && result.sites && compiledTargets.size === 2 ? { ...result, paired: true } : result;
       } catch {
         return unavailable("offline Cargo verification failed");
@@ -417,7 +417,7 @@ function resolvePackage(dir, sources, manifest, base, worker, root, identity) {
   if ("reason" in verified) return verified;
   if (typeof pkg.name !== "string") return unavailable("missing Cargo package name");
   args.push("--package", pkg.name);
-  return { args, definitions: pkg.features, features: Object.keys(pkg.features), id: pkg.id,
+  return { args, status: stagedStatus(graph, pkg.id, base, manifest, identity), definitions: pkg.features, features: Object.keys(pkg.features), id: pkg.id,
     workspace: graph.workspace_root, trust, backend: verified.backend, allowBatches: verified.allowBatches };
 }
 

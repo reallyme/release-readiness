@@ -470,3 +470,20 @@ def installed_example_calls(modules, cases):
                         and node.name in names and not rebound(modules[target], node.name, original=node)):
                     result.setdefault(target, set()).add(node.lineno)
     return result
+
+
+def utf16_sites(source, positions):
+    # CPython reports byte columns, while the source scanner uses UTF-16.
+    if not positions:
+        return []
+    raw = source.encode()
+    starts = [0, *(i + 1 for i, byte in enumerate(raw) if byte == 10)]
+    # Walk the bytes once, even with many expressions on the same line.
+    offsets = [0] * len(positions)
+    cursor = units = 0
+    for index, (line, column) in sorted(enumerate(positions), key=lambda pair: pair[1]):
+        end = starts[line - 1] + column
+        units += len(raw[cursor:end].decode().encode("utf-16-le")) // 2
+        offsets[index] = units
+        cursor = end
+    return offsets

@@ -9,7 +9,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { siblingFiles, workspaceLock } from "../scripts/rust-cargo-siblings.mjs";
 import {
-  authorizedTrust, reviewedTrust, reviewedTrustArchive, trustBuilder, trustDirectory, trustEvidence, trustPlan,
+  authorizedTrust, reviewedTrust, reviewedTrustArchive, reviewedTrustOutput, trustBuilder, trustDirectory, trustEvidence, trustPlan,
 } from "../scripts/rust-trust-build.mjs";
 
 const owner = "conformance/native-trusted-list-host";
@@ -19,6 +19,7 @@ const lock = owner + "/Cargo.lock";
 const name = "identity-trust-tsl-xmlsec-sys";
 const path = "/staged/ssi/crates/trust/tsl-xmlsec-sys";
 const trust = {
+  release: "27.2",
   workspace: "/staged/identity/" + owner, path, id: "path+file://" + path + "#" + name + "@0.10.0",
 };
 
@@ -148,14 +149,14 @@ test("the XMLSec archive must match a complete reviewed build under a normal or 
   const normal = "938a4a14e103b0c31e21ad652714668a1d6c9bb700b610bc0c256a6a2681a1f2";
   const privateMode = "23520ba27055462a1fbfbf31c1c8b050a5f03e3cb3ae4aac4e38ac00f81c17f8";
   for (const hash of [normal, privateMode]) {
-    assert.equal(reviewedTrustArchive(hash), true);
-    assert.equal(reviewedTrustArchive(hash.slice(0, -1) + "0"), false);
-    assert.equal(reviewedTrustArchive(hash + "\n"), false);
+    assert.equal(reviewedTrustArchive(hash, "27.2"), true);
+    assert.equal(reviewedTrustArchive(hash.slice(0, -1) + "0", "27.2"), false);
+    assert.equal(reviewedTrustArchive(hash + "\n", "27.2"), false);
   }
   // The same object with an unreviewed member mode (0666 or 0755) must fail.
   for (const hash of [undefined, "", "44ea047d79140a08d8312e7128dba5e4557740171586c9de54f01a29c5b3b328",
     "0e455a7ec32466ec4d7b165822314ccdcd4b0ba38a4a20708953b79414a958ae"]) {
-    assert.equal(reviewedTrustArchive(hash), false);
+    assert.equal(reviewedTrustArchive(hash, "27.2"), false);
   }
 });
 
@@ -174,4 +175,38 @@ test("matching link flags cannot authorize a substituted object or a redirected 
   const redirected = trustEvidence(scope);
   redirected.observe(event);
   assert.equal(redirected.complete(), false);
+});
+
+test("Trust binds wrapper source, object, archive and link directory to one host build", () => {
+  const source = "b0b0248284a99f52e6cc0e0103fa94a83fd34248ea0a6d74d43291bfcb9d6811";
+  const builds = [
+    ["27.2", "1.3.13", "78d6961d9b99dbd61adaae020f71a0ad1f2a9d133e3075d4586963001a444583",
+      "938a4a14e103b0c31e21ad652714668a1d6c9bb700b610bc0c256a6a2681a1f2",
+      "23520ba27055462a1fbfbf31c1c8b050a5f03e3cb3ae4aac4e38ac00f81c17f8"],
+    ["27.3", "1.3.14", "8de4ce346960a49e2649a4439d79c3340ce238cd8498456d22a07685be35cf64",
+      "3182b7ead779b980f4c4a8d38ff830876c432931d48bcccb191c8cb8b5859c6d",
+      "17463622f8019f5fbe8faedb25262e19e2caf23b7c3b9deedae262ba929d10e8"],
+  ];
+  for (const [release, version, object, ...archives] of builds) {
+    const event = receipt(trust.workspace);
+    event.linked_paths[2] = "native=/opt/homebrew/Cellar/libxmlsec1/" + version + "/lib";
+    for (const [other, , differentObject, ...others] of builds) {
+      const same = other === release;
+      assert.equal(trustDirectory({ ...trust, release: other }, event), same ? event.out_dir : false);
+      for (const archive of archives) {
+        assert.equal(reviewedTrustOutput(release, source, differentObject, archive), same);
+        assert.equal(reviewedTrustOutput(other, source, object, archive), same);
+        for (const corrupt of ["", undefined, "0".repeat(64), archive + "\n"]) {
+          assert.equal(reviewedTrustOutput(release, corrupt, object, archive), false);
+          assert.equal(reviewedTrustOutput(release, source, corrupt, archive), false);
+          assert.equal(reviewedTrustOutput(release, source, object, corrupt), false);
+        }
+      }
+      for (const archive of others) assert.equal(reviewedTrustOutput(release, source, object, archive), same);
+    }
+    for (const unknown of [undefined, "27.4", "toString", "__proto__"]) {
+      assert.equal(trustDirectory({ ...trust, release: unknown }, event), false);
+      assert.equal(reviewedTrustOutput(unknown, source, object, archives[0]), false);
+    }
+  }
 });

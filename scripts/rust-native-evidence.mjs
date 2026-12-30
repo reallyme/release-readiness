@@ -7,6 +7,7 @@ import { adapterConsumers } from "./rust-adapter-consumers.mjs";
 import { issuerProbeGuard, issuerProviderGuard } from "./rust-provider-guards.mjs";
 import { resourceConsumers } from "./rust-identity-resources.mjs";
 import { reasonConsumers } from "./rust-reason-access.mjs";
+import { statusConsumers } from "./rust-status-delegation.mjs";
 import { identityAliases, identityOwners } from "./rust-identity-owners.mjs";
 import { loopbackConsumers } from "./rust-loopback-consumers.mjs";
 import { readerConsumers } from "./rust-rmdoc-consumers.mjs";
@@ -23,7 +24,7 @@ import { consumerProbe, declarationIndex, matchingSite, projectionImport } from 
  * @typedef {Map<string,Set<number>>} Sites
  * @typedef {ReturnType<ReturnType<typeof nativeEvidence>["finish"]>} NativeBindings
  * @typedef {import("./rust-native-declarations.mjs").Site} Site
- * @typedef {{source:string, root:string, path:string, schema:string, host?:string, retired?:boolean, messageAlias?:boolean, delegated?:boolean, site:Site, guard:string, declaration:string, probe:string, scope:string,
+ * @typedef {{source:string, root:string, path:string, schema:string, host?:string, retired?:boolean, messageAlias?:boolean, delegated?:boolean, status?:readonly number[], site:Site, guard:string, declaration:string, probe:string, scope:string,
  * id:string, start:number, end:number, actual:string, expected:string, active:boolean, mismatch:boolean}} Check
  * @typedef {{offset:number, text:string, mark:(key:string, offset:number)=>void}} Edit
  */
@@ -89,6 +90,7 @@ function collect(sources, authored, roots, failures) {
   }
   collectAuthn({ sources, authored, roots, failures, indices, checks });
   for (const entry of [...adapterConsumers(sources, authored, roots), ...readerConsumers(sources, authored, roots),
+    ...statusConsumers(sources, authored, roots),
     ...identityOwners(sources, authored, roots), ...identityAliases(sources, authored, roots), ...reasonConsumers(sources, authored, roots),
     ...loopbackConsumers(sources, authored, roots), ...resourceConsumers(sources, authored, roots)]) {
     const key = entry.source + ":" + entry.site.index;
@@ -294,13 +296,16 @@ export function nativeEvidence(sources, authored, roots) {
       for (const check of checks) {
         if (!files.has(check.root)) continue;
         const present = active.has(check.actual);
+        check.mismatch ||= !!check.status && !present;
         check.mismatch ||= !files.has(check.source) || present !== active.has(check.expected);
         check.mismatch ||= present !== active.has(check.id);
         check.active ||= present;
       }
     },
     /** @param {Sites} internal @param {ReadonlyMap<string,unknown>} unknown */
-    finish(internal, unknown) {
+    finish(internal, unknown, stagedStatus = false) {
+      /** @type {Map<string,readonly number[]>} */
+      const borrowedStatus = new Map();
       /** @type {Sites} */
       const bindings = new Map();
       /** @type {Map<string,number>} */
@@ -316,6 +321,12 @@ export function nativeEvidence(sources, authored, roots) {
         if (check.mismatch || !check.active || !internal.has(source) || unknown.has(source) || unknown.has(root) ||
             check.host && (!internal.has(check.host) || unknown.has(check.host))) {
           failures.set(path, "native API or its consumer probe lacks matching compiler evidence across supported configurations");
+          continue;
+        }
+        // A verified borrow is neither a generated API nor a serializer.
+        // Never place its private owner into the general binding inventory.
+        if (check.status) {
+          borrowedStatus.set(source, check.status);
           continue;
         }
         const sites = bindings.get(source) ?? new Set();
@@ -357,7 +368,7 @@ export function nativeEvidence(sources, authored, roots) {
         const handle = handles.get(source + ":" + (index - 1));
         return !failures.size && !!handle && selectors.view(handle, owners);
       }
-      return { bindings, delegates, failures, separateHandle, accessorView };
+      return { bindings, delegates, failures, separateHandle, accessorView, borrowedStatus: verifiedBorrows(stagedStatus, borrowedStatus) };
     },
   };
 }
@@ -459,4 +470,9 @@ export function sameMessageAlias(alias, tokens, index, names, sources, receipt) 
   const text = sources.readText(schema);
   return createHash("sha256").update(text).digest("hex") === digest &&
     text.split("\n")[owner.line - 1] === "message " + site.name + " {";
+}
+
+/** @param {boolean} staged @param {Map<string,readonly number[]>} sites */
+function verifiedBorrows(staged, sites) {
+  return staged ? sites : new Map();
 }
