@@ -74,7 +74,7 @@ function catalogProfile(trackedFiles, readText, generatorInputs, generated, read
   // six schemas. Never let this profile inherit an older unbound approval.
   if (inputSet === "1cbefddcc81cbfe85ef98455e4d3017af21b0357d334b8c409440ec125485f43" && outputSet === transportCatalog) {
     const { references, bound } = catalogHashes(trackedFiles, readText, generatorInputs, true);
-    const approved = references === 2 && bound === "c5c660b44f73138654990f1770dcedeca7ca43ad329f30bb8fcbb00b562f1c4f" &&
+    const approved = references === 2 && bound === "110b39383e818df800c58e332017fd1bc526894d3336302edf43432ecf307dc7" &&
       reviewedCloudCatalog(trackedLockDigest({ trackedFiles, readBytes }));
     return approved ? "paired" : undefined;
   }
