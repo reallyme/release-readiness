@@ -9,7 +9,7 @@ import { executorSetters, resourcePair } from "../scripts/rust-identity-resource
 import { sameMessageAlias } from "../scripts/rust-native-evidence.mjs";
 import { rustTokens } from "../scripts/rust-native-declarations.mjs";
 import { nameKey } from "../scripts/protobuf-lex.mjs";
-import { reasonPair } from "../scripts/rust-reason-access.mjs";
+import { directReasonPair, reasonPair } from "../scripts/rust-reason-access.mjs";
 import { aliasConsumers, identityOwners, ownerProbes, unownedMessageAlias, cleanupOwner, ownsGeneratedOperation } from "../scripts/rust-identity-owners.mjs";
 
 const root = "crates/proto-codec/src/lib.rs";
@@ -325,4 +325,38 @@ test("the cleanup role cannot cover new fields, mutable access, data disclosure 
       assert.equal(cleanupOwner(tokens, 1, sites), false, to);
     }
   }
+});
+
+test("reason probes require the private module and both unrenamed types in its direct export", () => {
+  const source = `
+    pub struct ProviderError { reason: ProviderReason, }
+    impl ProviderError {
+      #[must_use] pub const fn new(reason: ProviderReason) -> Self { Self { reason } }
+      #[must_use] pub const fn reason(self) -> ProviderReason { self.reason }
+    }
+    pub enum ProviderReason { Missing, Refused, }
+  `;
+  const direct = "mod transport; pub use transport::{Provider, ProviderError, ProviderReason,};";
+  const checks = directReasonPair(direct, "transport", source);
+  assert.deepEqual(checks.map(check => check.site.name), ["new", "reason"]);
+  for (const check of checks) {
+    assert.match(check.probe, /crate::ProviderError::reason\(crate::ProviderError::new\(value\)\)/u);
+  }
+  for (const entry of [
+    direct + "pub use transport::*;", direct + "pub use transport::ProviderError as Other;",
+    direct + direct, "pub " + direct, "#[cfg(test)] " + direct,
+    direct.replace("pub use", "#[cfg(test)] pub use"), direct.replace("use transport", "use other"),
+    direct.replace("mod transport;", "mod transport {}"), direct.replace("ProviderError,", ""),
+    direct.replace("ProviderReason,", ""), direct.replace("Provider,", "ProviderReason,"),
+    direct.replace("ProviderError,", "ProviderError as Alias,"), direct.replace("Provider,", "*,"),
+    direct.replace("ProviderError,", "inner::{ProviderError},"), direct.slice(0, -1),
+    "mod nested { " + direct + " }", "/* " + direct + " */",
+  ]) assert.deepEqual(directReasonPair(entry, "transport", source), []);
+  for (const changed of [
+    source.replace("Missing,", "Missing(Vec<u8>),"),
+    source.replace("self.reason", "ProviderReason::Refused"),
+    source.replace("Self { reason }", "Self { reason: ProviderReason::Missing }"),
+    source.replace("{ reason:", "{ pub reason:"),
+    source.replace("fn reason(self)", "fn reason(&self)"),
+  ]) assert.deepEqual(directReasonPair(direct, "transport", changed), []);
 });
