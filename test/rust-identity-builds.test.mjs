@@ -266,3 +266,34 @@ test("optional providers cannot mix dependency lanes, export bodies or client lo
       assert.ok(!reviewedRuntime(lock, runtime, key => key === path ? changed : read(key)));
   }
 });
+
+test("paired routes propagate only down unique explicit sibling paths", () => {
+  const step = "src/step.rs", leaf = "src/leaf.rs";
+  const first = '#[path="step.rs"] mod step;';
+  const second = '#[path="leaf.rs"] mod leaf;';
+  const modules = { [common]: first, [step]: second, [leaf]: "pub struct Value;" };
+  const graph = moduleRoutes(host, wasm, modules);
+  const unresolved = ambiguousSites(graph, lib, complete);
+  for (const path of [common, step, leaf]) {
+    assert.ok(graph.shared.has(path) && graph.reachable.has(path) && !graph.tests.has(path));
+    assert.ok(!unresolved.has(path));
+    for (const failure of [{ paired: false }, { sites: null }, { reason: "incomplete" }]) {
+      assert.ok(ambiguousSites(graph, lib, { ...complete, ...failure }).has(path));
+    }
+  }
+  for (const mutation of [
+    { [common]: first + ' #[cfg(test)] #[path="step.rs"] mod again;' },
+    { [common]: 'include!("step.rs");' },
+    { [common]: "mod inline { #[path=\"../../step.rs\"] mod step; }" },
+    { [step]: second + ' #[path="step.rs"] mod again;' },
+    { [leaf]: ' #[path="step.rs"] mod cycle;' },
+    { "src/browser.rs": branch + first },
+    { "src/native.rs": branch + ' #[path="shared.rs"] mod another;' },
+  ]) {
+    const changed = moduleRoutes(host, wasm, { ...modules, ...mutation });
+    assert.ok(changed.shared.has(leaf), JSON.stringify(mutation));
+    assert.ok(ambiguousSites(changed, lib, complete).has(leaf), JSON.stringify(mutation));
+  }
+  assert.ok(ambiguousSites(moduleRoutes(host, host, modules), lib, complete).has(leaf));
+  assert.ok(ambiguousSites({ ...graph, unverified: { file: step, line: 1 } }, lib, complete).has(leaf));
+});

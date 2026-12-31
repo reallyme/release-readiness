@@ -6,6 +6,14 @@ import { createHash } from "node:crypto";
 import { consumerProbe, declarationIndex, matchingSite, rustItems, rustTokenGroups, rustTokens } from "./rust-native-declarations.mjs";
 
 /** @typedef {Pick<import("./rust-targets.mjs").Sources,"readText"|"trackedFiles"|"generated">} Sources */
+// Later inventories include stricter delivery and selection checks and
+// refreshed SDK evidence. None can supply a compiler observation.
+const sourceInventories = new Set([
+  "8ecfdf18272390afa36f640129533cad299e71e7a2eb209f0429f843885e2780",
+  "630cc58f4c009545f6a7f9b469796903be2a72541cab36e08a968ad163893963",
+  "467e7047d20582d4ba9d6d0f9cca16f4fa74d1c2588627026ddb03899ea7e9a7",
+]);
+
 const files = [
   "executor/src/operation", "executor/src/presentation", "identity/src/zk/api",
   "provider/src/error", "openid4vp-product/src/error",
@@ -133,12 +141,7 @@ function directConsumers(src, authored, roots) {
     if (!src.trackedFiles.has(path)) return [];
     hash.update(path).update("\0").update(createHash("sha256").update(src.readText(path)).digest());
   }
-  // The second inventory includes the stricter delivery and selection
-  // checks. Both require fresh compiler observations for every method.
-  const digest = hash.digest("hex");
-  const approved = digest === "8ecfdf18272390afa36f640129533cad299e71e7a2eb209f0429f843885e2780" ||
-    digest === "630cc58f4c009545f6a7f9b469796903be2a72541cab36e08a968ad163893963";
-  return approved ? checks : [];
+  return sourceInventories.has(hash.digest("hex")) ? checks : [];
 }
 
 /** @param {Sources} src @param {ReadonlySet<string>} authored @param {ReadonlyMap<string,unknown>} roots */

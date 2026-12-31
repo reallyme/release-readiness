@@ -267,7 +267,34 @@ export function ambiguousSites(graph, root, evidence) {
   if (!evidence.sites || evidence.reason !== null || evidence.paired !== true) return graph.shared;
   const owners = graph.inclusions.get(root);
   if (graph.unverified || owners?.length !== 1 || owners[0]?.parent !== "" || owners[0]?.test) return graph.shared;
-  return new Set([...graph.shared].filter(path => !separateTargets(graph, root, path)));
+  const separate = new Set([...graph.shared].filter(path => separateTargets(graph, root, path)));
+  return remainingShared(graph, separate);
+}
+
+// A file reached through a single explicit sibling module cannot have
+// more active instances than its parent. Propagate only from proven
+// host/Wasm splits. An extra route, including a test route, breaks the
+// chain. Starting at those splits leaves cycles without a proof.
+/** @param {Graph} graph @param {Set<string>} separate */
+function remainingShared(graph, separate) {
+  /** @type {Map<string,string[]>} */
+  const children = new Map();
+  for (const path of graph.shared) {
+    const routes = graph.inclusions.get(path);
+    const edge = routes?.[0];
+    if (!edge || routes?.length !== 1 || !edge.relocated || edge.test || edge.proof || edge.included ||
+        dirname(path) !== dirname(edge.parent) || !graph.shared.has(edge.parent) ||
+        !graph.reachable.has(path) || graph.tests.has(path)) continue;
+    const list = children.get(edge.parent) ?? [];
+    list.push(path);
+    children.set(edge.parent, list);
+  }
+  const remaining = new Set(graph.shared);
+  for (const parent of separate) {
+    remaining.delete(parent);
+    for (const child of children.get(parent) ?? []) separate.add(child);
+  }
+  return remaining;
 }
 
 /** @param {string} file @param {string} source @param {ReadonlySet<string>} tracked */
