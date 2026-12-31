@@ -83,8 +83,12 @@ export function statusConsumers(sources, authored, roots) {
   const paths = ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", host + "Cargo.toml", root,
     host + "src/select_inventory_presentations.rs", host + "src/credential_chain_trust.rs", verifier + "Cargo.toml",
     ...[...sources.trackedFiles].filter(p => p.startsWith(verifier + "src/") && p.endsWith(".rs")).sort()];
-  if (paths.some(p => !sources.trackedFiles.has(p) || sources.generated?.has(p)) ||
-      digest(paths, sources.readText) !== "7f75e0254e80954962848bd8fdb41d92d5da693ab260cd22b284c4f328ca14e2") return [];
+  if (paths.some(p => !sources.trackedFiles.has(p) || sources.generated?.has(p))) return [];
+  // The selector became host-private without changing the forwarding route.
+  // Compare the complete inventory so files from the two reviews cannot mix.
+  const route = digest(paths, sources.readText);
+  if (route !== "7f75e0254e80954962848bd8fdb41d92d5da693ab260cd22b284c4f328ca14e2" &&
+      route !== "536606a9f0b750bc01222872fe04c7ac92ac64bc34d628a6a84c5d8e3e8dc820") return [];
   const proof = statusForwarding(sources.readText(source));
   return proof ? [proof] : [];
 }
