@@ -161,10 +161,61 @@ export function executableInventory(graph, lockDigest, records) {
   return createHash("sha256").update(JSON.stringify([graph, lockDigest, [...records].sort()])).digest("hex");
 }
 
+// Detached composition inputs are still checked in their own right. They
+// cannot affect a binary proof if their entire inclusion component stays
+// outside the binary and the independently reviewed staging inputs match.
+// A compiler failure, unresolved include or new route must still block it.
+/** @param {Graph} graph @param {Sites} unknown */
+export function separateInputs(graph, unknown) {
+  if (graph.unverified) return false;
+  for (const [path, info] of unknown) {
+    if (!record(info) || info.detached !== true || info.crateRoot !== path || info.unresolved !== undefined ||
+        path.startsWith(directory + "/") || graph.reachable.has(path) || graph.tests.has(path) ||
+        !graph.inclusions.has(path)) return false;
+  }
+  return separateRoutes(graph, unknown);
+}
+
+/** @param {Graph} graph @param {Sites} unknown */
+function separateRoutes(graph, unknown) {
+  for (const [child, edges] of graph.inclusions) {
+    if (!unknown.has(child)) {
+      if (edges.some(edge => unknown.has(edge.parent))) return false;
+      continue;
+    }
+    // A conditional edge from a binary can be absent from production
+    // reachability. Check the parents explicitly, including test edges.
+    for (const edge of edges) {
+      const parent = edge.parent;
+      if (unknown.has(parent)) continue;
+      if (!parent || parent.startsWith(directory + "/") || !edge.relocated || edge.test ||
+          !graph.inclusions.has(parent) || !graph.tests.has(parent) ||
+          graph.reachable.has(parent) || graph.shared.has(parent)) return false;
+    }
+  }
+  return true;
+}
+
+/** @param {Sources} sources @param {Graph} graph @param {Sites} unknown */
+function isolatedBinary(sources, graph, unknown) {
+  if (!unknown.size) return true;
+  if (!separateInputs(graph, unknown)) return false;
+  const inputs = [];
+  for (const path of [...unknown.keys()].sort()) {
+    if (!sources.trackedFiles.has(path) || sources.generated?.has(path)) return false;
+    inputs.push([path, createHash("sha256").update(sources.readText(path)).digest("hex")]);
+  }
+  // Staging can relocate relative paths. Bind the detached files as one
+  // set alongside the installed graph, which also covers their drivers.
+  return createHash("sha256").update(JSON.stringify(inputs)).digest("hex") ===
+    "e21b55f654f6e1f40021558156fec13f10469c58c609d18b69d5e018188d4d14";
+}
+
 /** @param {Sources} sources @param {Graph} graph @param {Map<string,Set<number>>} internal
  * @param {Sites} unknown @param {Sites} failures */
 export function reviewedExamples(sources, graph, internal, unknown, failures) {
-  if (failures.size || unknown.size || !sources.trackedFiles.has(lock) || !privateBinary(sources, graph)) return;
+  if (failures.size || !sources.trackedFiles.has(lock) || !privateBinary(sources, graph) ||
+      !isolatedBinary(sources, graph, unknown)) return;
   const receipt = recheckedProjection(sources.generatorInputs);
   if (!receipt || !verifiedReceipt(receipt)) return;
   const digest = createHash("sha256").update(sources.readText(lock)).digest("hex");

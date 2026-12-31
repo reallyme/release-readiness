@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { entryCalls, executableHelpers, executableInventory, privateBinary, reviewedExamples } from "../scripts/rust-example-consumers.mjs";
+import { entryCalls, executableHelpers, executableInventory, privateBinary, reviewedExamples, separateInputs } from "../scripts/rust-example-consumers.mjs";
 
 const dir = "examples/quickstart/rust";
 const main = dir + "/src/main.rs";
@@ -79,4 +79,48 @@ test("a call cannot transfer to a sibling, attributed function or library inclus
   const inspected = new Map();
   reviewedExamples(...fixture(), inspected, new Map(), new Map());
   assert.equal(inspected.size, 0);
+});
+
+test("only detached components with no route into the executable can be independent", () => {
+  const external = "support/copy.rs", linked = "support/local.rs";
+  const info = path => ({ crateRoot: path, detached: true });
+  const unknown = new Map([[external, info(external)], [linked, info(linked)]]);
+  const [sources, graph] = fixture();
+  graph.inclusions.set(external, []);
+  graph.inclusions.set(linked, [{ parent: external }]);
+  assert.equal(separateInputs(graph, unknown), true);
+  const result = new Map();
+  reviewedExamples(sources, graph, result, unknown, new Map());
+  assert.equal(result.size, 0);
+  assert.equal(unknown.size, 2);
+  for (const stale of [undefined, {}, { crateRoot: external }, info(linked),
+    { ...info(external), unresolved: "include" }, { ...info(external), detached: false }]) {
+    assert.equal(separateInputs(graph, new Map([...unknown, [external, stale]])), false);
+  }
+  for (const path of [main, modulePath, "src/missing.rs"]) {
+    assert.equal(separateInputs(graph, new Map([...unknown, [path, info(path)]])), false);
+  }
+  assert.equal(separateInputs(graph, new Map([[external, info(external)]])), false);
+  assert.equal(separateInputs({ ...graph, unverified: { line: 1 } }, unknown), false);
+  for (const key of ["reachable", "tests"]) {
+    assert.equal(separateInputs({ ...graph, [key]: new Set([linked]) }, unknown), false);
+  }
+  const outside = "other/tests/driver.rs";
+  graph.inclusions.set(outside, []);
+  const incoming = graph.inclusions.get(external);
+  for (const parent of ["", main, modulePath, outside]) {
+    for (const test of [true, false]) {
+      incoming.push({ parent, test, relocated: true });
+      assert.equal(separateInputs(graph, unknown), false);
+      incoming.pop();
+    }
+  }
+  graph.tests.add(outside);
+  incoming.push({ parent: outside, test: false, relocated: true });
+  assert.equal(separateInputs(graph, unknown), true);
+  for (const key of ["reachable", "shared"]) {
+    assert.equal(separateInputs({ ...graph, [key]: new Set([outside]) }, unknown), false);
+  }
+  graph.inclusions.get(modulePath).push({ parent: linked });
+  assert.equal(separateInputs(graph, unknown), false);
 });
