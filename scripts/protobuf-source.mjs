@@ -392,7 +392,7 @@ export function analyzeProtobufBindings(inputs,
   });
   const commands = workflowCommands(trackedFiles, readText);
   contract.scriptHelpers = privateScriptHelpers({
-    trackedFiles, generated, generatorInputs, readText, commands, rustTests: contract.rustTests,
+    trackedFiles, generated, generatorInputs, readText, readBytes, commands, rustTests: contract.rustTests,
     projectedApi: contract.projectedApi,
   });
   Object.assign(contract, index ?? indexContracts(inputs), {

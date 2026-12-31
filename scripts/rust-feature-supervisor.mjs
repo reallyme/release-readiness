@@ -5,7 +5,7 @@
 import { fork } from "node:child_process";
 import { readFileSync, writeSync } from "node:fs";
 import { deserialize } from "node:v8";
-import { completeReply, encode, decode } from "./rust-feature-receipts.mjs";
+import { completeReply, encode, readFrame, rejection } from "./rust-feature-receipts.mjs";
 
 /** @typedef {import("./rust-feature-pool.mjs").Supervision} Supervision
  * @typedef {import("./rust-feature-pool.mjs").Reply} Reply */
@@ -33,7 +33,7 @@ function supervise({ lanes, work }, heartbeat) {
     else writeSync(heartbeat, ".");
   }, 100);
 
-  /** @param {Reply} reply */
+  /** @param {Reply | import("./rust-feature-receipts.mjs").Rejection} reply */
   function finish(reply) {
     if (finished) return;
     finished = true;
@@ -83,7 +83,11 @@ function supervise({ lanes, work }, heartbeat) {
       if (reply || !Buffer.isBuffer(message)) return fail();
       received += message.length;
       if (received > 64 * 1024 * 1024) return fail();
-      const parsed = decode(message);
+      const parsed = readFrame(message);
+      if (rejection(parsed)) {
+        if (!indices.includes(parsed.batch)) return fail();
+        return finish(parsed);
+      }
       if (!parsed || !complete(parsed, indices)) return fail();
       clearTimeout(idle);
       const closing = setTimeout(() => fail("compiler lane did not exit"), 30_000);

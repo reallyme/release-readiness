@@ -65,7 +65,7 @@ export function cloudPinSource(file, text, revision) {
 /** @param {ReadonlySet<string>} trackedFiles @param {(path: string) => string} readText
  * @param {ReadonlySet<string>} generatorInputs @param {ReadonlySet<string>} generated
  * @param {import("./provenance.mjs").ReadBytes} [readBytes] */
-function sameCatalog(trackedFiles, readText, generatorInputs, generated, readBytes) {
+function catalogProfile(trackedFiles, readText, generatorInputs, generated, readBytes) {
   // Bind both authenticated sets. Unchanged files that have merely been
   // removed from the regeneration plan cannot supply compiler evidence.
   const inputSet = createHash("sha256").update([...generatorInputs].sort().join("\0")).digest("hex");
@@ -74,8 +74,9 @@ function sameCatalog(trackedFiles, readText, generatorInputs, generated, readByt
   // six schemas. Never let this profile inherit an older unbound approval.
   if (inputSet === "1cbefddcc81cbfe85ef98455e4d3017af21b0357d334b8c409440ec125485f43" && outputSet === transportCatalog) {
     const { references, bound } = catalogHashes(trackedFiles, readText, generatorInputs, true);
-    return references === 2 && bound === "c5c660b44f73138654990f1770dcedeca7ca43ad329f30bb8fcbb00b562f1c4f" &&
+    const approved = references === 2 && bound === "c5c660b44f73138654990f1770dcedeca7ca43ad329f30bb8fcbb00b562f1c4f" &&
       reviewedCloudCatalog(trackedLockDigest({ trackedFiles, readBytes }));
+    return approved ? "paired" : undefined;
   }
   // Keep the prior profile usable while the new guarded bindings roll out.
   // Pair each output inventory with its own reviewed inputs and consumers.
@@ -85,13 +86,14 @@ function sameCatalog(trackedFiles, readText, generatorInputs, generated, readByt
   const catalogDigest = transport ? "dd4964379c60f2b359f178fd66a60ed7f408ff18fc56db0d0daabf5801bca4dd" :
     split ? "8352459ac9d8185dc9989ad4b7603b92cecfed744c9ac941ddddcdbd7d58758c" : catalogVersions.get(outputSet);
   if (!transport && !split && inputSet !== "9a15966944b7e15c146a74437c1e8cc018b698bd42edba2d61524bb97ae42563" ||
-      !catalogDigest) return false;
+      !catalogDigest) return;
   const { actual, references, bound } = catalogHashes(trackedFiles, readText, generatorInputs, transport);
   // Both transport deployments have the same file inventory. Bind the
   // single-type issuer to its own schema, generator and consumer bytes.
-  if (transport && actual === "ac1324a9fd4f61e0e8cacf3c6abaafc1ce89033427d316b5b4ef5c5206b55ccb") return true;
-  if (actual === catalogDigest) return true;
-  return transport && references === 2 && bound === "af109bf8d0aebc4a16b679e8064c98e171ce01143562dedd557f98c13a57444f";
+  if (transport && actual === "ac1324a9fd4f61e0e8cacf3c6abaafc1ce89033427d316b5b4ef5c5206b55ccb") return "historical";
+  if (actual === catalogDigest) return "historical";
+  const approved = transport && references === 2 && bound === "af109bf8d0aebc4a16b679e8064c98e171ce01143562dedd557f98c13a57444f";
+  return approved ? "historical" : undefined;
 }
 
 /** @param {ReadonlySet<string>} trackedFiles @param {(path: string) => string} readText
@@ -124,7 +126,7 @@ function catalogHashes(trackedFiles, readText, generatorInputs, transport) {
  */
 export function compilerDescriptors({trackedFiles, readText, readBytes, generated, generatorInputs}, analysis) {
   if (analysis.failure || !generatorInputs?.has(driver) || !outputs.every(file => generated.has(file))) return analysis;
-  if (!sameCatalog(trackedFiles, readText, generatorInputs, generated, readBytes)) return analysis;
+  if (!catalogProfile(trackedFiles, readText, generatorInputs, generated, readBytes)) return analysis;
   const scopes = new Map(analysis.scopes);
   for (const tool of tools.keys()) {
     if (tool === "generate-host-api" && !generated.has("crates/proto/src/generated/transport.rs")) continue;
@@ -172,7 +174,8 @@ export function loopbackHelpers({trackedFiles, readText, readBytes, generated, g
   /** @type {Map<string, Set<number>>} */
   const result = new Map();
   if (!generatorInputs?.has(driver) || !outputs.every(file => generated.has(file))) return result;
-  if (!sameCatalog(trackedFiles, readText, generatorInputs, generated, readBytes)) return result;
+  const profile = catalogProfile(trackedFiles, readText, generatorInputs, generated, readBytes);
+  if (!profile) return result;
   const groups = new Map([
     ["verification-handoff", ["loadLaunch", "saveLaunch", "loadReceipt", "saveReceipt"]],
     ["suspension-issuance-localhost", ["agentsIssuanceFailureCode"]],
@@ -186,7 +189,9 @@ export function loopbackHelpers({trackedFiles, readText, readBytes, generated, g
     if (sites.size !== helpers.length) return new Map();
     result.set(path + ".ts", sites);
   }
-  if (generatorInputs.has("crates/proto/src/generated_issuer_lifecycle_tests.rs")) {
+  // Cold regeneration formats the generated modules directly. Its receipt
+  // omits the handwritten test module used by the older formatting pass.
+  if (profile === "paired" || generatorInputs.has("crates/proto/src/generated_issuer_lifecycle_tests.rs")) {
     const commands = cloudCommandGraph(trackedFiles, readText);
     if (!commands) return new Map();
     for (const [file, sites] of commands) result.set(file, sites);
@@ -231,7 +236,7 @@ export function catalogServices(files, readText, inputs, generated, readBytes) {
   const result = new Map();
   const base = "crates/proto/src/generated/";
   if (!generated || !inputs?.has(driver) || !files.has(base + "connect/mod.rs") ||
-      !sameCatalog(files, readText, inputs, generated, readBytes)) return result;
+      !catalogProfile(files, readText, inputs, generated, readBytes)) return result;
   for (const [host, name, trait, stem] of services) {
     if (!host || !name || !trait || !stem) return new Map();
     const path = adapters + host + ".rs";

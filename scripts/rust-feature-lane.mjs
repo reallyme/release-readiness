@@ -9,7 +9,7 @@ import { cargoManifestReader } from "./cargo-manifests.mjs";
 import { cargoVisibility } from "./rust-cargo-visibility.mjs";
 import { verifyConfigurations } from "./rust-visibility.mjs";
 import { consume } from "./rust-feature-batches.mjs";
-import { activeMarkerLines, encode, completeReply } from "./rust-feature-receipts.mjs";
+import { activeMarkerLines, encode, completeReply, rejection } from "./rust-feature-receipts.mjs";
 import { planDigest } from "./rust-feature-pool.mjs";
 
 /** @typedef {import("./rust-feature-pool.mjs").Work} Work
@@ -26,7 +26,7 @@ class FeatureLaneError extends Error {
 }
 const invalid = () => ({ sites: null, reason: "incomplete feature partition" });
 
-/** @param {Work} work @returns {Reply} */
+/** @param {Work} work @returns {Reply | import("./rust-feature-receipts.mjs").Rejection} */
 function execute(work) {
   const { request, inputs, indices, until } = work;
   const deadline = performance.now() + Number((until - process.hrtime.bigint()) / 1_000_000n);
@@ -45,13 +45,19 @@ function execute(work) {
   const receipts = [];
   /** @type {string[]} */
   let markers = [];
+  /** @type {import("./rust-feature-receipts.mjs").Rejection | undefined} */
+  let current;
+  let batchNumber = -1;
   let markerBytes = 0;
   let successes = 0;
   /** @type {Observer} */
   const observe = (_, text) => {
     const relevant = activeMarkerLines(text).join("\n");
     markerBytes += Buffer.byteLength(relevant);
-    if (markerBytes > 16 * 1024 * 1024) throw new FeatureLaneError("marker-limit");
+    if (markerBytes > 16 * 1024 * 1024) {
+      if (current) current.rejection = "marker-limit";
+      throw new FeatureLaneError("marker-limit");
+    }
     markers.push(relevant);
   };
   /** @type {Lane} */
@@ -74,6 +80,8 @@ function execute(work) {
         const observed = [];
         markers = [];
         successes = 0;
+        batchNumber = index;
+        current = undefined;
         const proof = run(rows, { deadline, observe(row, target) {
           batch.observe(row, target);
           observed.push([row, target]);
@@ -97,13 +105,17 @@ function execute(work) {
       process.send("compiling", (/** @type {Error|null} */ error) => {
         if (error) process.exit(1);
       });
+      const position = matrix?.indexOf(row) ?? -1;
+      current = { batch: batchNumber, row: position, wasm: target, probe, rejection: "unavailable" };
       const result = compile(row, probe, target);
+      if (result) current.rejection = probe ? "visibility" : result.status === 0 ? "observation" : "compiler";
       if (!probe && result?.status === 0) successes++;
       return result;
     }, failure, { observe }, { sources, wasmManifest, tree });
   }, () => request.flags, undefined, lane);
   try {
     const result = cargo.inspect(request.root, request.files, request.manifest, request.referenced, request.wasm);
+    if (!result.sites && rejection(current)) return current;
     return { receipts, reason: result.reason, paired: result.paired };
   } finally {
     cargo.close();
@@ -117,7 +129,7 @@ if (process.send) {
   process.once("message", (/** @type {Work} */ work) => {
     clearTimeout(startup);
     const reply = execute(work);
-    const response = completeReply(reply) && encode(reply);
+    const response = (rejection(reply) || completeReply(reply)) && encode(reply);
     if (!response || !process.connected || !process.send) process.exit(1);
     process.send(response, (/** @type {Error|null} */ error) => {
       if (error) process.exitCode = 1;

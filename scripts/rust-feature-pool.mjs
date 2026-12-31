@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { availableParallelism, totalmem, tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { serialize } from "node:v8";
-import { decode, receipt } from "./rust-feature-receipts.mjs";
+import { readFrame, rejection, receipt } from "./rust-feature-receipts.mjs";
 import { isSafeRepoPath } from "./regeneration-inventory.mjs";
 import { reviewedSdkConfig, trackedLockDigest } from "./rust-cargo-siblings.mjs";
 import { consume, schedule } from "./rust-feature-batches.mjs";
@@ -210,9 +210,21 @@ function parallel(plan, context, inputs, width, disk, observe) {
   ], { input, maxBuffer: 96 * 1024 * 1024, env: compilerEnvironment() });
   if (result.status === 73) return failure("compiler storage budget exhausted");
   if (result.error || result.signal || result.status !== 0 || performance.now() >= plan.deadline) return incomplete();
-  const reply = decode(result.stdout);
+  const reply = readFrame(result.stdout);
+  if (rejection(reply)) return rejectedRow(plan, reply);
   if (!reply) return incomplete();
   return aggregate(plan, reply.receipts, observe, files);
+}
+
+// Use the parent schedule for the coordinates. No raw source or child
+// diagnostic may become part of a public verification error.
+/** @param {Schedule} plan @param {import("./rust-feature-receipts.mjs").Rejection} issue */
+export function rejectedRow(plan, issue) {
+  if (!rejection(issue) || !plan.jobs[issue.batch]?.[issue.row]) return incomplete();
+  const stage = issue.probe ? "visibility probe" : "build";
+  const target = issue.wasm ? "Wasm" : "native";
+  return failure("feature batch " + (issue.batch + 1) + ", row " + (issue.row + 1) +
+    ", " + target + " " + stage + " failed (" + issue.rejection + ")");
 }
 
 // In particular, do not pass inherited JavaScript loaders, local compiler

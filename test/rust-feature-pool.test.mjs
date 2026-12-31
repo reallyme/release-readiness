@@ -13,8 +13,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { complete } from "../scripts/rust-feature-supervisor.mjs";
 import test from "node:test";
 import { schedule } from "../scripts/rust-feature-batches.mjs";
-import { activeMarkerLines, completeReply, encode, decode } from "../scripts/rust-feature-receipts.mjs";
-import { aggregate, allocate, laneLimit, planDigest, compilerEnvironment } from "../scripts/rust-feature-pool.mjs";
+import { activeMarkerLines, completeReply, encode, decode, rejection, readFrame } from "../scripts/rust-feature-receipts.mjs";
+import { aggregate, allocate, rejectedRow, laneLimit, planDigest, compilerEnvironment } from "../scripts/rust-feature-pool.mjs";
 
 const manifest = "crates/application/Cargo.toml";
 const digest = "a5cbfc4640765ddca3256e0b9f378fb40e2b9e5befe83909230540bf4e1c7f8d";
@@ -169,6 +169,34 @@ test("receipt framing rejects truncated, appended, corrupted and malformed messa
   }
 });
 
+test("failed configurations carry bounded coordinates but can never be counted", () => {
+  const value = { batch: 0, row: 263, wasm: false, probe: true, rejection: "visibility" };
+  const bytes = encode(value);
+  assert.equal(decode(bytes), undefined);
+  assert.equal(completeReply(value), false);
+  assert.deepEqual(readFrame(bytes), value);
+  assert.deepEqual(rejectedRow(plan, value), {
+    sites: null, reason: "feature batch 1, row 264, native visibility probe failed (visibility)",
+  });
+  for (const rejection of ["unavailable", "compiler", "observation", "marker-limit"]) {
+    const raw = encode({ ...value, rejection });
+    assert.equal(decode(raw), undefined);
+    assert.equal(readFrame(raw).rejection, rejection);
+  }
+  for (const change of [
+    { batch: -1 }, { batch: 32 }, { batch: "1" }, { row: 384 }, { row: 0.5 }, { row: NaN },
+    { wasm: 1 }, { probe: "false" }, { rejection: "private text" }, { receipts: [] }, { paired: true },
+  ]) {
+    const malformed = { ...value, ...change };
+    assert.equal(rejection(malformed), false);
+    assert.equal(readFrame(encode(malformed)), undefined);
+    assert.deepEqual(rejectedRow(plan, malformed), { sites: null, reason: "incomplete parallel feature evidence" });
+  }
+  assert.equal(rejectedRow(plan, { ...value, row: 264 }).reason, "incomplete parallel feature evidence");
+  bytes[0] ^= 1;
+  assert.equal(readFrame(bytes), undefined);
+});
+
 // Use the actual supervisor beside a disposable child. Production code
 // never takes an executable path or a receipt from the consumer.
 async function exercise(mode, lanes = [[0]]) {
@@ -198,6 +226,10 @@ async function exercise(mode, lanes = [[0]]) {
     import { encode } from "./rust-feature-receipts.mjs";
     const record = join(import.meta.dirname, "started");
     process.once("message", ({ mode, indices }) => {
+      if (mode === "rejected" || mode === "wrong-batch") {
+        process.send(encode({ batch: 1, row: 3, wasm: true, probe: false, rejection: "compiler" }));
+        return;
+      }
       if (mode === "missing") process.exit(0);
       if (["timeout", "abort", "orphan"].includes(mode)) {
         const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 15000)"]);
@@ -244,6 +276,11 @@ async function exercise(mode, lanes = [[0]]) {
       }
     }
     if (result.status !== 0) return null;
+    if (mode === "rejected") {
+      assert.equal(decode(result.stdout), undefined);
+      return readFrame(result.stdout);
+    }
+    if (mode === "wrong-batch") assert.equal(readFrame(result.stdout), undefined);
     return decode(result.stdout);
   } finally {
     rmSync(base, { recursive: true, force: true });
@@ -253,6 +290,14 @@ async function exercise(mode, lanes = [[0]]) {
 if (process.platform !== "win32") {
   test("a single reply followed by clean exit completes the worker", async () => {
     assert.equal((await exercise("normal")).paired, true);
+  });
+  test("a lane can identify a rejected row only in an assigned batch", async () => {
+    const reply = await exercise("rejected", [[1]]);
+    assert.equal(rejection(reply), true);
+    assert.deepEqual(rejectedRow(plan, reply), {
+      sites: null, reason: "feature batch 2, row 4, Wasm build failed (compiler)",
+    });
+    assert.equal(await exercise("wrong-batch"), undefined);
   });
   for (const mode of ["missing", "duplicate", "late-failure", "crash", "malformed"]) {
     test("blocking coordinator rejects " + mode + " and cancels outstanding descendants", async () => {

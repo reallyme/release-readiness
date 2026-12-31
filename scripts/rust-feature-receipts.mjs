@@ -7,7 +7,9 @@ import { DefaultDeserializer, serialize } from "node:v8";
 
 /** @typedef {import("./rust-feature-pool.mjs").Receipt} Receipt
  * @typedef {import("./rust-feature-pool.mjs").Reply} Reply
- * @typedef {Record<string, unknown>} Fields */
+ * @typedef {Record<string, unknown>} Fields
+ * @typedef {{batch:number, row:number, wasm:boolean, probe:boolean,
+ *   rejection:"compiler"|"visibility"|"unavailable"|"marker-limit"|"observation"}} Rejection */
 
 const maximum = 64 * 1024 * 1024;
 const checksumBytes = 32;
@@ -78,9 +80,21 @@ export function completeReply(value) {
     dense(value.receipts, 32) && value.receipts.length > 0 && value.receipts.every(receipt);
 }
 
+// A rejected row is never a partial receipt. Keep the diagnostic on a
+// separate path, without forwarding compiler text, filenames or stderr.
+/** @param {unknown} value @returns {value is Rejection} */
+export function rejection(value) {
+  if (!shape(value, ["batch", "row", "wasm", "probe", "rejection"])) return false;
+  const { batch, row, wasm, probe, rejection } = value;
+  return typeof batch === "number" && Number.isSafeInteger(batch) && batch >= 0 && batch < 32 &&
+    typeof row === "number" && Number.isSafeInteger(row) && row >= 0 && row < 384 &&
+    typeof wasm === "boolean" && typeof probe === "boolean" && typeof rejection === "string" &&
+    ["compiler", "visibility", "unavailable", "marker-limit", "observation"].includes(rejection);
+}
+
 // The anonymous pipe establishes origin. The frame rejects truncation,
 // trailing data and partial replies before decoding any evidence.
-/** @param {Reply} reply */
+/** @param {Reply | Rejection} reply */
 export function encode(reply) {
   const payload = serialize(reply);
   if (payload.length > maximum) return;
@@ -90,7 +104,7 @@ export function encode(reply) {
 }
 
 /** @param {Buffer} data */
-export function decode(data) {
+export function readFrame(data) {
   const start = 4 + checksumBytes;
   if (data.length <= start || data.length > maximum + start || data.readUInt32BE() !== data.length - start) return;
   const payload = data.subarray(start);
@@ -103,8 +117,14 @@ export function decode(data) {
     // readValue accepts streams of multiple values. A receipt is precisely
     // one value, even when the outer frame length and digest are valid.
     const cursor = decoder.readRawBytes(0);
-    if (cursor.byteOffset === payload.byteOffset + payload.length && completeReply(reply)) return reply;
+    if (cursor.byteOffset === payload.byteOffset + payload.length && (completeReply(reply) || rejection(reply))) return reply;
   } catch {
     return;
   }
+}
+
+/** @param {Buffer} data */
+export function decode(data) {
+  const value = readFrame(data);
+  if (completeReply(value)) return value;
 }
