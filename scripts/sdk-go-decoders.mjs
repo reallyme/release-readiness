@@ -18,9 +18,9 @@ const root = "packages/go/";
 const observations = [
   ["hosted_capabilities.go", "discoverCapabilities", 1829, 8, "result", "!=",
     "gen/reallyme/api/identity/v1/capabilities.pb.go", "GetCapabilitiesResponse"],
-  ["hosted_credential_status.go", "decodeHostedStatus", 1647, 12, "report", "!=",
+  ["hosted_credential_status.go", "decodeHostedStatus", 1718, 12, "report", "!=",
     "gen/reallyme/identity/v1/identity.pb.go", "CredentialCheckStatusResult"],
-  ["hosted_credential_verification.go", "VerifyCredential", 1689, 12, "report", "!=",
+  ["hosted_credential_verification.go", "VerifyCredential", 1760, 12, "report", "!=",
     "gen/reallyme/identity/v1/identity.pb.go", "CredentialValidateResult"],
   ["hosted_dids.go", "Inspect", 2024, 4, "result", "!=",
     "gen/reallyme/api/identity/v1/did.pb.go", "InspectDidResponse"],
@@ -30,13 +30,13 @@ const observations = [
     "gen/reallyme/identity/v1/identity.pb.go", "DidResolveResult"],
   ["hosted_dids.go", "decodeHostedDidCreation", 8752, 24, "result", "!=",
     "gen/reallyme/identity/v1/identity.pb.go", "DidCreateResult"],
-  ["hosted_issuance.go", "decodeHostedIssuance", 15612, 32, "result", "!=",
+  ["hosted_issuance.go", "decodeHostedIssuance", 15585, 32, "result", "!=",
     "gen/reallyme/identity/v1/identity.pb.go", "CredentialIssueResult"],
-  ["hosted_issuance.go", "decodeHostedIssuedEnvelope", 17318, 32, "result", "!=",
+  ["hosted_issuance.go", "decodeHostedIssuedEnvelope", 17747, 32, "result", "!=",
     "gen/identity/credential/v1/credential.pb.go", "CredentialEnvelope"],
-  ["hosted_issuer.go", "decodeHostedRevision", 15251, 4, "&result", "!=",
+  ["hosted_issuer.go", "decodeHostedRevision", 15623, 4, "&result", "!=",
     "gen/reallyme/api/identity/v1/issuer_credential_status.pb.go", "GetCredentialStatusEntryRevisionResponse"],
-  ["hosted_issuer.go", "decodeHostedStatusChange", 15696, 4, "result", "!=",
+  ["hosted_issuer.go", "decodeHostedStatusChange", 16068, 4, "result", "!=",
     "gen/reallyme/identity/v1/identity.pb.go", "CredentialStatusChangeResult"],
   ["hosted_trust.go", "Evaluate", 3075, 16, "&result", "!=",
     "gen/reallyme/identity/v1/issuer_trust.pb.go", "TrustEvaluationResult"],
@@ -109,9 +109,9 @@ function exactReplay(src) {
   // A later refresh of the generic package suite cannot renew these sites.
   const digest = createHash("sha256").update("identity/go-unmarshal/v1\0").update(suite).update("\0")
     .update(JSON.stringify(observations)).update("\0")
-    .update("f7d4ddb52e42c3f2fa7da8b3803aaafad90d0c79c64dbe7fbb03e10f0c602ab2")
-    .update("26b8bc86484a2d94e62309bd59b722acc926df36152601d77ae8b81d948bcaeb")
-    .update("808c232321646a15f452a2b39b3ce8d55ee7098c2cc14761364a16f9fd1d93c8");
+    .update("5cfd481aed20f035fbb05fdc8f14f69c9fc2ff253cde4e1027a4477635f79a17")
+    .update("491f22ab997dd62e537590620fcd9ffb6ef0fc0890b48a518ac49e264ac32f6c")
+    .update("b3df0624ef2d4f3ad5f9c1d3d1858eecef3287c9046959e5092cad764c94043c");
   for (const file of [...src.trackedFiles].sort()) {
     if (!file.endsWith("Cargo.lock") && !file.startsWith(root)) continue;
     const bytes = src.readBytes(file);
@@ -119,7 +119,7 @@ function exactReplay(src) {
         !Buffer.from(src.readText(file)).equals(bytes)) return false;
     digest.update(file).update("\0").update(createHash("sha256").update(bytes).digest());
   }
-  return digest.digest("hex") === "cf1e43506b5e548316af4dbbb6320c08bb6ee8feceb6ef6ed2d83a06fff4c93c";
+  return digest.digest("hex") === "1a8ce2b99497fbfc05f63a447cefe002ac79b6b706e9f9c1e5da281f32dcfe5e";
 }
 
 /** @param {Sources} src */

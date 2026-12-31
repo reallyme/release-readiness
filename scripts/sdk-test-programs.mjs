@@ -12,7 +12,7 @@ import { importedFunction } from "./typescript-compiler.mjs";
 // Both installed-package suites rely on the reviewed build roots, package
 // selection, workflow and all potential test importers. Pin unfamiliar
 // source types too. The independent generator checks still apply to data.
-const graph = "26b936f71371b1b44ce4127c9e456cd97272f63ed0bfd5d51bbc42904c85a507";
+const graph = "412b0cfb67792025aefd0d46cc9b7bc30032ab398bef1a66c5ee62153dbf5be1";
 const projections = "04a8785b75c3f7e4c7e577380955e33085d044f432b0c44f94f3203d317b0234";
 
 /** @param {ReadonlySet<string>} files @param {(file:string)=>string} readText @param {ReadonlySet<string>} generated */
@@ -89,7 +89,7 @@ export function signedWalletReplay(files, readText) {
     if (!cargo && !provider && !required.includes(file)) continue;
     digest.update(file).update("\0").update(createHash("sha256").update(readText(file)).digest());
   }
-  return digest.digest("hex") === "dd309e8f745192f9400503eaadadca614a18f81f066f0b55c321e5a36442a31d";
+  return digest.digest("hex") === "971c5aa6132cee72f87585768476a1dbb645ef0f1661508833c8b2b9f458751c";
 }
 
 // An installed SDK and its Node exercises can share a repository. Check

@@ -227,7 +227,7 @@ export function reviewedExamples(sources, graph, internal, unknown, failures) {
   // fourteen definitions and their call counts. A different signature, call
   // site, manifest or installation must establish its own observations.
   if (!helpers || executableInventory(installed, digest, helpers.records) !==
-      "43954196cb967eb879e5a6998d6e7418c8e383a6bc8480c8cc8e831235495672") return;
+      "e9103b6401246d1abe26d231ef37e4ae3d59fee065e03f3849121d4d172d7ae3") return;
   for (const [file, indices] of helpers.sites) {
     if (!internal.has(file)) internal.set(file, indices);
   }

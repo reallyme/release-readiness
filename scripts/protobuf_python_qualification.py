@@ -488,8 +488,8 @@ def qualify_programs(modules, users, collected, references, reachable, *, signed
     commands = signed_wallet_commands(modules, users) if signed else {}
     evidence = exercise_helpers(modules, users, collected, references, reachable, signed=bool(commands))
     digest = helper_inventory(modules, evidence)
-    expected = ("b0ff9f68ba0cc16f7d2999a3f05a6a2b1b10b621da5e915dbe702a480a1eed7f" if commands else
-                "0ff0352e83cb0ceccaa5a40cb6d37f707b6f54f4a1a6886d13c3327b2be17298")
+    expected = ("308a76b18e438c763825664702158bf6054ded2b39415fae6ceeba8260012907" if commands else
+                "d91ed8940781e05c2a633a09485e39588a5ccc0e1fd06dc874eda573c9613de9")
     if digest == expected:
         for path, lines in evidence.items():
             collected[path].update(lines)

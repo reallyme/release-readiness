@@ -154,8 +154,8 @@ export function goReplay(src) {
   // The observation binds both test executables, type-checker selections,
   // fixture producers and bytes, and each selected test's coverage separately.
   // A new library, SDK or fixture graph requires a fresh paired replay.
-  const testedLibrary = "12bf3b91a4e5c4dcae28c6089cf265867048da54ee605570fd08cbb26f63c98b";
-  const observed = "177674ce137557738b1f878b04a18070641cd498ed2ffed43f9050b34faf25fc";
+  const testedLibrary = "8116e41b19af9fb7319301a9df7ac5eabe6b8819c1bc7d241a3e36117e3d6ac7";
+  const observed = "fd62dd8b2548381993f4131effd918d8f82a5bb5e0b7f7632fa5d1af840e5aeb";
   const digest = createHash("sha256").update(testedLibrary).update(observed).update(JSON.stringify(goOperations));
   for (const file of [...src.trackedFiles].sort()) {
     if (!file.endsWith("Cargo.lock") && !file.startsWith("bindings/ffi/") &&
@@ -168,7 +168,7 @@ export function goReplay(src) {
     digest.update(file).update("\0").update(createHash("sha256").update(src.readBytes(file)).digest());
   }
   return dispatchFingerprint("go", suite, digest.digest("hex")) ===
-    "b33c56016b060cd0a690051a0d21a1df3125b10c75923ccc2c035d9d43a20346";
+    "35568cbf3d9d50ac0de1ba34b40be932f94d53bc6e67ab20a1df4f5b4e9d6b93";
 }
 
 // Structural cross-check for a compiled receipt, never a reachability proof

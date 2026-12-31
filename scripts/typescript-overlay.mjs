@@ -19,7 +19,7 @@ const sdk = "packages/ts/";
 const src = sdk + "src/";
 const gen = "gen/typescript/";
 const build = ["package.json", "package-lock.json", "tsconfig.json", "tsconfig.generated.json", "scripts/clean-dist.mjs"];
-const reviewed = "e2ab58c82c2a196c1cc6634c530bcc8923cf1766d1c322001e8c9ad92ec868cd";
+const reviewed = "d562ada093ebb117ac98796a85cd382cb6057efcfee55116bfaf80a4ef368f0d";
 
 /** @typedef {ReturnType<typeof import("./mixed-projections.mjs").projectedApi>} Projections
  * @param {{projectedApi?: Projections, trackedFiles: ReadonlySet<string>, generated: ReadonlySet<string>, readText: (file: string) => string}} sources */

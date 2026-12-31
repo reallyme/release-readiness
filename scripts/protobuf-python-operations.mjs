@@ -46,18 +46,18 @@ const observed = /** @type {const} */ ([
     ["bytes", "SdJwtPresentationRequest"], 1, "b1166fe248cb7b3edb0954d9f533d86d7c4c4cb91cba211d93d80b01b1981482"],
   ["verify_presentation", "/reallyme.api.identity.v1.PresentationService/VerifyPresentation",
     "reallyme.identity.v1.VerifyPresentationEvidenceRequest", "reallyme.identity.v1.VerifiedPresentationFact",
-    ["str", "bytes", "bool"], 2, "b6554d65de171c9ff904d3cfc6eef6a311f260df60315291a88b66c3ab374604"],
+    ["str", "bytes", "bool"], 2, "a460f3b42e7571036bf672645cb6a433fdc9300f1fb4af94bee90652aab82ff4"],
   ["check_credential_status", "/reallyme.api.identity.v1.CredentialService/CheckCredentialStatus",
     "reallyme.api.identity.v1.CheckCredentialStatusRequest", "reallyme.identity.v1.CredentialCheckStatusResult",
-    ["CredentialEnvelope", "CredentialIssueResult"], 2, "71135469e9ba2c21eeb7aa5a8473ad60a36f0aaacef868656fbb981cb5cae29f"],
+    ["CredentialEnvelope", "CredentialIssueResult"], 2, "2677c7f88a4c94c4fecf6868ee14d37e9325438280f936dff3eadf9fad143cc0"],
   ["verify_credential", "/reallyme.api.identity.v1.CredentialService/VerifyCredential",
     "identity.credential.v1.CredentialEnvelope", "reallyme.identity.v1.CredentialValidateResult",
     ["CredentialEnvelope", "CredentialIssueResult"], 2, "a4effe3362f88158f03c22d4d95b6560385c3c200d36ec2ed4c7b9424a8fc58a"],
 ]);
 /** @type {WeakMap<PythonAnalysis,object>} */
 const dispatches = new WeakMap();
-const observedWheel = "243c3e59b112b901d12f097bd539f128b52668b51b1eac6b55779a3ab209bc5e";
-const receipt = "3bda781112618a888b97b36720796e91af392705f6326b73299632b3c7767a4f";
+const observedWheel = "691253402fc2cfddb36379aed7de59efaca864f88558e25e921a36f0496124fd";
+const receipt = "0ab194f6013557c7785b30a47cd05667e772efb21095c409836a623222d6e0d4";
 const packageRoot = "packages/python/src/reallyme_identity/";
 const clientPath = packageRoot + "hosted_verifier.py";
 
@@ -129,14 +129,14 @@ function hostedDispatch(contract, path, line, operation, name) {
 // The installed local verifier replayed the signed credential-status fixture.
 // Each row binds the request and result payload digests on the correlated
 // native operation. Both methods rejected six malformed or failed replies.
-const observedLibrary = "12bf3b91a4e5c4dcae28c6089cf265867048da54ee605570fd08cbb26f63c98b";
+const observedLibrary = "8116e41b19af9fb7319301a9df7ac5eabe6b8819c1bc7d241a3e36117e3d6ac7";
 const localCalls = /** @type {const} */ ([
   ["verify_credential", 2000, "credential_validate",
     "88a45861b971dc955f08738d6c5c5a49902e7876a4b990ba105172c7670df037",
     "1e050af94512a9b84624bcd0e00784356bc0d7fbf19d6d67feaa634867cfb65c"],
   ["check_credential_status", 2001, "credential_check_status",
     "af43c440d97002b3a1651cc58c73db2b954b1cbb163a1542241dce2a567e5f10",
-    "568e433bba02244541cb8d3903ef312bdfde0b14131becc6f666ebb1362e8339"],
+    "c37139f8dbad2d1be3d35e84b146125d461a8a80dc81e2275f5b2ac073bb3ca8"],
 ]);
 
 // These two SDK methods share a Python spelling and result with Cloud.
@@ -179,7 +179,7 @@ function verifierRoutes(analysis, trackedFiles, inputs, generated, readText, pro
     }
   }
   if (replay.update(digest.digest("hex")).digest("hex") !==
-      "7639210fb7df2a6f5481aba945b6a335efcd26a3c547106ed88d463840554beb") return;
+      "923e640c0489565e1c7e01b3e8143d31cf34d2b217ff1c719d94647b6fd68db1") return;
   const path = sdk + "verifier.py";
   const scope = analysis.scopes.get(path);
   if (!scope || scope.source !== readText(path)) return;
@@ -237,7 +237,7 @@ export function pythonOperationFinding(contract, path, line, operation, name) {
 // request, with no renaming, option, default or value transformation. Five
 // native returns, two native errors and a substituted URL were checked.
 const oneofRows = /** @type {const} */ ([
-  ["dids", "Dids", 472, "parse", 1000, "did_parse", "DidParseRequest", "DidParseResult", 5, "did_url"],
+  ["dids", "Dids", 474, "parse", 1000, "did_parse", "DidParseRequest", "DidParseResult", 5, "did_url"],
   ["dids", "Dids", 122, "discover_messaging_pre_keys", 1140, "did_discover_messaging_pre_keys", "DidDiscoverMessagingPreKeysRequest", "DidDiscoverMessagingPreKeysResult", 1],
   ["dids", "Dids", 155, "designate_messaging_pre_keys", 1141, "did_designate_messaging_pre_keys", "DidDesignateMessagingPreKeysRequest", "DidDesignateMessagingPreKeysResult", 1],
   ["dids", "Dids", 189, "rotate_messaging_pre_keys", 1142, "did_rotate_messaging_pre_keys", "DidRotateMessagingPreKeysRequest", "DidRotateMessagingPreKeysResult", 1],
@@ -248,7 +248,7 @@ const oneofRows = /** @type {const} */ ([
   ["trust", "Trust", 134, "evaluate", 5000, "trust_evaluate", "TrustEvaluateRequest", "TrustEvaluationResult", 11],
 ]);
 const failedReplies = ["malformed", "unset", "different-case", "wrong-version", "unrelated-id", "typed-error"];
-const observedGraph = "4fc52169b5ae59f479cf8f56f4e010fa21ec53cbb5ee8fe4923d4e73b8deafc2";
+const observedGraph = "f2cb569114e1694c3add2244c5ea5701e0d906bb687fde8a193b12ec990b5ce9";
 /** @type {WeakMap<PythonAnalysis, Map<string, import("./protobuf-package-surface.mjs").PythonScope>>} */
 const verifiedOneofs = new WeakMap();
 
