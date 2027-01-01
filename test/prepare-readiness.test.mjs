@@ -226,7 +226,8 @@ test("SSI requires every reviewed schema family and rejects unbound modules", ()
   const { driver, outputs } = approvals.ssi;
   assert(driver.includes("scripts/architecture/generator/Cargo.lock"));
   assert(driver.includes("crates/proto/tools/generate_legacy_projections.rs"));
-  for (const file of ["crates/proto/native/generated", "crates/claims/src/generated",
+  assert(!outputs.includes("crates/proto/native/generated"));
+  for (const file of ["crates/audit/src/generated", "crates/claims/src/generated",
     "crates/delivery/contact/core/src/cbor/contact_projection.rs", "scripts/architecture/inspector/src/generated"]) {
     assert(outputs.includes(file));
   }

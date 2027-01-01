@@ -295,7 +295,7 @@ function architectureKey(tool, call, sources, path) {
   }
   if (item === "[entry.rule, entry.path, entry.symbol]") {
     return path === "scripts/architecture/rust-policy.mjs" && collectionKey(tool, call) &&
-      digest(tool.file.text) === "8417a8329569420544d3cbda893dceb48d5780a9a7d60b42d13c475c5391338e";
+      digest(tool.file.text) === "0e30fd7e6ce73f98089979b5940d50ba472bf66d889e1963e9ba32cbc32aadcd";
   }
   // These exported composite keys are used by other checks. Verify the
   // module that resolves or compares the keys as well as its private role.
@@ -319,7 +319,7 @@ function inspectionTokens(tool, call, sources) {
   const inspector = "scripts/architecture/inspect.mjs";
   return ts.isCallExpression(sink) && sink.arguments.length === 1 && sink.arguments[0] === field.parent &&
     importedFunction(tool, sink.expression, "./inspect.mjs", "fingerprint") &&
-    sources.trackedFiles.has(inspector) && digest(sources.readText(inspector)) === "62ba2fa904e86ad0fdcd0ca4a8146e998c83840eae359e0eac0d57a133cc3361";
+    sources.trackedFiles.has(inspector) && digest(sources.readText(inspector)) === "963f0a05a8bc24918289f99028cef79ea40f2e03e0ebfb511743227538d28323";
 }
 
 /** @param {Tool} tool @param {Call} quote @param {Set<number>} sites */
