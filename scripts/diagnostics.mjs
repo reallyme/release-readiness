@@ -304,7 +304,7 @@ export function groupDiagnosticsByRootCause(diagnostics, origins) {
   );
 }
 
-export function createDiagnosticCollector({ version = "0.10.0" } = {}) {
+export function createDiagnosticCollector({ version = "0.10.1" } = {}) {
   /** @type {Array<ReturnType<typeof createDiagnostic>>} */
   const items = [];
   /** @type {ExportOrigins} */
@@ -382,7 +382,7 @@ function buildSarifResult(item) {
 }
 
 /** @param {ReadonlyArray<ReturnType<typeof createDiagnostic>>} diagnostics */
-export function toSarifReport(diagnostics, version = "0.10.0") {
+export function toSarifReport(diagnostics, version = "0.10.1") {
   const usedRules = [...new Set(diagnostics.map((item) => item.rule))].sort();
   const rules = usedRules.map((id) => ({
     id,

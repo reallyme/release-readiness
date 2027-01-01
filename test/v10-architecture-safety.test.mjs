@@ -469,8 +469,8 @@ test("self-compliance counts every supported source language and mixed line endi
     new Set([...files.keys()].filter(path => path !== "test/within.test.mjs")));
 });
 
-test("core context enforces v0.10.0 version, offline CI/release stage separation, and verb-based naming", (t) => {
-  assert.equal(RELEASE_READINESS_VERSION, "0.10.0");
+test("core context enforces v0.10.1 version, offline CI/release stage separation, and verb-based naming", (t) => {
+  assert.equal(RELEASE_READINESS_VERSION, "0.10.1");
   const root = mkdtempSync(join(tmpdir(), "reallyme-v10-core-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "scripts"), { recursive: true });

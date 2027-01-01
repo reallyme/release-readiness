@@ -86,11 +86,11 @@ Consumer checkers can also configure these policies and reports.
   regression reporting (`--ecosystem-diff`).
 - Command matrices for repository-specific release suites.
 
-The shared core declares `RELEASE_READINESS_VERSION = "0.10.0"`. Check the
+The shared core declares `RELEASE_READINESS_VERSION = "0.10.1"`. Check the
 runner version in the consumer's release checker using its shared context.
 
 ```js
-context.assertReallyMeReleasePackagePolicy({ version: "0.10.0" });
+context.assertReallyMeReleasePackagePolicy({ version: "0.10.1" });
 ```
 
 The [checker template](templates/check_release_readiness.mjs) sets the same
@@ -247,7 +247,7 @@ Other exact requirements are intentional toolchain and release contracts:
 | ReallyMe Buffa runtime and generators | Exact workflow `BUFFA_VERSION`. Cargo accepts a matching exact requirement or a caret requirement locked to that version. | Update the workflow, Cargo requirement, lockfile where used, and generated output together |
 | cargo-fuzz template | Exact workflow `CARGO_FUZZ_VERSION` | Update the workflow value; both install lanes use that variable |
 | Node runtime | 26 in this repository and template; consumer minimum and package engine `>=26` | Review a runtime-major migration in this repository's workflow, checker, template, and package engine |
-| Release-readiness package | 0.10.0 | Tag the reviewed commit and update consumer pins |
+| Release-readiness package | 0.10.1 | Tag the reviewed commit and update consumer pins |
 
 Dependabot does not update version literals embedded in checker source. The
 shared core validates Buf, the ReallyMe Buffa toolchain, and template cargo-fuzz
